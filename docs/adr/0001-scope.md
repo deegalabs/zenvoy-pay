@@ -15,7 +15,8 @@ token on BSC testnet. It was started for the BNB Privacy Hackathon, so the scope
 ### Scope
 
 - Testnets only: Zcash testnet and BSC testnet (chain id 97). No flag selects another network. A main
-  network needs a new record.
+  network needs a new record. The adapter can also sign for chain id 31337, a development node on the
+  same machine; only tests ask for it.
 - A repository of its own. Zenvoy402, the buyer's side, is not changed by this work.
 - DeegaLabs runs the facilitator, for merchants on testnet. A merchant that runs its own is not built.
 - The payout is a mock token, named as a mock wherever it is shown, at a fixed rate labelled as fixed.
@@ -23,17 +24,17 @@ token on BSC testnet. It was started for the BNB Privacy Hackathon, so the scope
 
 ### The payout chain is an adapter
 
-- One chain-neutral trait, `Settlement` in `crates/core`, with three methods: `settle`, `is_settled`
-  and `receipt`. It takes and returns plain types: byte arrays, integers and strings.
+- One chain-neutral trait, `Settlement` in `crates/core` (package `pay-core`), with three calls to the
+  chain: `settle`, `is_settled` and `receipt`. The payee and the amount are types of the adapter, which the
+  rest of the workspace stores and shows as text.
 - `crates/bsc-settle` is its first adapter and holds all EVM code. No chain type appears outside an
   adapter crate, and `crates/core/tests/evm_boundary.rs` fails when a chain crate does.
 - Another chain is another adapter crate behind the same trait, added only when there is a reason to.
-- The payee is a 20-byte address, which fits EVM chains. A chain with longer accounts changes that field
-  of the trait. We accept that instead of guessing its shape today.
-- One adapter value serves one deployed contract. An invoice stores its chain id and contract, because
-  another contract knows nothing of earlier payouts.
-- The adapter derives the contract's invoice key from the nonce, so no hash function of one chain
-  appears in the trait.
+- One adapter value serves one deployed contract. An invoice stores the adapter's name for its chain and
+  contract, because another contract knows nothing of earlier payouts. The adapter refuses a payout that
+  names another one.
+- The adapter hashes the nonce and derives the contract's invoice key, so no hash function of one chain
+  appears outside it.
 - Wallets follow the same rule in the pay page: NoirWallet and ZIP-321 are adapters behind one interface
   in `pay-page/wallets`.
 
@@ -43,15 +44,15 @@ depend on the service that uses it.
 
 ### The client inside `bsc-settle`
 
-The whole surface is one write (`settle`), one contract read (`settled`), receipts, and what sending needs
-and what the start-up check reads: chain id, account nonce, gas price and contract owner.
+The whole surface is one write (`settle`), one contract read (`paymentOf`), receipts, and what sending needs
+and what the start-up check reads: chain id, account nonce, gas price, and the contract's owner and settler.
 
 | | Narrow client (primary) | `alloy` (fallback) |
 |---|---|---|
 | Crates | `secp256k1` 0.33, `sha3` 0.10, `reqwest` 0.12 with `rustls-tls-webpki-roots-no-provider` | `alloy` `=2.9.0`, default features off, exactly `std, contract, provider-http, reqwest, reqwest-rustls-tls, signer-local, sol-types, rpc-types` |
-| Packages added | 35 | 138 |
+| Packages added | 34 (36 in `Cargo.lock`) | 138 |
 | Advisory exceptions | none | RUSTSEC-2026-0387 and RUSTSEC-2024-0436, each with its own reason |
-| Our code | about 300 to 400 lines, about 1.5 days (an estimate, not measured) | less |
+| Our code | about 900 lines without tests | less |
 
 The counts are packages added to a tree that already holds the Zcash pins, resolved for Linux on
 2026-12-22.
@@ -59,9 +60,9 @@ The counts are packages added to a tree that already holds the Zcash pins, resol
 - The narrow client's risk is our own encoding code next to a hot key. The contract bounds it: `settle`
   pays an invoice key at most once, under a daily cap, and only when the settler key calls. The encoding is tested
   against published vectors.
-- The narrow client gives way to the fallback if there is no time for its 1.5 days before the demo.
-- The fallback is replaced on a third `alloy` major, on an advisory in the signing path without a fix, or
-  when it needs a Rust version the Zcash pins cannot follow.
+- The narrow client is built, so the fallback is not in use.
+- If it is ever used, the fallback is replaced on a third `alloy` major, on an advisory in the signing
+  path without a fix, or when it needs a Rust version the Zcash pins cannot follow.
 
 ### Contract tooling
 

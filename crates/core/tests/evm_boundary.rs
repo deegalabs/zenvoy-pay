@@ -157,3 +157,26 @@ fn the_check_sees_every_way_to_declare_a_dependency() {
     // A path dependency on a spike puts its package in the lock file, where it is found.
     assert_eq!(evm_in_lock(&package("some-spike")), ["some-spike"]);
 }
+
+/// The in-memory settlement chain must not reach a binary that ships.
+#[test]
+fn only_dev_dependencies_turn_on_the_fake_settlement() {
+    let parent = common::root().join("crates/core/src/settlement.rs");
+    let parent = std::fs::read_to_string(parent).unwrap();
+    assert!(parent.contains("#[cfg(feature = \"fake\")]\npub mod fake;"));
+    for path in common::files(&common::root(), &|n| n == "Cargo.toml") {
+        let mut manifest: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        manifest.remove("dev-dependencies");
+        let name = common::rel(&path);
+        // A feature may turn on another one, of the crate or of a dependency.
+        let own = manifest.get("features").and_then(toml::Value::as_table);
+        for turned_on in own.into_iter().flat_map(toml::Table::values) {
+            assert!(!turned_on.to_string().contains("fake"), "{name}");
+        }
+        for (_, spec) in common::dependencies(&manifest.to_string()) {
+            let features = spec.get("features").and_then(toml::Value::as_array);
+            let fake = features.is_some_and(|f| f.iter().any(|f| f.as_str() == Some("fake")));
+            assert!(!fake, "{name}");
+        }
+    }
+}

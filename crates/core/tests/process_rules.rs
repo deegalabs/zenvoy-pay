@@ -25,7 +25,11 @@ fn every_main_installs_the_tls_provider_first() {
         let Some((_, rest)) = src.split_once("fn main()") else {
             continue;
         };
-        let package = path.split_once("/src/").unwrap().0;
+        // A build script runs on the build host and ships nothing.
+        let Some((package, _)) = path.split_once("/src/") else {
+            assert!(path.ends_with("/build.rs"), "{path}: a main outside src");
+            continue;
+        };
         if NO_TLS_YET.contains(&package) {
             let manifest = common::root().join(package).join("Cargo.toml");
             let found = common::dependencies(&std::fs::read_to_string(manifest).unwrap());
@@ -42,37 +46,74 @@ fn every_main_installs_the_tls_provider_first() {
     assert!(mains > 0, "no binary checked");
 }
 
+/// Names by which rustls, reqwest and tonic replace the provider, weaken what a client checks, or
+/// write session keys to a file. Each is a part of the longer names, so a renamed method of the
+/// same family is found too.
+const TLS_NAMES: &[&str] = &[
+    "install_default",
+    "builder_with_provider",
+    "with_provider_and_",
+    "builder_with_details",
+    "preconfigured",
+    "with_protocol_versions",
+    "tls_version",
+    "TLS12",
+    "TLSv1_2",
+    "TLS_1_2",
+    "crypto::ring",
+    "crypto::{",
+    "ring::default_provider",
+    "CryptoProvider {",
+    "danger",
+    "with_custom_certificate_verifier",
+    "ServerCertVerifier",
+    "root_cert",
+    "tls_certs",
+    "tls_backend",
+    "tls_built_in",
+    "KeyLog",
+    "key_log",
+    "keylog",
+    "native_tls",
+    "kx_groups",
+];
+
+fn tls_names_in(src: &str) -> Vec<&'static str> {
+    let found = TLS_NAMES.iter().copied();
+    found.filter(|name| src.contains(name)).collect()
+}
+
 #[test]
 fn only_the_tls_module_installs_or_builds_a_provider() {
     for (path, src) in common::product_sources() {
-        if path == TLS {
-            continue;
-        }
-        for pattern in [
-            "install_default(",
-            "builder_with_provider(",
-            "with_provider_and_",
-            "builder_with_details(",
-            "use_preconfigured_tls(",
-            "with_protocol_versions(",
-            "max_tls_version(",
-            "TLS12",
-            "crypto::ring",
-            "crypto::{",
-            "ring::default_provider",
-            "CryptoProvider {",
-            "dangerous",
-            "danger_accept",
-            "tls_danger",
-            "KeyLog",
-            "key_log",
-            "native_tls",
-            "kx_groups",
-        ] {
-            let src = src.replace(" (", "(");
-            assert!(!src.contains(pattern), "{path} uses {pattern}");
-        }
+        let found = tls_names_in(&src);
+        assert!(found.is_empty() || path == TLS, "{path} uses {found:?}");
     }
+}
+
+#[test]
+fn the_tls_check_sees_each_way_to_change_a_client() {
+    for line in [
+        "provider.map(CryptoProvider::install_default)",
+        "builder.use_preconfigured_tls(config)",
+        "builder.tls_backend_preconfigured(config)",
+        "builder.tls_backend_native()",
+        "builder.use_native_tls()",
+        "builder.min_tls_version(v)",
+        "builder.tls_version_max(v)",
+        "builder.tls_sslkeylogfile(true)",
+        "endpoint.use_key_log()",
+        "builder.danger_accept_invalid_certs(true)",
+        "builder.tls_danger_accept_invalid_hostnames(true)",
+        "config.dangerous().set_certificate_verifier(v)",
+        "builder.add_root_certificate(cert)",
+        "builder.tls_certs_only(certs)",
+        "provider.kx_groups.clear()",
+    ] {
+        assert!(!tls_names_in(line).is_empty(), "{line}");
+    }
+    let plain = "reqwest::Client::builder().timeout(deadline).no_proxy().build()";
+    assert!(tls_names_in(plain).is_empty());
 }
 
 /// The way `src` reads an environment variable, if it does. Program arguments, and what cargo sets
@@ -309,4 +350,21 @@ fn both_advisory_lists_hold_the_same_exceptions() {
     let config: toml::Table = text.parse().unwrap();
     assert_eq!(config.len(), 1);
     assert_eq!(config["advisories"].as_table().unwrap().len(), 1);
+}
+
+#[test]
+fn code_in_a_module_called_tests_or_target_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["target", "src/target", "src/tests"] {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("x.rs"), "").unwrap();
+    }
+    std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+    let found = common::files(dir.path(), &|n| n.ends_with(".rs"));
+    let found: Vec<_> = found
+        .iter()
+        .map(|p| p.strip_prefix(dir.path()).unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(found, ["src/target/x.rs", "src/tests/x.rs"]);
 }

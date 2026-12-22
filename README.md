@@ -51,6 +51,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo deny --all-features check -D advisory-not-detected
 cargo audit
 git submodule update --init && (cd contracts && forge fmt --check && forge test)
+# needs the submodules, and anvil, forge and cast on the PATH
+cargo test -p bsc-settle --test anvil --locked -- --ignored
 ```
 
 A weekly job compares the Zcash pins and the Rust toolchain with Zenvoy402's and checks the dependencies

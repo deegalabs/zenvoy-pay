@@ -78,6 +78,10 @@ pub const TESTNET: ChainParams = ChainParams {
     },
 };
 
+/// Chain id of a development node on this machine (`anvil`). An adapter may sign for it in tests; no
+/// network uses it.
+pub const LOCAL_CHAIN_ID: u64 = 31_337;
+
 impl ChainParams {
     /// Payment deadline E: the last height at which a payment of an invoice issued at
     /// `issue_height` still settles.

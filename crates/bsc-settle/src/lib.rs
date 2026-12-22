@@ -1,4 +1,221 @@
-//! Settlement adapter for BSC testnet: the first implementation of
-//! [`pay_core::settlement::Settlement`].
-//!
-//! Every EVM type, encoding and dependency stays in this crate (ADR-0001). Empty for now.
+//! Settlement adapter for BSC testnet: the one crate of the workspace that holds EVM code
+//! (ADR-0001).
+
+mod abi;
+mod hash;
+mod key;
+mod rpc;
+mod tx;
+mod types;
+
+use std::time::Duration;
+
+use pay_core::params::SettlementParams;
+use pay_core::secrets::Secret;
+use pay_core::settlement::{PayoutOf, PayoutState, PayoutTxId, Receipt, Settlement};
+use tokio::sync::Mutex;
+
+pub use key::KeyError;
+pub use rpc::RpcError;
+pub use types::{Address, AddressError, AmountError, ChainNotAllowed, TokenAmount};
+
+use key::SettlerKey;
+use rpc::RpcClient;
+use tx::LegacyTx;
+use types::ChainId;
+
+/// For one whole request to the node.
+const DEADLINE: Duration = Duration::from_secs(20);
+/// Above the cost of a merchant's first payout of a day, the dearest one: `tests/anvil.rs` measures it.
+const GAS_LIMIT: u64 = 200_000;
+/// 20 gwei. A node that asks for more is refused, so it cannot spend the settler's coins on fees.
+const MAX_GAS_PRICE: u64 = 20_000_000_000;
+
+/// Pays through one `Settlement` contract with one settler key. One adapter per key: the account nonce
+/// is the node's count. A transaction that stays pending is not replaced with a higher gas price, and
+/// those sent after it wait for it.
+#[derive(Debug)]
+pub struct BscSettlement {
+    rpc: RpcClient,
+    key: SettlerKey,
+    chain: ChainId,
+    contract: Address,
+    deployment: String,
+    /// Held from the trial until the transaction is sent, so each payout reads its own account nonce.
+    sending: Mutex<()>,
+}
+
+/// Why the adapter did not start.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectError {
+    #[error("settler key: {0}")]
+    Key(#[from] KeyError),
+    #[error(transparent)]
+    ChainNotAllowed(#[from] ChainNotAllowed),
+    #[error("no settlement contract is configured for this network")]
+    NoContract,
+    #[error("BSC node: {0}")]
+    Rpc(#[from] RpcError),
+    #[error("the node is on chain {node}, not on chain {expected}")]
+    WrongChain { expected: u64, node: u64 },
+    #[error("{0} does not answer as the settlement contract")]
+    NotTheContract(Address),
+    #[error("the settler key is the key of the contract's owner, {0}; they must be two keys")]
+    SettlerIsOwner(Address),
+    #[error("the settler key is for {key}, but the contract's settler is {contract}")]
+    NotTheSettler { key: Address, contract: Address },
+}
+
+/// Why a call failed. None of these means that nothing was sent: ask
+/// [`Settlement::is_settled`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SettleError {
+    #[error("the payout belongs to {payout}, and this adapter pays through {adapter}")]
+    OtherDeployment { payout: String, adapter: String },
+    #[error("the contract refuses the payout: {0}")]
+    Refused(&'static str),
+    #[error("the node asks for a gas price of {0} wei, which is not from 1 to {MAX_GAS_PRICE}")]
+    GasPrice(u64),
+    #[error("signing: {0}")]
+    Key(#[from] KeyError),
+    #[error("BSC node: {0}")]
+    Rpc(#[from] RpcError),
+    #[error("the contract's answer is not one 32-byte word")]
+    Answer,
+}
+
+impl BscSettlement {
+    /// The only way to get an adapter, so its checks cannot be skipped: the node is on the
+    /// configured chain, and the key is the contract's settler and not its owner.
+    pub async fn connect(
+        params: &SettlementParams,
+        rpc_url: &Secret,
+        settler_key: &Secret,
+    ) -> Result<Self, ConnectError> {
+        let key = SettlerKey::from_secret(settler_key)?;
+        let url = std::str::from_utf8(rpc_url.expose()).map_err(|_| RpcError::Url)?;
+        let rpc = RpcClient::new(url, DEADLINE)?;
+        let chain = ChainId::new(params.chain_id)?;
+        let contract = params.contract.and_then(Address::from_bytes);
+        let contract = contract.ok_or(ConnectError::NoContract)?;
+
+        let node = rpc.chain_id().await?;
+        if node != chain.get() {
+            let expected = chain.get();
+            return Err(ConnectError::WrongChain { expected, node });
+        }
+        let owner = address_at(&rpc, contract, &abi::OWNER).await?;
+        let settler = address_at(&rpc, contract, &abi::SETTLER).await?;
+        if owner == key.address() {
+            return Err(ConnectError::SettlerIsOwner(owner));
+        }
+        if settler != key.address() {
+            return Err(ConnectError::NotTheSettler {
+                key: key.address(),
+                contract: settler,
+            });
+        }
+        Ok(Self {
+            rpc,
+            key,
+            chain,
+            contract,
+            // The account form of CAIP-10.
+            deployment: format!("eip155:{chain}:{contract}"),
+            sending: Mutex::new(()),
+        })
+    }
+
+    fn own(&self, payout: &PayoutOf<Self>) -> Result<(), SettleError> {
+        if payout.deployment == self.deployment {
+            return Ok(());
+        }
+        Err(SettleError::OtherDeployment {
+            payout: payout.deployment.clone(),
+            adapter: self.deployment.clone(),
+        })
+    }
+}
+
+async fn address_at(
+    rpc: &RpcClient,
+    contract: Address,
+    call: &[u8],
+) -> Result<Address, ConnectError> {
+    let answer = rpc.read(contract, call).await?;
+    abi::word(&answer)
+        .and_then(|word| abi::word_address(&word))
+        .ok_or(ConnectError::NotTheContract(contract))
+}
+
+impl Settlement for BscSettlement {
+    type Payee = Address;
+    type Amount = TokenAmount;
+    type Error = SettleError;
+
+    /// `eip155:<chain id>:<contract>`
+    fn deployment(&self) -> &str {
+        &self.deployment
+    }
+
+    fn nonce_hash(&self, nonce: &str) -> [u8; 32] {
+        hash::keccak256(nonce.as_bytes())
+    }
+
+    async fn settle(&self, payout: &PayoutOf<Self>) -> Result<PayoutTxId, SettleError> {
+        self.own(payout)?;
+        let data = abi::settle(&payout.nonce_hash, self.chain, &payout.payee, payout.amount);
+        let _sending = self.sending.lock().await;
+        // A payout the contract would refuse is found here, before it costs gas.
+        let settler = self.key.address();
+        let tried = self.rpc.try_out(settler, self.contract, GAS_LIMIT, &data);
+        tried.await.map_err(refusal)?;
+        let gas_price = self.rpc.gas_price().await?;
+        // At price 0 the transaction could wait forever, and hold those after it.
+        if gas_price == 0 || gas_price > MAX_GAS_PRICE {
+            return Err(SettleError::GasPrice(gas_price));
+        }
+        let tx = LegacyTx {
+            nonce: self.rpc.next_nonce(settler).await?,
+            gas_price: gas_price.into(),
+            gas_limit: GAS_LIMIT,
+            to: self.contract,
+            value: 0,
+            data,
+        };
+        let signed = tx.sign(self.chain, &self.key)?;
+        // The id follows from the signed bytes; the node's answer is not needed for it.
+        self.rpc.send_raw(&signed.raw).await?;
+        Ok(signed.hash)
+    }
+
+    async fn is_settled(&self, payout: &PayoutOf<Self>) -> Result<PayoutState, SettleError> {
+        self.own(payout)?;
+        let key = abi::invoice_key(&payout.nonce_hash, self.chain);
+        let answer = self.rpc.read(self.contract, &abi::payment_of(&key)).await?;
+        let paid = abi::word(&answer).ok_or(SettleError::Answer)?;
+        Ok(if paid == [0; 32] {
+            PayoutState::NotPaid
+        } else if paid == abi::payment_hash(&payout.payee, payout.amount) {
+            PayoutState::PaidAsAsked
+        } else {
+            PayoutState::PaidOtherwise
+        })
+    }
+
+    async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, SettleError> {
+        Ok(self.rpc.receipt(tx).await?)
+    }
+}
+
+/// Names the contract's own error when the node returned one.
+fn refusal(error: RpcError) -> SettleError {
+    let selector = match &error {
+        RpcError::Node { selector, .. } => *selector,
+        _ => None,
+    };
+    match selector.and_then(abi::revert_name) {
+        Some(name) => SettleError::Refused(name),
+        None => error.into(),
+    }
+}

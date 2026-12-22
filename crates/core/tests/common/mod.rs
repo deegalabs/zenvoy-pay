@@ -19,7 +19,9 @@ pub fn files(dir: &Path, want: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
         if path.is_dir() {
-            if !name.starts_with('.') && name != "target" && name != "node_modules" {
+            // Build output lies next to a manifest; `src/target` would be code.
+            let output = name == "target" && dir.join("Cargo.toml").exists();
+            if !name.starts_with('.') && !output && name != "node_modules" {
                 out.extend(files(&path, want));
             }
         } else if want(&name) {
