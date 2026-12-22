@@ -16,6 +16,7 @@ class ElementStub extends EventTarget {
   className = "";
   isConnected = true;
   returnValue = "";
+  open = false;
 
   constructor(tag = "zenvoy-checkout") { super(); this.tag = tag; }
   setAttribute(name: string, value: string) { this.attributes.set(name, value); }
@@ -27,9 +28,12 @@ class ElementStub extends EventTarget {
   append(...nodes: ElementStub[]) { this.children.push(...nodes); }
   prepend(...nodes: ElementStub[]) { this.children.unshift(...nodes); }
   replaceChildren(...nodes: ElementStub[]) { this.children = nodes; }
-  contains() { return false; }
-  showModal() {}
-  close(value = "") { this.returnValue = value; this.dispatchEvent(new Event("close")); }
+  contains(node: ElementStub | null): boolean {
+    return node === this || this.children.some(child => typeof child !== "string" && child.isConnected && child.contains(node));
+  }
+  focus() { globals.document.activeElement = this; }
+  showModal() { this.open = true; this.querySelector("h2").focus(); }
+  close(value = "") { this.open = false; this.returnValue = value; this.dispatchEvent(new Event("close")); }
   remove() { this.isConnected = false; }
   querySelectorAll(selector: string): ElementStub[] {
     return this.children.flatMap(child => {
@@ -51,10 +55,12 @@ const globals = {
   HTMLElement: ElementStub,
   customElements: { define() {} },
   document: {
+    activeElement: null as ElementStub | null,
     createElement: (tag: string) => new ElementStub(tag),
     createElementNS: (_namespace: string, tag: string) => new ElementStub(tag),
   },
   window: {
+    requestAnimationFrame(fn: () => void) { queueMicrotask(fn); },
     setInterval(fn: () => void) { poll = fn; },
     setTimeout() {}, clearTimeout() {}, clearInterval() {},
   },
@@ -309,4 +315,58 @@ test("an unavailable browser wallet leaves the QR and protocol routes enabled", 
   assert.ok(view.querySelector(".qr"));
   view.clickButton("Open in wallet");
   assert.ok(view.querySelector("dialog"));
+});
+
+test("status exists before the first message and check status preserves a new heading", async () => {
+  const checkout = new ZenvoyCheckout();
+  const view = checkout as unknown as ElementStub;
+  const options = demoOptions(new URLSearchParams("state=LOADING"));
+  checkout.start(options);
+  const live = view.querySelector(".announcements");
+  assert.equal(live.attributes.get("role"), "status");
+  assert.equal(live.textContent, "");
+  await setImmediate();
+  assert.equal(live.textContent, "Retrieving your invoice");
+
+  const mounted = await mount("state=SEEN");
+  const region = mounted.view.querySelector(".announcements");
+  mounted.view.clickButton("Check status");
+  await setImmediate();
+  assert.match(region.textContent, /Checked at .* UTC\. No change\./);
+  mounted.options.source = new FakeInvoiceSource("CONFIRMED");
+  mounted.view.clickButton("Check status");
+  await setImmediate();
+  assert.equal(region, mounted.view.querySelector(".announcements"));
+  assert.equal(region.textContent, "Zcash confirmed");
+
+  mounted.view.querySelector("button").focus();
+  mounted.options.source = new FakeInvoiceSource("SETTLING");
+  mounted.view.clickButton("Check status");
+  await setImmediate();
+  assert.equal(globals.document.activeElement, mounted.view.querySelector("h1"));
+  assert.equal(region.textContent, "");
+});
+
+test("a changed invoice closes review, help and receipt dialogs with a reason and focus", async () => {
+  for (const [state, trigger] of [
+    ["CREATED", "Pay with NoirWallet"], ["UNDERPAID", "Open in wallet"],
+    ["SEEN", "Wallet help"], ["SETTLED", "View receipt"],
+  ]) {
+    const { view, options } = await mount("state=" + state);
+    view.clickButton(trigger);
+    const dialog = view.querySelector("dialog");
+    assert.equal(dialog.attributes.get("aria-labelledby"), dialog.querySelector("h2").id);
+    poll();
+    await setImmediate();
+    assert.equal(dialog.open, true);
+    const original = (await options.source.get(sampleNonce))!;
+    options.source = { async get() { return { ...original, merchant: "changed.example" }; } };
+    poll();
+    await setImmediate();
+    assert.equal(dialog.returnValue, "changed");
+    assert.equal(view.querySelector("dialog"), undefined);
+    assert.equal(globals.document.activeElement, view.querySelector("h1"));
+    assert.match(view.querySelector(".notice").textContent, /invoice changed/);
+    assert.match(view.querySelector(".announcements").textContent, /invoice changed/);
+  }
 });

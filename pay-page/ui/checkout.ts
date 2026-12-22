@@ -3,7 +3,7 @@ import {
 } from "../core/invoice-source.ts";
 import { preparePayment, sendPayment } from "../core/payment.ts";
 import { WalletError, type Payment, type Wallet } from "../wallets/types.ts";
-import { div, el } from "./elements.ts";
+import { div, el, notice } from "./elements.ts";
 import type { Encoder } from "./qr.ts";
 import { recovery, type Issue } from "./recovery.ts";
 import { checkout, reviewDialog, type Actions, type Notices, type Route } from "./request.ts";
@@ -88,7 +88,7 @@ export class ZenvoyCheckout extends HTMLElement {
         : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
     }
     if (!this.isConnected || options !== this.#options) return;
-    this.#latest = invoice;
+    this.#latest = structuredClone(invoice);
     if (invoice && snapshot(invoice) === snapshot(this.#invoice)) return;
     if (!invoice && !this.#invoice && this.#issue === issue) return;
 
@@ -100,7 +100,7 @@ export class ZenvoyCheckout extends HTMLElement {
     }
     if (!this.#invoice && invoice && !this.#issue) issue = options.initialIssue;
     // Keep the quote that was actually rendered, even if a source reuses objects.
-    this.#invoice = structuredClone(invoice);
+    this.#invoice = this.#latest;
     this.#issue = issue;
     this.#render();
   }
@@ -108,6 +108,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #check = async () => {
     const revision = this.#revision;
     await this.#refresh();
+    // A changed view already announces its new heading.
     if (revision !== this.#revision) return;
     const time = new Date().toISOString().slice(11, 19);
     const message = this.#latest ? `Checked at ${time} UTC. No change.`
@@ -143,8 +144,14 @@ export class ZenvoyCheckout extends HTMLElement {
   #render() {
     this.#revision++;
     window.clearTimeout(this.#deadline);
-    const focused = this.#content.contains(document.activeElement);
-    this.#content.querySelector("dialog")?.close("changed");
+    const dialog = this.#content.querySelector("dialog");
+    const focused = this.#content.contains(document.activeElement) || !!dialog?.open;
+    let explanation = "";
+    if (dialog?.open) {
+      explanation = this.#invoice ? "The invoice changed. The dialog closed." : "The invoice is unavailable. The dialog closed.";
+      if (this.#invoice && canPay(this.#invoice)) explanation += " Review the details again before paying.";
+      dialog.close("changed");
+    }
     const invoice = this.#invoice;
     const { nonce, walletName, detected, encoder, uri } = this.#options;
     let view: HTMLElement;
@@ -167,14 +174,22 @@ export class ZenvoyCheckout extends HTMLElement {
       }
     }
 
+    if (explanation) view.prepend(notice(explanation));
     this.#content.replaceChildren(view);
     const title = view.querySelector("h1")!;
     document.title = title.innerText + " · Testnet · zenvoy402";
-    this.#live.textContent = title.innerText;
+    this.#live.textContent = "";
     if (focused) {
       title.tabIndex = -1;
       title.focus();
     }
+    // Give the mounted live region a frame before its first message. A
+    // focused heading speaks for itself, so announce only additional context.
+    const revision = this.#revision;
+    window.requestAnimationFrame(() => {
+      if (this.#revision !== revision || this.#live.textContent) return;
+      this.#live.textContent = focused ? explanation : title.innerText;
+    });
   }
 
   #review(invoice: Invoice, route: Route) {
