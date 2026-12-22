@@ -1,5 +1,14 @@
 # Pay page build and audit fixes
 
+## Shared rules
+
+This section replaces what the older rounds below say about eight states, a transition table in the page's profile and a local cutoff that closes the invoice.
+
+- The page imports `spec/vectors/states.json`. Tests walk every pair of states against it.
+- At the cutoff the page withdraws payment and keeps polling. Only the facilitator reports a final state.
+- UNDER_REVIEW and PAYOUT_MISMATCH have views. The first shows the reason, the transaction ids and the amount received.
+- `test/vectors.test.ts` reads the deadline, memo and invoice key vectors that the Rust and contract tests use.
+
 ## Round 6
 
 Work began at `a1ab8df` on `zv/ui-pay-page-build`.

@@ -22,8 +22,6 @@ export class FakeInvoiceSource implements InvoiceSource {
     const now = Date.now();
     if (this.sentAt !== undefined) {
       this.state = progress[Math.min(3, Math.floor((now - this.sentAt) / 4000))];
-    } else if (now >= this.expiresAt && (this.state === "CREATED" || this.state === "UNDERPAID")) {
-      this.state = "EXPIRED";
     }
     const quote = {
       nonce,
@@ -41,6 +39,11 @@ export class FakeInvoiceSource implements InvoiceSource {
     switch (this.state) {
       case "UNDERPAID":
         return { ...quote, state: this.state, receivedZatoshis: 4_000_000n };
+      case "UNDER_REVIEW":
+        return {
+          ...quote, state: this.state, reason: "underpaid", receivedZatoshis: 4_000_000n,
+          transactionIds: ["5c1e90ab".repeat(8)],
+        };
       case "SETTLED":
         return {
           ...quote, state: this.state,

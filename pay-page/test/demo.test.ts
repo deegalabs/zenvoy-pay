@@ -6,7 +6,7 @@ import { demoOptions } from "../hosted/demo.ts";
 
 const demo = (query: string) => demoOptions(new URLSearchParams(query));
 
-test("the demo loads all eight states by nonce", async () => {
+test("the demo loads every state by nonce", async () => {
   for (const state of states) {
     const { source, nonce } = demo("state=" + state);
     const invoice = await source.get(nonce);
