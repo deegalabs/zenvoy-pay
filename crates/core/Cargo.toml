@@ -1,6 +1,6 @@
 [package]
 name = "pay-core"
-description = "What more than one crate needs: chain parameters, the settlement trait, secret files, the TLS provider."
+description = "What more than one crate needs: chain parameters, the invoice states, the settlement trait, secret files, the TLS provider."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
