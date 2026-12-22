@@ -1,0 +1,177 @@
+//! Secrets enter the process as files readable only by the service user, and in no other way:
+//! never from an environment variable, never from a command-line argument.
+//!
+//! Secret files are text. The code that uses one decodes it and checks its exact length.
+
+use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+use rustix::fs::OFlags;
+use zeroize::Zeroizing;
+
+/// Larger than any key this service holds.
+const MAX_SECRET_BYTES: u64 = 4096;
+
+/// Bytes that must not be printed. `Debug` and `Display` show a fixed text, and the memory is
+/// cleared on drop.
+pub struct Secret(Zeroizing<Vec<u8>>);
+
+impl Secret {
+    /// The value. Name the reason at the call site; never log or format the result.
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl fmt::Display for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// Why a secret file was refused. It names neither the content nor the path: a key pasted where
+/// the path belongs would be printed. The caller says which file it was loading.
+#[derive(Debug, thiserror::Error)]
+pub enum SecretError {
+    #[error("cannot read the secret file: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("the secret file is not a regular file")]
+    NotAFile,
+    #[error("the secret file belongs to user {0}, not to the user of this process")]
+    Owner(u32),
+    #[error("the secret file has mode {0:04o}; it must be 0600 or stricter")]
+    Mode(u32),
+    #[error("the secret file is empty")]
+    Empty,
+    #[error("the secret file is larger than {MAX_SECRET_BYTES} bytes")]
+    TooLarge,
+}
+
+/// Reads a secret file. One trailing line feed is dropped; everything else is kept as it is.
+pub fn load(path: &Path) -> Result<Secret, SecretError> {
+    load_owned_by(path, rustix::process::geteuid().as_raw())
+}
+
+fn load_owned_by(path: &Path, uid: u32) -> Result<Secret, SecretError> {
+    // Without NONBLOCK, opening a named pipe waits for a writer.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+        .open(path)?;
+    // Checked on the open file, so what was checked is what is read.
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(SecretError::NotAFile);
+    }
+    if meta.uid() != uid {
+        return Err(SecretError::Owner(meta.uid()));
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & !0o600 != 0 {
+        return Err(SecretError::Mode(mode));
+    }
+    // Sized up front, so the buffer never moves and leaves a copy behind.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_SECRET_BYTES as usize + 1));
+    file.take(MAX_SECRET_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SECRET_BYTES {
+        return Err(SecretError::TooLarge);
+    }
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return Err(SecretError::Empty);
+    }
+    Ok(Secret(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    fn file(content: &[u8], mode: u32) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        fs::write(&path, content).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_private_file_is_read_without_its_last_line_feed() {
+        for mode in [0o600, 0o400] {
+            let (_dir, path) = file(b"value\n\n", mode);
+            assert_eq!(load(&path).unwrap().expose(), b"value\n");
+        }
+    }
+
+    #[test]
+    fn a_mode_wider_than_0600_is_refused() {
+        for mode in [0o640, 0o604, 0o620, 0o602, 0o610, 0o601, 0o700, 0o644] {
+            let (_dir, path) = file(b"value", mode);
+            match load(&path) {
+                Err(SecretError::Mode(got)) => assert_eq!(got, mode),
+                other => panic!("{mode:o}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_empty_large_or_special_file_is_refused() {
+        let (dir, path) = file(b"\n", 0o600);
+        assert!(matches!(load(&path), Err(SecretError::Empty)));
+        assert!(matches!(load(dir.path()), Err(SecretError::NotAFile)));
+        let missing = dir.path().join("missing");
+        assert!(matches!(load(&missing), Err(SecretError::Io(_))));
+        let (_dir, path) = file(&[b'x'; 4097], 0o600);
+        assert!(matches!(load(&path), Err(SecretError::TooLarge)));
+        let (_dir, path) = file(&[b'x'; 4096], 0o600);
+        assert!(load(&path).is_ok());
+    }
+
+    #[test]
+    fn a_named_pipe_is_refused_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(load(&path)));
+        let result = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(matches!(result, Ok(Err(SecretError::NotAFile))));
+    }
+
+    #[test]
+    fn a_file_of_another_user_is_refused() {
+        let (_dir, path) = file(b"value", 0o600);
+        let owner = fs::metadata(&path).unwrap().uid();
+        assert!(load_owned_by(&path, owner).is_ok());
+        let other = load_owned_by(&path, owner + 1);
+        assert!(matches!(other, Err(SecretError::Owner(uid)) if uid == owner));
+    }
+
+    #[test]
+    fn formatting_a_secret_prints_a_fixed_text() {
+        let (_dir, path) = file(b"value", 0o600);
+        let secret = load(&path).unwrap();
+        for text in [
+            format!("{secret}"),
+            format!("{secret:?}"),
+            format!("{secret:#?}"),
+        ] {
+            assert_eq!(text, "[redacted]");
+        }
+    }
+}

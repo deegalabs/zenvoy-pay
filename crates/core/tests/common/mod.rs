@@ -1,0 +1,92 @@
+//! Reads the workspace's own files, for the tests that enforce a rule over the whole repository.
+#![allow(dead_code)] // each test binary uses a part of it
+
+use std::path::{Path, PathBuf};
+
+use toml::{Table, Value};
+
+pub fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+/// Every file under `dir` whose name satisfies `want`, build output and dependencies excluded.
+pub fn files(dir: &Path, want: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if path.is_dir() {
+            if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                out.extend(files(&path, want));
+            }
+        } else if want(&name) {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Path relative to the repository root, for messages and allow lists.
+pub fn rel(path: &Path) -> String {
+    path.strip_prefix(root())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Every dependency of a manifest with its specification, in any dependency table at any depth
+/// (workspace, target, dev, build), by its real crate name when it is renamed.
+pub fn dependencies(manifest: &str) -> Vec<(String, Value)> {
+    fn collect(table: &Table, out: &mut Vec<(String, Value)>) {
+        for (key, value) in table {
+            let Value::Table(inner) = value else { continue };
+            if key.replace('_', "-").ends_with("dependencies") {
+                for (name, spec) in inner {
+                    let package = spec.get("package").and_then(Value::as_str);
+                    out.push((package.unwrap_or(name).to_owned(), spec.clone()));
+                }
+            } else {
+                collect(inner, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(&manifest.parse().unwrap(), &mut out);
+    out
+}
+
+/// The Rust code that ships: every source under `crates/`, without `tests` directories, unit
+/// test modules and comment lines. A test module must be written as `#[cfg(test)]\nmod tests {`
+/// and end with a closing brace in the first column; code after it is kept.
+pub fn product_sources() -> Vec<(String, String)> {
+    let sources: Vec<_> = files(&root().join("crates"), &|n| n.ends_with(".rs"))
+        .into_iter()
+        .map(|p| (rel(&p), std::fs::read_to_string(&p).unwrap()))
+        .filter(|(p, _)| !p.split('/').any(|c| c == "tests"))
+        .map(|(p, src)| (p, product_part(&src)))
+        .collect();
+    assert!(
+        sources.iter().any(|(p, _)| p == "crates/core/src/tls.rs"),
+        "the scan found no sources"
+    );
+    sources
+}
+
+fn product_part(src: &str) -> String {
+    let kept = match src.split_once("#[cfg(test)]\nmod tests {") {
+        Some((before, rest)) => {
+            let after = rest.split_once("\n}\n").map_or("", |(_, a)| a);
+            format!("{before}{after}")
+        }
+        None => src.to_owned(),
+    };
+    kept.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}

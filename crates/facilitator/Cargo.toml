@@ -1,0 +1,19 @@
+[package]
+name = "facilitator"
+description = "x402 facilitator: invoices, verification, serve once and the payout queue."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+pay-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

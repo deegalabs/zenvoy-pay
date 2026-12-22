@@ -1,0 +1,149 @@
+//! The networks this service runs on, as one typed value.
+//!
+//! Testnets only: another network is a code change here and a new decision record. The rest of the
+//! workspace reads [`TESTNET`]; `crates/core/tests/params.rs` fails when the settlement chain id is
+//! written anywhere else, or when a main network is named.
+
+/// Every network-dependent value. Non-exhaustive, so another crate cannot build one from
+/// parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChainParams {
+    pub zcash: ZcashParams,
+    pub settlement: SettlementParams,
+    pub invoice: InvoiceParams,
+}
+
+/// The chain the payer pays on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ZcashParams {
+    /// CAIP-2 name, the `network` of a challenge.
+    pub caip2: &'static str,
+    /// Prefix of a Unified Address on this network.
+    pub unified_address_prefix: &'static str,
+    /// lightwalletd the watcher reads the chain from.
+    pub lightwalletd: &'static str,
+    /// Target time between blocks.
+    pub block_target_secs: u32,
+    /// Depth k a payment needs before its payout is queued. A testnet choice, not a finality
+    /// argument.
+    pub confirmations: u32,
+}
+
+/// The chain the merchant is paid on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SettlementParams {
+    pub chain_id: u64,
+    /// Settlement contract, `None` until it is deployed.
+    pub contract: Option<[u8; 20]>,
+    /// Payout token (a mock), `None` until it is deployed.
+    pub token: Option<[u8; 20]>,
+    pub token_decimals: u8,
+}
+
+/// The one source of the invoice clocks. Heights are derived, never stored as constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InvoiceParams {
+    /// `maxTimeoutSeconds` of every challenge.
+    pub max_timeout_secs: u32,
+    /// Blocks added to the payment deadline: a transaction built with librustzcash's default
+    /// expiry can still be mined about 120 blocks after it was sent.
+    pub margin_blocks: u32,
+    /// How long a Zenvoy402 client may still present a proof after `max_timeout_secs`.
+    pub client_retry_window_secs: u32,
+}
+
+/// The only value of [`ChainParams`]: Zcash testnet and BSC testnet.
+pub const TESTNET: ChainParams = ChainParams {
+    zcash: ZcashParams {
+        caip2: "zcash:testnet",
+        unified_address_prefix: "utest1",
+        lightwalletd: "https://testnet.zec.rocks:443",
+        block_target_secs: 25,
+        confirmations: 3,
+    },
+    settlement: SettlementParams {
+        chain_id: 97,
+        contract: None,
+        token: None,
+        token_decimals: 18,
+    },
+    invoice: InvoiceParams {
+        max_timeout_secs: 300,
+        margin_blocks: 120,
+        client_retry_window_secs: 120,
+    },
+};
+
+impl ChainParams {
+    /// Payment deadline E: the last height at which a payment of an invoice issued at
+    /// `issue_height` still settles.
+    pub fn payment_deadline(&self, issue_height: u32) -> u32 {
+        issue_height
+            .saturating_add(self.blocks_for(self.invoice.max_timeout_secs))
+            .saturating_add(self.invoice.margin_blocks)
+    }
+
+    /// Nonce lifetime L: the last tip height at which a proof is still accepted. Internal; it is
+    /// never sent to a client.
+    pub fn nonce_lifetime(&self, issue_height: u32) -> u32 {
+        let retry = self
+            .invoice
+            .max_timeout_secs
+            .saturating_add(self.invoice.client_retry_window_secs);
+        self.payment_deadline(issue_height)
+            .saturating_add(self.blocks_for(retry))
+            .saturating_add(self.zcash.confirmations)
+    }
+
+    fn blocks_for(&self, secs: u32) -> u32 {
+        secs.div_ceil(self.zcash.block_target_secs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Written out again on purpose: a change of network must also change this test.
+    #[test]
+    fn the_networks_are_the_two_testnets() {
+        assert_eq!(TESTNET.zcash.caip2, "zcash:testnet");
+        assert_eq!(TESTNET.zcash.unified_address_prefix, "utest1");
+        assert_eq!(TESTNET.zcash.lightwalletd, "https://testnet.zec.rocks:443");
+        assert_eq!(TESTNET.settlement.chain_id, 97);
+    }
+
+    #[test]
+    fn invoice_heights_follow_the_spec() {
+        assert_eq!(TESTNET.payment_deadline(1_000), 1_132);
+        assert_eq!(TESTNET.nonce_lifetime(1_000), 1_152);
+    }
+
+    #[test]
+    fn a_partial_block_counts_as_a_whole_one() {
+        let mut p = TESTNET;
+        p.invoice.max_timeout_secs = 301;
+        assert_eq!(p.payment_deadline(0), 13 + 120);
+        assert_eq!(p.nonce_lifetime(0), 13 + 120 + 17 + 3);
+    }
+
+    /// S3: a payment sent within `maxTimeoutSeconds` and mined at the deadline still has time to
+    /// reach depth k and for the client to present it.
+    #[test]
+    fn nonce_lifetime_covers_the_timeout_and_the_confirmations() {
+        let InvoiceParams {
+            max_timeout_secs: timeout,
+            client_retry_window_secs: retry,
+            ..
+        } = TESTNET.invoice;
+        let spacing = TESTNET.zcash.block_target_secs;
+        let deadline = TESTNET.payment_deadline(0);
+        let after = TESTNET.nonce_lifetime(0) - deadline;
+        assert!(deadline * spacing >= timeout);
+        assert!(after * spacing >= timeout + retry + TESTNET.zcash.confirmations * spacing);
+    }
+}
