@@ -1,0 +1,104 @@
+# 2026-12-22T06:38:11Z
+# rustc 1.99.1 (58cf8f9c3 2026-10-13)
+# host: x86_64-unknown-linux-gnu
+# LLVM version: 23.1.1
+# valgrind-3.22.0
+# alloy-signer-local v2.9.0
+# crypto-bigint v0.5.5
+# ecdsa v0.16.9
+# elliptic-curve v0.13.8
+# k256 v0.13.4
+# rfc6979 v0.4.0
+# count, kind, innermost source lines
+## opt-level 3, control: ERROR SUMMARY: 1206 errors from 6 contexts
+2 branch | ::invert_vartime scalar.rs:440 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+2 branch | ::invert_vartime scalar.rs:468 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+1 branch | ::invert_vartime scalar.rs:442 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+1 branch | ::invert_vartime scalar.rs:455 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+## opt-level 3, load: ERROR SUMMARY: 5 errors from 5 contexts
+2 branch | UnknownInlinedFun src/limb/cmp.rs:38 < UnknownInlinedFun src/uint/cmp.rs:42 < UnknownInlinedFun src/uint/neg_mod.rs:9 < UnknownInlinedFun scalar.rs:97
+1 branch | from src/lib.rs:663 < from_bytes src/secret_key.rs:146 < ::from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45
+1 branch | from_bytes src/secret_key.rs:148 < ::from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45 < from_bytes src/private_key.rs:38
+1 branch | from_u8 src/point.rs:492 < tag src/point.rs:193 < len src/point.rs:151 < as_bytes src/point.rs:156
+## opt-level 3, sign: ERROR SUMMARY: 954 errors from 16 contexts
+2 branch | from_scalars src/lib.rs:254 < sign_prehashed src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111
+1 branch | generate_k src/lib.rs:82 < try_sign_prehashed_rfc6979 src/hazmat.rs:103 < sign_prehash_recoverable src/recovery.rs:184 < ::sign_prehash src/recovery.rs:225
+1 branch | unwrap src/lib.rs:701 < try_sign_prehashed_rfc6979 src/hazmat.rs:109 < sign_prehash_recoverable src/recovery.rs:184 < ::sign_prehash src/recovery.rs:225
+1 branch | sign_prehashed src/hazmat.rs:235 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184
+1 branch | from src/lib.rs:663 < sign_prehashed src/hazmat.rs:242 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111
+1 branch | from src/lib.rs:663 < from_slice src/scalar/primitive.rs:87 < from_scalars src/lib.rs:251 < sign_prehashed src/hazmat.rs:256
+1 branch | from src/lib.rs:663 < from_slice src/scalar/primitive.rs:87 < from_scalars src/lib.rs:252 < sign_prehashed src/hazmat.rs:256
+1 branch | unwrap src/lib.rs:701 < s src/lib.rs:306 < try_sign_prehashed src/ecdsa.rs:193 < try_sign_prehashed_rfc6979 src/hazmat.rs:111
+1 branch | unwrap src/lib.rs:701 < s src/lib.rs:306 < normalize_s src/lib.rs:319 < try_sign_prehashed src/ecdsa.rs:194
+1 branch | normalize_s src/lib.rs:321 < try_sign_prehashed src/ecdsa.rs:194 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184
+1 branch | unwrap src/lib.rs:701 < r src/lib.rs:301 < ::from_signature_and_parity sig.rs:286 < into library/core/src/convert/mod.rs:781
+1 branch | unwrap src/lib.rs:701 < s src/lib.rs:306 < ::from_signature_and_parity sig.rs:287 < into library/core/src/convert/mod.rs:781
+1 branch | unwrap library/core/src/result.rs:1230 < ct::main ct.rs:53 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+1 branch | UnknownInlinedFun src/uint/neg_mod.rs:10 < negate scalar.rs:97 < ::neg scalar.rs:533 < neg src/scalar/nonzero.rs:209
+1 branch | unwrap src/lib.rs:701 < from src/scalar/nonzero.rs:147 < from src/scalar/nonzero.rs:138 < normalize_s src/lib.rs:323
+## opt-level 3, fat LTO, one codegen unit, control: ERROR SUMMARY: 1206 errors from 5 contexts
+2 branch | UnknownInlinedFun src/arithmetic/scalar.rs:468 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+1 branch | UnknownInlinedFun src/arithmetic/scalar.rs:440 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+1 branch | UnknownInlinedFun src/arithmetic/scalar.rs:442 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+1 branch | UnknownInlinedFun src/arithmetic/scalar.rs:455 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+## opt-level 3, fat LTO, one codegen unit, load: ERROR SUMMARY: 3 errors from 3 contexts
+1 branch | from src/lib.rs:663 < from_bytes src/secret_key.rs:146 < ::from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45
+1 branch | from_bytes src/secret_key.rs:148 < ::from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45 < from_bytes src/private_key.rs:38
+1 branch | from_u8 src/point.rs:492 < tag src/point.rs:193 < len src/point.rs:151 < as_bytes src/point.rs:156
+## opt-level 3, fat LTO, one codegen unit, sign: ERROR SUMMARY: 890 errors from 15 contexts
+2 branch | from_scalars src/lib.rs:254 < sign_prehashed src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111
+1 branch | generate_k src/lib.rs:82 < try_sign_prehashed_rfc6979 src/hazmat.rs:103 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225
+1 branch | unwrap src/lib.rs:701 < try_sign_prehashed_rfc6979 src/hazmat.rs:109 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225
+1 branch | sign_prehashed src/hazmat.rs:235 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184
+1 branch | from src/lib.rs:663 < sign_prehashed src/hazmat.rs:242 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111
+1 branch | from src/lib.rs:663 < from_slice src/scalar/primitive.rs:87 < from_scalars src/lib.rs:251 < sign_prehashed src/hazmat.rs:256
+1 branch | from src/lib.rs:663 < from_slice src/scalar/primitive.rs:87 < from_scalars src/lib.rs:252 < sign_prehashed src/hazmat.rs:256
+1 branch | unwrap src/lib.rs:701 < s src/lib.rs:306 < try_sign_prehashed src/ecdsa.rs:193 < try_sign_prehashed_rfc6979 src/hazmat.rs:111
+1 branch | unwrap src/lib.rs:701 < s src/lib.rs:306 < normalize_s src/lib.rs:319 < try_sign_prehashed src/ecdsa.rs:194
+1 branch | normalize_s src/lib.rs:321 < try_sign_prehashed src/ecdsa.rs:194 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184
+1 branch | UnknownInlinedFun src/lib.rs:701 < UnknownInlinedFun src/lib.rs:301 < UnknownInlinedFun src/signature/sig.rs:286 < UnknownInlinedFun src/signature/sig.rs:80
+1 branch | UnknownInlinedFun src/lib.rs:701 < UnknownInlinedFun src/lib.rs:306 < UnknownInlinedFun src/signature/sig.rs:287 < UnknownInlinedFun src/signature/sig.rs:80
+1 branch | not src/ct_choice.rs:50 < ct_eq src/uint/cmp.rs:62 < ct_eq src/uint/cmp.rs:126 < is_zero src/traits.rs:87
+1 branch | unwrap src/lib.rs:701 < from src/scalar/nonzero.rs:147 < from src/scalar/nonzero.rs:138 < normalize_s src/lib.rs:323
+## opt-level s, control: ERROR SUMMARY: 1114 errors from 6 contexts
+2 branch | ::invert_vartime scalar.rs:440 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+2 branch | ::invert_vartime scalar.rs:455 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+1 branch | ::invert_vartime scalar.rs:442 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+1 branch | ::invert_vartime scalar.rs:468 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+## opt-level s, load: ERROR SUMMARY: 4 errors from 4 contexts
+1 branch | ::from src/lib.rs:663 < ::from_bytes src/secret_key.rs:146 < from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45
+1 branch | ::from_bytes src/secret_key.rs:148 < from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45 < ::from_bytes src/private_key.rs:38
+1 branch | from_u8 src/point.rs:492 < ::tag src/point.rs:193 < len src/point.rs:151 < ::as_bytes src/point.rs:156
+1 use | message_len src/point.rs:521 < len src/point.rs:151 < ::as_bytes src/point.rs:156 < public_key_to_address src/utils.rs:18
+## opt-level s, sign: ERROR SUMMARY: 925 errors from 15 contexts
+2 branch | from_scalars src/lib.rs:254 < sign_prehashed src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111
+1 branch | generate_k src/lib.rs:82 < try_sign_prehashed_rfc6979 src/hazmat.rs:103 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225
+1 branch | unwrap src/lib.rs:701 < try_sign_prehashed_rfc6979 src/hazmat.rs:109 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225
+1 branch | sign_prehashed src/hazmat.rs:235 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184
+1 branch | from src/lib.rs:663 < sign_prehashed src/hazmat.rs:242 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111
+1 branch | UnknownInlinedFun src/lib.rs:663 < ::from_slice src/scalar/primitive.rs:87 < from_scalars src/lib.rs:251 < sign_prehashed src/hazmat.rs:256
+1 branch | UnknownInlinedFun src/lib.rs:663 < ::from_slice src/scalar/primitive.rs:87 < from_scalars src/lib.rs:252 < sign_prehashed src/hazmat.rs:256
+1 branch | unwrap src/lib.rs:701 < ::s src/lib.rs:306 < try_sign_prehashed src/ecdsa.rs:193 < try_sign_prehashed_rfc6979 src/hazmat.rs:111
+1 branch | unwrap src/lib.rs:701 < ::s src/lib.rs:306 < normalize_s src/lib.rs:319 < try_sign_prehashed src/ecdsa.rs:194
+1 branch | normalize_s src/lib.rs:321 < try_sign_prehashed src/ecdsa.rs:194 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184
+1 branch | unwrap src/lib.rs:701 < ::r src/lib.rs:301 < ::from_signature_and_parity sig.rs:286 < ::from sig.rs:80
+1 branch | unwrap src/lib.rs:701 < ::s src/lib.rs:306 < ::from_signature_and_parity sig.rs:287 < ::from sig.rs:80
+1 branch | unwrap library/core/src/result.rs:1230 < ct::main ct.rs:53 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+1 branch | unwrap src/lib.rs:701 < from src/scalar/nonzero.rs:147 < from src/scalar/nonzero.rs:138 < normalize_s src/lib.rs:323
+## opt-level 3, overflow checks on (first 5 lines only), control: ERROR SUMMARY: 1206 errors from 7 contexts
+2 branch | ::invert_vartime scalar.rs:440 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+2 branch | ::invert_vartime scalar.rs:468 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+2 branch | ::invert_vartime scalar.rs:455 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+1 branch | ::invert_vartime scalar.rs:442 < ct::main ct.rs:67 < call_once library/core/src/ops/function.rs:250 < std::sys::backtrace::__rust_begin_ library/std/src/sys/backtrace.rs:166
+## opt-level 3, overflow checks on (first 5 lines only), load: ERROR SUMMARY: 47192 errors from 5743 contexts
+328 branch | mul_inner field_5x52.rs:341 < square field_5x52.rs:455 < ::square field.rs:159 < pow2k field.rs:166
+246 branch | mul_inner field_5x52.rs:322 < square field_5x52.rs:455 < ::square field.rs:159 < pow2k field.rs:166
+246 branch | mul_inner field_5x52.rs:362 < square field_5x52.rs:455 < ::square field.rs:159 < pow2k field.rs:166
+164 branch | mul_inner field_5x52.rs:388 < square field_5x52.rs:455 < ::square field.rs:159 < pow2k field.rs:166
+164 branch | mul_inner field_5x52.rs:404 < square field_5x52.rs:455 < ::square field.rs:159 < pow2k field.rs:166
+## opt-level 3, overflow checks on (first 5 lines only), sign: ERROR SUMMARY: 1406586 errors from 3252 contexts
+328 branch | mul_inner field_5x52.rs:341 < square field_5x52.rs:455 < ::square field.rs:159 < pow2k field.rs:166
+246 branch | mul_inner field_5x52.rs:322 < square field_5x52.rs:455 < ::square field.rs:159 < pow2k field.rs:166
+246 branch | mul_inner field_5x52.rs:362 < square field_5x52.rs:455 < ::square field.rs:159 < pow2k field.rs:166
+198 branch | muladd_fast wide64.rs:261 < mul_wide wide64.rs:54 < ::mul scalar.rs:112 < square scalar.rs:117
+164 branch | mul_inner field_5x52.rs:388 < square field_5x52.rs:455 < ::square field.rs:159 < pow2k field.rs:166

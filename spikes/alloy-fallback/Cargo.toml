@@ -1,0 +1,23 @@
+[package]
+name = "alloy-fallback-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Throwaway M1 spikes on the alloy fallback of ADR-0001: its TLS provider and its signing path. Not production code."
+license = "MIT OR Apache-2.0"
+
+# Standalone: never a member of the product workspace, never imported by it.
+[workspace]
+
+[dependencies]
+# The version and features ADR-0001 names for the fallback.
+alloy = { version = "=2.9.0", default-features = false, features = ["std", "contract", "provider-http", "reqwest", "reqwest-rustls-tls", "signer-local", "sol-types", "rpc-types"] }
+# The version alloy resolves to; named here only to reach the scalar type.
+k256 = "=0.13.4"
+# The version and features of the product.
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+webpki-root-certs = "1"
+
+[profile.release]
+debug = 1 # line numbers for valgrind
