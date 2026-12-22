@@ -9,10 +9,12 @@ use rustls::crypto::CryptoProvider;
 use rustls::NamedGroup;
 
 /// Why the process does not have the provider this module installs.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TlsProviderError {
     #[error("another TLS provider was installed first")]
     AlreadyInstalled,
+    #[error("no TLS provider is installed")]
+    NotInstalled,
     #[error("the TLS provider does not offer the hybrid group X25519MLKEM768 first")]
     NoHybridFirst,
 }
@@ -38,9 +40,15 @@ pub fn install_tls_provider() -> Result<(), TlsProviderError> {
     provider
         .install_default()
         .map_err(|_| TlsProviderError::AlreadyInstalled)?;
+    check_installed()
+}
+
+/// Whether the process default is a provider that offers the hybrid group first. A TLS client calls
+/// this before it is built.
+pub fn check_installed() -> Result<(), TlsProviderError> {
     match CryptoProvider::get_default() {
         Some(installed) => check_provider(installed),
-        None => Err(TlsProviderError::AlreadyInstalled),
+        None => Err(TlsProviderError::NotInstalled),
     }
 }
 

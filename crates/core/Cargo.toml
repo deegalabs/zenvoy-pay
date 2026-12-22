@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The in-memory settlement chain, for tests of other crates only (tests/evm_boundary.rs).
+fake = []
+
 [dependencies]
 rustix.workspace = true
 rustls.workspace = true
