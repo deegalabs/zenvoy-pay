@@ -1,0 +1,15 @@
+{
+  "states": {
+    "CREATED": { "payable": true, "next": ["UNDERPAID", "SEEN", "UNDER_REVIEW", "EXPIRED"] },
+    "UNDERPAID": { "payable": true, "next": ["SEEN", "UNDER_REVIEW"] },
+    "SEEN": { "payable": false, "next": ["CONFIRMED", "UNDER_REVIEW"] },
+    "CONFIRMED": { "payable": false, "next": ["SETTLING", "SEEN", "UNDER_REVIEW"] },
+    "UNDER_REVIEW": { "payable": false, "next": ["SEEN"] },
+    "SETTLING": { "payable": false, "next": ["SETTLED", "FAILED_PAYOUT", "PAYOUT_MISMATCH"] },
+    "FAILED_PAYOUT": { "payable": false, "next": ["SETTLING"] },
+    "SETTLED": { "payable": false, "next": [] },
+    "PAYOUT_MISMATCH": { "payable": false, "next": [] },
+    "EXPIRED": { "payable": false, "next": [] }
+  },
+  "review_reasons": ["late", "dropped", "underpaid"]
+}
