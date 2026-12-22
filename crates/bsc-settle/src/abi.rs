@@ -96,6 +96,7 @@ fn address(value: &Address) -> Word {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     const MERCHANT: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
 
@@ -161,6 +162,40 @@ mod tests {
             "3c8e904cdb19937d60d41c8d984b1a8803ad6e0891b4f9e032dcec2a22c2c7f5"
         );
         assert_eq!(payment_of(&key), [PAYMENT_OF.as_slice(), &key].concat());
+    }
+
+    /// Selector and name of every entry of `kind` in the committed ABI.
+    fn abi_selectors(kind: &str) -> Vec<(Selector, String)> {
+        let abi: Value =
+            serde_json::from_str(include_str!("../../../spec/abi/Settlement.json")).unwrap();
+        let entries = abi.as_array().unwrap().iter();
+        entries
+            .filter(|entry| entry["type"] == kind)
+            .map(|entry| {
+                let name = entry["name"].as_str().unwrap();
+                let inputs = entry["inputs"].as_array().unwrap().iter();
+                let types: Vec<_> = inputs.map(|i| i["type"].as_str().unwrap()).collect();
+                let hash = keccak256(format!("{name}({})", types.join(",")).as_bytes());
+                (hash[..4].try_into().unwrap(), name.to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_selector_is_in_the_committed_abi() {
+        let functions = abi_selectors("function");
+        for (selector, name) in [
+            (SETTLE, "settle"),
+            (PAYMENT_OF, "paymentOf"),
+            (OWNER, "owner"),
+            (SETTLER, "settler"),
+        ] {
+            assert!(functions.contains(&(selector, name.to_owned())), "{name}");
+        }
+        let errors = abi_selectors("error");
+        for (selector, name) in REVERTS {
+            assert!(errors.contains(&(*selector, (*name).to_owned())), "{name}");
+        }
     }
 
     #[test]
