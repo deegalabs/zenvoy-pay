@@ -85,7 +85,7 @@ function underpaid(invoice: Invoice & { state: "UNDERPAID" }, actions: Actions) 
   const [whole, fraction = ""] = amountZec(invoice.receivedZatoshis).split(".");
   const digits = fraction.padEnd(precision, "0");
   const received = digits ? whole + "." + digits : whole;
-  return div("status stack balance",
+  return div("status stack",
     el("h1", "", "Amount still due"),
     div("value", amount + " ZEC"),
     p(`Received ${received} of ${total(invoice)}. Check for pending payments first. Do not pay the full amount again.`),

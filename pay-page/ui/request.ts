@@ -174,7 +174,7 @@ export function reviewDialog(
       : "Check the address, amount and memo. You cannot recall the payment after broadcast.", "small"),
     ...(notice ? [p(notice, "small muted")] : []));
   detail.id = "review-details";
-  const dialog = el("dialog", "review", div("stack",
+  const dialog = el("dialog", "", div("stack",
     div("split", tag("Testnet", "network"), label(balance ? "Remaining balance" : name)), title, detail,
     div("row controls", cancelButton, div("row pay-control", submit, tag("Testnet", "network")))));
   dialog.setAttribute("aria-labelledby", title.id);

@@ -11,7 +11,6 @@
   --accent: #BD9AFF;
   --ink: #0b0d11;
   --wash: color-mix(in srgb, var(--accent) 6%, transparent);
-  --halo: color-mix(in srgb, var(--accent) 34%, transparent);
   --sans: "DM Sans", Arial, sans-serif;
   --mono: "DM Mono", "Liberation Mono", monospace;
   --caption: .8125rem;
@@ -40,7 +39,6 @@ h1 { font-size: var(--title); line-height: 1.2; letter-spacing: -.045em; }
 h2 { font-size: var(--section); line-height: 1.33; }
 h3 { font-size: 1.25rem; letter-spacing: -.02em; }
 p { color: var(--copy); text-wrap: pretty; }
-p b { color: var(--fg); }
 svg { display: block; flex: none; }
 code, .label, .tag, .copy-value { font-family: var(--mono); font-weight: 400; }
 code, .small, .copy-value { font-size: var(--small); line-height: 1.5rem; }
