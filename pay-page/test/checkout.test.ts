@@ -169,7 +169,7 @@ test("the final status check keeps the review cancellable and explains a changed
       assert.match(view.querySelector(".announcements").textContent, /Cancelled/);
     } else {
       assert.match(view.querySelector(".announcements").textContent, /invoice changed/);
-      assert.match(view.querySelector(".notice").textContent, /Reload/);
+      assert.match(view.querySelector(".notice").textContent, /Contact the merchant/);
       assert.equal(globals.document.activeElement, view.querySelector("h1"));
     }
   }
@@ -195,7 +195,7 @@ test("a changed quote during wallet connection cancels the handoff before pay", 
   await setImmediate();
   await setImmediate();
   assert.equal(pay.mock.callCount(), 0);
-  assert.equal(view.querySelector("h1").textContent, "This invoice changed");
+  assert.match(view.textContent, /invoice changed/);
   assert.equal(view.querySelector(".qr"), undefined);
 });
 
@@ -435,9 +435,10 @@ test("a changed invoice closes review and help dialogs with a reason and focus",
   }
 });
 
-test("a changed quote requires reload even after an outage or a later matching read", async () => {
+test("a changed quote stays blocked even after an outage or a later matching read", async () => {
   const original = (await new FakeInvoiceSource().get(sampleNonce))!;
   for (const change of [
+    { resource: "other" }, { payout: { ...original.payout, assetLabel: "Other" } },
     { amountZatoshis: 1n }, { merchant: "other.example" }, { network: "mainnet" },
     { address: "utest1dfkshvmgz9pnclw7u5dqlqlxuucfzdjyemql97h52cn34t4phtxv7ne658hnen39wjzdg7erpnxl2dvamvxe0p9ddacq57ffjwnvtq73c2h78x354szr9spy9tn7qn9f7dqgs79c84x" },
     { payout: { ...original.payout, chain: "other" } },
@@ -457,7 +458,7 @@ test("a changed quote requires reload even after an outage or a later matching r
       poll();
       await setImmediate();
       assert.equal(view.querySelector("h1").textContent, "This invoice changed");
-      assert.match(view.textContent, /reload/i);
+      assert.doesNotMatch(view.textContent, /reload/i);
       assert.equal(view.querySelector(".qr"), undefined);
       assert.equal(view.querySelector(".pay-control"), undefined);
       assert.equal(encoded.length, 1);
@@ -545,3 +546,54 @@ for (const state of ["CREATED", "UNDERPAID"] as const) {
     assert.equal(view.querySelector(".pay-control"), undefined);
   });
 }
+
+test("the original terms stay pinned across progress, repeated reads and a missing invoice", async () => {
+  const source = new FakeInvoiceSource();
+  const { view, options } = await mount("", source);
+  source.state = "UNDERPAID";
+  for (const next of [source, source, { async get() { return null; } }]) {
+    options.source = next;
+    poll();
+    await setImmediate();
+  }
+  const partial = (await source.get(sampleNonce))!;
+  options.source = { async get() { return { ...partial, resource: "Another report" }; } };
+  poll();
+  await setImmediate();
+  assert.match(view.textContent, /invoice changed/);
+  assert.equal(view.querySelector(".qr"), undefined);
+});
+
+test("a changed invoice cannot replace wallet uncertainty or invite a retry", async () => {
+  for (const wallet of ["unknown", "opened", "pending"]) {
+    const { view, options } = await mount("wallet=unknown");
+    const invoice = (await options.source.get(sampleNonce))!;
+    if (wallet !== "unknown") options.browser.pay = async () =>
+      wallet === "opened" ? { noTxid: true } : { txid: "sent" };
+    view.clickButton("Pay with NoirWallet");
+    view.clickButton("Continue to wallet");
+    await setImmediate();
+    options.source = { async get() { return { ...invoice, supportContact: "other@example.com" }; } };
+    poll();
+    await setImmediate();
+    assert.match(view.textContent, /invoice changed/i);
+    assert.match(view.textContent, /wallet history/i);
+    assert.match(view.textContent, /Do not send again/);
+    assert.doesNotMatch(view.textContent, /reload|back to invoice/i);
+    assert.equal(view.querySelector(".qr"), undefined);
+    assert.equal(view.querySelector(".pay-control"), undefined);
+  }
+});
+
+test("a partial payment cannot silently re-enable a wallet with an uncertain result", async () => {
+  const { view, options } = await mount("wallet=unknown");
+  const invoice = (await options.source.get(sampleNonce))!;
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  options.source = { async get() { return { ...invoice, state: "UNDERPAID", receivedZatoshis: 1n }; } };
+  poll();
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.equal(view.querySelector(".qr"), undefined);
+});

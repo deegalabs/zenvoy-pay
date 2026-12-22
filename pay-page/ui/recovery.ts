@@ -6,7 +6,7 @@ export type Issue = WalletError["reason"] | "CHANGED" | "LOADING" | "EMPTY" | "I
 function recoveryCopy(wallet: string) {
   return {
     CHANGED: ["warning", "Payment stopped", "This invoice changed",
-      "Do not use the previous QR code or payment link. Reload the page and verify the details with the merchant.", ""],
+      "Do not use the previous QR code or payment link. Contact the merchant to verify the details.", ""],
     LOADING: ["pending", "Loading invoice", "Retrieving your invoice",
       "Wait for the amount and expiration time. Wallet actions stay off until the invoice loads.", ""],
     EMPTY: ["empty", "Empty", "No invoice here",
@@ -45,11 +45,12 @@ export function walletHelp(wallet: string, container: HTMLElement) {
   ], "Close", container);
 }
 
-export function recovery(issue: Issue, wallet: string, check: () => void, resume: () => void) {
+export function recovery(issue: Issue, wallet: string, check: () => void, resume: () => void, stopped = false) {
   const [symbol, category, title, body, action] = recoveryCopy(wallet)[issue];
   const card = el("section", "panel stack recovery",
     div("split", el("span", "tile", icon(symbol, 24)), label(category)),
     el("h1", "", title), p(body));
+  if (stopped) return card;
   if (action === "back") card.append(button("Back to invoice", resume));
   if (action === "check") card.append(button("Check status", check));
   if (issue === "OPENED") card.append(button("I did not send. Back to invoice", resume));

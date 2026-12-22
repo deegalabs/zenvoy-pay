@@ -56,6 +56,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #invoice: Invoice | null = null;
   #quote?: Invoice;
   #issue?: Issue;
+  #stopReason?: "CHANGED";
   #revision = 0;
   #busy = false;
   #latest: Invoice | null = null;
@@ -69,6 +70,7 @@ export class ZenvoyCheckout extends HTMLElement {
     window.clearInterval(this.#poll);
     this.#invoice = null;
     this.#quote = undefined;
+    this.#stopReason = undefined;
     this.#latest = null;
     this.#reading = undefined;
     this.#options = options;
@@ -89,7 +91,7 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   get #stopped() {
-    return this.#issue === "CHANGED" || this.#invoice?.state === "SETTLED" || this.#invoice?.state === "EXPIRED";
+    return !!this.#stopReason || this.#invoice?.state === "SETTLED" || this.#invoice?.state === "EXPIRED";
   }
 
   #refresh(): Promise<void> {
@@ -109,11 +111,16 @@ export class ZenvoyCheckout extends HTMLElement {
     try {
       if (nonce) {
         invoiceMemo(nonce);
-        invoice = await readWithTimeout(source, nonce);
+        invoice = structuredClone(await readWithTimeout(source, nonce));
+        if (!this.isConnected || options !== this.#options) return;
+        // Only a valid first read may establish the terms. On later reads
+        // even a malformed replacement must stop the checkout.
+        if (invoice && !this.#quote) validateInvoice(invoice, nonce);
+        if (invoice) this.#quote ??= invoice;
         if (invoice && this.#quote && changedQuote(this.#quote, invoice)) {
           invoice = null;
           issue = "CHANGED";
-        } else if (invoice) validateInvoice(invoice, nonce);
+        } else if (invoice && invoice !== this.#quote) validateInvoice(invoice, nonce);
       }
       if (!invoice) issue ??= "EMPTY";
     } catch (error) {
@@ -122,16 +129,17 @@ export class ZenvoyCheckout extends HTMLElement {
         : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
     }
     if (!this.isConnected || options !== this.#options) return;
-    this.#latest = structuredClone(invoice);
-    if (this.#latest) this.#quote ??= this.#latest;
+    this.#latest = invoice;
     if (invoice && snapshot(invoice) === snapshot(this.#invoice)) return;
     if (!invoice && !this.#invoice && this.#issue === issue) return;
 
     // An uncertain handoff must stay blocked even through a failed status poll.
-    if (issue !== "CHANGED" && (this.#issue === "UNKNOWN" || this.#issue === "PENDING" || this.#issue === "OPENED")) {
-      if (!invoice || invoice.state === "CREATED") return;
-      if (invoice.state === "UNDERPAID" && (this.#busy || this.#issue === "UNKNOWN" ||
-          (this.#invoice?.state === "UNDERPAID" && invoice.receivedZatoshis <= this.#invoice.receivedZatoshis))) return;
+    const uncertain = this.#issue === "UNKNOWN" || this.#issue === "PENDING" || this.#issue === "OPENED";
+    if (issue === "CHANGED") {
+      this.#stopReason = issue;
+      if (uncertain) issue = "UNKNOWN";
+    } else if (uncertain && (!invoice || invoice.state === "CREATED" || invoice.state === "UNDERPAID")) {
+      return;
     }
     // Keep the quote that was actually rendered, even if a source reuses objects.
     this.#invoice = this.#latest;
@@ -182,7 +190,7 @@ export class ZenvoyCheckout extends HTMLElement {
     const dialog = this.#content.querySelector("dialog");
     const focused = this.#content.contains(document.activeElement) || !!dialog?.open;
     if (dialog?.open) {
-      explanation = this.#issue === "CHANGED" ? "The invoice changed. The dialog closed. Reload before paying."
+      explanation = this.#issue === "CHANGED" ? "The invoice changed. The dialog closed. Contact the merchant."
         : this.#invoice ? "The invoice changed. The dialog closed." : "The invoice is unavailable. The dialog closed.";
       if (this.#invoice && canPay(this.#invoice)) explanation += " Review the details again before paying.";
       dialog.close("changed");
@@ -191,7 +199,7 @@ export class ZenvoyCheckout extends HTMLElement {
     const { nonce, walletName, detected, encoder, uri } = this.#options;
     let view: HTMLElement;
     if (!invoice || this.#issue) {
-      view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume);
+      view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume, !!this.#stopReason);
     } else {
       const now = Date.now();
       const payable = canPay(invoice, now);
@@ -209,6 +217,9 @@ export class ZenvoyCheckout extends HTMLElement {
       }
     }
 
+    if (this.#stopReason && this.#issue === "UNKNOWN") {
+      explanation = "This invoice changed. Contact the merchant. Do not send again.";
+    }
     if (explanation) view.prepend(notice(explanation));
     this.#content.replaceChildren(view);
     const title = view.querySelector("h1")!;
