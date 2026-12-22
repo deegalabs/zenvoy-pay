@@ -20,11 +20,11 @@ if grep -vE '^[^:]+:[0-9]+: +(- )?uses: [A-Za-z0-9_./-]+@[0-9a-f]{40} # v[0-9]+\
   echo "action not pinned as 'uses: owner/name@<40 hex> # vX.Y.Z'"
   fail=1
 fi
-# An escape in a quoted key can spell a word that the search above does not see.
+# A coded character, or any escape in a quoted key, can spell a word that the search above does not see.
 status=0
-git grep -n -E '(^|[{,?-])[[:space:]]*"[^"]*\\' -- '.github/*.yml' '.github/*.yaml' || status=$?
+git grep -n -E '\\[uUx][0-9a-fA-F]|(^|[{,?-])[[:space:]]*"[^"]*\\' -- '.github/*.yml' '.github/*.yaml' || status=$?
 case $status in
-  0) echo "no backslash in a quoted key"; fail=1 ;;
+  0) echo "no coded character in a workflow, and no backslash in a quoted key"; fail=1 ;;
   1) ;;
   *) echo "git grep failed"; exit "$status" ;;
 esac

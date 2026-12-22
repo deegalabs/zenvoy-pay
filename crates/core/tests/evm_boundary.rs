@@ -30,11 +30,17 @@ const EVM_PREFIXES: &[&str] = &[
     "eth-",
     "ethabi",
     "ethaddr",
+    "ethash",
     "ethbloom",
+    "ethcontract",
     "ether-",
     "ethereum",
     "ethers",
+    "ethkey",
     "ethnum",
+    "ethrex",
+    "ethrpc",
+    "ethsign",
     "evm-",
     "foundry",
     "hdwallet",
@@ -107,7 +113,16 @@ fn the_check_sees_every_way_to_declare_a_dependency() {
     }
     assert!(evm_dependencies("[dependencies]\nsha2 = \"0.10\"").is_empty());
 
-    for name in ["ethbloom", "evm", "evm-core", "ether_converter", "sha3-asm"] {
+    for name in [
+        "ethbloom",
+        "ethsign",
+        "coins-bip32",
+        "bnb-sdk",
+        "evm",
+        "evm-core",
+        "ether_converter",
+        "sha3-asm",
+    ] {
         assert!(is_evm(name), "{name}");
     }
     for name in ["etherparse", "ethtool", "evmap", "sha2", "tonic"] {

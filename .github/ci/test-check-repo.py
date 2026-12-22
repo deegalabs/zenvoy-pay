@@ -17,6 +17,7 @@ Q = "quantum"
 REFUSED = [
     ("a tag", CI, "- uses: actions/checkout@", "- uses: actions/checkout@v5 #"),
     ("an escaped key", CI, "- uses: actions", '- "\\u0075ses": actions'),
+    ("an escaped key in a list", CI, "- uses: actions", '- !!str "\\u0075ses": actions'),
     ("a folded key", CI, "- uses: actions", '- "us\\\n        es": actions'),
     ("a phrase", "README.md", None, f"\nIt is {Q.upper()}-safe.\n"),
     ("a phrase over two lines", "README.md", None, f"\n> It is {Q}-\n> safe.\n"),
@@ -28,10 +29,14 @@ REFUSED = [
     ("a loose pin", "Cargo.toml", 'orchard = "=0.17.0"', 'orchard = "0.17.0"'),
     ("a patch", "Cargo.toml", None, "\n[patch.crates-io]\n"),
     ("a patch in the cargo config", ".cargo/config.toml", None, "\n[patch.crates-io]\n"),
+    ("another source in the cargo config", ".cargo/config.toml", None, '\n[source.crates-io]\nreplace-with = "x"\n'),
     ("a member's own pin", MEMBER, None, '\n[dependencies]\norchard = "0.16"\n'),
     ("a renamed pin", MEMBER, None, '\n[dev-dependencies]\no = { package = "orchard", version = "=0.17.0" }\n'),
     ("another locked version", "Cargo.lock", 'name = "orchard"\nversion = "0.17.0"',
      'name = "orchard"\nversion = "0.16.0"'),
+    ("another lock source", "Cargo.lock",
+     'name = "orchard"\nversion = "0.17.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"',
+     'name = "orchard"\nversion = "0.17.0"\nsource = "registry+https://example.com/index"'),
     ("a changed vector", VECTOR, None, "\n"),
 ]
 ACCEPTED = [

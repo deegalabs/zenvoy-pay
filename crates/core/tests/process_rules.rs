@@ -82,20 +82,27 @@ fn environment_read(src: &str) -> Option<&'static str> {
         "env::var",
         "env::*",
         "env::set_var",
-        "::env as ",
-        "{env as ",
-        ", env as ",
+        "env::{self as ",
         "var_os(",
         "option_env!",
         "dotenv",
+        "from_env",
         "default_env(",
-        "config::Environment",
+        "envy::",
+        "Environment::",
         "/environ\"",
     ];
     if let Some(found) = fixed.into_iter().find(|p| src.contains(p)) {
         return Some(found);
     }
-    let group = |rest: &str| rest.split('}').next().unwrap().contains("var");
+    let renamed = |before: &str| !before.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+    if src
+        .match_indices("env as ")
+        .any(|(at, _)| renamed(&src[..at]))
+    {
+        return Some("env as");
+    }
+    let group = |rest: &str| rest.split(';').next().unwrap().contains("var");
     if src.split("env::{").skip(1).any(group) {
         return Some("env::{var}");
     }
@@ -136,6 +143,18 @@ fn the_environment_search_leaves_other_code_alone() {
         "use std::env::{self, var};",
         "use std::env as e;",
         "use std::{fs, env as e};",
+        "use std::{\n    env as e,\n};",
+        "use std::env::{self as e};",
+        "use std::env::{consts::{ARCH}, var};",
+        "use std::env::*;",
+        "std::env::set_var(k, v)",
+        "var_os(k)",
+        "option_env!(\"KEY\")",
+        "dotenvy::dotenv()",
+        "EnvFilter::from_env(k)",
+        "EnvFilter::builder().try_from_env()",
+        "envy::prefixed(k)",
+        "Environment::with_prefix(k)",
         "env!(\"KEY\")",
         "EnvFilter::from_default_env()",
         "\"/proc/self/environ\"",
@@ -150,6 +169,7 @@ fn the_environment_search_leaves_other_code_alone() {
         "env!(\"OUT_DIR\")",
         "use crate::wire::{envelope, Header};",
         "format!(\"{envelope}\")",
+        "use crate::my_env as e;",
         "route(\"/environment\")",
     ] {
         assert_eq!(environment_read(no), None, "{no}");
