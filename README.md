@@ -35,7 +35,8 @@ tUSDT (mock), `0xDD1e1664dC44E4B09F085fF0932fa17836b18cF5`.
 The token has no value and these are throwaway testnet keys. The contract source is not verified on BscScan yet.
 
 What each key can do: [`contracts/README.md`](contracts/README.md). How it was funded:
-[`evidence/`](evidence/2026-12-22-bsc-testnet-funding.md).
+[`evidence/`](evidence/2026-12-22-bsc-testnet-funding.md). Every transaction and how to check it:
+[`evidence/PROOF.md`](evidence/PROOF.md).
 
 ## Checks
 

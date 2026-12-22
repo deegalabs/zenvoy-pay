@@ -54,3 +54,5 @@ nothing, because Caddy falls back to X25519. The client must know the group: Ope
 
 - The deployed site. Anything in front of Caddy that ends TLS, such as a CDN, chooses the group itself.
 - A public certificate, or a browser as the client.
+
+Every claim and its proof: [`evidence/PROOF.md`](../../evidence/PROOF.md).

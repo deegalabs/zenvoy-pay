@@ -10,6 +10,7 @@ from pathlib import Path
 CI = ".github/workflows/ci.yml"
 MEMBER = "crates/merchant/Cargo.toml"
 VECTOR = "spec/vectors/x402/reject-amount-zero.json"
+PROOF = "evidence/PROOF.md"
 # In two parts, so that this file passes the check it tests.
 Q = "quantum"
 
@@ -38,6 +39,12 @@ REFUSED = [
      'name = "orchard"\nversion = "0.17.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"',
      'name = "orchard"\nversion = "0.17.0"\nsource = "registry+https://example.com/index"'),
     ("a changed vector", VECTOR, None, "\n"),
+    ("a changed hash", PROOF, "`0x62c548cb", "`0x62c548cc"),
+    ("a hash cut short", PROOF, "930b0f75f6`", "930b0f75f`"),
+    ("a hash whose row links another file", PROOF,
+     "930b0f75f6` ([note](../docs/spikes/2026-12-22-bsc-testnet-evm-target.md))", "930b0f75f6` ([note](README.md))"),
+    ("a changed address in the commands", PROOF, "\nMERCHANT=0x393E", "\nMERCHANT=0x393F"),
+    ("a link to no file", PROOF, "(2026-12-22-bsc-testnet-funding.md)", "(2026-12-23-bsc-testnet-funding.md)"),
 ]
 ACCEPTED = [
     ("a heading before a paragraph", "README.md", None, f"\n## Post-{Q}\n\nWallet notes.\n"),

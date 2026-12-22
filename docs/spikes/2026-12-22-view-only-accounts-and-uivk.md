@@ -107,3 +107,5 @@ Follow the steps in `spikes/viewonly/README.md` with new keys and two new paymen
 - `scan` does not compare the memos with the ones sent; they were compared by reading the output.
 - The raw transaction and its height come from lightwalletd. The code does not verify that the block is in the best chain.
 - TLS ran with the `ring` provider. The spike is its own workspace, so the product's CI does not build it.
+
+Every claim and its proof: [`evidence/PROOF.md`](../../evidence/PROOF.md).

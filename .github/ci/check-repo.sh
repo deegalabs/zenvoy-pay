@@ -3,7 +3,8 @@
 # - no phrase of banned-terms.txt in any other tracked file;
 # - every action of every workflow is pinned by full commit SHA;
 # - nothing in the repository can replace a Zcash pin;
-# - the vendored vectors are the files that were vendored.
+# - the vendored vectors are the files that were vendored;
+# - every hash of evidence/PROOF.md is in a file that its row links.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -11,6 +12,7 @@ fail=0
 
 .github/ci/banned-phrases.py || fail=1
 .github/ci/compare-pins.py . || fail=1
+.github/ci/check-proof.py || fail=1
 
 status=0
 # Every line that is not a comment and holds the word, so unusual YAML is refused, not missed.
