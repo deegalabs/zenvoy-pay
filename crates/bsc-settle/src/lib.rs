@@ -74,6 +74,9 @@ pub enum SettleError {
     OtherDeployment { payout: String, adapter: String },
     #[error("the contract refuses the payout: {0}")]
     Refused(&'static str),
+    /// Tokens sent to the contract cannot be taken back, and the node alone says that they are needed.
+    #[error("the contract {0} holds too few tokens for this payout: check its balance, then send it more")]
+    FloatTooLow(Address),
     #[error("the node asks for a gas price of {0} wei, which is not from 1 to {MAX_GAS_PRICE}")]
     GasPrice(u64),
     #[error("signing: {0}")]
@@ -142,7 +145,13 @@ async fn address_at(
     contract: Address,
     call: &[u8],
 ) -> Result<Address, ConnectError> {
-    let answer = rpc.read(contract, call).await?;
+    let answer = rpc.read(contract, call).await.map_err(|error| {
+        if error.is_revert() {
+            ConnectError::NotTheContract(contract)
+        } else {
+            error.into()
+        }
+    })?;
     abi::word(&answer)
         .and_then(|word| abi::word_address(&word))
         .ok_or(ConnectError::NotTheContract(contract))
@@ -169,7 +178,7 @@ impl Settlement for BscSettlement {
         // A payout the contract would refuse is found here, before it costs gas.
         let settler = self.key.address();
         let tried = self.rpc.try_out(settler, self.contract, GAS_LIMIT, &data);
-        tried.await.map_err(refusal)?;
+        tried.await.map_err(|e| refusal(e, self.contract))?;
         let gas_price = self.rpc.gas_price().await?;
         // At price 0 the transaction could wait forever, and hold those after it.
         if gas_price == 0 || gas_price > MAX_GAS_PRICE {
@@ -208,12 +217,15 @@ impl Settlement for BscSettlement {
     }
 }
 
-/// Names the contract's own error when the node returned one.
-fn refusal(error: RpcError) -> SettleError {
+/// Names the error a payout reverted with, when this crate knows it.
+fn refusal(error: RpcError, contract: Address) -> SettleError {
     let selector = match &error {
         RpcError::Node { selector, .. } => *selector,
         _ => None,
     };
+    if selector == Some(abi::INSUFFICIENT_BALANCE) {
+        return SettleError::FloatTooLow(contract);
+    }
     match selector.and_then(abi::revert_name) {
         Some(name) => SettleError::Refused(name),
         None => error.into(),

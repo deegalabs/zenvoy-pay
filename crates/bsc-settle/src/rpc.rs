@@ -15,6 +15,7 @@ use crate::types::Address;
 
 /// Larger than any answer this client asks for.
 const MAX_ANSWER_BYTES: usize = 256 * 1024;
+const REVERTED: &str = "execution reverted";
 /// Refusals an operator can act on, as geth and its forks word them. Only these texts are shown: a
 /// provider may repeat the URL, with its access key, in its own.
 const KNOWN_REFUSALS: &[&str] = &[
@@ -22,7 +23,7 @@ const KNOWN_REFUSALS: &[&str] = &[
     "nonce too low",
     "already known",
     "underpriced",
-    "execution reverted",
+    REVERTED,
     "limit exceeded",
 ];
 
@@ -47,7 +48,7 @@ pub enum RpcError {
     TooLarge,
     #[error("the node's answer to {0} is not what the method returns")]
     Malformed(&'static str),
-    #[error("the node refused {method}: {code} {reason}")]
+    #[error("the node refused {method}: {code} {reason}{}", error_data(.reason, .selector))]
     Node {
         method: &'static str,
         code: i64,
@@ -56,6 +57,22 @@ pub enum RpcError {
         /// The first four bytes of what a reverted call returned, which name the error.
         selector: Option<[u8; 4]>,
     },
+}
+
+impl RpcError {
+    /// Whether the contract that was called reverted.
+    pub(crate) fn is_revert(&self) -> bool {
+        matches!(self, Self::Node { reason, .. } if *reason == REVERTED)
+    }
+}
+
+/// The selector as text, so that an error without a name here can be looked up. Only of a revert: the
+/// data of any other refusal is the provider's own.
+fn error_data(reason: &str, selector: &Option<[u8; 4]>) -> String {
+    match selector {
+        Some(selector) if reason == REVERTED => format!(" (error {})", to_hex(selector)),
+        _ => String::new(),
+    }
 }
 
 pub struct RpcClient {
@@ -423,9 +440,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_error_of_the_node_is_typed_and_its_text_is_not_kept() {
-        for (text, shown) in [
-            ("execution reverted: /key-in-path", "execution reverted"),
-            ("no such key: /key-in-path", "(reason not shown)"),
+        for (text, shown, data) in [
+            (
+                "execution reverted: /key-in-path",
+                "execution reverted",
+                " (error 0x01020304)",
+            ),
+            ("limit exceeded", "limit exceeded", ""),
+            ("no such key: /key-in-path", "(reason not shown)", ""),
         ] {
             let error = json!({ "code": 3, "message": text, "data": "0x0102030405" });
             // A result next to the error does not count.
@@ -437,6 +459,8 @@ mod tests {
                 reason: shown,
                 selector: Some([1, 2, 3, 4]),
             };
+            let text = format!("the node refused eth_call: 3 {shown}{data}");
+            assert_eq!(refused.to_string(), text);
             assert_eq!(rpc.read(address(1), &[]).await, Err(refused));
         }
     }

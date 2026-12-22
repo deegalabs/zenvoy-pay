@@ -17,12 +17,12 @@ async fn connect(node: &Node) -> Result<BscSettlement, ConnectError> {
     BscSettlement::connect(&params(), &node.url(), &secret(SETTLER_KEY)).await
 }
 
-/// The nonce, merchant and amount of the vectors in `src/abi.rs`.
+/// The payee is neither the settler nor the owner, so that one cannot stand in for the other.
 fn payout(chain: &BscSettlement) -> PayoutOf<BscSettlement> {
     Payout {
         deployment: chain.deployment().to_owned(),
         nonce_hash: chain.nonce_hash("nonce-1"),
-        payee: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        payee: "0x00000000000000000000000000000000000A11cE"
             .parse()
             .unwrap(),
         amount: "1".parse().unwrap(),
@@ -79,6 +79,30 @@ async fn an_account_without_code_is_not_a_contract_and_no_data_is_not_unpaid() {
     assert!(matches!(refused, ConnectError::NotTheContract(_)));
     let refused = chain.is_settled(&payout(&chain)).await;
     assert_eq!(refused, Err(SettleError::Answer));
+    // `paymentOf`: a node that does not answer has not said "not paid".
+    for text in ["limit exceeded", "execution reverted"] {
+        node.set(|s| (s.no_code, s.refuse_read) = (false, Some(("0xf25a0a89", text))));
+        let refused = chain.is_settled(&payout(&chain)).await;
+        assert!(matches!(refused, Err(SettleError::Rpc(_))), "{text}");
+    }
+}
+
+/// Such as the token's address, given in place of the contract's.
+#[tokio::test]
+async fn a_contract_that_reverts_when_asked_who_runs_it_is_not_the_settlement_contract() {
+    let node = Node::start();
+    let contract = DEPLOYMENT.rsplit(':').next().unwrap().parse().unwrap();
+    // `owner()`, then `settler()`: another contract can have an owner.
+    for read in ["0x8da5cb5b", "0xab221a76"] {
+        node.set(|s| s.refuse_read = Some((read, "execution reverted")));
+        let refused = connect(&node).await.unwrap_err();
+        assert_eq!(refused, ConnectError::NotTheContract(contract));
+
+        // Any other refusal says nothing about the address.
+        node.set(|s| s.refuse_read = Some((read, "limit exceeded")));
+        let refused = connect(&node).await.unwrap_err();
+        assert!(matches!(refused, ConnectError::Rpc(RpcError::Node { .. })));
+    }
 }
 
 #[tokio::test]
@@ -131,8 +155,29 @@ async fn a_payout_that_would_revert_or_cost_too_much_is_not_sent() {
     assert_eq!(refused, Err(SettleError::Refused("AlreadySettled")));
     node.set(|s| s.revert = Some("0x00000000"));
     let refused = chain.settle(&payout(&chain)).await;
+    // An error this crate has no name for can still be looked up.
+    assert!(refused
+        .as_ref()
+        .unwrap_err()
+        .to_string()
+        .contains("0x00000000"));
     let node_error = |e| matches!(e, Err(SettleError::Rpc(RpcError::Node { .. })));
     assert!(node_error(refused));
+    // `cast sig 'ERC20InsufficientBalance(address,uint256,uint256)'`
+    node.set(|s| s.revert = Some("0xe450d38c"));
+    let refused = chain.settle(&payout(&chain)).await.unwrap_err();
+    let contract = DEPLOYMENT.rsplit(':').next().unwrap();
+    assert_eq!(refused, SettleError::FloatTooLow(contract.parse().unwrap()));
+    let text = refused.to_string();
+    assert!(
+        text.contains("too few tokens") && text.contains(contract),
+        "{text}"
+    );
+    assert!(text.ends_with("check its balance, then send it more"));
+    // A revert without data has no name to show, and is not taken for one of the above.
+    node.set(|s| s.revert = Some("0x"));
+    let refused = chain.settle(&payout(&chain)).await.unwrap_err();
+    assert!(refused.to_string().ends_with("execution reverted"));
 
     for price in [0, 20_000_000_001] {
         node.set(|s| (s.revert, s.gas_price) = (None, price));
@@ -141,16 +186,18 @@ async fn a_payout_that_would_revert_or_cost_too_much_is_not_sent() {
     }
     assert_eq!(node.state().sent(), Vec::<String>::new());
 
-    node.set(|s| s.gas_price = 20_000_000_000);
-    chain.settle(&payout(&chain)).await.unwrap();
-    assert_eq!(node.state().sent().len(), 1);
+    for price in [1, 20_000_000_000] {
+        node.set(|s| s.gas_price = price);
+        chain.settle(&payout(&chain)).await.unwrap();
+    }
+    assert_eq!(node.state().sent().len(), 2);
 
     node.set(|s| s.fail_send = true);
     assert!(node_error(chain.settle(&payout(&chain)).await));
 }
 
-/// Account nonce 0, 1 gwei and 200000 gas, then the contract, no value and the calldata that `cast`
-/// gives for this payout (`src/abi.rs`). The trial runs as the settler, or the contract would refuse it.
+/// Account nonce 0, 1 gwei and 200000 gas, then the contract, no value and the calldata that
+/// `cast calldata` gives for this payout. The trial runs as the settler, or the contract would refuse it.
 #[tokio::test]
 async fn the_transaction_calls_the_contract_with_the_payout_and_was_tried_first() {
     let node = Node::start();
@@ -168,7 +215,7 @@ async fn the_transaction_calls_the_contract_with_the_payout_and_was_tried_first(
     assert_eq!(to, format!("0x{contract}"));
     let data = "e3f048c99c6230254ac733f54ec47298f0a5ddaf93dc9efe6e05fb726dcb6faf10ddece2\
                 0000000000000000000000000000000000000000000000000000000000000061\
-                00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8\
+                00000000000000000000000000000000000000000000000000000000000a11ce\
                 0000000000000000000000000000000000000000000000000000000000000001";
     assert_eq!(trial["data"], format!("0x{data}"));
     assert_eq!(trial["gas"], "0x30d40");
@@ -199,8 +246,8 @@ async fn the_contracts_record_tells_who_was_paid_and_how_much() {
     let chain = connect(&node).await.unwrap();
     let asked = payout(&chain);
     assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::NotPaid));
-    // Both words are from `cast`: see `src/abi.rs`.
-    let paid = "3c8e904cdb19937d60d41c8d984b1a8803ad6e0891b4f9e032dcec2a22c2c7f5";
+    // `cast keccak` of the payee and the amount. The invoice key below is in `src/abi.rs` too.
+    let paid = "6203dd68657862fa26bd7c4a12a3a2b3bbf2220be739d51860c5d12e036c38ec";
     node.set(|s| s.payment = paid.to_owned());
     assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::PaidAsAsked));
     let request = node.state().requests.pop().unwrap();
@@ -213,10 +260,13 @@ async fn the_contracts_record_tells_who_was_paid_and_how_much() {
         chain.is_settled(&other).await,
         Ok(PayoutState::PaidOtherwise)
     );
-    // The whole word counts, not its start.
-    node.set(|s| s.payment = paid.replace("c7f5", "c7f6"));
-    let state = chain.is_settled(&asked).await;
-    assert_eq!(state, Ok(PayoutState::PaidOtherwise));
+    // The whole word counts, its first byte and its last.
+    for record in [paid.replace("6203", "6303"), paid.replace("38ec", "38ed")] {
+        assert_ne!(record, paid);
+        node.set(|s| s.payment = record);
+        let state = chain.is_settled(&asked).await;
+        assert_eq!(state, Ok(PayoutState::PaidOtherwise));
+    }
     // The nonce is hashed as it is.
     for nonce in ["Nonce-1", "nonce-1 "] {
         assert_ne!(chain.nonce_hash(nonce), asked.nonce_hash);
