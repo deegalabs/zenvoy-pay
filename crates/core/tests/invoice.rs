@@ -59,10 +59,17 @@ fn quoted(cell: &str) -> String {
 /// The table of section 3: state, entered when, next states, payable.
 fn in_spec(spec: &str) -> Table {
     let section = spec.split_once("\n## 3. Invoice states").unwrap().1;
-    let rows = section.lines().filter(|l| l.starts_with('|')).skip(2);
+    // A row may be indented or lack its first pipe: the table ends at an empty line.
+    let table_on = section.lines().skip_while(|l| !l.starts_with('|'));
+    let rows = table_on.skip(2).take_while(|l| !l.trim().is_empty());
     let mut table = Table::new();
     for row in rows {
-        let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
+        let cells: Vec<_> = row
+            .trim()
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
         let [state, _, next, payable] = cells[..] else {
             panic!("expected four cells: {row}");
         };
