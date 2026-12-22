@@ -31,6 +31,7 @@ test("wallet SDK references stay inside wallets", () => {
 test("the hosted page uses local scripts and styles under a restrictive CSP", () => {
   const page = readFileSync(join(root, "hosted", "index.html"), "utf8");
   assert.match(page, /http-equiv="Content-Security-Policy"/);
+  assert.doesNotMatch(page, /<meta\b[^>]*frame-ancestors/i);
   for (const directive of ["default-src 'none'", "script-src 'self'", "style-src 'self'", "base-uri 'none'"]) {
     assert.ok(page.includes(directive), directive);
   }
