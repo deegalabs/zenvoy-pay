@@ -168,7 +168,7 @@ pub fn secret(text: &str) -> Secret {
     pay_core::secrets::load(file.path()).unwrap()
 }
 
-/// The testnet's parameters with a contract, which has no address there yet.
+/// The testnet's parameters with the fake node's contract.
 pub fn params() -> SettlementParams {
     let mut params = TESTNET.settlement;
     params.contract = Some(CONTRACT);
