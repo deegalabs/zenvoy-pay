@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 description = "Throwaway M1 spike: the TLS version and group a server selects with the product's rustls. Not production code."
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 
 # Standalone: never a member of the product workspace, never imported by it.
 [workspace]
