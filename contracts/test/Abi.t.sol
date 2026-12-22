@@ -2,6 +2,7 @@
 pragma solidity 0.8.39;
 
 import {Test} from "forge-std/Test.sol";
+import {Settlement} from "../src/Settlement.sol";
 
 /// @notice spec/abi/Settlement.json is the interface for the Rust side. It must be the whole ABI of the contract
 /// compiled here, so a function added, removed or changed fails this test until the file is regenerated. How to:
@@ -10,10 +11,10 @@ contract AbiTest is Test {
     function test_committedAbiIsTheCompiledAbi() public view {
         bytes memory committed = _compact(vm.readFile("../spec/abi/Settlement.json"));
         string memory json = vm.readFile("out/Settlement.sol/Settlement.json");
-        // With another output directory, out/ can hold an older build.
+        // out/ can hold an older build, so it must have the bytecode the compiler gives this test.
         assertEq(
-            vm.parseJsonBytes(json, ".bytecode.object"),
-            vm.getCode("Settlement.sol:Settlement"),
+            keccak256(vm.parseJsonBytes(json, ".bytecode.object")),
+            keccak256(type(Settlement).creationCode),
             "contracts/out is stale"
         );
         bytes memory artifact = _compact(json);

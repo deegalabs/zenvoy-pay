@@ -19,7 +19,7 @@ Opcode probes by `eth_call` with raw init code, on two public endpoints that run
 `Settlement` compiled for cancun, prague and osaka has the same size (3,696 bytes of creation code) and the same bytes
 up to the metadata trailer, which holds a hash that depends on the target. The choice changes no instruction in this contract.
 The mock token (2,695 bytes of creation code) is the same case.
-`eth_estimateGas` for its creation succeeds on chain 97: 791,459 gas for each target.
+`eth_estimateGas` for the creation of `Settlement` succeeds on chain 97: 791,459 gas for each target.
 
 `forge script script/Deploy.s.sol` against chain 97, without `--broadcast`, simulates to the end. Forge estimates about
 1.87 million gas for the four transactions, its safety margin included: 0.00019 tBNB at the 0.1 gwei the endpoint
