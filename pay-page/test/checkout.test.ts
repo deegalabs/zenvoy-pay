@@ -757,3 +757,33 @@ test("a changed deadline stops payment and cannot undo a local cutoff", async t 
     assert.equal(view.querySelector(".qr"), undefined);
   }
 });
+
+test("every pair of invoice states follows the published checkout transitions", async () => {
+  const { readFileSync } = await import("node:fs");
+  const spec = readFileSync(new URL("../spec/v1.md", import.meta.url), "utf8");
+  for (const state of states) {
+    const row = spec.split("\n").find(line => line.startsWith("| " + state + " |"));
+    assert.ok(row, state);
+    const allowed = row.split("|")[2].trim().split(", ");
+    for (const next of states) {
+      const source = new FakeInvoiceSource(state);
+      const { view } = await mount("", source);
+      const initial = view.querySelector("h1").textContent;
+      source.state = next;
+      poll();
+      await setImmediate();
+      const pair = state + " → " + next;
+      if (state === "SETTLED" || state === "EXPIRED") {
+        assert.equal(view.querySelector("h1").textContent, initial, pair);
+      } else if (allowed.includes(next)) {
+        const expected = await mount("state=" + next);
+        assert.equal(view.querySelector("h1").textContent, expected.view.querySelector("h1").textContent, pair);
+      } else {
+        assert.match(view.textContent, /status moved backwards/i, pair);
+      }
+      const payable = allowed.includes(next) && ["CREATED", "UNDERPAID"].includes(next);
+      assert.equal(!!view.querySelector(".qr"), payable, pair);
+      assert.equal(!!view.querySelector(".pay-control"), payable, pair);
+    }
+  }
+});
