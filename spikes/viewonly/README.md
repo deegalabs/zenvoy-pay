@@ -10,19 +10,19 @@ It answers two questions at the pinned versions in `Cargo.toml`:
 
 | Spike | Command | Pass |
 |---|---|---|
-| 1 | `scan` | every account has an Ironwood output with its memo, and the command prints `SPIKE 1 PASS` |
+| 1 | `scan` | each account has exactly one Ironwood output, with a text memo, paid to its printed address, and the command prints `SPIKE 1 PASS` |
 | 2 | `uivk-decrypt` | an Ironwood output opens and the command prints `SPIKE 2 PASS` |
 
-`scan` checks that an output was detected for each account. Compare the printed memos with the ones sent.
+`scan` does not know the memos that were sent. Compare the printed ones.
 
 ## Run
 
 Keep both directories outside the repository. `OFF` holds the seed; `HOST` stands for the server and
-holds only viewing keys. Only `keygen` reads or writes `OFF`. Files are created with mode 0600.
+holds only viewing keys. Only `keygen` reads or writes `OFF`. Files are created with mode 0600. The database in `HOST` also stores the UFVKs in clear text.
 
 ```sh
 cargo run --release -- keygen --offhost "$OFF" --host "$HOST"   # prints the two addresses
-cargo run --release -- import --host "$HOST"                    # before the payments
+cargo run --release -- import --host "$HOST"                    # before the payments; later, add --birthday <height>
 # send one testnet payment, with a distinct memo, to each address; wait until they are mined
 cargo run --release -- scan --host "$HOST"
 cargo run --release -- uivk-decrypt --uivk "$HOST/evidence.uivk" --txid <txid>

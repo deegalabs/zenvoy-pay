@@ -79,6 +79,9 @@ enum Cmd {
     Import {
         #[arg(long)]
         host: PathBuf,
+        /// First block to scan; must not be above the payments. Default: the tip, rounded down to 100.
+        #[arg(long)]
+        birthday: Option<u64>,
     },
     /// Spike 1: scan to the tip, then fetch each detected transaction and read its memo.
     Scan {
@@ -97,6 +100,7 @@ enum Cmd {
 /// An Ironwood output opened with an incoming viewing key.
 struct Opened {
     action: usize,
+    index: String,
     recipient: String,
     zats: u64,
     memo: String,
@@ -134,6 +138,13 @@ fn db_path(host: &Path) -> PathBuf {
 }
 
 fn open_db(host: &Path) -> Result<Db> {
+    // The database stores the UFVKs in clear text. Create it owner-only before SQLite opens it;
+    // SQLite gives the -wal and -shm files the same mode.
+    fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(db_path(host))?;
     let mut db = WalletDb::for_path(db_path(host), PARAMS, SystemClock, UnwrapErr(SysRng))?;
     // No seed is passed: a migration that needed one would fail here.
     init_wallet_db(&mut db, None).map_err(|e| anyhow!("database init: {e:?}"))?;
@@ -228,13 +239,16 @@ fn print_accounts(db: &Db) -> Result<()> {
     Ok(())
 }
 
-async fn import(client: &mut Client, host: &Path) -> Result<()> {
+async fn import(client: &mut Client, host: &Path, birthday: Option<u64>) -> Result<()> {
     let tip = client
         .get_latest_block(service::ChainSpec::default())
         .await?
         .into_inner()
         .height;
-    let birthday = tip / 100 * 100;
+    let birthday = birthday.unwrap_or(tip / 100 * 100);
+    if birthday == 0 || birthday > tip {
+        bail!("the birthday must be between 1 and the tip {tip}");
+    }
     let treestate = client
         .get_tree_state(service::BlockId {
             height: birthday - 1,
@@ -267,6 +281,10 @@ async fn fetch_tx(client: &mut Client, txid: TxId) -> Result<(Transaction, Block
     Ok((tx, height))
 }
 
+fn index_text(index: DiversifierIndex) -> String {
+    u128::from(index).to_string()
+}
+
 fn memo_text(memo: &Memo) -> String {
     match memo {
         Memo::Text(t) => t.to_string(),
@@ -278,22 +296,27 @@ fn memo_text(memo: &Memo) -> String {
 struct Detected {
     account: String,
     txid: TxId,
+    mined_height: Option<u32>,
+    diversifier: Vec<u8>,
+    db_address: Option<String>,
     action: u16,
     zats: u64,
     memo_after_scan: bool,
 }
 
 /// The Ironwood notes the scan stored, read from the database file.
-fn detected(host: &Path) -> Result<Vec<Detected>> {
+fn detected(host: &Path) -> Result<(Vec<Detected>, u32)> {
     let conn = rusqlite::Connection::open_with_flags(
         db_path(host),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let mut stmt = conn.prepare(
-        "SELECT a.name, t.txid, n.action_index, n.value, n.memo IS NOT NULL
+        "SELECT a.name, t.txid, n.action_index, n.value, n.memo IS NOT NULL,
+                t.mined_height, n.diversifier, d.address
          FROM ironwood_received_notes n
          JOIN transactions t ON t.id_tx = n.transaction_id
          JOIN accounts a ON a.id = n.account_id
+         LEFT JOIN addresses d ON d.id = n.address_id
          ORDER BY t.mined_height, n.action_index",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -303,9 +326,19 @@ fn detected(host: &Path) -> Result<Vec<Detected>> {
             action: r.get(2)?,
             zats: r.get(3)?,
             memo_after_scan: r.get(4)?,
+            mined_height: r.get(5)?,
+            diversifier: r.get(6)?,
+            db_address: r.get(7)?,
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let notes = rows.collect::<Result<_, _>>()?;
+    let other_pools = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM orchard_received_notes)
+              + (SELECT COUNT(*) FROM sapling_received_notes)",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok((notes, other_pools))
 }
 
 async fn scan(client: &mut Client, host: &Path) -> Result<()> {
@@ -320,27 +353,56 @@ async fn scan(client: &mut Client, host: &Path) -> Result<()> {
         db.block_max_scanned()?.map(|b| b.block_height())
     );
 
-    let notes = detected(host)?;
-    println!("{} Ironwood output(s) detected", notes.len());
-    for n in &notes {
+    let (notes, other_pools) = detected(host)?;
+    println!(
+        "{} Ironwood output(s) detected, {other_pools} in Orchard and Sapling",
+        notes.len()
+    );
+    for (name, _, paid_index) in ACCOUNTS {
+        let mine: Vec<_> = notes.iter().filter(|n| n.account == name).collect();
+        let [n] = mine[..] else {
+            bail!(
+                "{} outputs detected for account {name}, expected 1",
+                mine.len()
+            );
+        };
         let (tx, height) = fetch_tx(client, n.txid).await?;
+        if n.mined_height != Some(u32::from(height)) {
+            bail!("the server's height {height} is not the scanned block's height");
+        }
         decrypt_and_store_transaction(&PARAMS, &mut db, &tx, Some(height))?;
-        let memo = db.get_memo(NoteId::new(n.txid, ShieldedPool::Ironwood, n.action))?;
+        let Some(Memo::Text(memo)) =
+            db.get_memo(NoteId::new(n.txid, ShieldedPool::Ironwood, n.action))?
+        else {
+            bail!("no text memo for the output of account {name}");
+        };
+
+        let ufvk =
+            UnifiedFullViewingKey::decode(&PARAMS, &read_key(&host.join(format!("{name}.ufvk")))?)
+                .map_err(|e| anyhow!("{name}.ufvk: {e:?}"))?;
+        let issued = address_at(&ufvk, paid_index)?;
+        let opened = open_with_uivk(&ufvk.to_unified_incoming_viewing_key(), &tx)?;
+        let o = opened
+            .iter()
+            .find(|o| o.action == usize::from(n.action))
+            .context("the stored output does not open")?;
+        if o.recipient != issued {
+            bail!("the output of account {name} did not pay the issued address");
+        }
         println!(
-            "account {}: txid {} height {} action {} value {} zats, memo stored by the scan alone: {}, memo after decrypt_and_store_transaction: {}",
-            n.account,
+            "account {name}: txid {} height {height} action {} value {} zats, diversifier index {} (diversifier {}), memo stored by the scan alone: {}, memo after decrypt_and_store_transaction: {}",
             n.txid,
-            height,
             n.action,
             n.zats,
+            o.index,
+            hex::encode(&n.diversifier),
             n.memo_after_scan,
-            memo.as_ref().map_or("(none)".into(), memo_text),
+            &*memo,
         );
-    }
-    for (name, _, _) in ACCOUNTS {
-        if !notes.iter().any(|n| n.account == name) {
-            bail!("no Ironwood output detected for account {name}");
-        }
+        println!(
+            "account {name}: the database's address string equals the issued one: {}",
+            n.db_address.as_deref() == Some(issued.as_str())
+        );
     }
     println!("SPIKE 1 PASS");
     Ok(())
@@ -348,11 +410,11 @@ async fn scan(client: &mut Client, host: &Path) -> Result<()> {
 
 /// Trial-decrypts the Ironwood bundle with the UIVK's Orchard item. No other key is involved.
 fn open_with_uivk(uivk: &UnifiedIncomingViewingKey, tx: &Transaction) -> Result<Vec<Opened>> {
-    let ivk = uivk
+    let orchard_ivk = uivk
         .orchard()
         .as_ref()
         .context("the UIVK has no Orchard item")?;
-    let ivk = orchard::keys::PreparedIncomingViewingKey::new(ivk);
+    let ivk = orchard::keys::PreparedIncomingViewingKey::new(orchard_ivk);
     let bundle = tx
         .ironwood_bundle()
         .context("the transaction has no Ironwood bundle")?;
@@ -362,8 +424,12 @@ fn open_with_uivk(uivk: &UnifiedIncomingViewingKey, tx: &Transaction) -> Result<
         if let Some((note, recipient, memo)) = try_note_decryption(&domain, &ivk, act) {
             let ua = UnifiedAddress::from_receivers(Some(recipient), None, None, None, None)
                 .context("recipient is not encodable")?;
+            let index = orchard_ivk
+                .diversifier_index(&recipient)
+                .context("the recipient is not an address of this key")?;
             opened.push(Opened {
                 action,
+                index: index_text(index),
                 recipient: ua.encode(&PARAMS),
                 zats: note.value().inner(),
                 memo: memo_text(&Memo::try_from(MemoBytes::from_bytes(&memo)?)?),
@@ -396,8 +462,8 @@ async fn uivk_decrypt(client: &mut Client, uivk: &Path, txid: &str) -> Result<()
     );
     for o in &opened {
         println!(
-            "action {}: {} zats to {}, memo: {}",
-            o.action, o.zats, o.recipient, o.memo
+            "action {}: {} zats to {} (diversifier index {}), memo: {}",
+            o.action, o.zats, o.recipient, o.index, o.memo
         );
     }
     if opened.is_empty() {
@@ -413,7 +479,9 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.cmd {
         Cmd::Keygen { offhost, host } => keygen(offhost, host),
-        Cmd::Import { host } => import(&mut connect(&cli.server).await?, host).await,
+        Cmd::Import { host, birthday } => {
+            import(&mut connect(&cli.server).await?, host, *birthday).await
+        }
         Cmd::Scan { host } => scan(&mut connect(&cli.server).await?, host).await,
         Cmd::UivkDecrypt { uivk, txid } => {
             uivk_decrypt(&mut connect(&cli.server).await?, uivk, txid).await
@@ -436,7 +504,7 @@ mod tests {
     fn uivk_file_is_not_a_ufvk() {
         let (_tmp, host) = keys();
         let text = read_key(&host.join("evidence.uivk")).unwrap();
-        println!("prefix: {}", text.split('1').next().unwrap());
+        assert!(text.starts_with("uivktest1"));
         assert!(UnifiedIncomingViewingKey::decode(&PARAMS, &text).is_ok());
         assert!(UnifiedFullViewingKey::decode(&PARAMS, &text).is_err());
     }
@@ -451,6 +519,10 @@ mod tests {
             ..Default::default()
         };
         import_accounts(&host, treestate).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &fs::metadata(db_path(&host)).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
         let db = open_db(&host).unwrap();
         let ids = db.get_account_ids().unwrap();
         assert_eq!(ids.len(), 2);
