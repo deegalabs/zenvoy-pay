@@ -1069,3 +1069,40 @@ test("a late answer of a previous start is ignored", async () => {
     assert.ok(view.querySelector(".qr"), late);
   }
 });
+
+test("the deadline does not redraw an invoice that no longer asks for payment", async t => {
+  const { view, options } = await mount("state=SEEN");
+  const { expiresAt } = (await options.source.get(sampleNonce))!;
+  view.clickButton("Wallet help");
+  const dialog = view.querySelector("dialog");
+  t.mock.method(Date, "now", () => expiresAt);
+  poll();
+  await setImmediate();
+  assert.equal(dialog.open, true);
+});
+
+test("a malformed record of another invoice, an unknown state or an earlier state is not remembered", async () => {
+  for (const [state, change] of [
+    ["SETTLED", { nonce: "another" }], ["CREATED", { state: "OTHER" }],
+  ] as const) {
+    const source = new FakeInvoiceSource();
+    const bad = { ...(await new FakeInvoiceSource(state).get(sampleNonce))!, ...change } as unknown as Invoice;
+    const { view, options } = await mount("", { async get() { return bad; } });
+    assert.equal(view.querySelector("h1").textContent, "Invalid invoice");
+    options.source = source;
+    poll();
+    await setImmediate();
+    assert.ok(view.querySelector(".qr"), state);
+  }
+  const source = new FakeInvoiceSource("SETTLING");
+  const { view, options } = await mount("", source);
+  const review = { ...(await source.get(sampleNonce))!, state: "UNDER_REVIEW" } as unknown as Invoice;
+  options.source = { async get() { return review; } };
+  poll();
+  await setImmediate();
+  options.source = source;
+  source.state = "SEEN";
+  poll();
+  await setImmediate();
+  assert.match(view.textContent, /status moved backwards/i);
+});

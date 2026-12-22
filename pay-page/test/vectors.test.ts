@@ -72,7 +72,7 @@ test("a review needs a known reason, transaction ids and a possible amount", asy
     { transactionIds: [] }, { transactionIds: undefined }, { transactionIds: id },
     { transactionIds: [id.toUpperCase()] }, { transactionIds: ["0x" + id] }, { transactionIds: [id, id + "\n"] },
     { transactionIds: [id.slice(1)] }, { transactionIds: [7] },
-    { transactionIds: [id, id] }, { transactionIds: new Array(2) },
+    { transactionIds: [id, id] }, { transactionIds: new Array(1) },
     { receivedZatoshis: -1n }, { receivedZatoshis: 1 }, { receivedZatoshis: undefined },
     { receivedZatoshis: 2_100_000_000_000_001n },
   ]) {

@@ -161,7 +161,8 @@ export class ZenvoyCheckout extends HTMLElement {
     // The timer can be late, for example after the computer slept, and another view can hide the cutoff.
     const wasClosed = this.#windowClosed;
     if (this.#quote) this.#closeWindow(this.#quote);
-    if (invoice && wasClosed === this.#windowClosed && snapshot(invoice) === snapshot(this.#invoice)) return;
+    if (invoice && snapshot(invoice) === snapshot(this.#invoice) &&
+        (wasClosed === this.#windowClosed || !asksForPayment(invoice.state))) return;
     if (!invoice && !this.#invoice && this.#issue === issue) return;
 
     // An uncertain handoff must stay blocked even through a failed status poll.
