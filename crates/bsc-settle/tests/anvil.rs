@@ -7,21 +7,21 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod node;
+mod scenario;
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use bsc_settle::{BscSettlement, ConnectError, SettleError};
+use bsc_settle::{Address, BscSettlement, ConnectError, SettleError};
 use node::{secret, OWNER, SETTLER, SETTLER_KEY};
 use pay_core::params::{LOCAL_CHAIN_ID, TESTNET};
 use pay_core::settlement::{Payout, PayoutOf, PayoutState, PayoutTxId, Receipt, Settlement};
+use scenario::MERCHANT;
 
 const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts");
 /// Account 0 of the published anvil mnemonic.
 const OWNER_KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-/// An account with no coins and no tokens.
-const MERCHANT: &str = "0x00000000000000000000000000000000000A11cE";
 
 struct Anvil {
     process: Child,
@@ -82,6 +82,80 @@ impl Anvil {
         let mut all = vec!["send", "--unlocked", "--from", OWNER, contract];
         all.extend(call);
         self.run("cast", &all);
+    }
+}
+
+/// The real contract, for the steps that the fake runs too.
+struct OnAnvil<'a> {
+    anvil: &'a Anvil,
+    adapter: BscSettlement,
+    token: String,
+    contract: String,
+}
+
+impl OnAnvil<'_> {
+    fn owner(&self, call: &[&str]) {
+        self.anvil.send(&self.contract, call);
+    }
+
+    fn rpc(&self, args: &[&str]) {
+        self.anvil.run("cast", &[&["rpc"], args].concat());
+    }
+}
+
+impl scenario::Contract for OnAnvil<'_> {
+    type Adapter = BscSettlement;
+
+    fn adapter(&self) -> &BscSettlement {
+        &self.adapter
+    }
+
+    fn address(&self) -> Address {
+        self.contract.parse().unwrap()
+    }
+
+    fn register(&self, merchant: Address) {
+        self.owner(&["registerMerchant(address)", &merchant.to_string()]);
+    }
+
+    fn remove(&self, merchant: Address) {
+        self.owner(&["removeMerchant(address)", &merchant.to_string()]);
+    }
+
+    fn set_daily_cap(&self, cap: u128) {
+        self.owner(&["setDailyCap(uint256)", &cap.to_string()]);
+    }
+
+    fn pause(&self) {
+        self.owner(&["pause()"]);
+    }
+
+    fn unpause(&self) {
+        self.owner(&["unpause()"]);
+    }
+
+    fn add_float(&self, units: u128) {
+        let transfer = "transfer(address,uint256)";
+        let call = [transfer, &self.contract, &units.to_string()];
+        self.anvil.send(&self.token, &call);
+    }
+
+    fn next_day(&self) {
+        const DAY: u64 = 24 * 60 * 60;
+        let block = ["block", "latest", "--field", "timestamp"];
+        let now: u64 = self.anvil.run("cast", &block).parse().unwrap();
+        let next = ((now / DAY + 1) * DAY).to_string();
+        self.rpc(&["evm_setNextBlockTimestamp", &next]);
+        self.rpc(&["evm_mine"]);
+    }
+
+    fn hold(&self) {
+        self.rpc(&["evm_setAutomine", "false"]);
+    }
+
+    fn mine(&self) {
+        self.rpc(&["evm_mine"]);
+        self.rpc(&["evm_setAutomine", "true"]);
     }
 }
 
@@ -171,6 +245,8 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     let call = ["call", &contract, "settled(bytes32)(bool)", &invoice_key];
     let settled = anvil.run("cast", &call);
     println!("settled({invoice_key}) {settled}");
+    let ours = chain.invoice_key(&first.nonce_hash);
+    assert_eq!(invoice_key, format!("0x{}", hex::encode(ours)));
     assert_eq!(settled, "true");
     let call = ["call", &token, "balanceOf(address)(uint256)", MERCHANT];
     assert!(anvil.run("cast", &call).starts_with("5000000000000000000"));
@@ -193,4 +269,17 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     for tx in [two.unwrap(), three.unwrap()] {
         assert!(mined(&chain, tx).await.succeeded);
     }
+
+    let cap = scenario::DAILY_CAP.to_string();
+    let contract = anvil.deploy("Settlement", &[&token, SETTLER, OWNER, &cap]);
+    params.contract = Some(address_bytes(&contract));
+    let adapter = BscSettlement::connect(&params, &url, &key).await.unwrap();
+    let anvil = &anvil;
+    scenario::run(&OnAnvil {
+        anvil,
+        adapter,
+        token,
+        contract,
+    })
+    .await;
 }

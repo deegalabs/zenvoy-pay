@@ -246,7 +246,7 @@ async fn the_contracts_record_tells_who_was_paid_and_how_much() {
     let chain = connect(&node).await.unwrap();
     let asked = payout(&chain);
     assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::NotPaid));
-    // `cast keccak` of the payee and the amount. The invoice key below is in `src/abi.rs` too.
+    // `cast keccak` of the payee and the amount, and below the one of `nonce-1` and the chain id.
     let paid = "6203dd68657862fa26bd7c4a12a3a2b3bbf2220be739d51860c5d12e036c38ec";
     node.set(|s| s.payment = paid.to_owned());
     assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::PaidAsAsked));

@@ -4,7 +4,7 @@
 use crate::hash::keccak256;
 use crate::types::{Address, ChainId, TokenAmount};
 
-pub(crate) type Word = [u8; 32];
+pub type Word = [u8; 32];
 type Selector = [u8; 4];
 
 /// `settle(bytes32,uint256,address,uint256)`
@@ -40,13 +40,18 @@ pub(crate) fn payment_of(invoice_key: &Word) -> Vec<u8> {
     [PAYMENT_OF.as_slice(), invoice_key].concat()
 }
 
+/// The only form of an invoice nonce that goes on the chain: keccak256 of its bytes.
+pub fn nonce_hash(nonce: &str) -> Word {
+    keccak256(nonce.as_bytes())
+}
+
 /// `invoiceKey` of the contract: what it files a payout under.
-pub(crate) fn invoice_key(nonce_hash: &Word, chain: ChainId) -> Word {
+pub fn invoice_key(nonce_hash: &Word, chain: ChainId) -> Word {
     keccak256(&[*nonce_hash, uint(chain.get().into())].concat())
 }
 
 /// `paymentHash` of the contract: what it stores for a paid invoice.
-pub(crate) fn payment_hash(merchant: &Address, amount: TokenAmount) -> Word {
+pub fn payment_hash(merchant: &Address, amount: TokenAmount) -> Word {
     keccak256(&[address(merchant), uint(amount.units())].concat())
 }
 
@@ -152,19 +157,9 @@ mod tests {
         }
     }
 
-    /// `cast abi-encode` piped to `cast keccak`, for the same nonce, merchant and amount.
     #[test]
-    fn the_contract_keys_are_the_ones_cast_gives() {
-        let key = invoice_key(&keccak256(b"nonce-1"), chain(97));
-        let hash = payment_hash(&MERCHANT.parse().unwrap(), TokenAmount::new(1).unwrap());
-        assert_eq!(
-            hex::encode(key),
-            "8e5ab613a1a8eb0ee76cb61c828d361c56e9a2736c5cba37ae00f2d2a552bc86"
-        );
-        assert_eq!(
-            hex::encode(hash),
-            "3c8e904cdb19937d60d41c8d984b1a8803ad6e0891b4f9e032dcec2a22c2c7f5"
-        );
+    fn a_payment_is_read_by_its_key() {
+        let key = [0x4b; 32];
         assert_eq!(payment_of(&key), [PAYMENT_OF.as_slice(), &key].concat());
     }
 

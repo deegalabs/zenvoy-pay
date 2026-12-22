@@ -2,6 +2,8 @@
 //! (ADR-0001). The code is EVM-generic; `crates/README.md` says what another EVM chain needs.
 
 mod abi;
+#[cfg(feature = "fake")]
+pub mod fake;
 mod hash;
 mod key;
 mod rpc;
@@ -12,17 +14,17 @@ use std::time::Duration;
 
 use pay_core::params::SettlementParams;
 use pay_core::secrets::Secret;
-use pay_core::settlement::{PayoutOf, PayoutState, PayoutTxId, Receipt, Settlement};
+use pay_core::settlement::{Payout, PayoutOf, PayoutState, PayoutTxId, Receipt, Settlement};
 use tokio::sync::Mutex;
 
+pub use abi::{invoice_key, nonce_hash, payment_hash};
 pub use key::KeyError;
 pub use rpc::RpcError;
-pub use types::{Address, AddressError, AmountError, ChainNotAllowed, TokenAmount};
+pub use types::{Address, AddressError, AmountError, ChainId, ChainNotAllowed, TokenAmount};
 
 use key::SettlerKey;
 use rpc::RpcClient;
 use tx::LegacyTx;
-use types::ChainId;
 
 /// For one whole request to the node.
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -123,20 +125,35 @@ impl BscSettlement {
             key,
             chain,
             contract,
-            // The account form of CAIP-10.
-            deployment: format!("eip155:{chain}:{contract}"),
+            deployment: deployment(chain, contract),
             sending: Mutex::new(()),
         })
     }
+}
 
-    fn own(&self, payout: &PayoutOf<Self>) -> Result<(), SettleError> {
-        if payout.deployment == self.deployment {
-            return Ok(());
-        }
-        Err(SettleError::OtherDeployment {
-            payout: payout.deployment.clone(),
-            adapter: self.deployment.clone(),
-        })
+/// The account form of CAIP-10.
+fn deployment(chain: ChainId, contract: Address) -> String {
+    format!("eip155:{chain}:{contract}")
+}
+
+fn own(adapter: &str, payout: &Payout<Address, TokenAmount>) -> Result<(), SettleError> {
+    if payout.deployment == adapter {
+        return Ok(());
+    }
+    Err(SettleError::OtherDeployment {
+        payout: payout.deployment.clone(),
+        adapter: adapter.to_owned(),
+    })
+}
+
+/// Reads what the contract stores for the invoice of `payout`.
+fn payout_state(paid: &[u8; 32], payout: &Payout<Address, TokenAmount>) -> PayoutState {
+    if *paid == [0; 32] {
+        PayoutState::NotPaid
+    } else if *paid == payment_hash(&payout.payee, payout.amount) {
+        PayoutState::PaidAsAsked
+    } else {
+        PayoutState::PaidOtherwise
     }
 }
 
@@ -168,11 +185,15 @@ impl Settlement for BscSettlement {
     }
 
     fn nonce_hash(&self, nonce: &str) -> [u8; 32] {
-        hash::keccak256(nonce.as_bytes())
+        nonce_hash(nonce)
+    }
+
+    fn invoice_key(&self, nonce_hash: &[u8; 32]) -> [u8; 32] {
+        invoice_key(nonce_hash, self.chain)
     }
 
     async fn settle(&self, payout: &PayoutOf<Self>) -> Result<PayoutTxId, SettleError> {
-        self.own(payout)?;
+        own(&self.deployment, payout)?;
         let data = abi::settle(&payout.nonce_hash, self.chain, &payout.payee, payout.amount);
         let _sending = self.sending.lock().await;
         // A payout the contract would refuse is found here, before it costs gas.
@@ -199,17 +220,11 @@ impl Settlement for BscSettlement {
     }
 
     async fn is_settled(&self, payout: &PayoutOf<Self>) -> Result<PayoutState, SettleError> {
-        self.own(payout)?;
-        let key = abi::invoice_key(&payout.nonce_hash, self.chain);
+        own(&self.deployment, payout)?;
+        let key = self.invoice_key(&payout.nonce_hash);
         let answer = self.rpc.read(self.contract, &abi::payment_of(&key)).await?;
         let paid = abi::word(&answer).ok_or(SettleError::Answer)?;
-        Ok(if paid == [0; 32] {
-            PayoutState::NotPaid
-        } else if paid == abi::payment_hash(&payout.payee, payout.amount) {
-            PayoutState::PaidAsAsked
-        } else {
-            PayoutState::PaidOtherwise
-        })
+        Ok(payout_state(&paid, payout))
     }
 
     async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, SettleError> {
