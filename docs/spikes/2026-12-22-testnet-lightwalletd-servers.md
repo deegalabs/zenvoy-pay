@@ -71,4 +71,4 @@ the product does not switch by itself; using the second one means changing that 
 - Independence of the data: both servers answer from Zebra 8.0.0 at least some of the time, so a fault in that version can
   affect both. Which node gave each block or transaction above was not recorded.
 
-Every claim and its proof: [`evidence/PROOF.md`](../../evidence/PROOF.md).
+Proofs by milestone: [`evidence/PROOF.md`](../../evidence/PROOF.md).

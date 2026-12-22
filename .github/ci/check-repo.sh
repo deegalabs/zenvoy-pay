@@ -4,7 +4,7 @@
 # - every action of every workflow is pinned by full commit SHA;
 # - nothing in the repository can replace a Zcash pin;
 # - the vendored vectors are the files that were vendored;
-# - every hash of evidence/PROOF.md is in a file that its row links.
+# - every hash and address in a table of evidence/PROOF.md is in a file that its row links.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 

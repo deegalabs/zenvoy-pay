@@ -108,4 +108,4 @@ all four limbs are zero. The service's release profile does not turn these check
 [`output/ct.txt`](../../spikes/alloy-fallback/output/ct.txt), with one line per
 call stack.
 
-Every claim and its proof: [`evidence/PROOF.md`](../../evidence/PROOF.md).
+Proofs by milestone: [`evidence/PROOF.md`](../../evidence/PROOF.md).

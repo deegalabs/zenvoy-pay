@@ -20,7 +20,9 @@ def main() -> None:
         cited = ""
         for target in re.findall(r"\]\(([^)#]+)[^)]*\)", line):
             path = PROOF.parent / target
-            if path.is_file():
+            if path.resolve() == PROOF.resolve():
+                errors.append(f"{number}: links this file as its own proof")
+            elif path.is_file():
                 cited += path.read_text().lower()
             elif not path.is_dir():
                 errors.append(f"{number}: {target} does not exist")

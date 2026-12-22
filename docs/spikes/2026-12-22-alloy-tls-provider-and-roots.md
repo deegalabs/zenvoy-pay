@@ -86,4 +86,4 @@ the content. With an `http://` URL it sees and can change everything, and so can
 `spikes/alloy-fallback/run-tls.sh`; raw output in
 [`output/tls.txt`](../../spikes/alloy-fallback/output/tls.txt).
 
-Every claim and its proof: [`evidence/PROOF.md`](../../evidence/PROOF.md).
+Proofs by milestone: [`evidence/PROOF.md`](../../evidence/PROOF.md).

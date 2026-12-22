@@ -23,4 +23,4 @@ The narrow client of [ADR-0001](../adr/0001-scope.md), not written yet, can use 
 asked for no other type. None of the transactions above was signed by that client. This does not show that the network
 will always accept them, or that every endpoint does.
 
-Every claim and its proof: [`evidence/PROOF.md`](../../evidence/PROOF.md).
+Proofs by milestone: [`evidence/PROOF.md`](../../evidence/PROOF.md).

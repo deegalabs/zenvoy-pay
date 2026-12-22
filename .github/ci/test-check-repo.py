@@ -43,6 +43,8 @@ REFUSED = [
     ("a hash cut short", PROOF, "930b0f75f6`", "930b0f75f`"),
     ("a hash whose row links another file", PROOF,
      "930b0f75f6` ([note](../docs/spikes/2026-12-22-bsc-testnet-evm-target.md))", "930b0f75f6` ([note](README.md))"),
+    ("a row that links the index itself", PROOF,
+     "930b0f75f6` ([note](../docs/spikes/2026-12-22-bsc-testnet-evm-target.md))", "930b0f75f6` ([note](PROOF.md))"),
     ("a changed address in the commands", PROOF, "\nMERCHANT=0x393E", "\nMERCHANT=0x393F"),
     ("a link to no file", PROOF, "(2026-12-22-bsc-testnet-funding.md)", "(2026-12-23-bsc-testnet-funding.md)"),
 ]
