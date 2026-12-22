@@ -49,25 +49,34 @@ fn in_code() -> Table {
         .collect()
 }
 
+/// The name inside backticks.
+fn quoted(cell: &str) -> String {
+    let name = cell.strip_prefix('`').and_then(|c| c.strip_suffix('`'));
+    name.unwrap_or_else(|| panic!("no backticks: {cell}"))
+        .to_owned()
+}
+
 /// The table of section 3: state, entered when, next states, payable.
 fn in_spec(spec: &str) -> Table {
     let section = spec.split_once("\n## 3. Invoice states").unwrap().1;
-    let rows = section.lines().filter(|l| l.starts_with("| `"));
+    let rows = section.lines().filter(|l| l.starts_with('|')).skip(2);
     let mut table = Table::new();
     for row in rows {
         let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
         let [state, _, next, payable] = cells[..] else {
             panic!("expected four cells: {row}");
         };
-        let next: Vec<_> = next.split('`').skip(1).step_by(2).collect();
-        let next = next.into_iter().map(str::to_owned).collect();
+        let next = match next {
+            "none" => BTreeSet::new(),
+            names => names.split(", ").map(quoted).collect(),
+        };
         let payable = match payable {
             "yes" => true,
             "no" => false,
             other => panic!("payable is {other:?}"),
         };
-        let name = state.trim_matches('`').to_owned();
-        assert!(table.insert(name, (payable, next)).is_none(), "{row}");
+        let row_before = table.insert(quoted(state), (payable, next));
+        assert!(row_before.is_none(), "{row}");
     }
     table
 }
@@ -115,7 +124,7 @@ fn payment_is_never_reopened() {
 }
 
 #[test]
-fn the_review_reasons_are_those_of_the_vectors() {
+fn the_review_reasons_are_those_of_the_vectors_and_of_the_spec() {
     let file = vectors("states");
     let published: Vec<_> = file["review_reasons"]
         .as_array()
@@ -125,6 +134,18 @@ fn the_review_reasons_are_those_of_the_vectors() {
         .collect();
     let code: Vec<_> = ReviewReason::ALL.iter().map(|r| r.name()).collect();
     assert_eq!(code, published);
+
+    // The numbered list of section 3, whose order decides.
+    let spec = read("spec/v1.md");
+    let section = spec.split_once("\n## 3. Invoice states").unwrap().1;
+    let items = section
+        .lines()
+        .filter_map(|l| l.trim_start().split_once(". `"));
+    let listed: Vec<_> = items
+        .filter(|(number, _)| number.parse::<u8>().is_ok())
+        .map(|(_, item)| item.split_once('`').unwrap().0)
+        .collect();
+    assert_eq!(listed, published);
 }
 
 #[test]
@@ -173,6 +194,16 @@ fn deadlines_follow_the_vectors() {
     for row in rows("served_from_mempool") {
         let heights = TESTNET.invoice_heights(height(&row, "issued"));
         let answer = heights.serves_from_mempool_at(height(&row, "tip"));
+        assert_eq!(answer, is(&row, "expected"), "{row}");
+    }
+    for row in rows("scan_passed_deadline") {
+        let heights = TESTNET.invoice_heights(height(&row, "issued"));
+        let answer = heights.scan_passed_deadline(height(&row, "scanned"));
+        assert_eq!(answer, is(&row, "expected"), "{row}");
+    }
+    for row in rows("scan_passed_lifetime") {
+        let heights = TESTNET.invoice_heights(height(&row, "issued"));
+        let answer = heights.scan_passed_lifetime(height(&row, "scanned"));
         assert_eq!(answer, is(&row, "expected"), "{row}");
     }
     for row in rows("deep_enough") {

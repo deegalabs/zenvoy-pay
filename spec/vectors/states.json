@@ -11,5 +11,5 @@
     "PAYOUT_MISMATCH": { "payable": false, "next": [] },
     "EXPIRED": { "payable": false, "next": [] }
   },
-  "review_reasons": ["dropped", "late", "underpaid"]
+  "review_reasons": ["late", "dropped", "underpaid"]
 }

@@ -1,57 +1,61 @@
 //! The states of an invoice (`spec/v1.md` section 3).
 //!
-//! The pay page reads the same table from `spec/vectors/states.json`; `crates/core/tests/invoice.rs`
-//! fails when this file, the vectors and the text differ.
+//! `spec/vectors/states.json` holds the same table for other implementations. `crates/core/tests/invoice.rs`
+//! fails when the states, next states, payable marks or review reasons differ between this file, the vectors
+//! and the text.
 
 use std::fmt;
 
 use crate::settlement::PayoutState;
 
-/// Where an invoice stands. "Served" is not a state: it is a mark of its own on the invoice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum State {
-    Created,
-    Underpaid,
-    Seen,
-    Confirmed,
-    UnderReview,
-    Settling,
-    FailedPayout,
-    Settled,
-    PayoutMismatch,
-    Expired,
+/// Writes an enum, the list of its variants and their names from one list, so that none can be left out.
+macro_rules! named {
+    ($(#[$doc:meta])* $type:ident { $($variant:ident => $name:literal,)+ }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $type {
+            $($variant,)+
+        }
+
+        impl $type {
+            pub const ALL: &[Self] = &[$(Self::$variant,)+];
+
+            /// The text a database stores and the page receives.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+        }
+    };
+}
+
+named! {
+    /// Where an invoice stands. "Served" is not a state: it is a mark of its own on the invoice.
+    State {
+        Created => "CREATED",
+        Underpaid => "UNDERPAID",
+        Seen => "SEEN",
+        Confirmed => "CONFIRMED",
+        UnderReview => "UNDER_REVIEW",
+        Settling => "SETTLING",
+        FailedPayout => "FAILED_PAYOUT",
+        Settled => "SETTLED",
+        PayoutMismatch => "PAYOUT_MISMATCH",
+        Expired => "EXPIRED",
+    }
+}
+
+named! {
+    /// Why an invoice is UNDER_REVIEW.
+    ReviewReason {
+        Late => "late",
+        Dropped => "dropped",
+        Underpaid => "underpaid",
+    }
 }
 
 impl State {
-    pub const ALL: &[Self] = &[
-        Self::Created,
-        Self::Underpaid,
-        Self::Seen,
-        Self::Confirmed,
-        Self::UnderReview,
-        Self::Settling,
-        Self::FailedPayout,
-        Self::Settled,
-        Self::PayoutMismatch,
-        Self::Expired,
-    ];
-
-    /// The text a database stores and the page receives.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Created => "CREATED",
-            Self::Underpaid => "UNDERPAID",
-            Self::Seen => "SEEN",
-            Self::Confirmed => "CONFIRMED",
-            Self::UnderReview => "UNDER_REVIEW",
-            Self::Settling => "SETTLING",
-            Self::FailedPayout => "FAILED_PAYOUT",
-            Self::Settled => "SETTLED",
-            Self::PayoutMismatch => "PAYOUT_MISMATCH",
-            Self::Expired => "EXPIRED",
-        }
-    }
-
     /// The states that may follow this one. None for a final state.
     pub const fn next(self) -> &'static [Self] {
         match self {
@@ -95,26 +99,5 @@ impl State {
 impl fmt::Display for State {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
-    }
-}
-
-/// Why an invoice is UNDER_REVIEW.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ReviewReason {
-    Dropped,
-    Late,
-    Underpaid,
-}
-
-impl ReviewReason {
-    pub const ALL: &[Self] = &[Self::Dropped, Self::Late, Self::Underpaid];
-
-    /// The text a database stores and the page receives.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Dropped => "dropped",
-            Self::Late => "late",
-            Self::Underpaid => "underpaid",
-        }
     }
 }

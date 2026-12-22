@@ -20,6 +20,16 @@
     { "issued": 1000, "tip": 1132, "expected": false },
     { "issued": 1000, "tip": 1133, "expected": false }
   ],
+  "scan_passed_deadline": [
+    { "issued": 1000, "scanned": 1131, "expected": false },
+    { "issued": 1000, "scanned": 1132, "expected": true },
+    { "issued": 1000, "scanned": 1133, "expected": true }
+  ],
+  "scan_passed_lifetime": [
+    { "issued": 1000, "scanned": 1151, "expected": false },
+    { "issued": 1000, "scanned": 1152, "expected": true },
+    { "issued": 1000, "scanned": 1153, "expected": true }
+  ],
   "deep_enough": [
     { "mined": 1100, "tip": 1099, "expected": false },
     { "mined": 1100, "tip": 1100, "expected": false },

@@ -81,6 +81,17 @@ impl InvoiceHeights {
     pub const fn serves_from_mempool_at(&self, tip: u32) -> bool {
         tip < self.deadline
     }
+
+    /// Whether every block in which a payment is in time was read, when `scanned` is the last
+    /// block read.
+    pub const fn scan_passed_deadline(&self, scanned: u32) -> bool {
+        scanned >= self.deadline
+    }
+
+    /// Whether every block up to L was read, when `scanned` is the last block read.
+    pub const fn scan_passed_lifetime(&self, scanned: u32) -> bool {
+        scanned >= self.lifetime
+    }
 }
 
 /// The only value of [`ChainParams`]: Zcash testnet and BSC testnet.
