@@ -47,6 +47,26 @@ async fn the_owners_key_is_refused_and_the_settlers_key_starts() {
     assert!(matches!(refused, ConnectError::SettlerIsOwner(_)));
 }
 
+/// `tests/keys.rs` checks the functions; this checks that the adapter hands their answers on.
+#[tokio::test]
+async fn the_adapter_gives_the_keys_of_the_shared_vectors() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    let file: serde_json::Value =
+        serde_json::from_str(include_str!("../../../spec/vectors/keys.json")).unwrap();
+    let text = |hash: [u8; 32]| format!("0x{}", hex::encode(hash));
+    let mut checked = 0;
+    for vector in file["vectors"].as_array().unwrap() {
+        if vector["chain_id"] == 97 {
+            let hash = chain.nonce_hash(vector["nonce"].as_str().unwrap());
+            assert_eq!(text(hash), vector["nonce_hash"]);
+            assert_eq!(text(chain.invoice_key(&hash)), vector["invoice_key"]);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 3);
+}
+
 #[tokio::test]
 async fn a_key_that_is_not_the_contracts_settler_is_refused_with_both_addresses() {
     let node = Node::start();
@@ -246,7 +266,7 @@ async fn the_contracts_record_tells_who_was_paid_and_how_much() {
     let chain = connect(&node).await.unwrap();
     let asked = payout(&chain);
     assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::NotPaid));
-    // `cast keccak` of the payee and the amount. The invoice key below is in `src/abi.rs` too.
+    // `cast keccak` of the payee and the amount, and below the one of `nonce-1` and the chain id.
     let paid = "6203dd68657862fa26bd7c4a12a3a2b3bbf2220be739d51860c5d12e036c38ec";
     node.set(|s| s.payment = paid.to_owned());
     assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::PaidAsAsked));

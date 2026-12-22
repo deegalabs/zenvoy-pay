@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The contract in memory, for tests only (crates/core/tests/evm_boundary.rs).
+fake = []
+
 [dependencies]
 hex.workspace = true
 pay-core.workspace = true
@@ -19,6 +23,7 @@ tokio = { workspace = true, features = ["sync"] }
 zeroize.workspace = true
 
 [dev-dependencies]
+bsc-settle = { workspace = true, features = ["fake"] }
 rcgen.workspace = true
 rustls.workspace = true
 tempfile.workspace = true

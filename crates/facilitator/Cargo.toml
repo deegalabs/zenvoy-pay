@@ -15,7 +15,7 @@ pay-core.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 
 [dev-dependencies]
-pay-core = { workspace = true, features = ["fake"] }
+bsc-settle = { workspace = true, features = ["fake"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 

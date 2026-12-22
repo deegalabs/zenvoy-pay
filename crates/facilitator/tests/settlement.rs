@@ -1,11 +1,28 @@
-//! The facilitator's view of a payout chain: the trait and its fake, with no chain crate. The payout
-//! worker is tested against the same fake.
+//! What the caller of a settlement may expect, for any adapter: the payout worker is tested against the
+//! same fake. What the contract refuses is tested beside the adapter (`crates/bsc-settle/tests/scenario`).
 
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used)]
 
-use pay_core::settlement::fake::{Call, FakeError, FakeSettlement, Fault};
+use bsc_settle::fake::{Call, FakeSettlement, Fault};
+use bsc_settle::{ChainId, RpcError, SettleError};
+use pay_core::params::TESTNET;
 use pay_core::settlement::{Payout, PayoutOf, PayoutState, Settlement};
+
+const CONTRACT: &str = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
+const MERCHANT: &str = "0x00000000000000000000000000000000000A11cE";
+const OTHER: &str = "0x0000000000000000000000000000000000000B0b";
+
+/// A contract that can pay both accounts.
+fn chain(contract: &str) -> FakeSettlement {
+    let id = ChainId::new(TESTNET.settlement.chain_id).unwrap();
+    let chain = FakeSettlement::new(id, contract.parse().unwrap(), 100);
+    chain.add_float(100);
+    for merchant in [MERCHANT, OTHER] {
+        chain.register(merchant.parse().unwrap());
+    }
+    chain
+}
 
 /// Builds a payout as a stored invoice gives it: from text, for any adapter.
 fn payout<S: Settlement>(chain: &S, nonce: &str, payee: &str, amount: &str) -> PayoutOf<S> {
@@ -19,68 +36,71 @@ fn payout<S: Settlement>(chain: &S, nonce: &str, payee: &str, amount: &str) -> P
 
 #[tokio::test]
 async fn an_invoice_is_paid_once_and_says_who_was_paid() {
-    let chain = FakeSettlement::new("fake:1");
-    let asked = payout(&chain, "nonce", "merchant", "5");
+    let chain = chain(CONTRACT);
+    let asked = payout(&chain, "nonce", MERCHANT, "5");
     assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::NotPaid));
     let tx = chain.settle(&asked).await.unwrap();
     assert!(chain.receipt(tx).await.unwrap().unwrap().succeeded);
     assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::PaidAsAsked));
-    assert_eq!(chain.settle(&asked).await, Err(FakeError::AlreadySettled));
+    let again = chain.settle(&asked).await;
+    assert_eq!(again, Err(SettleError::Refused("AlreadySettled")));
 
-    for (payee, amount) in [("merchant", "6"), ("other", "5")] {
+    for (payee, amount) in [(MERCHANT, "6"), (OTHER, "5")] {
         let changed = payout(&chain, "nonce", payee, amount);
         let state = chain.is_settled(&changed).await;
         assert_eq!(state, Ok(PayoutState::PaidOtherwise));
     }
-    let other = payout(&chain, "nonce 2", "merchant", "5");
-    assert_eq!(chain.is_settled(&other).await, Ok(PayoutState::NotPaid));
-    chain.pay_directly(other.nonce_hash, "thief", 5);
-    assert_eq!(
-        chain.is_settled(&other).await,
-        Ok(PayoutState::PaidOtherwise)
-    );
+    let next = payout(&chain, "nonce 2", MERCHANT, "5");
+    assert_eq!(chain.is_settled(&next).await, Ok(PayoutState::NotPaid));
+    let thief = payout(&chain, "nonce 2", OTHER, "5");
+    let stolen = chain.pay_directly(thief.nonce_hash, thief.payee, thief.amount);
+    assert_eq!(stolen, Ok(()));
+    let state = chain.is_settled(&next).await;
+    assert_eq!(state, Ok(PayoutState::PaidOtherwise));
 }
 
 #[tokio::test]
 async fn an_error_of_settle_does_not_tell_whether_it_was_sent() {
-    for (fault, state) in [
-        (Fault::BeforeSending, PayoutState::NotPaid),
-        (Fault::AfterSending, PayoutState::PaidAsAsked),
+    for (fault, error, state) in [
+        (
+            Fault::BeforeSending,
+            RpcError::Connect,
+            PayoutState::NotPaid,
+        ),
+        (
+            Fault::AfterSending,
+            RpcError::Timeout,
+            PayoutState::PaidAsAsked,
+        ),
     ] {
-        let chain = FakeSettlement::new("fake:1");
-        let asked = payout(&chain, "nonce", "merchant", "5");
+        let chain = chain(CONTRACT);
+        let asked = payout(&chain, "nonce", MERCHANT, "5");
         chain.fail_next_settle(fault);
-        assert_eq!(chain.settle(&asked).await, Err(FakeError::Connection));
+        assert_eq!(chain.settle(&asked).await, Err(SettleError::Rpc(error)));
         assert_eq!(chain.is_settled(&asked).await, Ok(state));
     }
 }
 
 #[tokio::test]
-async fn of_two_payouts_sent_before_a_block_one_pays_and_one_reverts() {
-    let chain = FakeSettlement::new("fake:1");
-    chain.hold();
-    let asked = payout(&chain, "nonce", "merchant", "5");
-    let first = chain.settle(&asked).await.unwrap();
-    assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::NotPaid));
-    let second = chain.settle(&asked).await.unwrap();
-    assert_eq!(chain.receipt(second).await, Ok(None));
-    chain.mine();
-    assert!(chain.receipt(first).await.unwrap().unwrap().succeeded);
-    assert!(!chain.receipt(second).await.unwrap().unwrap().succeeded);
-    assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::PaidAsAsked));
-}
-
-#[tokio::test]
 async fn the_fake_refuses_another_deployment_before_any_call() {
-    let chain = FakeSettlement::new("fake:1");
-    let old = payout(&FakeSettlement::new("fake:0"), "nonce", "merchant", "5");
-    assert_eq!(chain.settle(&old).await, Err(FakeError::OtherDeployment));
-    assert_eq!(
-        chain.is_settled(&old).await,
-        Err(FakeError::OtherDeployment)
+    let chain = chain(CONTRACT);
+    let old = FakeSettlement::new(
+        ChainId::new(TESTNET.settlement.chain_id).unwrap(),
+        OTHER.parse().unwrap(),
+        100,
     );
+    let old = payout(&old, "nonce", MERCHANT, "5");
+    let refused = SettleError::OtherDeployment {
+        payout: old.deployment.clone(),
+        adapter: chain.deployment().to_owned(),
+    };
+    assert_eq!(chain.settle(&old).await, Err(refused.clone()));
+    assert_eq!(chain.is_settled(&old).await, Err(refused));
     assert_eq!(chain.calls(), []);
-    let own = payout(&chain, "nonce", "merchant", "5");
+
+    let own = payout(&chain, "nonce", MERCHANT, "5");
     chain.settle(&own).await.unwrap();
-    assert_eq!(chain.calls(), [Call::Settle(own)]);
+    let key = chain.invoice_key(&own.nonce_hash);
+    chain.is_settled(&own).await.unwrap();
+    assert_eq!(chain.calls(), [Call::Settle(own), Call::IsSettled(key)]);
 }

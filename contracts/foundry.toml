@@ -13,8 +13,9 @@ remappings = [
   "forge-std/=lib/forge-std/src/",
   "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
 ]
-# For test/Abi.t.sol only.
+# For tests only: test/Abi.t.sol and the shared vectors of test/Settlement.t.sol.
 fs_permissions = [
   { access = "read", path = "./out" },
   { access = "read", path = "../spec/abi" },
+  { access = "read", path = "../spec/vectors/keys.json" },
 ]
