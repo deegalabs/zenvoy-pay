@@ -42,7 +42,7 @@ function settled(invoice: Invoice & { state: "SETTLED" }, { notices, container }
     div("stack panel evidence",
       field("Nonce", invoice.nonce, true), field("invoiceKey", invoice.invoiceKey, true),
       ...(explorer ? [explorer] : []), ...(notices ? [p(notices.receipt, "small muted")] : []),
-      el("code", "command", `verify-evidence --nonce ${invoice.nonce}`), p(explanation)),
+      p("Evidence is available from the merchant."), p(explanation)),
     div("row controls", button("How to access the report", access), button("View receipt", showReceipt)));
 }
 

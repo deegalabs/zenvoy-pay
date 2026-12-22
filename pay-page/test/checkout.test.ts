@@ -142,7 +142,8 @@ test("each state renders and announces its heading, including settlement evidenc
       view.clickButton("How to access the report");
       assert.match(view.querySelector("dialog").textContent, /Return to the merchant page.*already recorded/);
       view.clickButton("Close");
-      assert.ok(view.textContent.includes("verify-evidence --nonce " + sampleNonce));
+      assert.doesNotMatch(view.textContent, /verify-evidence/);
+      assert.match(view.textContent, /Evidence is available from the merchant/);
       assert.ok(view.textContent.includes("Your wallet shows the Zcash payment you made. This shows the payout it caused. The published viewing key does not open payments made here."));
     }
   }
