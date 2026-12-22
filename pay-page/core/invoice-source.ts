@@ -46,7 +46,7 @@ export function invoiceMemo(nonce: string): string {
 
 function displayText(value: unknown): boolean {
   return typeof value === "string" && value.length <= 128 && !!value.trim() &&
-    !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
+    !/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/u.test(value);
 }
 
 // Keep a payable deadline within one browser timer interval.

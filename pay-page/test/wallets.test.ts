@@ -126,3 +126,11 @@ test("an unknown network blocks both the browser wallet and protocol handler", a
   assert.equal(sendTransaction.mock.callCount(), 0);
   assert.equal(open.mock.callCount(), 0);
 });
+
+test("merchant and support reject bidi controls and invisible characters", () => {
+  for (const field of ["merchant", "supportContact"]) {
+    for (const control of ["\u034f", "\u200b", "\u202e", "\u2066", "\u2069", "\ufeff", "\ufe0f", "\u3164"]) {
+      assert.throws(() => validateInvoice({ ...sample, [field]: "a" + control + "b" }, sampleNonce), InvalidInvoice);
+    }
+  }
+});
