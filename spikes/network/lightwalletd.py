@@ -1,5 +1,7 @@
 """Calls two lightwalletd servers with curl and compares the answers. Usage: lightwalletd.py host:port host:port
 
+With --node first, it only prints the node that each server names, 20 times.
+
 Hand-written protobuf, so it needs only python3 and curl. Throwaway.
 """
 import hashlib, subprocess, sys
@@ -38,6 +40,12 @@ HT=[4771659,4771664]
 
 sha = lambda bs: hashlib.sha256(b''.join(bs)).hexdigest()[:16]
 status = lambda st: ' '.join(l for l in st if l.lower().startswith(('grpc-status:', 'grpc-message:', 'curl')))
+if sys.argv[1] == '--node':
+    for h in sys.argv[2:]:
+        for _ in range(20):
+            info = dict(dec(call(h, 'GetLightdInfo', b'')[0][0]))
+            print(h, 'height', info[7], 'node', info[13].decode(), info[14].decode())
+    sys.exit()
 hosts = sys.argv[1:3]
 blocks = {}
 POOLS = [[], [0], [1], [2], [3], [4], [5], [1, 2, 3, 4, 5]]

@@ -12,6 +12,7 @@ client=(docker run --rm -v "$PWD:/s:ro")
 stamp() { echo "# $(date -u +%FT%TZ)"; "${client[@]}" zenvoy-net-spike openssl version | sed 's/^/# /'; }
 
 { stamp; "${client[@]}" zenvoy-net-spike python3 -I /s/lightwalletd.py "${lwd[@]}"; } >output/lightwalletd.txt
+{ stamp; "${client[@]}" zenvoy-net-spike python3 -I /s/lightwalletd.py --node "${lwd[@]}"; } >output/lightwalletd-node.txt
 { stamp; "${client[@]}" zenvoy-net-spike sh /s/tls.sh "${lwd[@]}" "${bsc[@]}"; } >output/tls-openssl.txt
 {
   stamp
@@ -21,7 +22,8 @@ stamp() { echo "# $(date -u +%FT%TZ)"; "${client[@]}" zenvoy-net-spike openssl v
   done
 } >output/not-usable.txt
 {
-  stamp
+  echo "# $(date -u +%FT%TZ)"
+  curl --version | head -1 | sed 's/^/# /'
   for e in "${bsc[@]}"; do
     path=; [ "${e%:*}" = bsc-rpc-public.chainpulse.cc ] && path=/testnet
     echo "\$ curl https://$e$path eth_chainId"

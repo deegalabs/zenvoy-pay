@@ -5,7 +5,7 @@ key and sends no transaction.
 
 | File | What it does | Output | Note |
 |---|---|---|---|
-| `lightwalletd.py` | calls two lightwalletd servers and compares the answers | `output/lightwalletd.txt` | [testnet servers](../../docs/spikes/2026-12-22-testnet-lightwalletd-servers.md) |
+| `lightwalletd.py` | calls two lightwalletd servers and compares the answers | `output/lightwalletd.txt`, `output/lightwalletd-node.txt` | [testnet servers](../../docs/spikes/2026-12-22-testnet-lightwalletd-servers.md) |
 | `tls.sh` | OpenSSL handshakes with each endpoint | `output/tls-openssl.txt` | [testnet servers](../../docs/spikes/2026-12-22-testnet-lightwalletd-servers.md), [BSC RPC](../../docs/spikes/2026-12-22-bsc-rpc-tls-groups.md) |
 | `rustls-probe/` | the same handshake with the product's rustls, with and without TLS 1.2 | `output/tls-rustls.txt` | the same two |
 | `caddy-client.sh` | OpenSSL handshakes with the pinned Caddy image, under three `curves` settings | `output/caddy.txt` | [Caddy](../../docs/spikes/2026-12-22-caddy-tls-groups.md) |

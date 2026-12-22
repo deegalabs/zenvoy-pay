@@ -22,6 +22,9 @@ The product has no RPC endpoint configured yet, so this covers the public ones w
 TLS 1.2 has no hybrid group, and the `bnbchain.org` endpoints refuse a client that offers only TLS 1.3. No client setting
 brings the hybrid group there.
 
+An OpenSSL client that offers only X25519 gets `AES128-GCM-SHA256` from the `bnbchain.org` endpoints: RSA key exchange, with
+no forward secrecy. rustls has no such cipher suite and offers secp256r1, so the product's client is not affected.
+
 ## How
 
 Commands, probe code and raw output: [`spikes/network`](../../spikes/network/README.md).

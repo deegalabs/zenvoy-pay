@@ -11,7 +11,7 @@ The values are those of [`output/lightwalletd.txt`](../../spikes/network/output/
 | | `testnet.zec.rocks:443` | `testnet.lwd.zfnd.org:443` |
 |---|---|---|
 | Software (`GetLightdInfo`) | lightwalletd v0.7.0 | Zinder 0.43.0 |
-| Node behind it | Zebra 8.0.0 | Zebra 8.0.0 |
+| Node it names | varies: Zakura 1.10.1 in the recorded run, Zebra 8.0.0 or Zakura 1.10.1 in later calls | Zebra 8.0.0 |
 | Chain | `test` | `test` |
 | Compact blocks 4771659 to 4771664 | 6 of 6 | 6 of 6, same block hashes |
 | `GetTransaction` `a98cece52a57cf262781b856e03a9cd43f591efc255355cf60c8963281d0b26c` | 9,166 bytes, height 4771659 | same bytes, same height |
@@ -31,6 +31,11 @@ blocks byte for byte between servers, and must not read `fee` from them.
 
 `poolTypes` in `GetBlockRange`: both servers accept 1, 2, 3, 4, 5 and all five together, and both refuse 0 with
 `invalid pool type requested`. For each accepted request the answers are equal apart from `fee`.
+
+`testnet.zec.rocks` does not always name the same node. In 20 calls in a row at one height, 17 answered Zebra 8.0.0 and 3
+Zakura 1.10.1 ([`output/lightwalletd-node.txt`](../../spikes/network/output/lightwalletd-node.txt)). So the name probably
+stands for several servers, and two calls in a row can reach different ones: a later answer may come from a node that is a
+block behind. The second server named Zebra 8.0.0 in all 20.
 
 ## How
 
@@ -63,4 +68,5 @@ the product does not switch by itself; using the second one means changing that 
 - `SendTransaction` and the mempool calls, on either server.
 - Ranges longer than the six blocks above.
 - Uptime, rate limits, or how either server behaves during a reorg. This is one reading, minutes long.
-- Independence of the data: both run Zebra 8.0.0, so a fault in that version can affect both.
+- Independence of the data: both servers answer from Zebra 8.0.0 at least some of the time, so a fault in that version can
+  affect both. Which node gave each block or transaction above was not recorded.
