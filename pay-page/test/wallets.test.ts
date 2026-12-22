@@ -1,6 +1,6 @@
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
-import { HttpInvoiceSource, InvalidInvoice, invoiceMemo, states, validateInvoice } from "../core/invoice-source.ts";
+import { canPay, HttpInvoiceSource, InvalidInvoice, invoiceMemo, states, validateInvoice } from "../core/invoice-source.ts";
 import { preparePayment, sendPayment } from "../core/payment.ts";
 import { FakeInvoiceSource, sampleNonce } from "../hosted/fake-source.ts";
 import { noirWallet } from "../wallets/noir.ts";
@@ -107,6 +107,8 @@ test("invoice display fields reject spoofed labels, unbounded text and implausib
 test("only Zcash testnet and the BSC testnet settlement route can reach a wallet", async () => {
   const wallet = { connect: mock.fn(), network: mock.fn(), pay: mock.fn() };
   for (const network of ["mainnet", "unknown", "not-mainnet", "testnet2", ""]) {
+    assert.equal(canPay({ ...sample, network }), false);
+    assert.equal(canPay({ ...sample, payout: { ...sample.payout, network } }), false);
     await assert.rejects(sendPayment({ ...sample, network }, sampleNonce, wallet, current), InvalidInvoice);
     await assert.rejects(sendPayment({ ...sample, payout: { ...sample.payout, network } },
       sampleNonce, wallet, current), InvalidInvoice);

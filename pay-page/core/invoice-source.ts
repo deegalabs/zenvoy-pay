@@ -94,7 +94,8 @@ export function payoutExplorer(invoice: Invoice & { state: "SETTLED" }): URL | n
 }
 
 export function canPay(invoice: Invoice, now = Date.now()): boolean {
-  return (invoice.state === "CREATED" || invoice.state === "UNDERPAID") && now < invoice.expiresAt;
+  return supportedRoute(invoice) && now < invoice.expiresAt &&
+    (invoice.state === "CREATED" || invoice.state === "UNDERPAID");
 }
 
 export function due(invoice: Invoice): bigint {
