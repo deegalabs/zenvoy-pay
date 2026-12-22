@@ -1106,3 +1106,20 @@ test("a malformed record of another invoice, an unknown state or an earlier stat
   await setImmediate();
   assert.match(view.textContent, /status moved backwards/i);
 });
+
+test("a click after the deadline shows the closed window at once", async t => {
+  for (const [state, button] of [
+    ["CREATED", "Open in wallet"], ["CREATED", "Pay with NoirWallet"], ["UNDERPAID", "Open in wallet"],
+  ] as const) {
+    const { view, options } = await mount("state=" + state);
+    const { expiresAt } = (await options.source.get(sampleNonce))!;
+    const clock = t.mock.method(Date, "now", () => expiresAt);
+    view.clickButton(button);
+    assert.ok(!view.querySelector(".qr"), state + " " + button);
+    assert.ok(!view.querySelector("dialog"), state + " " + button);
+    clock.mock.restore();
+    poll();
+    await setImmediate();
+    assert.ok(!view.querySelector(".qr"), state + " " + button);
+  }
+});

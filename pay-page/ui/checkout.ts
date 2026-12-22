@@ -286,7 +286,9 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   #review(invoice: Invoice, route: Route) {
-    if (this.#busy || this.#issue || this.#invoice !== invoice || !this.#payable(invoice)) return;
+    if (this.#busy || this.#issue || this.#invoice !== invoice) return;
+    // The click can notice the cutoff first. The next read sees no change, so show it now.
+    if (!this.#payable(invoice)) return this.#render();
     const name = route === "mobile" ? "Mobile wallet" : this.#options.walletName + " review";
     const dialog = reviewDialog(invoice, name, this.#options.notices?.review,
       review => void this.#handoff(invoice, route, review),
