@@ -267,7 +267,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
   test(`${state} lets the wallet confirm and rechecks before returning after cancellation`, async () => {
     const { view, options, encoded } = await mount("state=" + state);
     const opened: string[] = [];
-    options.mobile = zip321Wallet(uri => { opened.push(uri); });
+    options.mobile = zip321Wallet(uri => { opened.push(uri); }, async () => "testnet");
     view.clickButton("Open in wallet");
     const review = view.querySelector("dialog");
     assert.match(review.textContent, /Nothing is sent until you confirm in your wallet/);
@@ -293,7 +293,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
 
 test("returning after a protocol handoff cannot reopen a paid invoice", async () => {
   const { view, options } = await mount();
-  options.mobile = zip321Wallet(() => {});
+  options.mobile = zip321Wallet(() => {}, async () => "testnet");
   view.clickButton("Open in wallet");
   view.clickButton("Continue to wallet");
   await setImmediate();
@@ -357,7 +357,7 @@ test("each QR, keyboard copy action and wallet receives the same complete reques
         assert.match(result.textContent, /copied/);
       }
       const open = mock.fn();
-      options.mobile = zip321Wallet(open);
+      options.mobile = zip321Wallet(open, async () => "testnet");
       view.clickButton("Open in wallet");
       view.clickButton("Continue to wallet");
       await setImmediate();

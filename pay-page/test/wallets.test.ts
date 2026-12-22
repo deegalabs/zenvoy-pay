@@ -104,3 +104,26 @@ test("invoice display fields reject spoofed labels, unbounded text and implausib
     { expiresAt: Date.UTC(9999, 11, 31) },
   ]) assert.throws(() => validateInvoice({ ...sample, ...change }, sampleNonce), InvalidInvoice);
 });
+
+test("only Zcash testnet and the BSC testnet settlement route can reach a wallet", async () => {
+  const wallet = { connect: mock.fn(), network: mock.fn(), pay: mock.fn() };
+  for (const network of ["mainnet", "unknown", "not-mainnet", "testnet2", ""]) {
+    await assert.rejects(sendPayment({ ...sample, network }, sampleNonce, wallet, current), InvalidInvoice);
+    const payout = { ...sample.payout, chain: network };
+    await assert.rejects(sendPayment({ ...sample, payout }, sampleNonce, wallet, current), InvalidInvoice);
+  }
+  assert.equal(wallet.connect.mock.callCount(), 0);
+});
+
+test("an unknown network blocks both the browser wallet and protocol handler", async () => {
+  const sendTransaction = mock.fn();
+  const open = mock.fn();
+  const browser = noirWallet({
+    async connect() {}, async network() { return "unknown"; }, zcash: { sendTransaction },
+  });
+  for (const wallet of [browser, zip321Wallet(open)]) {
+    await assert.rejects(sendPayment(sample, sampleNonce, wallet, current), { reason: "WRONG_NETWORK" });
+  }
+  assert.equal(sendTransaction.mock.callCount(), 0);
+  assert.equal(open.mock.callCount(), 0);
+});

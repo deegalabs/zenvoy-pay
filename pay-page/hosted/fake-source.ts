@@ -27,6 +27,7 @@ export class FakeInvoiceSource implements InvoiceSource {
     }
     const quote = {
       nonce,
+      network: "testnet",
       merchant: "api.example.com",
       supportContact: "support@example.com",
       resource: "Market report",

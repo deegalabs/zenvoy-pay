@@ -16,7 +16,7 @@ function recoveryCopy(wallet: string) {
     MISSING_WALLET: ["wallet", "Missing wallet", wallet + " unavailable",
       "Scan the QR code with a shielded mobile wallet on testnet. Keep the memo unchanged.", "back"],
     WRONG_NETWORK: ["network", "Wrong network", "Switch to testnet",
-      `${wallet} is on mainnet. This testnet invoice is blocked. Switch to testnet in ${wallet} settings.`, "back"],
+      `Your wallet must confirm the Zcash testnet network before payment. Check its network settings.`, "back"],
     INVALID_MEMO: ["warning", "Invalid memo", "Memo too long",
       "The memo exceeds 512 bytes. Keep it intact and ask the merchant to correct the invoice before you send funds.", "check"],
     NO_HANDLER: ["wallet", "Wallet required", "Wallet did not open",

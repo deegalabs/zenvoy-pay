@@ -7,6 +7,7 @@ export type State = typeof states[number];
 
 type Quote = {
   nonce: string;
+  network: string;
   merchant: string;
   resource: string;
   supportContact?: string;
@@ -61,7 +62,7 @@ export function validateInvoice(invoice: Invoice, requestedNonce: string, now = 
       (invoice.supportContact !== undefined && !displayText(invoice.supportContact)) ||
       ![invoice.merchant, invoice.resource, invoice.payout?.chain, invoice.payout?.amount,
         invoice.payout?.assetLabel].every(displayText) ||
-      /mainnet/i.test(invoice.payout.chain)) {
+      invoice.network !== "testnet" || invoice.payout.chain !== "BSC") {
     throw new InvalidInvoice();
   }
   try {

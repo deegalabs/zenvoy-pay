@@ -51,7 +51,7 @@ export function demoOptions(params: URLSearchParams): CheckoutOptions {
     mobile: zip321Wallet(() => {
       if (wallet === "no-handler") throw new WalletError("NO_HANDLER");
       simulate();
-    }),
+    }, async () => "testnet"),
     uri: paymentUri,
     encoder: encodeQr,
   };

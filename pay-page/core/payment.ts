@@ -20,7 +20,7 @@ export async function sendPayment(
   await wallet.connect();
   checkReview();
   const network = await wallet.network();
-  if (network !== "testnet" && network !== "unknown") throw new WalletError("WRONG_NETWORK");
+  if (network !== "testnet") throw new WalletError("WRONG_NETWORK");
   checkReview();
   return wallet.pay(payment);
 }
