@@ -71,15 +71,22 @@ export function validateInvoice(invoice: Invoice, requestedNonce: string, now = 
       amountZec(invoice.receivedZatoshis);
       amountZec(invoice.amountZatoshis - invoice.receivedZatoshis);
     }
-    if (invoice.state === "SETTLED") {
-      const url = new URL(invoice.explorerUrl);
-      if (url.protocol !== "https:" || url.username || url.password || !displayText(invoice.invoiceKey)) {
-        throw new InvalidInvoice();
-      }
-    }
+    if (invoice.state === "SETTLED" && !displayText(invoice.invoiceKey)) throw new InvalidInvoice();
   } catch {
     throw new InvalidInvoice();
   }
+}
+
+export function payoutExplorer(invoice: Invoice & { state: "SETTLED" }): URL | null {
+  if (invoice.network !== "testnet" || invoice.payout.chain !== "BSC") return null;
+  let url: URL;
+  try {
+    url = new URL(invoice.explorerUrl);
+  } catch {
+    return null;
+  }
+  return url.protocol === "https:" && url.host === "testnet.bscscan.com" &&
+    !url.username && !url.password ? url : null;
 }
 
 export function canPay(invoice: Invoice, now = Date.now()): boolean {

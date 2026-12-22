@@ -87,10 +87,9 @@ test("only open invoices and outstanding balances are payable", async () => {
   }
 });
 
-test("settlement requires an HTTPS explorer link and key, HTTP source is unwired", async () => {
+test("settlement requires a key, HTTP source is unwired", async () => {
   const invoice = (await new FakeInvoiceSource("SETTLED").get(sampleNonce))!;
   assert.equal(invoice.state, "SETTLED");
-  assert.throws(() => validateInvoice({ ...invoice, explorerUrl: "data:text/plain,hello" }, sampleNonce));
   assert.throws(() => validateInvoice({ ...invoice, invoiceKey: "" }, sampleNonce));
   await assert.rejects(new HttpInvoiceSource().get(sampleNonce), { message: "not wired yet" });
 });

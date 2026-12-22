@@ -1,4 +1,4 @@
-import { due, type Invoice } from "../core/invoice-source.ts";
+import { due, payoutExplorer, type Invoice } from "../core/invoice-source.ts";
 import { amountZec } from "../core/zip321.ts";
 import { button, div, el, icon, label, notice, openDialog, p, tag } from "./elements.ts";
 import { walletHelp } from "./recovery.ts";
@@ -10,10 +10,13 @@ const explanation = "Your wallet shows the Zcash payment you made. This shows th
 
 function settled(invoice: Invoice & { state: "SETTLED" }, { notices, container }: Actions) {
   const { payout } = invoice;
-  const explorer = el("a", "link", "View payout on " + payout.chain + " testnet", icon("external"));
-  explorer.href = invoice.explorerUrl;
-  explorer.append(el("bdi", "small", new URL(invoice.explorerUrl).host));
-  explorer.referrerPolicy = "no-referrer";
+  const url = payoutExplorer(invoice);
+  const explorer = url && el("a", "link", "View payout on " + payout.chain + " testnet", icon("external"),
+    el("bdi", "small", url.host));
+  if (explorer && url) {
+    explorer.href = url.href;
+    explorer.referrerPolicy = "no-referrer";
+  }
   function showReceipt() {
     openDialog(invoice.resource, [
       p(invoice.merchant + " · Merchant paid"),
@@ -38,7 +41,7 @@ function settled(invoice: Invoice & { state: "SETTLED" }, { notices, container }
     p(`The receipt shows both amounts. The merchant and payout amount are public on ${payout.chain}.`, "small muted"),
     div("stack panel evidence",
       field("Nonce", invoice.nonce, true), field("invoiceKey", invoice.invoiceKey, true),
-      explorer, ...(notices ? [p(notices.receipt, "small muted")] : []),
+      ...(explorer ? [explorer] : []), ...(notices ? [p(notices.receipt, "small muted")] : []),
       el("code", "command", `verify-evidence --nonce ${invoice.nonce}`), p(explanation)),
     div("row controls", button("How to access the report", access), button("View receipt", showReceipt)));
 }

@@ -483,3 +483,16 @@ test("a stalled poll clears the old QR, allows retry and ignores a late answer",
   await setImmediate();
   assert.ok(view.querySelector(".qr"));
 });
+
+test("only the BSC testnet explorer can link out of settlement", async () => {
+  const invoice = (await new FakeInvoiceSource("SETTLED").get(sampleNonce))!;
+  for (const explorerUrl of [
+    "https://bscscan.com/tx/123", "https://testnet.bscscan.com.evil.example/",
+    "http://testnet.bscscan.com/", "https://testnet.bscscan.com:8080/",
+    "https://user@testnet.bscscan.com/", "javascript:alert(1)", "invalid",
+  ]) {
+    const { view } = await mount("", { async get() { return { ...invoice, explorerUrl }; } });
+    assert.equal(view.querySelector("h1").textContent, "Merchant paid");
+    assert.equal(view.querySelector("a"), undefined, explorerUrl);
+  }
+});
