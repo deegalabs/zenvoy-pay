@@ -207,8 +207,11 @@ test("the checkout blocks mainnet, invalid memos and invalid nonces", async () =
   await setImmediate();
   assert.equal(view.querySelector("h1").textContent, "Switch to testnet");
   assert.equal(pay.mock.callCount(), 0);
-  for (const query of ["nonce=a%0A", "state=INVALID_MEMO"]) {
-    const { view, encoded } = await mount(query);
+  const invoice = (await options.source.get(sampleNonce))!;
+  for (const { view, encoded } of [
+    await mount("", { async get() { return { ...invoice, nonce: "a\n" }; } }),
+    await mount("state=INVALID_MEMO"),
+  ]) {
     assert.equal(view.querySelector(".pay-control"), undefined);
     assert.deepEqual(encoded, []);
   }
@@ -496,4 +499,22 @@ test("only the BSC testnet explorer can link out of settlement", async () => {
     assert.equal(view.querySelector("h1").textContent, "Merchant paid");
     assert.equal(view.querySelector("a"), undefined, explorerUrl);
   }
+});
+
+test("the demo entry alone previews wallet issues", async () => {
+  const options = demoOptions(new URLSearchParams("state=DECLINED"));
+  assert.ok(!("initialIssue" in options));
+  const checkout = new ZenvoyCheckout();
+  const view = checkout as unknown as ElementStub;
+  checkout.start({ ...options, initialIssue: "DECLINED", source: new FakeInvoiceSource() });
+  await setImmediate();
+  assert.ok(view.querySelector(".qr"));
+  const { startDemo } = await import("../hosted/demo.ts");
+  const preview = new ZenvoyCheckout();
+  const card = preview as unknown as ElementStub;
+  startDemo(preview, new URLSearchParams("state=DECLINED"));
+  assert.equal(card.querySelector("h1").textContent, "Wallet declined");
+  card.clickButton("Back to invoice");
+  await setImmediate();
+  assert.ok(card.querySelector(".qr"));
 });

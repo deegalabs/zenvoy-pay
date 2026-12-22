@@ -18,7 +18,6 @@ export interface CheckoutOptions {
   mobile: Wallet;
   uri: (payment: Payment) => string;
   encoder: Encoder;
-  initialIssue?: Issue;
   notices?: Notices;
 }
 
@@ -133,7 +132,6 @@ export class ZenvoyCheckout extends HTMLElement {
       if (invoice.state === "UNDERPAID" && (this.#busy || this.#issue === "UNKNOWN" ||
           (this.#invoice?.state === "UNDERPAID" && invoice.receivedZatoshis <= this.#invoice.receivedZatoshis))) return;
     }
-    if (!this.#invoice && invoice && !this.#issue) issue = options.initialIssue;
     // Keep the quote that was actually rendered, even if a source reuses objects.
     this.#invoice = this.#latest;
     this.#issue = issue;

@@ -1,5 +1,6 @@
 import { states, type InvoiceSource } from "../core/invoice-source.ts";
-import type { CheckoutOptions } from "../ui/checkout.ts";
+import type { CheckoutOptions, ZenvoyCheckout } from "../ui/checkout.ts";
+import { recovery } from "../ui/recovery.ts";
 import { encodeQr } from "../ui/qr.ts";
 import { noirWallet } from "../wallets/noir.ts";
 import { WalletError } from "../wallets/types.ts";
@@ -8,25 +9,39 @@ import { FakeInvoiceSource, sampleNonce } from "./fake-source.ts";
 
 const exceptions = ["DECLINED", "UNKNOWN", "MISSING_WALLET", "WRONG_NETWORK", "NO_HANDLER"] as const;
 
+const scenes = [...states, "LOADING", "OFFLINE", "EMPTY", "INVALID_MEMO", ...exceptions];
+const wallets = ["testnet", "missing", "mainnet", "declined", "unknown", "no-handler"];
+
+export function startDemo(checkout: ZenvoyCheckout, params: URLSearchParams) {
+  const initialIssue = exceptions.find(value => value === params.get("state"));
+  const options = demoOptions(params);
+  const start = () => checkout.start(options);
+  if (!initialIssue) return start();
+  const card = recovery(initialIssue, options.walletName, () => {
+    card.querySelector("p")!.textContent = "Demo status unchanged. Check your wallet history. Do not send again.";
+  }, start);
+  checkout.replaceChildren(card);
+}
+
 export function demoOptions(params: URLSearchParams): CheckoutOptions {
-  const scene = params.get("state") ?? "CREATED";
+  const wallet = params.get("wallet") ?? "testnet";
+  const scene = wallets.includes(wallet)
+    ? scenes.find(name => name === (params.get("state") ?? "CREATED"))
+    : undefined;
   const state = states.find(value => value === scene);
-  const initialIssue = exceptions.find(value => value === scene);
   const fake = new FakeInvoiceSource(state);
   const source: InvoiceSource = {
     async get(nonce) {
       if (scene === "LOADING") return new Promise(() => {});
       if (scene === "OFFLINE") throw new Error("Demo offline");
-      if (scene === "EMPTY") return null;
+      if (!scene || scene === "EMPTY") return null;
       const invoice = await fake.get(nonce);
       if (invoice && scene === "INVALID_MEMO") return { ...invoice, memo: "x".repeat(513) };
-      if (!state && !initialIssue) return null;
       return invoice;
     },
   };
 
   // A handoff only advances the fake source. No wallet extension or URI handler is invoked.
-  const wallet = params.get("wallet");
   function simulate() {
     if (wallet === "declined") throw new WalletError("DECLINED");
     if (wallet === "unknown") throw new WalletError("UNKNOWN");
@@ -34,12 +49,12 @@ export function demoOptions(params: URLSearchParams): CheckoutOptions {
   }
   return {
     notices: {
-      invoice: "Sample invoice · No funds move in this preview.",
+      invoice: "Demo · Sample invoice · Do not pay this QR code.",
       review: "Fictional address · No funds move in this preview.",
       receipt: "Sample payout · No transaction was broadcast.",
     },
-    nonce: params.get("nonce") ?? sampleNonce,
-    source, initialIssue, walletName: "NoirWallet", detected: wallet !== "missing",
+    nonce: sampleNonce,
+    source, walletName: "NoirWallet", detected: wallet !== "missing",
     browser: noirWallet(wallet === "missing" ? undefined : {
       async connect() {},
       async network() { return wallet === "mainnet" ? "mainnet" : "testnet"; },

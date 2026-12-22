@@ -1,4 +1,4 @@
-# zenvoy-pay checkout
+# zenvoy-pay checkout demo
 
 This testnet x402 checkout displays a shielded Zcash payment request. **Continue to wallet** hands the request to a wallet for review and confirmation. The page never confirms a payment.
 
@@ -17,7 +17,7 @@ npm run build
 python3 -m http.server 8080 --bind 127.0.0.1 --directory hosted
 ```
 
-The build writes `hosted/assets/main.js`. Both wallet routes, the QR code and the copy buttons are available at every width when the browser wallet is detected.
+The build writes separate demo and production bundles. The demo at `hosted/index.html` uses `assets/main.js`. Only the named state and wallet scenarios below affect it. URL parameters cannot override the recipient, nonce, amount, network or explorer. Both wallet routes, the QR code and the copy buttons are available at every width when the browser wallet is detected.
 
 - Try `?state=UNDERPAID` for the remaining balance or `?state=SETTLED` for the receipt. Other states are `CREATED`, `SEEN`, `CONFIRMED`, `SETTLING`, `EXPIRED` and `FAILED_PAYOUT`.
 - Preview recovery with `?state=LOADING`, `EMPTY`, `INVALID_MEMO`, `OFFLINE`, `UNKNOWN`, `DECLINED`, `MISSING_WALLET`, `WRONG_NETWORK` or `NO_HANDLER`.
@@ -25,16 +25,9 @@ The build writes `hosted/assets/main.js`. Both wallet routes, the QR code and th
 
 ## Hosting requirements
 
-The host **must send both HTTP response headers** on every checkout document, including invoice URLs with query parameters.
+Use `pay-page/` as the Vercel project root. `vercel.json` builds and serves `hosted/` with the page's resource policy, `frame-ancestors 'none'`, `X-Frame-Options: DENY`, no referrer, MIME sniffing disabled and a restrictive permissions policy. The local Python server supplies no framing headers. Check deployed responses before release.
 
-```http
-Content-Security-Policy: frame-ancestors 'none'
-X-Frame-Options: DENY
-```
-
-Keep the resource policy in `hosted/index.html`. Browsers ignore [`frame-ancestors`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/frame-ancestors) in a meta policy. The local Python server above supplies no framing headers. Check the final document response in the deployed site's browser network panel before release.
-
-Keep `hosted/main.ts`, the demo query parameters and preview notices out of production. A production entry point must supply an invoice source, wallet adapters that require confirmation in the wallet, and a payment URI builder. Have the merchant supply `supportContact` on the invoice for expired requests and failed payouts. The fallback is `[merchant support contact]`.
+The root page is a demo. The separate `production.html` and `assets/production.js` entry disables payments while `HttpInvoiceSource` and real wallet adapters are unwired. Keep the demo out of a live deployment. Both wallet routes require a confirmed testnet network. A protocol handler without a network check stays blocked. Have the merchant supply `supportContact` on the invoice for expired requests and failed payouts. The fallback is `[merchant support contact]`.
 
 ## Folders
 

@@ -72,3 +72,16 @@ test("Vercel covers every hosted path with the page policy and framing protectio
   assert.equal(headers["X-Content-Type-Options"], "nosniff");
   assert.equal(headers["Permissions-Policy"], "camera=(), microphone=(), geolocation=(), payment=()");
 });
+
+test("the demo is labelled and production builds without payment or demo code", async () => {
+  const page = readFileSync(join(root, "hosted/index.html"), "utf8");
+  assert.match(page, /<title>.*demo/i);
+  assert.match(page, />Demo<\/span>/);
+  assert.match(readFileSync(join(root, "README.md"), "utf8"), /^# .*demo/im);
+  const production = readFileSync(join(root, "hosted/production.html"), "utf8");
+  assert.match(production, /assets\/production\.js/);
+  const { build } = await import("esbuild");
+  const result = await build({ entryPoints: [join(root, "hosted/production.ts")], bundle: true, write: false });
+  assert.match(result.outputFiles[0].text, /Payments unavailable/);
+  assert.doesNotMatch(result.outputFiles[0].text, /FakeInvoiceSource|demoOptions|zcash:|NoirWallet/);
+});
