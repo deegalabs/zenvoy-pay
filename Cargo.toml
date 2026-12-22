@@ -28,6 +28,10 @@ rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# default-features off everywhere: `reqwest` must keep a `-no-provider` TLS feature, or it brings `ring`.
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
+tokio = { version = "1", default-features = false }
+hex = "=0.4.3"
 
 # Request digests and MACs
 hmac = "0.12"
@@ -48,6 +52,7 @@ toml = "0.9"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 pay-core = { path = "crates/core" }
+bsc-settle = { path = "crates/bsc-settle" }
 
 # EVM crates are not listed here on purpose: they may appear only in crates/bsc-settle/Cargo.toml
 # (crates/core/tests/evm_boundary.rs).

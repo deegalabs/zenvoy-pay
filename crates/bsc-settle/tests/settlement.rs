@@ -1,0 +1,191 @@
+//! The adapter against a node on this machine: what it refuses, and what it asks before it signs.
+
+// clippy.toml allows this in test functions, not in the helpers of an integration test.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+mod node;
+
+use bsc_settle::{BscSettlement, ConnectError, RpcError, SettleError};
+use node::{params, secret, Node, OWNER, SETTLER, SETTLER_KEY};
+use pay_core::params::LOCAL_CHAIN_ID;
+use pay_core::settlement::{Payout, PayoutOf, PayoutState, Settlement};
+
+const DEPLOYMENT: &str = "eip155:97:0x5E5E5E5E5e5E5E5E5E5e5E5E5e5E5E5E5E5E5E5e";
+
+async fn connect(node: &Node) -> Result<BscSettlement, ConnectError> {
+    let _ = pay_core::tls::install_tls_provider();
+    BscSettlement::connect(&params(), &node.url(), &secret(SETTLER_KEY)).await
+}
+
+/// The nonce, merchant and amount of the vectors in `src/abi.rs`.
+fn payout(chain: &BscSettlement) -> PayoutOf<BscSettlement> {
+    Payout {
+        deployment: chain.deployment().to_owned(),
+        nonce_hash: chain.nonce_hash("nonce-1"),
+        payee: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+            .parse()
+            .unwrap(),
+        amount: "1".parse().unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn the_owners_key_is_refused_and_the_settlers_key_starts() {
+    let node = Node::start();
+    let started = connect(&node).await.unwrap();
+    assert!(started.deployment().eq_ignore_ascii_case(DEPLOYMENT));
+
+    node.set(|s| s.owner = SETTLER.to_owned());
+    let refused = connect(&node).await.unwrap_err();
+    assert!(matches!(refused, ConnectError::SettlerIsOwner(_)));
+    assert!(refused.to_string().contains("contract's owner"));
+
+    // The owner's key pasted into the file of the settler: the owner is named, not a mismatch.
+    node.set(|s| s.settler = OWNER.to_owned());
+    let refused = connect(&node).await.unwrap_err();
+    assert!(matches!(refused, ConnectError::SettlerIsOwner(_)));
+}
+
+#[tokio::test]
+async fn a_key_that_is_not_the_contracts_settler_is_refused_with_both_addresses() {
+    let node = Node::start();
+    node.set(|s| s.settler = "11".repeat(20));
+    let refused = connect(&node).await.unwrap_err();
+    assert!(matches!(refused, ConnectError::NotTheSettler { .. }));
+    let text = refused.to_string().to_lowercase();
+    assert!(text.contains(SETTLER) && text.contains(&"11".repeat(20)));
+}
+
+#[tokio::test]
+async fn a_node_on_another_chain_is_refused_with_both_ids() {
+    let node = Node::start();
+    for id in [LOCAL_CHAIN_ID, 56] {
+        node.set(|s| s.chain_id = id);
+        let refused = connect(&node).await.unwrap_err();
+        let (expected, node) = (params().chain_id, id);
+        assert_eq!(refused, ConnectError::WrongChain { expected, node });
+        assert!(refused.to_string().contains(&expected.to_string()));
+        assert!(refused.to_string().contains(&node.to_string()));
+    }
+}
+
+#[tokio::test]
+async fn wrong_parameters_are_refused_before_any_request() {
+    let _ = pay_core::tls::install_tls_provider();
+    let node = Node::start();
+    let mut other_chain = params();
+    other_chain.chain_id = 56;
+    let mut no_contract = params();
+    no_contract.contract = None;
+    let key = secret(SETTLER_KEY);
+    let refused = BscSettlement::connect(&other_chain, &node.url(), &key).await;
+    assert!(matches!(refused, Err(ConnectError::ChainNotAllowed(_))));
+    let refused = BscSettlement::connect(&no_contract, &node.url(), &key).await;
+    assert_eq!(refused.unwrap_err(), ConnectError::NoContract);
+    let refused = BscSettlement::connect(&params(), &node.url(), &secret("canary")).await;
+    let refused = refused.unwrap_err();
+    assert!(matches!(refused, ConnectError::Key(_)));
+    assert!(!format!("{refused} {refused:?}").contains("canary"));
+    assert_eq!(node.state().requests, Vec::<serde_json::Value>::new());
+}
+
+#[tokio::test]
+async fn a_payout_of_another_deployment_is_refused_before_any_request() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    node.set(|s| s.requests.clear());
+    let other_contract = chain.deployment().replace(":0x5", ":0x6");
+    let other_chain = chain.deployment().replace("eip155:97", "eip155:31337");
+    for deployment in [other_contract, other_chain, String::new()] {
+        assert_ne!(deployment, chain.deployment());
+        let mut old = payout(&chain);
+        old.deployment = deployment;
+        let refused = chain.settle(&old).await;
+        assert!(matches!(refused, Err(SettleError::OtherDeployment { .. })));
+        let refused = chain.is_settled(&old).await;
+        assert!(matches!(refused, Err(SettleError::OtherDeployment { .. })));
+    }
+    assert_eq!(node.state().requests, Vec::<serde_json::Value>::new());
+}
+
+#[tokio::test]
+async fn a_payout_that_would_revert_or_cost_too_much_is_not_sent() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+
+    node.set(|s| s.revert = Some("0xb196a44a"));
+    let refused = chain.settle(&payout(&chain)).await;
+    assert_eq!(refused, Err(SettleError::Refused("AlreadySettled")));
+    node.set(|s| s.revert = Some("0x00000000"));
+    let refused = chain.settle(&payout(&chain)).await;
+    let node_error = |e| matches!(e, Err(SettleError::Rpc(RpcError::Node { .. })));
+    assert!(node_error(refused));
+
+    node.set(|s| (s.revert, s.gas_price) = (None, 20_000_000_001));
+    let refused = chain.settle(&payout(&chain)).await;
+    assert_eq!(refused, Err(SettleError::GasPrice(20_000_000_001)));
+    assert_eq!(node.state().sent(), Vec::<String>::new());
+
+    node.set(|s| s.gas_price = 20_000_000_000);
+    chain.settle(&payout(&chain)).await.unwrap();
+    assert_eq!(node.state().sent().len(), 1);
+
+    node.set(|s| s.fail_send = true);
+    assert!(node_error(chain.settle(&payout(&chain)).await));
+}
+
+/// The trial runs as the settler, or the contract would refuse every payout.
+#[tokio::test]
+async fn the_trial_is_the_call_that_is_sent() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    chain.settle(&payout(&chain)).await.unwrap();
+    let state = node.state();
+    let mut calls = state.requests.iter().map(|r| &r["params"][0]);
+    let trial = calls.find(|call| call.get("from").is_some()).unwrap();
+    assert!(trial["from"]
+        .as_str()
+        .unwrap()
+        .eq_ignore_ascii_case(&format!("0x{SETTLER}")));
+    let data = trial["data"].as_str().unwrap().trim_start_matches("0x");
+    assert!(state.sent()[0].contains(data));
+    let gas = trial["gas"].as_str().unwrap().trim_start_matches("0x");
+    assert!(state.sent()[0].contains(&format!("83{gas:0>6}")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_payouts_at_once_use_two_account_nonces() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    let first = payout(&chain);
+    let mut second = first.clone();
+    second.nonce_hash = chain.nonce_hash("nonce-2");
+    let (one, two) = tokio::join!(chain.settle(&first), chain.settle(&second));
+    assert_ne!(one.unwrap(), two.unwrap());
+    // 0xf8, one length byte, then the nonce: RLP writes 0 as 0x80.
+    let sent = node.state().sent();
+    let nonces: Vec<_> = sent.iter().map(|raw| &raw[6..8]).collect();
+    assert_eq!(nonces, ["80", "01"]);
+}
+
+#[tokio::test]
+async fn the_contracts_record_tells_who_was_paid_and_how_much() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    let asked = payout(&chain);
+    assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::NotPaid));
+    // Both words are from `cast`: see `src/abi.rs`.
+    let paid = "3c8e904cdb19937d60d41c8d984b1a8803ad6e0891b4f9e032dcec2a22c2c7f5";
+    node.set(|s| s.payment = paid.to_owned());
+    assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::PaidAsAsked));
+    let request = node.state().requests.pop().unwrap();
+    let data = request["params"][0]["data"].as_str().unwrap();
+    assert!(data.ends_with("8e5ab613a1a8eb0ee76cb61c828d361c56e9a2736c5cba37ae00f2d2a552bc86"));
+
+    let mut other = asked.clone();
+    other.amount = "2".parse().unwrap();
+    assert_eq!(
+        chain.is_settled(&other).await,
+        Ok(PayoutState::PaidOtherwise)
+    );
+}

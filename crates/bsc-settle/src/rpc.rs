@@ -1,0 +1,565 @@
+//! A narrow Ethereum JSON-RPC client: the calls a payout needs and no others.
+//!
+//! The endpoint is believed about the chain's state, but not about anything this side can check:
+//! answers have a size limit and exact shapes, and text from the node is cut before it is shown.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use pay_core::settlement::{PayoutTxId, Receipt};
+use reqwest::Url;
+use serde_json::{json, Value};
+
+use crate::types::Address;
+
+/// Larger than any answer this client asks for.
+const MAX_ANSWER_BYTES: usize = 256 * 1024;
+/// Longest text from the node that is repeated in an error.
+const MAX_NODE_TEXT: usize = 200;
+
+/// Why a call failed. No variant carries the URL, which may hold an access key.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RpcError {
+    #[error("the RPC URL must be https, or http to a loopback IP address, without a user name")]
+    Url,
+    #[error("the TLS provider: {0}")]
+    Tls(#[from] pay_core::tls::TlsProviderError),
+    #[error("the HTTP client could not be built")]
+    Client,
+    #[error("the node did not answer in time")]
+    Timeout,
+    #[error("no connection to the node")]
+    Connect,
+    #[error("the connection to the node failed during the request")]
+    Transport,
+    #[error("the node answered with HTTP status {0}")]
+    Status(u16),
+    #[error("the node's answer is larger than {MAX_ANSWER_BYTES} bytes")]
+    TooLarge,
+    #[error("the node's answer to {0} is not what the method returns")]
+    Malformed(&'static str),
+    #[error("the node refused {method}: {code} {message}")]
+    Node {
+        method: &'static str,
+        code: i64,
+        message: String,
+        /// What a reverted call returned.
+        data: Option<Vec<u8>>,
+    },
+}
+
+pub struct RpcClient {
+    http: reqwest::Client,
+    url: Url,
+}
+
+/// Without the URL, for the reason given at [`RpcError`].
+impl fmt::Debug for RpcClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RpcClient")
+    }
+}
+
+impl RpcClient {
+    /// `deadline` covers one whole request, from connecting to the last byte of the answer.
+    pub fn new(url: &str, deadline: Duration) -> Result<Self, RpcError> {
+        Self::build(reqwest::Client::builder(), url, deadline)
+    }
+
+    fn build(
+        http: reqwest::ClientBuilder,
+        url: &str,
+        deadline: Duration,
+    ) -> Result<Self, RpcError> {
+        // reqwest panics when it builds a client in a process without a TLS provider.
+        pay_core::tls::check_installed()?;
+        let url = Url::parse(url).map_err(|_| RpcError::Url)?;
+        let user = !url.username().is_empty() || url.password().is_some();
+        let private = url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url));
+        if user || !private {
+            return Err(RpcError::Url);
+        }
+        let http = http
+            .timeout(deadline)
+            // A redirect could lead to a plain-text or an internal address.
+            .redirect(reqwest::redirect::Policy::none())
+            // The default reads the proxy from the environment.
+            .no_proxy()
+            .build()
+            .map_err(|_| RpcError::Client)?;
+        Ok(Self { http, url })
+    }
+
+    /// `eth_chainId`
+    pub async fn chain_id(&self) -> Result<u64, RpcError> {
+        self.quantity("eth_chainId", json!([])).await
+    }
+
+    /// `eth_getTransactionCount`, transactions still waiting in the node's pool included.
+    pub async fn next_nonce(&self, account: Address) -> Result<u64, RpcError> {
+        let params = json!([account.to_string(), "pending"]);
+        self.quantity("eth_getTransactionCount", params).await
+    }
+
+    /// `eth_gasPrice`, in wei.
+    pub async fn gas_price(&self) -> Result<u64, RpcError> {
+        self.quantity("eth_gasPrice", json!([])).await
+    }
+
+    /// `eth_call` of a view function, on the latest block.
+    pub async fn read(&self, contract: Address, data: &[u8]) -> Result<Vec<u8>, RpcError> {
+        let call = json!({ "to": contract.to_string(), "data": to_hex(data) });
+        self.call(call).await
+    }
+
+    /// `eth_call` of a transaction before it is signed: an error when it would revert or run out of
+    /// `gas`. It is a forecast; the state can change before the transaction is included.
+    pub async fn try_out(
+        &self,
+        from: Address,
+        contract: Address,
+        gas: u64,
+        data: &[u8],
+    ) -> Result<(), RpcError> {
+        let call = json!({
+            "from": from.to_string(),
+            "to": contract.to_string(),
+            "gas": format!("{gas:#x}"),
+            "data": to_hex(data),
+        });
+        self.call(call).await.map(drop)
+    }
+
+    async fn call(&self, call: Value) -> Result<Vec<u8>, RpcError> {
+        const METHOD: &str = "eth_call";
+        let result = self.request(METHOD, json!([call, "latest"])).await?;
+        bytes(&result).ok_or(RpcError::Malformed(METHOD))
+    }
+
+    /// `eth_sendRawTransaction`. The node returns the transaction's hash.
+    pub async fn send_raw(&self, raw: &[u8]) -> Result<PayoutTxId, RpcError> {
+        const METHOD: &str = "eth_sendRawTransaction";
+        let result = self.request(METHOD, json!([to_hex(raw)])).await?;
+        hash(&result).ok_or(RpcError::Malformed(METHOD))
+    }
+
+    /// `eth_getTransactionReceipt`. `None` while the transaction is in no block.
+    pub async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, RpcError> {
+        const METHOD: &str = "eth_getTransactionReceipt";
+        let result = self.request(METHOD, json!([to_hex(&tx)])).await?;
+        if result.is_null() {
+            return Ok(None);
+        }
+        match read_receipt(&result) {
+            Some(receipt) if receipt.tx == tx => Ok(Some(receipt)),
+            _ => Err(RpcError::Malformed(METHOD)),
+        }
+    }
+
+    async fn quantity(&self, method: &'static str, params: Value) -> Result<u64, RpcError> {
+        let result = self.request(method, params).await?;
+        quantity(&result).ok_or(RpcError::Malformed(method))
+    }
+
+    /// One request per HTTP exchange, so a fixed id is enough.
+    async fn request(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let mut response = self
+            .http
+            .post(self.url.clone())
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|e| http_error(&e))?;
+        if !response.status().is_success() {
+            return Err(RpcError::Status(response.status().as_u16()));
+        }
+        let mut answer = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| http_error(&e))? {
+            if answer.len() + chunk.len() > MAX_ANSWER_BYTES {
+                return Err(RpcError::TooLarge);
+            }
+            answer.extend_from_slice(&chunk);
+        }
+        let mut answer: Value =
+            serde_json::from_slice(&answer).map_err(|_| RpcError::Malformed(method))?;
+        if let Some(error) = answer.get("error").filter(|e| !e.is_null()) {
+            return Err(node_error(method, error));
+        }
+        match answer.get_mut("result") {
+            Some(result) => Ok(result.take()),
+            None => Err(RpcError::Malformed(method)),
+        }
+    }
+}
+
+fn is_loopback(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    // Not the name `localhost`: what it resolves to is not ours to say.
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn http_error(error: &reqwest::Error) -> RpcError {
+    if error.is_timeout() {
+        RpcError::Timeout
+    } else if error.is_connect() {
+        RpcError::Connect
+    } else {
+        RpcError::Transport
+    }
+}
+
+fn node_error(method: &'static str, error: &Value) -> RpcError {
+    let message = error["message"].as_str().unwrap_or("(no message)");
+    RpcError::Node {
+        method,
+        code: error["code"].as_i64().unwrap_or_default(),
+        message: message
+            .chars()
+            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .take(MAX_NODE_TEXT)
+            .collect(),
+        data: bytes(&error["data"]),
+    }
+}
+
+fn read_receipt(value: &Value) -> Option<Receipt> {
+    Some(Receipt {
+        tx: hash(&value["transactionHash"])?,
+        height: quantity(&value["blockNumber"])?,
+        succeeded: match quantity(&value["status"])? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+    })
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    format!("0x{}", hex::encode(bytes))
+}
+
+fn quantity(value: &Value) -> Option<u64> {
+    let digits = value.as_str()?.strip_prefix("0x")?;
+    // `from_str_radix` alone also accepts a leading plus sign.
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+fn bytes(value: &Value) -> Option<Vec<u8>> {
+    hex::decode(value.as_str()?.strip_prefix("0x")?).ok()
+}
+
+fn hash(value: &Value) -> Option<[u8; 32]> {
+    bytes(value)?.try_into().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    /// Reads one HTTP request and returns its body.
+    fn read_body(stream: &mut impl Read) -> String {
+        let mut seen = Vec::new();
+        let mut byte = [0];
+        while !seen.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            seen.push(byte[0]);
+        }
+        let head = String::from_utf8(seen).unwrap().to_lowercase();
+        let length = head.split("content-length: ").nth(1).unwrap();
+        let length = length.split("\r\n").next().unwrap().parse().unwrap();
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).unwrap();
+        String::from_utf8(body).unwrap()
+    }
+
+    fn http(status: &str, body: &str) -> String {
+        let length = body.len();
+        format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}")
+    }
+
+    /// A node for one request: `serve` gets the open connection. Returns the URL and the thread.
+    fn node<T: Send + 'static>(
+        serve: impl FnOnce(TcpStream) -> T + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<T>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || serve(listener.accept().unwrap().0));
+        (address.to_string(), thread)
+    }
+
+    fn client(address: &str, deadline: Duration) -> RpcClient {
+        let _ = pay_core::tls::install_tls_provider();
+        RpcClient::new(&format!("http://{address}/key-in-path"), deadline).unwrap()
+    }
+
+    /// A client whose one request gets `answer`, and the thread that returns the request.
+    fn answering(answer: String) -> (RpcClient, std::thread::JoinHandle<Value>) {
+        let (address, thread) = node(move |mut stream| {
+            let body = read_body(&mut stream);
+            // The client may hang up early on an answer that is too large.
+            let _ = stream.write_all(answer.as_bytes());
+            serde_json::from_str(&body).unwrap()
+        });
+        (client(&address, DEADLINE), thread)
+    }
+
+    fn result(result: Value) -> (RpcClient, std::thread::JoinHandle<Value>) {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "result": result });
+        answering(http("200 OK", &body.to_string()))
+    }
+
+    fn address(byte: u8) -> Address {
+        Address::from_bytes([byte; 20]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn each_call_sends_its_method_and_reads_its_answer() {
+        let (a, b) = (address(0x11), address(0x22));
+
+        let (rpc, sent) = result(json!("0x61"));
+        assert_eq!(rpc.chain_id().await, Ok(0x61));
+        let sent = sent.join().unwrap();
+        assert_eq!(sent["method"], "eth_chainId");
+        assert_eq!(sent["jsonrpc"], "2.0");
+
+        let (rpc, sent) = result(json!("0x0"));
+        assert_eq!(rpc.next_nonce(a).await, Ok(0));
+        let sent = sent.join().unwrap();
+        assert_eq!(sent["method"], "eth_getTransactionCount");
+        assert_eq!(sent["params"], json!([a.to_string(), "pending"]));
+
+        let (rpc, sent) = result(json!("0x3b9aca00"));
+        assert_eq!(rpc.gas_price().await, Ok(1_000_000_000));
+        assert_eq!(sent.join().unwrap()["method"], "eth_gasPrice");
+
+        let (rpc, sent) = result(json!("0x0102"));
+        assert_eq!(rpc.read(b, &[0xab]).await, Ok(vec![1, 2]));
+        let sent = sent.join().unwrap();
+        assert_eq!(sent["method"], "eth_call");
+        let call = json!({ "to": b.to_string(), "data": "0xab" });
+        assert_eq!(sent["params"], json!([call, "latest"]));
+
+        let (rpc, sent) = result(json!("0x"));
+        assert_eq!(rpc.try_out(a, b, 200, &[0xab]).await, Ok(()));
+        let call = json!({
+            "from": a.to_string(), "to": b.to_string(), "gas": "0xc8", "data": "0xab"
+        });
+        assert_eq!(sent.join().unwrap()["params"], json!([call, "latest"]));
+
+        let tx = [0x33; 32];
+        let (rpc, sent) = result(json!(to_hex(&tx)));
+        assert_eq!(rpc.send_raw(&[0xf8, 0x01]).await, Ok(tx));
+        let sent = sent.join().unwrap();
+        assert_eq!(sent["method"], "eth_sendRawTransaction");
+        assert_eq!(sent["params"], json!(["0xf801"]));
+    }
+
+    #[tokio::test]
+    async fn a_receipt_is_read_only_for_the_transaction_asked() {
+        let tx = [0x33; 32];
+        let receipt = |hash: [u8; 32], status: &str| json!({ "transactionHash": to_hex(&hash), "blockNumber": "0x10", "status": status });
+        for (status, succeeded) in [("0x1", true), ("0x0", false)] {
+            let (rpc, sent) = result(receipt(tx, status));
+            let height = 16;
+            let expected = Receipt {
+                tx,
+                height,
+                succeeded,
+            };
+            assert_eq!(rpc.receipt(tx).await, Ok(Some(expected)));
+            let sent = sent.join().unwrap();
+            assert_eq!(sent["method"], "eth_getTransactionReceipt");
+            assert_eq!(sent["params"], json!([to_hex(&tx)]));
+        }
+        let (rpc, _) = result(Value::Null);
+        assert_eq!(rpc.receipt(tx).await, Ok(None));
+        for wrong in [receipt([0x44; 32], "0x1"), receipt(tx, "0x2"), json!({})] {
+            let (rpc, _) = result(wrong);
+            let refused = Err(RpcError::Malformed("eth_getTransactionReceipt"));
+            assert_eq!(rpc.receipt(tx).await, refused);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_no_quantity_is_refused() {
+        let too_big = "0x10000000000000000";
+        for wrong in [
+            json!("97"),
+            json!(97),
+            json!("0x"),
+            json!("0x+61"),
+            json!(too_big),
+        ] {
+            let (rpc, _) = result(wrong.clone());
+            let refused = Err(RpcError::Malformed("eth_chainId"));
+            assert_eq!(rpc.chain_id().await, refused, "{wrong}");
+        }
+        for wrong in ["", "[]", "{}", "not json"] {
+            let (rpc, _) = answering(http("200 OK", wrong));
+            let refused = Err(RpcError::Malformed("eth_chainId"));
+            assert_eq!(rpc.chain_id().await, refused, "{wrong}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_of_the_node_is_typed_and_its_text_is_cut() {
+        let text = format!("reverted\n\u{1b}[31m{}", "x".repeat(1000));
+        let error = json!({ "code": 3, "message": text, "data": "0x01020304" });
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "error": error });
+        let (rpc, _) = answering(http("200 OK", &body.to_string()));
+        let Err(RpcError::Node {
+            method,
+            code,
+            message,
+            data,
+        }) = rpc.read(address(1), &[]).await
+        else {
+            unreachable!("not a node error")
+        };
+        assert_eq!((method, code), ("eth_call", 3));
+        assert_eq!(data, Some(vec![1, 2, 3, 4]));
+        assert_eq!(message.len(), MAX_NODE_TEXT);
+        assert!(message.starts_with("reverted[31mxxx"));
+    }
+
+    #[tokio::test]
+    async fn a_status_a_redirect_and_a_large_answer_are_refused() {
+        let (rpc, _) = answering(http("429 Too Many Requests", "{}"));
+        assert_eq!(rpc.chain_id().await, Err(RpcError::Status(429)));
+
+        let moved =
+            "HTTP/1.1 307 Moved\r\nlocation: http://127.0.0.1:1/\r\ncontent-length: 0\r\n\r\n";
+        let (rpc, _) = answering(moved.to_owned());
+        assert_eq!(rpc.chain_id().await, Err(RpcError::Status(307)));
+
+        let (rpc, _) = answering(http("200 OK", &" ".repeat(MAX_ANSWER_BYTES + 1)));
+        assert_eq!(rpc.chain_id().await, Err(RpcError::TooLarge));
+    }
+
+    // Two threads: the client closes its socket on one while the other waits for the node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_stops_answering_is_a_timeout_and_no_hang() {
+        let deadline = Duration::from_millis(300);
+        let partial = "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{";
+        for sent in ["", partial] {
+            let (address, thread) = node(move |mut stream| {
+                read_body(&mut stream);
+                stream.write_all(sent.as_bytes()).unwrap();
+                // Holds the connection open until the client gives up.
+                let _ = stream.read(&mut [0]);
+            });
+            let start = Instant::now();
+            let answer = client(&address, deadline).chain_id().await;
+            assert_eq!(answer, Err(RpcError::Timeout), "{sent:?}");
+            assert!(start.elapsed() < DEADLINE);
+            thread.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_is_a_connection_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let answer = client(&address, DEADLINE).chain_id().await;
+        assert_eq!(answer, Err(RpcError::Connect));
+    }
+
+    #[test]
+    fn only_https_or_http_to_a_loopback_address_is_taken() {
+        let _ = pay_core::tls::install_tls_provider();
+        for good in [
+            "https://node.example/key",
+            "http://127.0.0.1:8545",
+            "http://[::1]:8545",
+        ] {
+            assert!(RpcClient::new(good, DEADLINE).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://node.example",
+            "http://localhost:8545",
+            "http://10.0.0.1:8545",
+            "http://127.0.0.1.node.example",
+            "https://user@node.example",
+            "https://:secret@node.example",
+            "ftp://127.0.0.1",
+            "node.example",
+            "",
+        ] {
+            let refused = RpcClient::new(bad, DEADLINE).unwrap_err();
+            assert_eq!(refused, RpcError::Url, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn neither_the_client_nor_its_errors_show_the_url() {
+        let (rpc, _) = answering(http("500 No", ""));
+        let error = rpc.chain_id().await.unwrap_err();
+        let shown = format!("{rpc:?} {error:?} {error}");
+        assert!(
+            !shown.contains("key-in-path") && !shown.contains("127.0.0.1"),
+            "{shown}"
+        );
+    }
+
+    /// The tripwire of `pay-core`, on the wire: this client takes the process provider, so a peer
+    /// that knows the hybrid group gets it.
+    #[tokio::test]
+    async fn the_client_negotiates_the_hybrid_group_and_checks_the_certificate() {
+        let _ = pay_core::tls::install_tls_provider();
+        let key = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
+        let pkcs8 = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .unwrap()
+            .clone();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![key.cert.der().clone()], pkcs8.into())
+            .unwrap();
+        let config = Arc::new(config);
+        let root = reqwest::Certificate::from_der(key.cert.der()).unwrap();
+        let trusting = reqwest::Client::builder().add_root_certificate(root);
+        for (http_client, trusted) in [(trusting, true), (reqwest::Client::builder(), false)] {
+            let config = config.clone();
+            let (address, thread) = node(move |mut stream| {
+                let mut tls = rustls::ServerConnection::new(config).unwrap();
+                if tls.complete_io(&mut stream).is_err() {
+                    return None;
+                }
+                let group = tls.negotiated_key_exchange_group().map(|g| g.name());
+                let mut stream = rustls::Stream::new(&mut tls, &mut stream);
+                if trusted {
+                    read_body(&mut stream);
+                    let answer = http("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":"0x61"}"#);
+                    stream.write_all(answer.as_bytes()).unwrap();
+                }
+                group
+            });
+            let url = format!("https://{address}");
+            let rpc = RpcClient::build(http_client, &url, DEADLINE).unwrap();
+            let answer = rpc.chain_id().await;
+            let group = thread.join().unwrap();
+            if trusted {
+                assert_eq!(answer, Ok(0x61));
+                assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+            } else {
+                assert_eq!(answer, Err(RpcError::Connect));
+            }
+        }
+    }
+}
