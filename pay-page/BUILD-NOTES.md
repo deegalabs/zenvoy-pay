@@ -1,17 +1,42 @@
 # Pay page build and audit fixes
 
+## Round 6
+
+Work began at `a1ab8df` on `zv/ui-pay-page-build`.
+
+| Item | Behavior and verification |
+| --- | --- |
+| 1 | The checkout stops on backward status even after missing and failed reads. Tests check the warning and absence of payment controls and QR codes. |
+| 2 | The root and `production.html` load the disabled entry. Only `demo.html` runs the simulator and its title retains the Demo label. |
+| 3 | When terms change during an uncertain handoff the wallet warning remains alongside the change notice. The screen offers neither reload nor retry. |
+| 4 | The initial deadline stays fixed, local cutoff closes payment and credited zatoshis cannot decrease. Timed and interrupted polling tests cover these cases. |
+| 5 | The testnet profile limits names, contact, denomination and receipt keys. Only a canonical BSC testnet transaction URL becomes a link. |
+| 6 | Regression tests cover stale buttons, empty wallet results, partial payments, first-quote retention, address prefixes, receiver combinations, display text, referrer policy and invoice types. |
+| 7 | Boundary tests compare all three HTML policies to the configured headers and require both entry points in the build. |
+| 8 | Vercel and the pay-page pull request workflow use `npm ci`. Local npm settings disable dependency scripts and save exact versions. Tests pin TypeScript and jsQR. |
+| 9 | The README names the hosted paths and storage limits. The receipt and payout text identify BSC testnet. |
+| 10 | The [invoice profile](spec/v1.md) defines decoded fields, deadlines and receipt identifiers. Tests exercise all 64 state pairs against its transition table. |
+| 11 | A session marker keyed by nonce blocks retries after same-tab reload. Storage write failure prevents dispatch. The original quote itself lives only in memory. |
+| 12 | A fake clock advances through the deadline during wallet network detection while the reviewed invoice stays current. The wallet receives no payment call. |
+
+### Local verification
+
+Node 24.21.0 and npm 11.19.0 passed `npm ci` with a fresh temporary cache, `npm test` (76 passed), `npm run check`, `npm run build` and `npm run test:qr` (4 passed). Controlled changes in a disposable copy exercised existing guards before the passing runs.
+
+Firefox at 375 CSS pixels loaded the bundles from a local server applying the configured headers. Checkout stayed disabled with query parameters on both production paths. The labelled demo receipt fit the viewport and a simulated unknown result survived reload without payment controls. The browser harness was temporary. Hosted CI, deployed headers, live invoices, real wallets, physical devices and spoken output remain unverified.
+
 ## Round 4
 
-These changes start at `8fb73dd` on `zv/ui-pay-page-build`. The hosted root is a demo. The production entry stays closed until the HTTP invoice source and wallets are wired.
+These changes start at `8fb73dd` on `zv/ui-pay-page-build`. Round 6 moved the demo to `/demo.html` and made the disabled entry the root.
 
 | Item | Status | Evidence |
 | --- | --- | --- |
 | 1 | Fixed | `test/checkout.test.ts` sends stale payable states, errors and the opposite final state after both SETTLED and EXPIRED. Neither screen reopens payment. |
-| 2 | Fixed | Checkout tests change address, amounts, networks and merchant details across reads, including after outages and during wallet connection. The original QR disappears and the payer must reload. |
+| 2 | Fixed | Checkout tests change address, amounts, networks and merchant details across reads, including after outages and during wallet connection. The original QR disappears and the payer is directed to the merchant. |
 | 3 | Fixed | `test/demo.test.ts` checks fixed scenarios and query overrides. Checkout and boundary tests cover demo-only issue previews, visible labels and the disabled production bundle. |
 | 4 | Fixed | Checkout tests allow HTTPS on `testnet.bscscan.com` for BNB Smart Chain testnet and suppress other hosts, credentials, custom ports and malformed URLs while preserving the receipt. |
 | 5 | config added, deployed headers unverified | `test/boundaries.test.ts` checks `vercel.json` on all paths for the page CSP plus frame-ancestors, framing denial, no referrer, nosniff and restricted permissions. |
-| 6 | Fixed | The settlement test requires merchant evidence guidance and rejects the nonexistent verification command. |
+| 6 | Fixed | The settlement test requires merchant evidence guidance and omits the unfinished verification command. |
 | 7 | Fixed | `test/wallets.test.ts` verifies the Zcash and BSC testnet allowlist, exact network names and blocked unknown networks for both wallet routes. |
 | 8 | Fixed | Wallet tests reject bidi controls, zero-width characters, invisible fillers and variation selectors in merchant and support fields. |
 | 9 | Fixed | A timed checkout test stalls a read for 10 seconds, checks QR removal and retry, then delivers a late result that must be ignored. |
@@ -34,7 +59,7 @@ The new regression tests failed before their fixes. For existing behavior in ite
 
 ## Earlier audit context
 
-The four earlier audits covered `df726aa`. The implementation summary and findings below reflect the round 4 changes.
+The four earlier audits covered `df726aa`. The summary below includes later changes where the behavior has evolved.
 
 ## Brief
 
@@ -83,8 +108,8 @@ IDs follow each audit's pay-page section. The code review uses numbered items an
 | A-4 | config added, deployed headers unverified | `vercel.json` sets framing headers on all paths. `test/boundaries.test.ts` checks the policy. |
 | A-5 | fixed | A button opens review. The URI is separate, copyable text. |
 | A-6 | fixed | Display fields have a 128-code-unit limit and reject controls and formatting characters. Mainnet chain labels are refused. The checkout enforces both testnet identifiers. |
-| A-7 | fixed | The HTTPS explorer link displays the parsed host and refuses URL credentials. |
-| A-8 | fixed | The Demo badge stays visible at every width. The README separates the demo entry point from production. |
+| A-7 | fixed | Only HTTPS transaction links on `testnet.bscscan.com` with a lowercase 32-byte hex hash are shown. |
+| A-8 | fixed | The Demo badge stays visible on `/demo.html`. The root and `/production.html` both disable payments. |
 | A-9 | fixed | Both dates are visible. Future expiry is bounded to 2,147,483,647 ms. Local cutoff uses the browser clock and server state is rechecked before handoff. |
 | A-10 | fixed | ZIP-321 checks length, alphabet, Bech32m checksum, padding and ordered receiver types, including a 43-byte Orchard receiver. |
 
