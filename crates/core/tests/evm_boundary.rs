@@ -13,31 +13,25 @@ mod common;
 const ADAPTERS: &[&str] = &["crates/bsc-settle/Cargo.toml"];
 
 /// Crate names, compared after `_` is read as `-`.
-const EVM_CRATES: &[&str] = &[
-    "ethnum",
-    "evm",
-    "k256",
-    "libsecp256k1",
-    "primitive-types",
-    "rlp",
-    "ruint",
-    "sha3",
-    "tiny-keccak",
-    "web3",
-];
+const EVM_CRATES: &[&str] = &["k256", "primitive-types", "ruint", "tiny-keccak", "web3"];
 
 /// Families with many crates each.
 const EVM_PREFIXES: &[&str] = &[
     "alloy",
-    "eth-",
-    "ethabi",
-    "ethereum",
-    "ethers",
+    "bnb-",
+    "coins-",
+    "eth",
+    "evm",
     "foundry",
+    "hdwallet",
     "keccak",
+    "libsecp256k1",
     "reth",
     "revm",
+    "rlp",
     "secp256k1",
+    "sha3",
+    "solang",
 ];
 
 fn is_evm(name: &str) -> bool {
@@ -66,6 +60,15 @@ fn chain_crates_appear_only_in_the_adapters() {
         if !ADAPTERS.contains(&name.as_str()) {
             let found = evm_dependencies(&std::fs::read_to_string(path).unwrap());
             assert!(found.is_empty(), "{name} depends on EVM crates: {found:?}");
+        }
+    }
+    // The same rule on the resolved names, which no rename or `[patch]` hides.
+    let locked = common::local_packages();
+    assert!(locked.iter().any(|(name, _)| name == "facilitator"));
+    for (name, mut depends) in locked {
+        if !ADAPTERS.contains(&format!("crates/{name}/Cargo.toml").as_str()) {
+            depends.retain(|d| is_evm(d));
+            assert!(depends.is_empty(), "{name}: EVM crates {depends:?}");
         }
     }
 }

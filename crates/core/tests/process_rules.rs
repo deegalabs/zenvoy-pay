@@ -67,7 +67,9 @@ fn only_the_tls_module_installs_or_builds_a_provider() {
             "KeyLog",
             "key_log",
             "native_tls",
+            "kx_groups",
         ] {
+            let src = src.replace(" (", "(");
             assert!(!src.contains(pattern), "{path} uses {pattern}");
         }
     }
@@ -78,27 +80,24 @@ fn only_the_tls_module_installs_or_builds_a_provider() {
 fn no_code_reads_the_environment() {
     for (path, src) in common::product_sources() {
         for pattern in [
-            "env::var",
-            "env::{",
-            "env::*",
-            "var_os(",
-            "dotenv",
-            "option_env!",
+            "std::env", "env::", "{env", " env,", "var_os", "dotenv", "env!", "/environ",
         ] {
             assert!(!src.contains(pattern), "{path} uses {pattern}");
         }
     }
     for manifest in common::files(&common::root(), &|n| n == "Cargo.toml") {
         let text = std::fs::read_to_string(&manifest).unwrap();
-        for (name, spec) in common::dependencies(&text) {
+        let name = common::rel(&manifest);
+        // Any crate, because a member may take clap under another name.
+        for (_, spec) in common::dependencies(&text) {
             let features = spec.get("features").and_then(|f| f.as_array());
             let env = features.is_some_and(|f| f.iter().any(|x| x.as_str() == Some("env")));
-            assert!(
-                !(name.starts_with("clap") && env),
-                "{}: clap's env feature is on",
-                common::rel(&manifest)
-            );
+            assert!(!env, "{name}: an `env` feature is on");
         }
+        let table: toml::Table = text.parse().unwrap();
+        let features = table.get("features").map(ToString::to_string);
+        let env = features.is_some_and(|f| f.contains("/env\""));
+        assert!(!env, "{name}: [features] turns an `env` feature on");
     }
 }
 
@@ -116,6 +115,55 @@ fn every_crate_takes_the_workspace_lints() {
     }
 }
 
+/// The lints themselves: the table is whole, every local package is one the test above reads, and
+/// no shipped code turns a clippy lint off.
+#[test]
+fn the_workspace_lints_cannot_be_left_out() {
+    let text = std::fs::read_to_string(common::root().join("Cargo.toml")).unwrap();
+    let workspace = &text.parse::<toml::Table>().unwrap()["workspace"];
+    let expected: toml::Table = r#"
+        rust = { unsafe_code = "forbid" }
+        [clippy]
+        unwrap_used = "deny"
+        expect_used = "deny"
+        panic = "deny"
+        todo = "deny"
+        unimplemented = "deny"
+        dbg_macro = "deny"
+    "#
+    .parse()
+    .unwrap();
+    for (group, lints) in expected {
+        for (lint, level) in lints.as_table().unwrap() {
+            let set = workspace["lints"].get(&group).and_then(|g| g.get(lint));
+            assert_eq!(set, Some(level), "{group}::{lint}");
+        }
+    }
+
+    let manifests = common::files(&common::root().join("crates"), &|n| n == "Cargo.toml");
+    let mut read: Vec<_> = manifests
+        .iter()
+        .map(|p| {
+            let manifest: toml::Table = std::fs::read_to_string(p).unwrap().parse().unwrap();
+            manifest["package"]["name"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    let mut locked: Vec<_> = common::local_packages().into_iter().map(|p| p.0).collect();
+    read.sort();
+    locked.sort();
+    assert_eq!(locked, read, "a local package lies outside crates/");
+
+    for (path, src) in common::product_sources() {
+        for attribute in ["allow", "expect", "warn"] {
+            let off = src
+                .split(&format!("{attribute}("))
+                .skip(1)
+                .any(|rest| rest.split(')').next().unwrap().contains("clippy::"));
+            assert!(!off, "{path}: {attribute}(clippy::...)");
+        }
+    }
+}
+
 /// `cargo deny` and `cargo audit` read the advisory exceptions from two files.
 #[test]
 fn both_advisory_lists_hold_the_same_exceptions() {
@@ -127,4 +175,10 @@ fn both_advisory_lists_hold_the_same_exceptions() {
         ignore.iter().map(id).collect()
     };
     assert_eq!(ids("deny.toml"), ids(".cargo/audit.toml"));
+
+    // Nothing else in audit.toml, such as a severity threshold, may hide an advisory.
+    let text = std::fs::read_to_string(common::root().join(".cargo/audit.toml")).unwrap();
+    let config: toml::Table = text.parse().unwrap();
+    assert_eq!(config.len(), 1);
+    assert_eq!(config["advisories"].as_table().unwrap().len(), 1);
 }

@@ -8,30 +8,42 @@ mod common;
 
 use std::collections::BTreeSet;
 
+use pay_core::params::TESTNET;
+
 const OWNERS: &[&str] = &["facilitator", "contract", "merchant proxy"];
 const RULES: &[&str] = &[
     "V0", "V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "S1", "S2", "S3", "S4", "S5", "F1", "F2",
     "F3", "F4", "F5",
 ];
 
-/// Names of the tests in the repository that run: comments and ignored tests do not count.
+/// Names of the tests in a Rust source that run. Comments do not count, nor does a test that is
+/// ignored or compiled only under a condition.
+fn rust_tests(src: &str) -> Vec<String> {
+    let (mut names, mut attributes, mut comment) = (Vec::new(), String::new(), false);
+    for line in src.lines().map(str::trim) {
+        comment |= line.starts_with("/*");
+        if comment {
+            comment = !line.contains("*/");
+        } else if line.starts_with("#[") {
+            attributes.push_str(line);
+        } else if !line.is_empty() && !line.starts_with("//") {
+            let test = attributes.contains("#[test]") || attributes.contains("#[tokio::test");
+            let off = ["ignore", "cfg"].iter().any(|a| attributes.contains(a));
+            let function = line.trim_start_matches("pub ").trim_start_matches("async ");
+            if let (Some(name), true, false) = (function.strip_prefix("fn "), test, off) {
+                names.push(name.split('(').next().unwrap().to_owned());
+            }
+            attributes.clear();
+        }
+    }
+    names
+}
+
 fn tests() -> BTreeSet<String> {
     let root = common::root();
     let mut names = BTreeSet::new();
     for path in common::files(&root.join("crates"), &|n| n.ends_with(".rs")) {
-        let (mut test, mut ignored) = (false, false);
-        for line in std::fs::read_to_string(path).unwrap().lines() {
-            let line = line.trim_start();
-            test |= line.starts_with("#[test]") || line.starts_with("#[tokio::test");
-            ignored |= line.starts_with("#[ignore");
-            let line = line.strip_prefix("async ").unwrap_or(line);
-            if let Some(name) = line.strip_prefix("fn ") {
-                if test && !ignored {
-                    names.insert(name.split('(').next().unwrap().to_owned());
-                }
-                (test, ignored) = (false, false);
-            }
-        }
+        names.extend(rust_tests(&std::fs::read_to_string(path).unwrap()));
     }
     for path in common::files(&root.join("contracts/test"), &|n| n.ends_with(".t.sol")) {
         for line in std::fs::read_to_string(path).unwrap().lines() {
@@ -43,9 +55,16 @@ fn tests() -> BTreeSet<String> {
     names
 }
 
+/// Whether a table cell looks like the id of a rule: V, S or F and a number.
+fn is_rule_id(cell: &str) -> bool {
+    let number = cell.strip_prefix(['V', 'S', 'F']).unwrap_or_default();
+    !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+}
+
 /// Text between backticks.
 fn quoted(text: &str) -> Vec<&str> {
-    text.split('`').skip(1).step_by(2).collect()
+    let quoted = text.split('`').skip(1).step_by(2);
+    quoted.filter(|q| !q.trim().is_empty()).collect()
 }
 
 /// A test reference is one or more quoted names, followed by `planned (Mn)` when none exists yet.
@@ -67,9 +86,9 @@ fn check_reference(text: &str, tests: &BTreeSet<String>) -> Result<(), String> {
 
 fn check(spec: &str, tests: &BTreeSet<String>) -> Result<(), String> {
     let mut seen = Vec::new();
-    for line in spec.lines() {
+    for line in spec.lines().map(str::trim) {
         let cells: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
-        if line.starts_with('|') && RULES.contains(&cells[0]) {
+        if line.starts_with('|') && is_rule_id(cells[0]) {
             let [rule, _, owner, function, test] = cells[..] else {
                 return Err(format!("{}: expected five cells", cells[0]));
             };
@@ -95,6 +114,34 @@ fn check(spec: &str, tests: &BTreeSet<String>) -> Result<(), String> {
     if seen != RULES {
         return Err(format!("rules in the tables: {seen:?}"));
     }
+    // Every parameter says which test holds it, or which rule will.
+    let parameters = spec
+        .split_once("## 2. Parameters")
+        .ok_or("no parameters")?
+        .1;
+    for section in parameters.split("\n### ").skip(1) {
+        let mut lines = section.lines();
+        let held = |l: &str| {
+            ["- Test: ", "- Tests: ", "- Implemented with rule "]
+                .iter()
+                .any(|p| l.starts_with(p))
+        };
+        let title = lines.next().unwrap_or_default();
+        if !lines.any(held) {
+            return Err(format!("{title}: no test"));
+        }
+    }
+    for (name, height) in [
+        ("E", TESTNET.payment_deadline(0)),
+        ("L", TESTNET.nonce_lifetime(0)),
+    ] {
+        let row = spec
+            .lines()
+            .find(|l| l.starts_with('|') && l.contains(&format!(" {name} | `")));
+        if !row.is_some_and(|r| r.ends_with(&format!("| `i + {height}` |"))) {
+            return Err(format!("{name} is not i + {height}"));
+        }
+    }
     Ok(())
 }
 
@@ -115,6 +162,15 @@ fn every_rule_has_one_owner_and_a_test_that_exists_or_is_planned() {
             "| facilitator and proxy | `serve::digest`",
         ),
         ("**Not met**", "Met"),
+        (v2_row, &*format!("{v2_row}\n  {v2_row}")),
+        (
+            v2_row,
+            &*format!("{v2_row}\n{}", v2_row.replace("V2", "F6")),
+        ),
+        ("`serve::digest`", "``"),
+        ("- Test: `every_402", "- See `every_402"),
+        ("`i + 132`", "`i + 133`"),
+        ("`i + 152`", "`i + 153`"),
         (s3, "a_test_that_does_not_exist"),
         (s3, &*format!("{s3}` planned (M3) `{s3}")),
     ] {
@@ -123,5 +179,23 @@ fn every_rule_has_one_owner_and_a_test_that_exists_or_is_planned() {
             check(&spec.replacen(from, to, 1), &tests).is_err(),
             "{from} -> {to}"
         );
+    }
+}
+
+#[test]
+fn only_a_test_that_runs_counts() {
+    let runs =
+        "#[test]\nfn a() {}\n/// Text.\n#[tokio::test]\nasync fn b() {}\n#[test]\npub fn c() {}";
+    assert_eq!(rust_tests(runs), ["a", "b", "c"]);
+    for src in [
+        "fn a() {}",
+        "// #[test]\nfn a() {}",
+        "/*\n#[test]\nfn a() {}\n*/",
+        "#[test] #[ignore]\nfn a() {}",
+        "#[test]\n#[cfg_attr(all(), ignore)]\nfn a() {}",
+        "#[cfg(any())]\n#[test]\nfn a() {}",
+        "#[test]\nmod x {\nfn a() {}",
+    ] {
+        assert!(rust_tests(src).is_empty(), "{src}");
     }
 }

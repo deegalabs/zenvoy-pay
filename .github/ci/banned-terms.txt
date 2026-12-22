@@ -1,5 +1,9 @@
 quantum-safe
+quantum safe
 quantum-resistant
+quantum resistant
 future-proof
 post-quantum product
+post quantum product
 post-quantum wallet
+post quantum wallet

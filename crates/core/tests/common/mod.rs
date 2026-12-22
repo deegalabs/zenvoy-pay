@@ -60,14 +60,33 @@ pub fn dependencies(manifest: &str) -> Vec<(String, Value)> {
     out
 }
 
-/// The Rust code that ships: every source under `crates/`, without `tests` directories, unit
+/// The packages of `Cargo.lock` that are not from a registry, with the names they depend on
+/// directly. Unlike the manifests, it shows real names whatever renames or replaces a crate.
+pub fn local_packages() -> Vec<(String, Vec<String>)> {
+    let text = std::fs::read_to_string(root().join("Cargo.lock")).unwrap();
+    let lock: Table = text.parse().unwrap();
+    let packages = lock["package"].as_array().unwrap().iter();
+    packages
+        .filter(|p| p.get("source").is_none())
+        .map(|p| {
+            let depends = p.get("dependencies").and_then(Value::as_array);
+            // An entry is `name`, or `name version` when the lock holds more than one.
+            let name = |d: &Value| d.as_str().unwrap().split(' ').next().unwrap().to_owned();
+            let depends = depends.into_iter().flatten().map(name).collect();
+            (p["name"].as_str().unwrap().to_owned(), depends)
+        })
+        .collect()
+}
+
+/// The Rust code that ships: every source under `crates/`, without `crates/*/tests`, unit
 /// test modules and comment lines. A test module must be written as `#[cfg(test)]\nmod tests {`
 /// and end with a closing brace in the first column; code after it is kept.
 pub fn product_sources() -> Vec<(String, String)> {
     let sources: Vec<_> = files(&root().join("crates"), &|n| n.ends_with(".rs"))
         .into_iter()
         .map(|p| (rel(&p), std::fs::read_to_string(&p).unwrap()))
-        .filter(|(p, _)| !p.split('/').any(|c| c == "tests"))
+        // `crates/<name>/tests`; a module called `tests` under `src` is still read.
+        .filter(|(p, _)| p.split('/').nth(2) != Some("tests"))
         .map(|(p, src)| (p, product_part(&src)))
         .collect();
     assert!(
@@ -80,7 +99,8 @@ pub fn product_sources() -> Vec<(String, String)> {
 fn product_part(src: &str) -> String {
     let kept = match src.split_once("#[cfg(test)]\nmod tests {") {
         Some((before, rest)) => {
-            let after = rest.split_once("\n}\n").map_or("", |(_, a)| a);
+            let end = if rest.starts_with('}') { "}" } else { "\n}\n" };
+            let after = rest.split_once(end).map_or("", |(_, a)| a);
             format!("{before}{after}")
         }
         None => src.to_owned(),

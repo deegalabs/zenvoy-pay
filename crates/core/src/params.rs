@@ -115,6 +115,7 @@ mod tests {
         assert_eq!(TESTNET.zcash.unified_address_prefix, "utest1");
         assert_eq!(TESTNET.zcash.lightwalletd, "https://testnet.zec.rocks:443");
         assert_eq!(TESTNET.settlement.chain_id, 97);
+        assert_eq!(TESTNET.settlement.token_decimals, 18);
     }
 
     #[test]
