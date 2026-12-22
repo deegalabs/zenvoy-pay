@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { states, validateInvoice } from "../core/invoice-source.ts";
+import { sendPayment } from "../core/payment.ts";
+import { demoOptions } from "../hosted/demo.ts";
+
+const demo = (query: string) => demoOptions(new URLSearchParams(query));
+
+test("the demo loads all eight states by nonce", async () => {
+  for (const state of states) {
+    const { source, nonce } = demo("state=" + state);
+    const invoice = await source.get(nonce);
+    assert.ok(invoice);
+    validateInvoice(invoice, nonce);
+    assert.equal(invoice.state, state);
+    assert.equal(await source.get("another"), null);
+  }
+  for (const state of ["EMPTY", "bogus"]) {
+    const { source, nonce } = demo("state=" + state);
+    assert.equal(await source.get(nonce), null);
+  }
+});
+
+for (const route of ["mobile", "browser"] as const) {
+  test(`${route} simulation advances only through subsequent invoice reads`, async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+    const options = demo("state=UNDERPAID");
+    const { source, nonce } = options;
+    const read = async () => (await source.get(nonce))!;
+    const invoice = await read();
+    await sendPayment(invoice, nonce, options[route], () => true);
+    assert.equal(invoice.state, "UNDERPAID");
+    for (const state of ["SEEN", "CONFIRMED", "SETTLING", "SETTLED"]) {
+      assert.equal((await read()).state, state);
+      t.mock.timers.tick(4000);
+    }
+  });
+}
+
+test("demo errors keep the original invoice and never simulate a payment", async () => {
+  for (const [scenario, reason] of [
+    ["missing", "MISSING_WALLET"], ["mainnet", "WRONG_NETWORK"], ["declined", "DECLINED"],
+    ["unknown", "UNKNOWN"], ["no-handler", "NO_HANDLER"],
+  ]) {
+    const { source, nonce, mobile, browser } = demo("wallet=" + scenario);
+    const invoice = (await source.get(nonce))!;
+    const wallet = scenario === "no-handler" ? mobile : browser;
+    await assert.rejects(sendPayment(invoice, nonce, wallet, () => true), { reason });
+    assert.equal((await source.get(nonce))?.state, "CREATED");
+  }
+});
