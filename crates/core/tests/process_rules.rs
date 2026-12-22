@@ -86,23 +86,30 @@ fn environment_read(src: &str) -> Option<&'static str> {
         "var_os(",
         "option_env!",
         "dotenv",
-        "from_env",
+        "from_env(",
+        "from_env::",
+        "from_env_lossy(",
         "default_env(",
         "envy::",
-        "Environment::",
+        "Environment::default(",
+        "Environment::with_",
         "/environ\"",
     ];
     if let Some(found) = fixed.into_iter().find(|p| src.contains(p)) {
         return Some(found);
     }
-    let renamed = |before: &str| !before.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+    let renamed = |before: &str| before.trim_end().ends_with([':', '{', ',']);
     if src
         .match_indices("env as ")
         .any(|(at, _)| renamed(&src[..at]))
     {
         return Some("env as");
     }
-    let group = |rest: &str| rest.split(';').next().unwrap().contains("var");
+    let group = |rest: &str| {
+        let names = rest.split(';').next().unwrap();
+        let mut words = names.split(|c: char| !c.is_alphanumeric() && c != '_');
+        words.any(|w| ["var", "vars", "var_os", "vars_os"].contains(&w))
+    };
     if src.split("env::{").skip(1).any(group) {
         return Some("env::{var}");
     }
@@ -150,9 +157,11 @@ fn the_environment_search_leaves_other_code_alone() {
         "std::env::set_var(k, v)",
         "var_os(k)",
         "option_env!(\"KEY\")",
-        "dotenvy::dotenv()",
+        "dotenv::dotenv()",
         "EnvFilter::from_env(k)",
         "EnvFilter::builder().try_from_env()",
+        "EnvFilter::builder().from_env_lossy()",
+        "envy::from_env::<Config>()",
         "envy::prefixed(k)",
         "Environment::with_prefix(k)",
         "env!(\"KEY\")",
@@ -170,6 +179,11 @@ fn the_environment_search_leaves_other_code_alone() {
         "use crate::wire::{envelope, Header};",
         "format!(\"{envelope}\")",
         "use crate::my_env as e;",
+        "Payment::try_from_envelope(e)",
+        "Environment::Test",
+        "minijinja::Environment::new()",
+        "// use the env as given",
+        "use std::{env::{args}, marker::PhantomInvariant};",
         "route(\"/environment\")",
     ] {
         assert_eq!(environment_read(no), None, "{no}");
