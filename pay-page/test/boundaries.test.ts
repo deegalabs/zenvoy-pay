@@ -27,3 +27,19 @@ test("wallet SDK references stay inside wallets", () => {
   }
   inspect(root);
 });
+
+test("the hosted page uses local scripts and styles under a restrictive CSP", () => {
+  const page = readFileSync(join(root, "hosted", "index.html"), "utf8");
+  assert.match(page, /http-equiv="Content-Security-Policy"/);
+  for (const directive of ["default-src 'none'", "script-src 'self'", "style-src 'self'", "base-uri 'none'"]) {
+    assert.ok(page.includes(directive), directive);
+  }
+  assert.doesNotMatch(page, /unsafe-inline|unsafe-eval|\son\w+=|<style\b|\sstyle=|(?:src|href)="(?:https?:)?\/\//i);
+  assert.match(page, /<script type="module" src="\.\/assets\/main\.js"><\/script>/);
+  for (const dir of ["ui", "hosted", "core", "wallets"]) {
+    for (const name of readdirSync(join(root, dir)).filter(name => name.endsWith(".ts"))) {
+      const path = join(root, dir, name);
+      assert.doesNotMatch(readFileSync(path, "utf8"), /\b(?:innerHTML|outerHTML|insertAdjacentHTML|eval)\b/, path);
+    }
+  }
+});

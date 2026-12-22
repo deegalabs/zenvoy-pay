@@ -142,3 +142,24 @@ test("the checkout blocks mainnet, invalid memos and invalid nonces", async () =
     assert.deepEqual(encoded, []);
   }
 });
+
+test("an unknown outcome stays blocked through an outage and an unchanged invoice", async () => {
+  const { view, options } = await mount("wallet=unknown");
+  const source = options.source;
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Confirm send of 0.0412 ZEC");
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  options.source = { async get() { throw new Error("Offline"); } };
+  poll();
+  await setImmediate();
+  options.source = source;
+  poll();
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.equal(view.querySelector(".pay-control"), undefined);
+  options.source = new FakeInvoiceSource("SEEN");
+  poll();
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Payment detected");
+});
