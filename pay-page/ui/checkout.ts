@@ -1,5 +1,5 @@
 import {
-  canPay, InvalidInvoice, invoiceMemo, MemoTooLong, validateInvoice, type Invoice, type InvoiceSource,
+  canPay, InvalidInvoice, invoiceMemo, MemoTooLong, regressed, validateInvoice, type Invoice, type InvoiceSource,
 } from "../core/invoice-source.ts";
 import { preparePayment, sendPayment } from "../core/payment.ts";
 import { WalletError, type Payment, type Wallet } from "../wallets/types.ts";
@@ -56,7 +56,8 @@ export class ZenvoyCheckout extends HTMLElement {
   #invoice: Invoice | null = null;
   #quote?: Invoice;
   #issue?: Issue;
-  #stopReason?: "CHANGED";
+  #progress?: Invoice;
+  #stopReason?: "CHANGED" | "REGRESSED";
   #revision = 0;
   #busy = false;
   #latest: Invoice | null = null;
@@ -71,6 +72,7 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#invoice = null;
     this.#quote = undefined;
     this.#stopReason = undefined;
+    this.#progress = undefined;
     this.#latest = null;
     this.#reading = undefined;
     this.#options = options;
@@ -129,13 +131,18 @@ export class ZenvoyCheckout extends HTMLElement {
         : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
     }
     if (!this.isConnected || options !== this.#options) return;
+    if (invoice && this.#progress && regressed(this.#progress, invoice)) {
+      invoice = null;
+      issue = "REGRESSED";
+    }
+    if (invoice) this.#progress = invoice;
     this.#latest = invoice;
     if (invoice && snapshot(invoice) === snapshot(this.#invoice)) return;
     if (!invoice && !this.#invoice && this.#issue === issue) return;
 
     // An uncertain handoff must stay blocked even through a failed status poll.
     const uncertain = this.#issue === "UNKNOWN" || this.#issue === "PENDING" || this.#issue === "OPENED";
-    if (issue === "CHANGED") {
+    if (issue === "CHANGED" || issue === "REGRESSED") {
       this.#stopReason = issue;
       if (uncertain) issue = "UNKNOWN";
     } else if (uncertain && (!invoice || invoice.state === "CREATED" || invoice.state === "UNDERPAID")) {
@@ -218,7 +225,9 @@ export class ZenvoyCheckout extends HTMLElement {
     }
 
     if (this.#stopReason && this.#issue === "UNKNOWN") {
-      explanation = "This invoice changed. Contact the merchant. Do not send again.";
+      explanation = this.#stopReason === "REGRESSED"
+        ? "Payment status moved backwards. Contact the merchant. Do not send again."
+        : "This invoice changed. Contact the merchant. Do not send again.";
     }
     if (explanation) view.prepend(notice(explanation));
     this.#content.replaceChildren(view);

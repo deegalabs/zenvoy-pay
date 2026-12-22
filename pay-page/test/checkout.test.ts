@@ -597,3 +597,30 @@ test("a partial payment cannot silently re-enable a wallet with an uncertain res
   assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
   assert.equal(view.querySelector(".qr"), undefined);
 });
+
+test("backward invoice transitions stop payment even across unavailable reads", async () => {
+  const order = ["CREATED", "UNDERPAID", "SEEN", "CONFIRMED", "SETTLING", "FAILED_PAYOUT"] as const;
+  for (const [i, state] of order.entries()) {
+    for (const earlier of order.slice(0, i)) {
+      const source = new FakeInvoiceSource(state);
+      const { view, options, encoded } = await mount("", source);
+      for (const gap of [{ async get() { throw Error(); } }, { async get() { return null; } }]) {
+        options.source = gap;
+        poll();
+        await setImmediate();
+      }
+      options.source = source;
+      const before = encoded.length;
+      for (const next of [earlier, "CREATED"] as const) {
+        source.state = next;
+        poll();
+        await setImmediate();
+        assert.match(view.textContent, /status moved backwards/i, state + " to " + earlier);
+        assert.match(view.textContent, /Do not send again/);
+        assert.equal(view.querySelector(".pay-control"), undefined);
+        assert.equal(view.querySelector(".qr"), undefined);
+        assert.equal(encoded.length, before);
+      }
+    }
+  }
+});

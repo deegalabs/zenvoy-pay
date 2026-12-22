@@ -24,6 +24,17 @@ export type Invoice = Quote & (
   | { state: "SETTLED"; explorerUrl: string; invoiceKey: string }
 );
 
+// Polls can skip intermediate states. A closed invoice has no successors.
+const stages: Record<State, number> = {
+  CREATED: 0, UNDERPAID: 1, SEEN: 2, CONFIRMED: 3, SETTLING: 4,
+  FAILED_PAYOUT: 5, SETTLED: 6, EXPIRED: 6,
+};
+
+export function regressed(previous: Invoice, next: Invoice): boolean {
+  return stages[next.state] < stages[previous.state] ||
+    (next.state === "EXPIRED" && stages[previous.state] >= stages.SEEN);
+}
+
 export interface InvoiceSource {
   get(nonce: string, signal?: AbortSignal): Promise<Invoice | null>;
 }

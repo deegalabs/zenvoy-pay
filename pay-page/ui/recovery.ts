@@ -1,10 +1,12 @@
 import { button, div, el, icon, label, openDialog, p, type Icon } from "./elements.ts";
 import type { WalletError } from "../wallets/types.ts";
 
-export type Issue = WalletError["reason"] | "CHANGED" | "LOADING" | "EMPTY" | "INVALID_MEMO" | "INVALID" | "OFFLINE" | "PENDING" | "OPENED";
+export type Issue = WalletError["reason"] | "REGRESSED" | "CHANGED" | "LOADING" | "EMPTY" | "INVALID_MEMO" | "INVALID" | "OFFLINE" | "PENDING" | "OPENED";
 
 function recoveryCopy(wallet: string) {
   return {
+    REGRESSED: ["warning", "Payment stopped", "Payment status moved backwards",
+      "We already saw a payment. Do not send again. Check your wallet history and contact the merchant.", ""],
     CHANGED: ["warning", "Payment stopped", "This invoice changed",
       "Do not use the previous QR code or payment link. Contact the merchant to verify the details.", ""],
     LOADING: ["pending", "Loading invoice", "Retrieving your invoice",
