@@ -143,6 +143,9 @@ fn only_dev_dependencies_turn_on_the_fake_settlement() {
         let mut manifest: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
         manifest.remove("dev-dependencies");
         let name = common::rel(&path);
+        // A feature of the crate may turn on a feature of its dependency.
+        let own = manifest.get("features").map(ToString::to_string);
+        assert!(!own.unwrap_or_default().contains("/fake"), "{name}");
         for (_, spec) in common::dependencies(&manifest.to_string()) {
             let features = spec.get("features").and_then(toml::Value::as_array);
             let fake = features.is_some_and(|f| f.iter().any(|f| f.as_str() == Some("fake")));

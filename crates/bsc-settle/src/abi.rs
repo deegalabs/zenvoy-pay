@@ -69,7 +69,8 @@ pub(crate) fn revert_name(data: &[u8]) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
-/// The errors `settle` can revert with.
+/// The errors of the contract that `settle` can revert with. The token has its own, such as an empty
+/// float, which stay unnamed.
 const REVERTS: &[(Selector, &str)] = &[
     ([0xf6, 0x04, 0xcf, 0xe7], "NotSettler"),
     ([0xbd, 0x40, 0x7d, 0xda], "WrongChain"),

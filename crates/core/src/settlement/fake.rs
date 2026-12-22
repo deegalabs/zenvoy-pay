@@ -44,7 +44,7 @@ struct Chain {
     paid: HashMap<[u8; 32], (String, u64)>,
     receipts: HashMap<PayoutTxId, Receipt>,
     waiting: Vec<(PayoutTxId, Payout<String, u64>)>,
-    sent: u8,
+    sent: u64,
     holding: bool,
     fault: Option<Fault>,
     calls: Vec<Call>,
@@ -125,7 +125,7 @@ impl Settlement for FakeSettlement {
         &self.deployment
     }
 
-    /// Not a hash: the nonce's own bytes, which differ for every nonce of up to 32 bytes.
+    /// Not a hash: the nonce's own bytes, which differ for every invoice nonce (22 characters).
     fn nonce_hash(&self, nonce: &str) -> [u8; 32] {
         let mut out = [0; 32];
         for (i, byte) in nonce.bytes().enumerate() {
@@ -146,7 +146,8 @@ impl Settlement for FakeSettlement {
             return Err(FakeError::AlreadySettled);
         }
         chain.sent += 1;
-        let tx = [chain.sent; 32];
+        let mut tx = [0; 32];
+        tx[24..].copy_from_slice(&chain.sent.to_be_bytes());
         chain.waiting.push((tx, payout.clone()));
         if !chain.holding {
             chain.mine();

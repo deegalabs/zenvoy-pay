@@ -31,7 +31,9 @@ const GAS_LIMIT: u64 = 200_000;
 /// 20 gwei. A node that asks for more is refused, so it cannot spend the settler's coins on fees.
 const MAX_GAS_PRICE: u64 = 20_000_000_000;
 
-/// Pays through one `Settlement` contract with one settler key.
+/// Pays through one `Settlement` contract with one settler key. One adapter per key: the account nonce
+/// is the node's count. A transaction that stays pending is not replaced with a higher gas price, and
+/// those sent after it wait for it.
 #[derive(Debug)]
 pub struct BscSettlement {
     rpc: RpcClient,
@@ -39,7 +41,7 @@ pub struct BscSettlement {
     chain: ChainId,
     contract: Address,
     deployment: String,
-    /// Held from reading the account nonce until the transaction is sent.
+    /// Held from the trial until the transaction is sent, so each payout reads its own account nonce.
     sending: Mutex<()>,
 }
 

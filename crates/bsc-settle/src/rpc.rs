@@ -1,7 +1,7 @@
 //! A narrow Ethereum JSON-RPC client: the calls a payout needs and no others.
 //!
 //! The endpoint is believed about the chain's state, but not about anything this side can check:
-//! answers have a size limit and exact shapes, and text from the node is cut before it is shown.
+//! answers have a size limit and exact shapes, and no text from the node is kept.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -15,8 +15,16 @@ use crate::types::Address;
 
 /// Larger than any answer this client asks for.
 const MAX_ANSWER_BYTES: usize = 256 * 1024;
-/// Longest text from the node that is repeated in an error.
-const MAX_NODE_TEXT: usize = 200;
+/// Refusals an operator can act on, as geth and its forks word them. Only these texts are shown: a
+/// provider may repeat the URL, with its access key, in its own.
+const KNOWN_REFUSALS: &[&str] = &[
+    "insufficient funds",
+    "nonce too low",
+    "already known",
+    "underpriced",
+    "execution reverted",
+    "limit exceeded",
+];
 
 /// Why a call failed. No variant carries the URL, which may hold an access key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -39,11 +47,12 @@ pub enum RpcError {
     TooLarge,
     #[error("the node's answer to {0} is not what the method returns")]
     Malformed(&'static str),
-    #[error("the node refused {method}: {code} {message}")]
+    #[error("the node refused {method}: {code} {reason}")]
     Node {
         method: &'static str,
         code: i64,
-        message: String,
+        /// One of [`KNOWN_REFUSALS`], or a fixed text for any other.
+        reason: &'static str,
         /// What a reverted call returned.
         data: Option<Vec<u8>>,
     },
@@ -213,15 +222,14 @@ fn http_error(error: &reqwest::Error) -> RpcError {
 }
 
 fn node_error(method: &'static str, error: &Value) -> RpcError {
-    let message = error["message"].as_str().unwrap_or("(no message)");
+    let message = error["message"].as_str().unwrap_or_default();
+    let known = KNOWN_REFUSALS
+        .iter()
+        .find(|known| message.contains(**known));
     RpcError::Node {
         method,
         code: error["code"].as_i64().unwrap_or_default(),
-        message: message
-            .chars()
-            .filter(|c| c.is_ascii_graphic() || *c == ' ')
-            .take(MAX_NODE_TEXT)
-            .collect(),
+        reason: known.copied().unwrap_or("(reason not shown)"),
         data: bytes(&error["data"]),
     }
 }
@@ -415,24 +423,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_error_of_the_node_is_typed_and_its_text_is_cut() {
-        let text = format!("reverted\n\u{1b}[31m{}", "x".repeat(1000));
-        let error = json!({ "code": 3, "message": text, "data": "0x01020304" });
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "error": error });
-        let (rpc, _) = answering(http("200 OK", &body.to_string()));
-        let Err(RpcError::Node {
-            method,
-            code,
-            message,
-            data,
-        }) = rpc.read(address(1), &[]).await
-        else {
-            unreachable!("not a node error")
-        };
-        assert_eq!((method, code), ("eth_call", 3));
-        assert_eq!(data, Some(vec![1, 2, 3, 4]));
-        assert_eq!(message.len(), MAX_NODE_TEXT);
-        assert!(message.starts_with("reverted[31mxxx"));
+    async fn an_error_of_the_node_is_typed_and_its_text_is_not_kept() {
+        for (text, shown) in [
+            ("execution reverted: /key-in-path", "execution reverted"),
+            ("no such key: /key-in-path", "(reason not shown)"),
+        ] {
+            let error = json!({ "code": 3, "message": text, "data": "0x01020304" });
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "error": error });
+            let (rpc, _) = answering(http("200 OK", &body.to_string()));
+            let refused = RpcError::Node {
+                method: "eth_call",
+                code: 3,
+                reason: shown,
+                data: Some(vec![1, 2, 3, 4]),
+            };
+            assert_eq!(rpc.read(address(1), &[]).await, Err(refused));
+        }
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use node::{params, secret, Node, OWNER, SETTLER, SETTLER_KEY};
 use pay_core::params::LOCAL_CHAIN_ID;
 use pay_core::settlement::{Payout, PayoutOf, PayoutState, Settlement};
 
-const DEPLOYMENT: &str = "eip155:97:0x5E5E5E5E5e5E5E5E5E5e5E5E5e5E5E5E5E5E5E5e";
+const DEPLOYMENT: &str = "eip155:97:0x5e5E5e5e5E5e5E5E5e5E5E5e5e5E5E5E5e5E5E5e";
 
 async fn connect(node: &Node) -> Result<BscSettlement, ConnectError> {
     let _ = pay_core::tls::install_tls_provider();
@@ -33,7 +33,8 @@ fn payout(chain: &BscSettlement) -> PayoutOf<BscSettlement> {
 async fn the_owners_key_is_refused_and_the_settlers_key_starts() {
     let node = Node::start();
     let started = connect(&node).await.unwrap();
-    assert!(started.deployment().eq_ignore_ascii_case(DEPLOYMENT));
+    // Callers store this text: another form of it would strand their invoices.
+    assert_eq!(started.deployment(), DEPLOYMENT);
 
     node.set(|s| s.owner = SETTLER.to_owned());
     let refused = connect(&node).await.unwrap_err();
@@ -67,6 +68,17 @@ async fn a_node_on_another_chain_is_refused_with_both_ids() {
         assert!(refused.to_string().contains(&expected.to_string()));
         assert!(refused.to_string().contains(&node.to_string()));
     }
+}
+
+#[tokio::test]
+async fn an_account_without_code_is_not_a_contract_and_no_data_is_not_unpaid() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    node.set(|s| s.no_code = true);
+    let refused = connect(&node).await.unwrap_err();
+    assert!(matches!(refused, ConnectError::NotTheContract(_)));
+    let refused = chain.is_settled(&payout(&chain)).await;
+    assert_eq!(refused, Err(SettleError::Answer));
 }
 
 #[tokio::test]
@@ -134,9 +146,10 @@ async fn a_payout_that_would_revert_or_cost_too_much_is_not_sent() {
     assert!(node_error(chain.settle(&payout(&chain)).await));
 }
 
-/// The trial runs as the settler, or the contract would refuse every payout.
+/// Account nonce 0, 1 gwei and 200000 gas, then the contract, no value and the calldata that `cast`
+/// gives for this payout (`src/abi.rs`). The trial runs as the settler, or the contract would refuse it.
 #[tokio::test]
-async fn the_trial_is_the_call_that_is_sent() {
+async fn the_transaction_calls_the_contract_with_the_payout_and_was_tried_first() {
     let node = Node::start();
     let chain = connect(&node).await.unwrap();
     chain.settle(&payout(&chain)).await.unwrap();
@@ -147,10 +160,19 @@ async fn the_trial_is_the_call_that_is_sent() {
         .as_str()
         .unwrap()
         .eq_ignore_ascii_case(&format!("0x{SETTLER}")));
-    let data = trial["data"].as_str().unwrap().trim_start_matches("0x");
-    assert!(state.sent()[0].contains(data));
-    let gas = trial["gas"].as_str().unwrap().trim_start_matches("0x");
-    assert!(state.sent()[0].contains(&format!("83{gas:0>6}")));
+    let contract = hex::encode(node::CONTRACT);
+    let to = trial["to"].as_str().unwrap().to_lowercase();
+    assert_eq!(to, format!("0x{contract}"));
+    let data = "e3f048c99c6230254ac733f54ec47298f0a5ddaf93dc9efe6e05fb726dcb6faf10ddece2\
+                0000000000000000000000000000000000000000000000000000000000000061\
+                00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8\
+                0000000000000000000000000000000000000000000000000000000000000001";
+    assert_eq!(trial["data"], format!("0x{data}"));
+    assert_eq!(trial["gas"], "0x30d40");
+    // After `0x`, the list's prefix and its length.
+    let fields = format!("80843b9aca0083030d4094{contract}80b884{data}");
+    let sent = state.sent();
+    assert!(sent[0][6..].starts_with(&fields), "{sent:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

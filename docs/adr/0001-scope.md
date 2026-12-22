@@ -50,9 +50,9 @@ and what the start-up check reads: chain id, account nonce, gas price, and the c
 | | Narrow client (primary) | `alloy` (fallback) |
 |---|---|---|
 | Crates | `secp256k1` 0.33, `sha3` 0.10, `reqwest` 0.12 with `rustls-tls-webpki-roots-no-provider` | `alloy` `=2.9.0`, default features off, exactly `std, contract, provider-http, reqwest, reqwest-rustls-tls, signer-local, sol-types, rpc-types` |
-| Packages added | 35 | 138 |
+| Packages added | 36 | 138 |
 | Advisory exceptions | none | RUSTSEC-2026-0387 and RUSTSEC-2024-0436, each with its own reason |
-| Our code | about 300 to 400 lines, about 1.5 days (an estimate, not measured) | less |
+| Our code | about 900 lines without tests | less |
 
 The counts are packages added to a tree that already holds the Zcash pins, resolved for Linux on
 2026-12-22.
@@ -60,9 +60,9 @@ The counts are packages added to a tree that already holds the Zcash pins, resol
 - The narrow client's risk is our own encoding code next to a hot key. The contract bounds it: `settle`
   pays an invoice key at most once, under a daily cap, and only when the settler key calls. The encoding is tested
   against published vectors.
-- The narrow client gives way to the fallback if there is no time for its 1.5 days before the demo.
-- The fallback is replaced on a third `alloy` major, on an advisory in the signing path without a fix, or
-  when it needs a Rust version the Zcash pins cannot follow.
+- The narrow client is built, so the fallback is not in use.
+- If it is ever used, the fallback is replaced on a third `alloy` major, on an advisory in the signing
+  path without a fix, or when it needs a Rust version the Zcash pins cannot follow.
 
 ### Contract tooling
 
