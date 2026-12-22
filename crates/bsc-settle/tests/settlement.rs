@@ -80,9 +80,11 @@ async fn an_account_without_code_is_not_a_contract_and_no_data_is_not_unpaid() {
     let refused = chain.is_settled(&payout(&chain)).await;
     assert_eq!(refused, Err(SettleError::Answer));
     // `paymentOf`: a node that does not answer has not said "not paid".
-    node.set(|s| (s.no_code, s.refuse_read) = (false, Some(("0xf25a0a89", "limit exceeded"))));
-    let refused = chain.is_settled(&payout(&chain)).await;
-    assert!(matches!(refused, Err(SettleError::Rpc(_))));
+    for text in ["limit exceeded", "execution reverted"] {
+        node.set(|s| (s.no_code, s.refuse_read) = (false, Some(("0xf25a0a89", text))));
+        let refused = chain.is_settled(&payout(&chain)).await;
+        assert!(matches!(refused, Err(SettleError::Rpc(_))), "{text}");
+    }
 }
 
 /// Such as the token's address, given in place of the contract's.
@@ -167,7 +169,11 @@ async fn a_payout_that_would_revert_or_cost_too_much_is_not_sent() {
     let contract = DEPLOYMENT.rsplit(':').next().unwrap();
     assert_eq!(refused, SettleError::FloatTooLow(contract.parse().unwrap()));
     let text = refused.to_string();
-    assert!(text.contains("too few tokens") && text.contains(contract));
+    assert!(
+        text.contains("too few tokens") && text.contains(contract),
+        "{text}"
+    );
+    assert!(text.ends_with("check its balance, then send it more"));
     // A revert without data has no name to show, and is not taken for one of the above.
     node.set(|s| s.revert = Some("0x"));
     let refused = chain.settle(&payout(&chain)).await.unwrap_err();

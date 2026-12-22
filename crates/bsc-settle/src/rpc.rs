@@ -446,6 +446,7 @@ mod tests {
                 "execution reverted",
                 " (error 0x01020304)",
             ),
+            ("limit exceeded", "limit exceeded", ""),
             ("no such key: /key-in-path", "(reason not shown)", ""),
         ] {
             let error = json!({ "code": 3, "message": text, "data": "0x0102030405" });
