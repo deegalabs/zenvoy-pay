@@ -33,8 +33,8 @@ pub struct State {
     pub fail_send: bool,
     /// Answers every read of the contract with no data, as an account without code does.
     pub no_code: bool,
-    /// Refuses every read of the contract with this text.
-    pub refuse_reads: Option<&'static str>,
+    /// Refuses the reads with this selector, with this text.
+    pub refuse_read: Option<(&'static str, &'static str)>,
     pub requests: Vec<Value>,
 }
 
@@ -68,7 +68,7 @@ impl Node {
             revert: None,
             fail_send: false,
             no_code: false,
-            refuse_reads: None,
+            refuse_read: None,
             requests: Vec::new(),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -139,8 +139,12 @@ fn reply(request: Value, state: &Mutex<State>) -> Result<Value, Value> {
         "eth_sendRawTransaction" => Ok(word("77")),
         "eth_call" if state.no_code => Ok(json!("0x")),
         "eth_call" => match &request["params"][0]["data"].as_str().unwrap()[..10] {
-            read if read != "0xe3f048c9" && state.refuse_reads.is_some() => {
-                Err(json!({ "code": 3, "message": state.refuse_reads }))
+            read if state
+                .refuse_read
+                .is_some_and(|(refused, _)| refused == read) =>
+            {
+                let text = state.refuse_read.map(|(_, text)| text);
+                Err(json!({ "code": 3, "message": text }))
             }
             "0x8da5cb5b" => Ok(word(&state.owner)),
             "0xab221a76" => Ok(word(&state.settler)),

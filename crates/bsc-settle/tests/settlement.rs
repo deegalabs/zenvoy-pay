@@ -79,20 +79,28 @@ async fn an_account_without_code_is_not_a_contract_and_no_data_is_not_unpaid() {
     assert!(matches!(refused, ConnectError::NotTheContract(_)));
     let refused = chain.is_settled(&payout(&chain)).await;
     assert_eq!(refused, Err(SettleError::Answer));
+    // `paymentOf`: a node that does not answer has not said "not paid".
+    node.set(|s| (s.no_code, s.refuse_read) = (false, Some(("0xf25a0a89", "limit exceeded"))));
+    let refused = chain.is_settled(&payout(&chain)).await;
+    assert!(matches!(refused, Err(SettleError::Rpc(_))));
 }
 
 /// Such as the token's address, given in place of the contract's.
 #[tokio::test]
-async fn a_contract_that_reverts_on_the_first_read_is_not_the_settlement_contract() {
+async fn a_contract_that_reverts_when_asked_who_runs_it_is_not_the_settlement_contract() {
     let node = Node::start();
-    node.set(|s| s.refuse_reads = Some("execution reverted"));
-    let refused = connect(&node).await.unwrap_err();
-    assert!(matches!(refused, ConnectError::NotTheContract(_)));
+    let contract = DEPLOYMENT.rsplit(':').next().unwrap().parse().unwrap();
+    // `owner()`, then `settler()`: another contract can have an owner.
+    for read in ["0x8da5cb5b", "0xab221a76"] {
+        node.set(|s| s.refuse_read = Some((read, "execution reverted")));
+        let refused = connect(&node).await.unwrap_err();
+        assert_eq!(refused, ConnectError::NotTheContract(contract));
 
-    // Any other refusal says nothing about the address.
-    node.set(|s| s.refuse_reads = Some("limit exceeded"));
-    let refused = connect(&node).await.unwrap_err();
-    assert!(matches!(refused, ConnectError::Rpc(RpcError::Node { .. })));
+        // Any other refusal says nothing about the address.
+        node.set(|s| s.refuse_read = Some((read, "limit exceeded")));
+        let refused = connect(&node).await.unwrap_err();
+        assert!(matches!(refused, ConnectError::Rpc(RpcError::Node { .. })));
+    }
 }
 
 #[tokio::test]
@@ -156,7 +164,14 @@ async fn a_payout_that_would_revert_or_cost_too_much_is_not_sent() {
     // `cast sig 'ERC20InsufficientBalance(address,uint256,uint256)'`
     node.set(|s| s.revert = Some("0xe450d38c"));
     let refused = chain.settle(&payout(&chain)).await.unwrap_err();
-    assert!(refused.to_string().contains("too few tokens"), "{refused}");
+    let contract = DEPLOYMENT.rsplit(':').next().unwrap();
+    assert_eq!(refused, SettleError::FloatTooLow(contract.parse().unwrap()));
+    let text = refused.to_string();
+    assert!(text.contains("too few tokens") && text.contains(contract));
+    // A revert without data has no name to show, and is not taken for one of the above.
+    node.set(|s| s.revert = Some("0x"));
+    let refused = chain.settle(&payout(&chain)).await.unwrap_err();
+    assert!(refused.to_string().ends_with("execution reverted"));
 
     for price in [0, 20_000_000_001] {
         node.set(|s| (s.revert, s.gas_price) = (None, price));

@@ -138,7 +138,9 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     assert!(matches!(refused, Err(ConnectError::NotTheContract(_))));
 
     let first = payout(&chain, "nonce-1");
-    assert_eq!(chain.settle(&first).await, Err(SettleError::FloatTooLow));
+    let refused = chain.settle(&first).await;
+    let empty = SettleError::FloatTooLow(contract.parse().unwrap());
+    assert_eq!(refused, Err(empty));
     anvil.send(&token, &["transfer(address,uint256)", &contract, cap]);
     assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::NotPaid));
     let tx = chain.settle(&first).await.unwrap();

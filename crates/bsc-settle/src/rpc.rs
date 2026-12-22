@@ -48,7 +48,7 @@ pub enum RpcError {
     TooLarge,
     #[error("the node's answer to {0} is not what the method returns")]
     Malformed(&'static str),
-    #[error("the node refused {method}: {code} {reason}{}", error_data(.selector))]
+    #[error("the node refused {method}: {code} {reason}{}", error_data(.reason, .selector))]
     Node {
         method: &'static str,
         code: i64,
@@ -66,9 +66,13 @@ impl RpcError {
     }
 }
 
-/// The selector as text, so that an error without a name here can be looked up.
-fn error_data(selector: &Option<[u8; 4]>) -> String {
-    selector.map_or_else(String::new, |s| format!(" (error {})", to_hex(&s)))
+/// The selector as text, so that an error without a name here can be looked up. Only of a revert: the
+/// data of any other refusal is the provider's own.
+fn error_data(reason: &str, selector: &Option<[u8; 4]>) -> String {
+    match selector {
+        Some(selector) if reason == REVERTED => format!(" (error {})", to_hex(selector)),
+        _ => String::new(),
+    }
 }
 
 pub struct RpcClient {
@@ -436,9 +440,13 @@ mod tests {
 
     #[tokio::test]
     async fn an_error_of_the_node_is_typed_and_its_text_is_not_kept() {
-        for (text, shown) in [
-            ("execution reverted: /key-in-path", "execution reverted"),
-            ("no such key: /key-in-path", "(reason not shown)"),
+        for (text, shown, data) in [
+            (
+                "execution reverted: /key-in-path",
+                "execution reverted",
+                " (error 0x01020304)",
+            ),
+            ("no such key: /key-in-path", "(reason not shown)", ""),
         ] {
             let error = json!({ "code": 3, "message": text, "data": "0x0102030405" });
             // A result next to the error does not count.
@@ -450,6 +458,8 @@ mod tests {
                 reason: shown,
                 selector: Some([1, 2, 3, 4]),
             };
+            let text = format!("the node refused eth_call: 3 {shown}{data}");
+            assert_eq!(refused.to_string(), text);
             assert_eq!(rpc.read(address(1), &[]).await, Err(refused));
         }
     }
