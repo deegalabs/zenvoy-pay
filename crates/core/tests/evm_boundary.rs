@@ -3,6 +3,9 @@
 //!
 //! It checks direct dependencies: the Zcash crates bring `secp256k1` in transitively for
 //! transparent addresses, which is not EVM code.
+//!
+//! The throwaway probes in `spikes/` are not in the workspace and may use any crate. A product crate that
+//! depends on one still fails, on `Cargo.lock`.
 
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used)]
@@ -59,6 +62,11 @@ fn is_evm(name: &str) -> bool {
     EVM_CRATES.contains(&name.as_str()) || EVM_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
+/// Whether the rule applies to a manifest, given its path from the root of the repository.
+fn is_checked(name: &str) -> bool {
+    !ADAPTERS.contains(&name) && !name.starts_with("spikes/")
+}
+
 fn evm_dependencies(manifest: &str) -> Vec<String> {
     let mut names: Vec<_> = common::dependencies(manifest)
         .into_iter()
@@ -87,7 +95,7 @@ fn chain_crates_appear_only_in_the_adapters() {
         assert!(names.iter().any(|n| n == expected), "{expected} not read");
     }
     for (path, name) in manifests.iter().zip(&names) {
-        if !ADAPTERS.contains(&name.as_str()) {
+        if is_checked(name) {
             let found = evm_dependencies(&std::fs::read_to_string(path).unwrap());
             assert!(found.is_empty(), "{name} depends on EVM crates: {found:?}");
         }
@@ -129,9 +137,23 @@ fn the_check_sees_every_way_to_declare_a_dependency() {
         assert!(!is_evm(name), "{name}");
     }
 
+    for name in [
+        "Cargo.toml",
+        "crates/merchant/Cargo.toml",
+        "crates/spikes/Cargo.toml",
+        "spikes-old/Cargo.toml",
+    ] {
+        assert!(is_checked(name), "{name}");
+    }
+    for name in ["crates/bsc-settle/Cargo.toml", "spikes/a/Cargo.toml"] {
+        assert!(!is_checked(name), "{name}");
+    }
+
     let package = |name: &str| {
         format!("[[package]]\nname = \"{name}\"\ndependencies = [\"sha2\", \"sha3 0.10.8\"]\n")
     };
     let lock = package("merchant") + &package("bsc-settle");
     assert_eq!(evm_in_lock(&lock), ["merchant"]);
+    // A path dependency on a spike puts its package in the lock file, where it is found.
+    assert_eq!(evm_in_lock(&package("some-spike")), ["some-spike"]);
 }
