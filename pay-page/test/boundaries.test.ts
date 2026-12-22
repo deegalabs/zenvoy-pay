@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { test } from "node:test";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+
+test("runtime budget and exact pins", () => {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  assert.ok(Object.keys(pkg.dependencies).length <= 2);
+  assert.equal(pkg.dependencies["qrcode-generator"], "2.0.4");
+  assert.equal(pkg.devDependencies.esbuild, "0.28.2");
+  assert.equal(pkg.devDependencies.typescript, "6.0.3");
+  assert.equal(pkg.devDependencies.jsqr, "1.4.0");
+  for (const version of Object.values(pkg.dependencies)) assert.match(String(version), /^\d+\.\d+\.\d+$/);
+});
+
+test("wallet SDK references stay inside wallets", () => {
+  function inspect(dir: string) {
+    for (const file of readdirSync(dir, { withFileTypes: true })) {
+      if (["node_modules", ".check"].includes(file.name)) continue;
+      if (dir === root && file.name === "wallets") continue;
+      const path = join(dir, file.name);
+      if (file.isDirectory()) inspect(path);
+      else if (file.isFile()) assert.ok(!readFileSync(path, "utf8").includes("@" + "noir-wallet"), path);
+    }
+  }
+  inspect(root);
+});
+
+test("the hosted page uses local scripts and styles under a restrictive CSP", () => {
+  for (const name of ["demo.html", "index.html", "production.html"]) {
+    const page = readFileSync(join(root, "hosted", name), "utf8");
+    assert.match(page, /http-equiv="Content-Security-Policy"/);
+    assert.doesNotMatch(page, /<meta\b[^>]*frame-ancestors/i);
+    for (const directive of ["default-src 'none'", "script-src 'self'", "style-src 'self'", "base-uri 'none'"]) {
+      assert.ok(page.includes(directive), directive);
+    }
+    assert.doesNotMatch(page, /unsafe-inline|unsafe-eval|\son\w+=|<style\b|\sstyle=|(?:src|href)="(?:https?:)?\/\//i);
+    const entry = name === "demo.html" ? "main" : "production";
+    assert.deepEqual(page.match(/<script\b[^>]*>/gi), [`<script type="module" src="./assets/${entry}.js">`]);
+  }
+  for (const dir of ["ui", "hosted", "core", "wallets"]) {
+    for (const name of readdirSync(join(root, dir)).filter(name => name.endsWith(".ts"))) {
+      const path = join(root, dir, name);
+      assert.doesNotMatch(readFileSync(path, "utf8"), /\b(?:innerHTML|outerHTML|insertAdjacentHTML|eval)\b/, path);
+    }
+  }
+});
+
+test("Node 24 and registry integrity are pinned for clean installs", () => {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  assert.equal(pkg.engines?.node, ">=24");
+  const { packages } = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
+  for (const name of [...Object.keys(pkg.dependencies), ...Object.keys(pkg.devDependencies)]) {
+    assert.ok(packages["node_modules/" + name], name);
+  }
+  for (const [path, entry] of Object.entries(packages)) {
+    if (!path) continue; // Local project
+    assert.equal(new URL(entry.resolved).origin, "https://registry.npmjs.org", path);
+    assert.match(entry.integrity, /^sha512-[A-Za-z0-9+/]{86}==$/, path);
+  }
+});
+
+test("Vercel covers every hosted path with the page policy and framing protections", () => {
+  const config = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8"));
+  assert.equal(config.outputDirectory, "hosted");
+  const rule = config.headers.find(rule => rule.source === "/(.*)");
+  const headers = Object.fromEntries(rule.headers.map(({ key, value }) => [key, value]));
+  for (const name of ["index.html", "production.html", "demo.html"]) {
+    const page = readFileSync(join(root, "hosted", name), "utf8");
+    const policy = page.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1];
+    assert.equal(headers["Content-Security-Policy"], policy + "; frame-ancestors 'none'", name);
+  }
+  assert.equal(headers["X-Frame-Options"], "DENY");
+  assert.equal(headers["Referrer-Policy"], "no-referrer");
+  assert.equal(headers["X-Content-Type-Options"], "nosniff");
+  assert.equal(headers["Permissions-Policy"], "camera=(), microphone=(), geolocation=(), payment=()");
+});
+
+test("the demo is labelled and production builds without payment or demo code", async () => {
+  const page = readFileSync(join(root, "hosted/demo.html"), "utf8");
+  assert.match(page, /<title>.*demo/i);
+  assert.match(page, />Demo<\/span>/);
+  assert.match(readFileSync(join(root, "README.md"), "utf8"), /^# .*demo/im);
+  const production = readFileSync(join(root, "hosted/production.html"), "utf8");
+  assert.match(production, /assets\/production\.js/);
+  const { build } = await import("esbuild");
+  const result = await build({ entryPoints: [join(root, "hosted/production.ts")], bundle: true, write: false });
+  assert.match(result.outputFiles[0].text, /Payments unavailable/);
+  assert.doesNotMatch(result.outputFiles[0].text, /FakeInvoiceSource|demoOptions|zcash:|NoirWallet/);
+});
+
+test("the hosted masthead has no board-specific desktop label", () => {
+  const page = readFileSync(join(root, "hosted/demo.html"), "utf8");
+  assert.doesNotMatch(page, /\bDesktop\b/);
+});
+
+test("the deploy root uses the disabled production entry and cannot simulate a receipt", () => {
+  const rootPage = readFileSync(join(root, "hosted/index.html"), "utf8");
+  assert.doesNotMatch(rootPage, /assets\/main\.js|zenvoy-checkout/);
+  assert.equal(rootPage, readFileSync(join(root, "hosted/production.html"), "utf8"));
+  assert.match(readFileSync(join(root, "hosted/demo.html"), "utf8"), /<title>Demo/);
+});
+
+test("both hosted entry scripts are included in the deploy build", () => {
+  const { scripts } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  const config = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8"));
+  assert.equal(config.buildCommand, "npm run build");
+  const args = scripts.build.split(/\s+/);
+  for (const required of ["hosted/main.ts", "hosted/production.ts", "--outdir=hosted/assets"]) {
+    assert.ok(args.includes(required), required);
+  }
+});
+
+test("deployment installs the lock without dependency lifecycle scripts", () => {
+  const config = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8"));
+  assert.equal(config.installCommand, "npm ci");
+  const npmrc = readFileSync(join(root, ".npmrc"), "utf8");
+  assert.match(npmrc, /^ignore-scripts=true$/m);
+  assert.match(npmrc, /^save-exact=true$/m);
+});
+
+test("local instructions link to the explicit demo and the versioned invoice profile", () => {
+  const guide = readFileSync(join(root, "README.md"), "utf8");
+  assert.match(guide, /http:\/\/127\.0\.0\.1:8080\/demo\.html/);
+  assert.match(guide, /\(spec\/v1\.md\)/);
+  assert.doesNotMatch(guide, /root page is a demo/i);
+});

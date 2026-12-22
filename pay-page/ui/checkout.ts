@@ -1,0 +1,323 @@
+import {
+  canPay, InvalidInvoice, invoiceMemo, MemoTooLong, regressed, validateInvoice, type Invoice, type InvoiceSource,
+} from "../core/invoice-source.ts";
+import { preparePayment, sendPayment } from "../core/payment.ts";
+import { WalletError, type Payment, type Wallet } from "../wallets/types.ts";
+import { div, el, notice } from "./elements.ts";
+import type { Encoder } from "./qr.ts";
+import { recovery, type Issue } from "./recovery.ts";
+import { checkout, reviewDialog, type Actions, type Notices, type Route } from "./request.ts";
+import { statusView } from "./status.ts";
+
+export interface CheckoutOptions {
+  source: InvoiceSource;
+  nonce: string;
+  walletName: string;
+  detected: boolean;
+  browser: Wallet;
+  mobile: Wallet;
+  uri: (payment: Payment) => string;
+  encoder: Encoder;
+  notices?: Notices;
+}
+
+// Preserve keyboard focus and open dialogs across unchanged polls.
+function snapshot(invoice: Invoice | null) {
+  return JSON.stringify(invoice, (_, value) => typeof value === "bigint" ? String(value) : value);
+}
+
+// Compare the original terms, independently of outages and balance updates.
+function changedQuote(first: Invoice, next: Invoice) {
+  return first.expiresAt !== next.expiresAt || first.address !== next.address || first.amountZatoshis !== next.amountZatoshis ||
+    first.network !== next.network || first.merchant !== next.merchant ||
+    first.resource !== next.resource || first.supportContact !== next.supportContact ||
+    first.payout.chain !== next.payout?.chain || first.payout.network !== next.payout.network ||
+    first.payout.amount !== next.payout.amount || first.payout.assetLabel !== next.payout.assetLabel;
+}
+
+async function readWithTimeout(source: InvoiceSource, nonce: string) {
+  const controller = new AbortController();
+  let timer: number | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      reject(new Error("Invoice read timed out"));
+      controller.abort();
+    }, 10_000);
+  });
+  try {
+    return await Promise.race([source.get(nonce, controller.signal), timeout]);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export class ZenvoyCheckout extends HTMLElement {
+  #options!: CheckoutOptions;
+  #invoice: Invoice | null = null;
+  #quote?: Invoice;
+  #issue?: Issue;
+  #progress?: Invoice;
+  #stopReason?: "CHANGED" | "REGRESSED";
+  #revision = 0;
+  #busy = false;
+  #latest: Invoice | null = null;
+  #poll?: number;
+  #deadline?: number;
+  #reading?: Promise<void>;
+  #content = div("");
+  #live = el("div", "sr-only announcements");
+
+  get #pendingKey() {
+    return "zenvoy:pending:" + this.#options.nonce;
+  }
+
+  #clearPending() {
+    try {
+      window.sessionStorage.removeItem(this.#pendingKey);
+    } catch {
+      // A stale marker keeps the next load blocked.
+    }
+  }
+
+  start(options: CheckoutOptions) {
+    window.clearInterval(this.#poll);
+    this.#invoice = null;
+    this.#quote = undefined;
+    this.#stopReason = undefined;
+    this.#progress = undefined;
+    this.#latest = null;
+    this.#reading = undefined;
+    this.#options = options;
+    this.#live.setAttribute("role", "status");
+    this.#live.setAttribute("aria-live", "polite");
+    this.#live.setAttribute("aria-atomic", "true");
+    this.replaceChildren(this.#content, this.#live);
+    try {
+      this.#issue = window.sessionStorage.getItem(this.#pendingKey) ? "UNKNOWN" : undefined;
+    } catch {
+      this.#issue = "UNKNOWN";
+    }
+    this.#render();
+    void this.#refresh();
+    this.#poll = window.setInterval(() => void this.#refresh(), 2000);
+  }
+
+  disconnectedCallback() {
+    window.clearInterval(this.#poll);
+    window.clearTimeout(this.#deadline);
+    this.#revision++;
+  }
+
+  get #stopped() {
+    return !!this.#stopReason || this.#invoice?.state === "SETTLED" || this.#invoice?.state === "EXPIRED";
+  }
+
+  #refresh(): Promise<void> {
+    if (this.#stopped) return Promise.resolve();
+    const options = this.#options;
+    this.#reading ??= this.#read().finally(() => {
+      if (options === this.#options) this.#reading = undefined;
+    });
+    return this.#reading;
+  }
+
+  async #read() {
+    const options = this.#options;
+    const { source, nonce } = options;
+    let invoice: Invoice | null = null;
+    let issue: Issue | undefined;
+    try {
+      if (nonce) {
+        invoiceMemo(nonce);
+        invoice = structuredClone(await readWithTimeout(source, nonce));
+        if (this.#stopped || !this.isConnected || options !== this.#options) return;
+        // Only a valid first read may establish the terms. On later reads
+        // even a malformed replacement must stop the checkout.
+        if (invoice && !this.#quote) validateInvoice(invoice, nonce);
+        if (invoice) this.#quote ??= invoice;
+        if (invoice && this.#quote && changedQuote(this.#quote, invoice)) {
+          invoice = null;
+          issue = "CHANGED";
+        } else if (invoice && invoice !== this.#quote) validateInvoice(invoice, nonce);
+      }
+      if (!invoice) issue ??= "EMPTY";
+    } catch (error) {
+      invoice = null;
+      issue = error instanceof MemoTooLong ? "INVALID_MEMO"
+        : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
+    }
+    if (this.#stopped || !this.isConnected || options !== this.#options) return;
+    if (invoice && this.#progress && regressed(this.#progress, invoice)) {
+      invoice = null;
+      issue = "REGRESSED";
+    }
+    if (invoice) this.#progress = invoice;
+    this.#latest = invoice;
+    if (invoice && snapshot(invoice) === snapshot(this.#invoice)) return;
+    if (!invoice && !this.#invoice && this.#issue === issue) return;
+
+    // An uncertain handoff must stay blocked even through a failed status poll.
+    const uncertain = this.#issue === "UNKNOWN" || this.#issue === "PENDING" || this.#issue === "OPENED";
+    if (issue === "CHANGED" || issue === "REGRESSED") {
+      this.#stopReason = issue;
+      if (uncertain) issue = "UNKNOWN";
+    } else if (uncertain && (!invoice || invoice.state === "CREATED" || invoice.state === "UNDERPAID")) {
+      return;
+    }
+    // Keep the quote that was actually rendered, even if a source reuses objects.
+    this.#invoice = this.#latest;
+    this.#issue = issue;
+    if (this.#stopped) window.clearInterval(this.#poll);
+    this.#render();
+  }
+
+  #check = async () => {
+    const revision = this.#revision;
+    await this.#refresh();
+    // A changed view already announces its new heading.
+    if (revision !== this.#revision) return;
+    const time = new Date().toISOString().slice(11, 19);
+    const message = this.#latest ? `Checked at ${time} UTC. No change.`
+      : "Cannot check invoice status.";
+    this.#feedback(message);
+  };
+
+  #feedback(message: string) {
+    this.#live.textContent = message;
+    const targets = this.#content.querySelectorAll(".feedback");
+    if (!targets.length) {
+      this.#content.firstElementChild?.append(div("feedback center", message));
+    }
+    for (const target of targets) target.textContent = message;
+  }
+
+  #resume = async () => {
+    if (this.#stopped || this.#busy || this.#issue === "UNKNOWN" || this.#issue === "PENDING") return;
+    const revision = this.#revision;
+    await this.#refresh();
+    if (revision !== this.#revision) return;
+    if (!this.#latest) {
+      this.#feedback("Cannot check invoice status. Try again before returning to the invoice.");
+      return;
+    }
+    // A protocol handler cannot tell us whether the payer cancelled. Only
+    // restore the latest validated quote after an explicit return and a read.
+    this.#clearPending();
+    this.#invoice = structuredClone(this.#latest);
+    this.#issue = undefined;
+    this.#render();
+  };
+
+  #render(explanation = "") {
+    this.#revision++;
+    window.clearTimeout(this.#deadline);
+    const dialog = this.#content.querySelector("dialog");
+    const focused = this.#content.contains(document.activeElement) || !!dialog?.open;
+    if (dialog?.open) {
+      explanation = this.#issue === "CHANGED" ? "The invoice changed. The dialog closed. Contact the merchant."
+        : this.#invoice ? "The invoice changed. The dialog closed." : "The invoice is unavailable. The dialog closed.";
+      if (this.#invoice && canPay(this.#invoice)) explanation += " Review the details again before paying.";
+      dialog.close("changed");
+    }
+    const invoice = this.#invoice;
+    const { nonce, walletName, detected, encoder, uri } = this.#options;
+    let view: HTMLElement;
+    if (!invoice || this.#issue) {
+      view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume, !!this.#stopReason);
+    } else {
+      const now = Date.now();
+      const payable = canPay(invoice, now);
+      const actions: Actions = {
+        walletName, detected, encoder, check: this.#check, notices: this.#options.notices,
+        container: this.#content,
+        href: payable ? uri(preparePayment(invoice, nonce, now)) : "",
+        review: route => this.#review(invoice, route),
+      };
+      if (!payable && (invoice.state === "CREATED" || invoice.state === "UNDERPAID")) {
+        this.#invoice = { ...invoice, state: "EXPIRED" };
+        window.clearInterval(this.#poll);
+      }
+      view = invoice.state === "CREATED" && payable ? checkout(invoice, actions)
+        : statusView(this.#invoice!, actions);
+      if (payable) {
+        this.#deadline = window.setTimeout(() => this.#render(),
+          Math.min(2_147_483_647, Math.max(0, invoice.expiresAt - Date.now())));
+      }
+    }
+
+    if (this.#stopReason && this.#issue === "UNKNOWN") {
+      explanation = this.#stopReason === "REGRESSED"
+        ? "Payment status moved backwards. Contact the merchant. Do not send again."
+        : "This invoice changed. Contact the merchant. Do not send again.";
+    }
+    if (explanation) view.prepend(notice(explanation));
+    this.#content.replaceChildren(view);
+    const title = view.querySelector("h1")!;
+    document.title = (this.#options.notices ? "Demo · " : "") + title.innerText + " · Testnet · zenvoy402";
+    this.#live.textContent = "";
+    if (focused) {
+      title.tabIndex = -1;
+      title.focus();
+    }
+    // Give the mounted live region a frame before its first message. A
+    // focused heading speaks for itself, so announce only additional context.
+    const revision = this.#revision;
+    window.requestAnimationFrame(() => {
+      if (this.#revision !== revision || this.#live.textContent) return;
+      this.#live.textContent = focused ? explanation : [title.innerText, explanation].filter(Boolean).join(". ");
+    });
+  }
+
+  #review(invoice: Invoice, route: Route) {
+    if (this.#busy || this.#issue || this.#invoice !== invoice || !canPay(invoice)) return;
+    const name = route === "mobile" ? "Mobile wallet" : this.#options.walletName + " review";
+    const dialog = reviewDialog(invoice, name, this.#options.notices?.review,
+      review => void this.#handoff(invoice, route, review),
+      () => {
+        if (this.#invoice === invoice) this.#feedback("Cancelled. Wallet request closed.");
+      });
+    this.#content.append(dialog);
+    dialog.showModal();
+  }
+
+  async #handoff(invoice: Invoice, route: Route, dialog: HTMLDialogElement) {
+    // Keep Cancel and Escape available through the final read. A changed
+    // invoice closes the review with the same notice as an automatic poll.
+    await this.#refresh();
+    if (!dialog.open || !this.isConnected || this.#busy || this.#invoice !== invoice || this.#issue) return;
+    dialog.close("continue");
+    this.#busy = true;
+    this.#issue = "PENDING";
+    this.#render();
+    const revision = this.#revision;
+    const current = () => this.isConnected && this.#revision === revision;
+    try {
+      // Persist only the nonce marker, before any asynchronous wallet work.
+      window.sessionStorage.setItem(this.#pendingKey, "1");
+      const result = await sendPayment(invoice, this.#options.nonce, this.#options[route],
+        () => current() && snapshot(invoice) === snapshot(this.#latest));
+      if (current() && "noTxid" in result) {
+        this.#issue = "OPENED";
+        this.#render();
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof InvalidInvoice || (error instanceof WalletError && error.reason !== "UNKNOWN")) {
+        this.#clearPending();
+      }
+      if (error instanceof InvalidInvoice) {
+        this.#invoice = this.#latest;
+        this.#issue = undefined;
+        this.#render(this.#invoice ? "The invoice changed or expired. The wallet request stopped." : "");
+      } else {
+        this.#issue = error instanceof WalletError ? error.reason : "UNKNOWN";
+        this.#render();
+      }
+    } finally {
+      this.#busy = false;
+    }
+    if (this.isConnected) await this.#refresh();
+  }
+}
+
+customElements.define("zenvoy-checkout", ZenvoyCheckout);
