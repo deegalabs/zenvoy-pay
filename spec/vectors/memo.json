@@ -1,0 +1,21 @@
+{
+  "accepted": [
+    { "nonce": "Zx9_abc-123", "memo": "x402:v1:nonce=Zx9_abc-123" },
+    { "nonce": "a", "memo": "x402:v1:nonce=a" },
+    { "nonce": "-_", "memo": "x402:v1:nonce=-_" },
+    { "nonce": "AAECAwQFBgcICQoLDA0ODw", "memo": "x402:v1:nonce=AAECAwQFBgcICQoLDA0ODw" },
+    { "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "memo": "x402:v1:nonce=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+  ],
+  "refused": [
+    "",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "has space",
+    "a+b",
+    "a/b",
+    "a=",
+    "a.b",
+    "a%20",
+    "\u00e9",
+    "a\n"
+  ]
+}
