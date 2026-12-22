@@ -15,15 +15,19 @@ testnet only (chain id 97). Not audited by a third party.
 
 | Key | Signs | Kept | Bounded by |
 |---|---|---|---|
-| settler | `settle` | facilitator host | registered merchants, daily cap, float, pause |
+| settler | `settle` | facilitator host | the tokens that leave: only to registered merchants, within the daily cap and the float, until paused |
 | owner | merchants, cap, pause, ownership transfer | off the facilitator host | nothing on chain |
-| deployer | the deployment | anywhere | keeps no role and no tokens, if it is neither of the other two addresses |
+| deployer | the deployment | anywhere | after a complete run, no role and no tokens, if it is neither of the other two addresses |
 
 Limits to know:
 
 - The cap counts per UTC day, so up to twice the cap can leave within minutes around 00:00 UTC.
 - The settler is fixed at deployment. If its key leaks: pause, then deploy again. The old float stays in the old
   contract, which is acceptable only because the token has no value.
+- `settled` says an invoice key was used, not who was paid. Before closing an invoice, compare `paymentOf` with
+  `paymentHash(merchant, amount)` for that invoice.
+- A nonce must never be used for two invoices, not even after a database restore: the second could not be paid.
+- The key includes the chain id. If a chain changed its id, the contract would treat old invoices as unpaid.
 - Each deployment has its own record of paid invoices. An invoice must store the contract address it is settled on.
 
 ## Pins
@@ -53,13 +57,16 @@ decimals. Without `--broadcast` both commands only simulate.
 ```sh
 export OWNER=0x... SETTLER=0x... DAILY_CAP=... FLOAT=... SUPPLY=...
 forge script script/Deploy.s.sol --rpc-url "$RPC" --legacy --slow \
-    --sender "$DEPLOYER" --keystore "$DEPLOYER_KEYSTORE" --password-file "$PASSWORD_FILE" --broadcast
+    --sender "$DEPLOYER" --keystore "$DEPLOYER_KEYSTORE" --password-file "$DEPLOYER_PASSWORD_FILE" --broadcast
 
 # With the owner key, not on the facilitator host:
 export SETTLEMENT=0x... MERCHANT=0x...
 forge script script/RegisterMerchant.s.sol --rpc-url "$RPC" --legacy --slow \
-    --sender "$OWNER" --keystore "$OWNER_KEYSTORE" --password-file "$PASSWORD_FILE" --broadcast
+    --sender "$OWNER" --keystore "$OWNER_KEYSTORE" --password-file "$OWNER_PASSWORD_FILE" --broadcast
 ```
 
-The deployment is refused, before anything is sent, when `SETTLER` equals `OWNER` or the chain is not BSC testnet (or a
-local chain, 31337). What is not sent to the contract as float goes to the owner.
+Take the payout address from the merchant directly, over a channel that does not pass through the facilitator host, and
+compare it with the address the host has before signing the registration.
+
+Both scripts refuse any chain but BSC testnet and a local one (31337). The deployment is refused, before anything is
+sent, when `SETTLER` equals `OWNER`. What is not sent to the contract as float goes to the owner.

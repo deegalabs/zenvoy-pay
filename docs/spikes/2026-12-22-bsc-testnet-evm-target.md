@@ -16,12 +16,12 @@ Opcode probes by `eth_call` with raw init code, on two public endpoints that run
 | `CLZ` | osaka | runs |
 | `0x0c` (undefined, control) | none | refused as an invalid opcode |
 
-`Settlement` compiled for cancun, prague and osaka has the same size (3,479 bytes of creation code) and the same bytes
+`Settlement` compiled for cancun, prague and osaka has the same size (3,629 bytes of creation code) and the same bytes
 up to the metadata trailer, which records the target. The choice changes no instruction in this contract.
-`eth_estimateGas` for its creation succeeds on chain 97: 745,879 gas for each target.
+`eth_estimateGas` for its creation succeeds on chain 97: 778,639 gas for each target.
 
-`forge script script/Deploy.s.sol` against chain 97, without `--broadcast`, simulates to the end: about 1.81 million
-gas for the four transactions, 0.00018 tBNB at the 0.1 gwei the endpoint reports.
+`forge script script/Deploy.s.sol` against chain 97, without `--broadcast`, simulates to the end: about 1.85 million
+gas for the four transactions, 0.00019 tBNB at the 0.1 gwei the endpoint reports.
 
 On a local `anvil` with chain id 97, the whole path runs with legacy (type 0) transactions: deploy, register with the
 owner key, settle, and a second settle refused.
