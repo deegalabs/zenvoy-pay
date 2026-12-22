@@ -202,6 +202,9 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     let refused = BscSettlement::connect(&params, &url, &key).await;
     assert!(matches!(refused, Err(ConnectError::WrongChain { .. })));
     params.chain_id = LOCAL_CHAIN_ID;
+    let refused = BscSettlement::connect(&params, &url, &key).await;
+    assert!(matches!(refused, Err(ConnectError::WrongToken { .. })));
+    params.token = Some(address_bytes(&token));
     let refused = BscSettlement::connect(&params, &url, &secret(OWNER_KEY)).await;
     assert!(matches!(refused, Err(ConnectError::SettlerIsOwner(_))));
     let chain = BscSettlement::connect(&params, &url, &key).await.unwrap();

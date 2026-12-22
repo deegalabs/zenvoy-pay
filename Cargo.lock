@@ -809,7 +809,9 @@ dependencies = [
  "anyhow",
  "bsc-settle",
  "clap",
+ "hex",
  "pay-core",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

@@ -39,8 +39,8 @@ pub struct SettlementParams {
     pub chain_id: u64,
     /// The deployed settlement contract. `None` on a chain without one.
     pub contract: Option<[u8; 20]>,
-    /// The token that contract pays in (a mock), for people and pages to name: a payout is sent to the
-    /// contract, which knows its token. `None` on a chain without one.
+    /// The token that contract must pay in (a mock): the adapter does not start otherwise. A payout is sent
+    /// to the contract, not to the token. `None` on a chain without one.
     pub token: Option<[u8; 20]>,
     pub token_decimals: u8,
 }

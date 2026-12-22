@@ -164,10 +164,19 @@ fn only_dev_dependencies_turn_on_the_fake_settlement() {
     let parent = common::root().join("crates/bsc-settle/src/lib.rs");
     let parent = std::fs::read_to_string(parent).unwrap();
     assert!(parent.contains("#[cfg(feature = \"fake\")]\npub mod fake;"));
+    // A release that has it anyway, from test targets in the same build, does not compile.
+    let guard = "\n#[cfg(all(feature = \"fake\", not(debug_assertions)))]\ncompile_error!(";
+    assert!(parent.contains(guard));
     for path in common::files(&common::root(), &|n| n == "Cargo.toml") {
         let mut manifest: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
         manifest.remove("dev-dependencies");
         let name = common::rel(&path);
+        // The guard looks at the debug assertions, so no profile may set them.
+        let profiles = manifest.get("profile").map(toml::Value::to_string);
+        assert!(
+            !profiles.is_some_and(|p| p.contains("debug-assertions")),
+            "{name}"
+        );
         // A feature may turn on another one, of the crate or of a dependency.
         let own = manifest.get("features").and_then(toml::Value::as_table);
         for turned_on in own.into_iter().flat_map(toml::Table::values) {

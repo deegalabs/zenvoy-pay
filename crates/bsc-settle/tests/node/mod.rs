@@ -18,6 +18,7 @@ pub const OWNER: &str = "f39fd6e51aad88f6f4ce6ab8827279cfffb92266";
 pub const SETTLER: &str = "70997970c51812dc3a010c7d01b50e0d17dc79c8";
 pub const SETTLER_KEY: &str = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 pub const CONTRACT: [u8; 20] = [0x5e; 20];
+pub const TOKEN: [u8; 20] = [0x70; 20];
 
 /// What the node answers. Change it through [`Node::set`].
 #[derive(Clone)]
@@ -25,6 +26,7 @@ pub struct State {
     pub chain_id: u64,
     pub owner: String,
     pub settler: String,
+    pub token: String,
     /// `paymentOf` of every invoice.
     pub payment: String,
     pub gas_price: u64,
@@ -63,6 +65,7 @@ impl Node {
             chain_id: TESTNET.settlement.chain_id,
             owner: OWNER.to_owned(),
             settler: SETTLER.to_owned(),
+            token: hex::encode(TOKEN),
             payment: String::new(),
             gas_price: 1_000_000_000,
             revert: None,
@@ -148,6 +151,7 @@ fn reply(request: Value, state: &Mutex<State>) -> Result<Value, Value> {
             }
             "0x8da5cb5b" => Ok(word(&state.owner)),
             "0xab221a76" => Ok(word(&state.settler)),
+            "0xfc0c546a" => Ok(word(&state.token)),
             "0xe3f048c9" => match state.revert {
                 Some(data) => {
                     Err(json!({ "code": 3, "message": "execution reverted", "data": data }))
@@ -168,9 +172,10 @@ pub fn secret(text: &str) -> Secret {
     pay_core::secrets::load(file.path()).unwrap()
 }
 
-/// The testnet's parameters with the fake node's contract.
+/// The testnet's parameters with the fake node's contract and token.
 pub fn params() -> SettlementParams {
     let mut params = TESTNET.settlement;
     params.contract = Some(CONTRACT);
+    params.token = Some(TOKEN);
     params
 }

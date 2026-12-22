@@ -15,6 +15,8 @@ const PAYMENT_OF: Selector = [0xf2, 0x5a, 0x0a, 0x89];
 pub(crate) const OWNER: Selector = [0x8d, 0xa5, 0xcb, 0x5b];
 /// `settler()`
 pub(crate) const SETTLER: Selector = [0xab, 0x22, 0x1a, 0x76];
+/// `token()`
+pub(crate) const TOKEN: Selector = [0xfc, 0x0c, 0x54, 0x6a];
 
 /// `ERC20InsufficientBalance(address,uint256,uint256)` of ERC-6093: an error of the token. In a payout
 /// the tokens leave the contract, so it is the contract that holds too few.
@@ -197,6 +199,7 @@ mod tests {
             (PAYMENT_OF, "paymentOf"),
             (OWNER, "owner"),
             (SETTLER, "settler"),
+            (TOKEN, "token"),
         ] {
             assert!(functions.contains(&(selector, name.to_owned())), "{name}");
         }

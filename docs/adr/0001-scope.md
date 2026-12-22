@@ -49,7 +49,7 @@ depend on the service that uses it.
 ### The client inside `bsc-settle`
 
 The whole surface is one write (`settle`), one contract read (`paymentOf`), receipts, and what sending needs
-and what the start-up check reads: chain id, account nonce, gas price, and the contract's owner and settler.
+and what the start-up check reads: chain id, account nonce, gas price, and the contract's owner, settler and token.
 
 | | Narrow client (primary) | `alloy` (fallback) |
 |---|---|---|
@@ -99,8 +99,9 @@ Chosen on 2026-12-22:
   merchants from the float for payments that never happened, within the daily cap. They can put their own address
   in new invoices, so that the ZEC of those payments goes to them. They cannot spend the ZEC already received.
 - **Only the payer's Zcash address stays hidden.** The merchant's address and the amount of every payout are
-  public on BSC. Time and amount can link a payout to a request that someone else observed. The facilitator
-  can test the request digest against URLs it guesses.
+  public on BSC. Time and amount can link a payout to a request that someone else observed. The nonce, its
+  hash or the invoice key names its payout exactly (`spec/v1.md`, section 2.2). The facilitator can test the
+  request digest against URLs it guesses.
 - **No refunds.** A late, short or surplus payment is kept and reported. It cannot be returned, because the
   payment does not show who sent it.
 - **Serving from the mempool is a risk of the merchant**, who is not paid out if the payment is not mined in

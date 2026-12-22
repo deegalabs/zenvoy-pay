@@ -3,7 +3,8 @@
 //! moments a real node does.
 //!
 //! It leaves out what the types already exclude, a zero amount and another chain, and does not check
-//! whom the owner registers.
+//! whom the owner registers. Unlike two adapters of one deployment, two fakes do not share their payouts:
+//! a test of a restart keeps the same one.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -55,6 +56,7 @@ struct Chain {
     sent: u64,
     holding: bool,
     fault: Option<Fault>,
+    read_fault: bool,
     calls: Vec<Call>,
 }
 
@@ -112,6 +114,12 @@ impl FakeSettlement {
         self.chain().fault = Some(fault);
     }
 
+    /// The next [`Settlement::is_settled`] or [`Settlement::receipt`] gets no answer, which says nothing
+    /// about the payout.
+    pub fn fail_next_read(&self) {
+        self.chain().read_fault = true;
+    }
+
     /// From now on payouts wait until [`Self::mine`].
     pub fn hold(&self) {
         self.chain().holding = true;
@@ -151,6 +159,15 @@ impl FakeSettlement {
 }
 
 impl Chain {
+    /// Every read asks here first.
+    fn read(&mut self, call: Call) -> Result<(), SettleError> {
+        self.calls.push(call);
+        if std::mem::take(&mut self.read_fault) {
+            return Err(RpcError::Timeout.into());
+        }
+        Ok(())
+    }
+
     /// The checks of the contract's `settle`, in its order. The transfer comes last there, so the
     /// float does here.
     fn check(&self, order: &Order, contract: Address) -> Result<(), SettleError> {
@@ -241,14 +258,14 @@ impl Settlement for FakeSettlement {
         own(&self.deployment, payout)?;
         let key = self.invoice_key(&payout.nonce_hash);
         let mut chain = self.chain();
-        chain.calls.push(Call::IsSettled(key));
+        chain.read(Call::IsSettled(key))?;
         let paid = chain.payment_of.get(&key).copied().unwrap_or_default();
         Ok(payout_state(&paid, payout))
     }
 
     async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, SettleError> {
         let mut chain = self.chain();
-        chain.calls.push(Call::Receipt(tx));
+        chain.read(Call::Receipt(tx))?;
         Ok(chain.receipts.get(&tx).copied())
     }
 }

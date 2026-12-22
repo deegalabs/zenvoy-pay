@@ -81,6 +81,21 @@ async fn an_error_of_settle_does_not_tell_whether_it_was_sent() {
     }
 }
 
+/// "No answer" is not "not paid", and not "paid" either.
+#[tokio::test]
+async fn a_read_without_an_answer_is_an_error_and_the_next_one_answers() {
+    let chain = chain(CONTRACT);
+    let asked = payout(&chain, "nonce", MERCHANT, "5");
+    let lost = SettleError::Rpc(RpcError::Timeout);
+    chain.fail_next_read();
+    let tx = chain.settle(&asked).await.unwrap();
+    assert_eq!(chain.is_settled(&asked).await, Err(lost.clone()));
+    assert_eq!(chain.is_settled(&asked).await, Ok(PayoutState::PaidAsAsked));
+    chain.fail_next_read();
+    assert_eq!(chain.receipt(tx).await, Err(lost));
+    assert!(chain.receipt(tx).await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn the_fake_refuses_another_deployment_before_any_call() {
     let chain = chain(CONTRACT);

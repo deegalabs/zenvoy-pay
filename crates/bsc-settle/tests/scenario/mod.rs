@@ -1,6 +1,6 @@
 //! What the contract refuses, in which order, and what it records. The same steps run against the fake
 //! (`tests/fake.rs`) and against the real contract (`tests/anvil.rs`), so the fake refuses no less.
-//! Reads that fail are not part of the steps, and the fake cannot make one fail yet.
+//! Reads that fail are not part of the steps; a test of the caller makes them with `fail_next_read`.
 
 use bsc_settle::{Address, SettleError, TokenAmount};
 use pay_core::settlement::{Payout, PayoutOf, PayoutState, PayoutTxId, Settlement};

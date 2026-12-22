@@ -1,6 +1,12 @@
 //! Settlement adapter for BSC testnet: the one crate of the workspace that holds EVM code
 //! (ADR-0001). The code is EVM-generic; `crates/README.md` says what another EVM chain needs.
 
+// `cargo test` turns the feature on for every crate that it builds, the facilitator's binary too.
+#[cfg(all(feature = "fake", not(debug_assertions)))]
+compile_error!(
+    "the feature `fake` is for tests: build a release without it and without test targets"
+);
+
 mod abi;
 #[cfg(feature = "fake")]
 pub mod fake;
@@ -56,6 +62,8 @@ pub enum ConnectError {
     ChainNotAllowed(#[from] ChainNotAllowed),
     #[error("no settlement contract is configured for this network")]
     NoContract,
+    #[error("no payout token is configured for this network")]
+    NoToken,
     #[error("BSC node: {0}")]
     Rpc(#[from] RpcError),
     #[error("the node is on chain {node}, not on chain {expected}")]
@@ -66,6 +74,11 @@ pub enum ConnectError {
     SettlerIsOwner(Address),
     #[error("the settler key is for {key}, but the contract's settler is {contract}")]
     NotTheSettler { key: Address, contract: Address },
+    #[error("the configured token is {configured}, but the contract pays in {contract}")]
+    WrongToken {
+        configured: Address,
+        contract: Address,
+    },
 }
 
 /// Why a call failed. None of these means that nothing was sent: ask
@@ -91,7 +104,8 @@ pub enum SettleError {
 
 impl BscSettlement {
     /// The only way to get an adapter, so its checks cannot be skipped: the node is on the
-    /// configured chain, and the key is the contract's settler and not its owner.
+    /// configured chain, the key is the contract's settler and not its owner, and the contract pays in
+    /// the configured token.
     pub async fn connect(
         params: &SettlementParams,
         rpc_url: &Secret,
@@ -103,6 +117,8 @@ impl BscSettlement {
         let chain = ChainId::new(params.chain_id)?;
         let contract = params.contract.and_then(Address::from_bytes);
         let contract = contract.ok_or(ConnectError::NoContract)?;
+        let configured = params.token.and_then(Address::from_bytes);
+        let configured = configured.ok_or(ConnectError::NoToken)?;
 
         let node = rpc.chain_id().await?;
         if node != chain.get() {
@@ -118,6 +134,13 @@ impl BscSettlement {
             return Err(ConnectError::NotTheSettler {
                 key: key.address(),
                 contract: settler,
+            });
+        }
+        let token = address_at(&rpc, contract, &abi::TOKEN).await?;
+        if token != configured {
+            return Err(ConnectError::WrongToken {
+                configured,
+                contract: token,
             });
         }
         Ok(Self {
