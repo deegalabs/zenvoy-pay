@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
+    "test:qr": "node test/qr.test.ts --require-encoder",
     "check": "tsc --noEmit",
     "build": "esbuild hosted/main.ts --bundle --format=esm --target=es2022 --outfile=hosted/assets/main.js"
   },
