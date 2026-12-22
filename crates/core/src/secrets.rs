@@ -119,7 +119,9 @@ mod tests {
 
     #[test]
     fn a_mode_wider_than_0600_is_refused() {
-        for mode in [0o640, 0o604, 0o620, 0o602, 0o610, 0o601, 0o700, 0o644] {
+        for mode in [
+            0o640, 0o604, 0o620, 0o602, 0o610, 0o601, 0o700, 0o644, 0o4600, 0o1600,
+        ] {
             let (_dir, path) = file(b"value", mode);
             match load(&path) {
                 Err(SecretError::Mode(got)) => assert_eq!(got, mode),
@@ -160,6 +162,23 @@ mod tests {
         assert!(load_owned_by(&path, owner).is_ok());
         let other = load_owned_by(&path, owner + 1);
         assert!(matches!(other, Err(SecretError::Owner(uid)) if uid == owner));
+    }
+
+    /// `load` itself compares with the user of this process, not with the file's own owner.
+    #[test]
+    fn load_refuses_a_file_this_process_does_not_own() {
+        let (_dir, own) = file(b"value", 0o600);
+        // Root can give a file away; anyone else finds one that belongs to root.
+        let (path, owner) = if rustix::process::geteuid().is_root() {
+            std::os::unix::fs::chown(&own, Some(1), None).unwrap();
+            (own, 1)
+        } else {
+            let path = PathBuf::from("/etc/passwd");
+            let owner = fs::metadata(&path).unwrap().uid();
+            (path, owner)
+        };
+        assert_ne!(owner, rustix::process::geteuid().as_raw());
+        assert!(matches!(load(&path), Err(SecretError::Owner(uid)) if uid == owner));
     }
 
     #[test]

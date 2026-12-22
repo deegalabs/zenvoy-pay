@@ -1,28 +1,16 @@
 #!/usr/bin/env bash
-# Checks on tracked files that need no toolchain:
-# - no phrase of banned-terms.txt, in any case, in any other tracked file. It matches within one
-#   line; a claim in other words, or split over two lines, is left to review;
-# - every action of every workflow is pinned by full commit SHA.
+# Checks on tracked files that need only git and Python 3.11 or later:
+# - no phrase of banned-terms.txt in any other tracked file;
+# - every action of every workflow is pinned by full commit SHA;
+# - nothing in the repository can replace a Zcash pin;
+# - the vendored vectors are the files that were vendored.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-list=.github/ci/banned-terms.txt
-[ -s "$list" ] || { echo "$list is missing or empty"; exit 1; }
-if grep -qE '^[[:space:]]*$' "$list"; then
-  echo "$list has an empty line, which matches everything"
-  exit 1
-fi
-
 fail=0
 
-# git grep: 0 found, 1 not found, anything else is an error.
-status=0
-git grep -n -i -F -f "$list" -- . ":(exclude)$list" || status=$?
-case $status in
-  0) echo "banned phrase found (list: $list)"; fail=1 ;;
-  1) ;;
-  *) echo "git grep failed"; exit "$status" ;;
-esac
+.github/ci/banned-phrases.py || fail=1
+.github/ci/compare-pins.py . || fail=1
 
 status=0
 # Every line that is not a comment and holds the word, so unusual YAML is refused, not missed.
@@ -30,6 +18,20 @@ uses=$(git grep -n -E '^[[:space:]]*([^#[:space:]].*)?\buses\b' -- '.github/*.ym
 [ "$status" -eq 0 ] || { echo "no workflow action found"; exit 1; }
 if grep -vE '^[^:]+:[0-9]+: +(- )?uses: [A-Za-z0-9_./-]+@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$uses"; then
   echo "action not pinned as 'uses: owner/name@<40 hex> # vX.Y.Z'"
+  fail=1
+fi
+# A coded character, or any escape in a quoted key, can spell a word that the search above does not see.
+status=0
+git grep -n -E '\\[uUx][0-9a-fA-F]|(^|[{,?-])[[:space:]]*"[^"]*\\' -- '.github/*.yml' '.github/*.yaml' || status=$?
+case $status in
+  0) echo "no coded character in a workflow, and no backslash in a quoted key"; fail=1 ;;
+  1) ;;
+  *) echo "git grep failed"; exit "$status" ;;
+esac
+
+vectors=$(cd spec/vectors && find x402 -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
+if ! diff spec/vectors/x402.sha256 - <<<"$vectors"; then
+  echo "spec/vectors/x402 is not what spec/vectors/x402.sha256 lists"
   fail=1
 fi
 

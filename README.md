@@ -27,6 +27,7 @@ CI runs the same commands on every pull request:
 
 ```sh
 .github/ci/check-repo.sh
+.github/ci/test-check-repo.py
 cargo build --workspace --locked
 cargo test --workspace --locked
 cargo fmt --all -- --check
