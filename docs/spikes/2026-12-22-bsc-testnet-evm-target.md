@@ -68,3 +68,5 @@ transaction below is legacy (type 0) and was mined, so chain 97 accepts that typ
 
 Keep `evm_version = "cancun"`: BSC testnet runs it, and a newer target gains nothing here. The prague and osaka builds
 were not deployed: outside the metadata trailer, they are byte for byte the cancun build.
+
+Proofs by milestone: [`evidence/PROOF.md`](../../evidence/PROOF.md).

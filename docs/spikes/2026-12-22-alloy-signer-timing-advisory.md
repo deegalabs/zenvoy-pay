@@ -107,3 +107,5 @@ all four limbs are zero. The service's release profile does not turn these check
 `spikes/alloy-fallback/run-ct.sh`; raw output in
 [`output/ct.txt`](../../spikes/alloy-fallback/output/ct.txt), with one line per
 call stack.
+
+Proofs by milestone: [`evidence/PROOF.md`](../../evidence/PROOF.md).

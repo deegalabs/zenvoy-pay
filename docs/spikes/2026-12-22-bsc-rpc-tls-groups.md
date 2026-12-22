@@ -50,3 +50,5 @@ Commands, probe code and raw output: [`spikes/network`](../../spikes/network/REA
 
 - Which endpoint the product will use.
 - That the answer holds over time: each endpoint can sit behind several servers, and each was read a few times in minutes.
+
+Proofs by milestone: [`evidence/PROOF.md`](../../evidence/PROOF.md).
