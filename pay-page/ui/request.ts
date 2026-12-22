@@ -147,7 +147,10 @@ export function checkout(invoice: Invoice, actions: Actions) {
     el("footer", "stack rule", disclosure(invoice)));
 }
 
-export function reviewDialog(invoice: Invoice, name: string, notice: string | undefined, proceed: () => void, cancel: () => void) {
+export function reviewDialog(
+  invoice: Invoice, name: string, notice: string | undefined,
+  proceed: (dialog: HTMLDialogElement) => void, cancel: () => void,
+) {
   const balance = invoice.state === "UNDERPAID";
   const amount = amountZec(due(invoice)) + " ZEC";
   const title = el("h2", "", "Review before opening your wallet");
@@ -156,8 +159,10 @@ export function reviewDialog(invoice: Invoice, name: string, notice: string | un
   title.id = "review-title";
   const cancelButton = button("Cancel", () => dialog.close());
   const submit = button("Continue to wallet", () => {
-    dialog.close("continue");
-    proceed();
+    if (submit.ariaDisabled === "true") return;
+    submit.ariaDisabled = "true";
+    submit.textContent = "Checking invoice…";
+    proceed(dialog);
   }, "btn light");
   const detail = div("stack",
     div("", div("value", amount), p("Shielded Zcash · Testnet · Test coins")),

@@ -118,6 +118,32 @@ test("polls render each state and announce changes, including settlement evidenc
   }
 });
 
+test("the final status check keeps the review cancellable and explains a changed amount", async () => {
+  for (const cancel of [true, false]) {
+    const { view, options } = await mount();
+    const invoice = (await options.source.get(sampleNonce))!;
+    const read = Promise.withResolvers<Invoice>();
+    options.source = { get: () => read.promise };
+    const connect = mock.method(options.browser, "connect");
+    view.clickButton("Pay with NoirWallet");
+    const dialog = view.querySelector("dialog");
+    view.clickButton("Continue to wallet");
+    assert.equal(dialog.open, true);
+    if (cancel) view.clickButton("Cancel");
+    read.resolve(cancel ? invoice : { ...invoice, amountZatoshis: 1n });
+    await setImmediate();
+    assert.equal(connect.mock.callCount(), 0);
+    assert.equal(view.querySelector("dialog"), undefined);
+    if (cancel) {
+      assert.match(view.querySelector(".announcements").textContent, /Cancelled/);
+    } else {
+      assert.match(view.querySelector(".announcements").textContent, /invoice changed/);
+      assert.match(view.querySelector(".notice").textContent, /Review the details again/);
+      assert.equal(globals.document.activeElement, view.querySelector("h1"));
+    }
+  }
+});
+
 test("a changed quote during wallet connection cancels the handoff before pay", async () => {
   const { view, options } = await mount();
   const original = (await options.source.get(sampleNonce))!;
@@ -139,6 +165,7 @@ test("a changed quote during wallet connection cancels the handoff before pay", 
   await setImmediate();
   assert.equal(pay.mock.callCount(), 0);
   assert.ok(view.textContent.includes("0.00000001 ZEC"));
+  assert.match(view.querySelector(".notice").textContent, /invoice changed/);
 });
 
 test("the checkout blocks mainnet, invalid memos and invalid nonces", async () => {

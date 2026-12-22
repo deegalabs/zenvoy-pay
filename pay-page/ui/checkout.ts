@@ -141,12 +141,11 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#render();
   };
 
-  #render() {
+  #render(explanation = "") {
     this.#revision++;
     window.clearTimeout(this.#deadline);
     const dialog = this.#content.querySelector("dialog");
     const focused = this.#content.contains(document.activeElement) || !!dialog?.open;
-    let explanation = "";
     if (dialog?.open) {
       explanation = this.#invoice ? "The invoice changed. The dialog closed." : "The invoice is unavailable. The dialog closed.";
       if (this.#invoice && canPay(this.#invoice)) explanation += " Review the details again before paying.";
@@ -188,32 +187,34 @@ export class ZenvoyCheckout extends HTMLElement {
     const revision = this.#revision;
     window.requestAnimationFrame(() => {
       if (this.#revision !== revision || this.#live.textContent) return;
-      this.#live.textContent = focused ? explanation : title.innerText;
+      this.#live.textContent = focused ? explanation : [title.innerText, explanation].filter(Boolean).join(". ");
     });
   }
 
   #review(invoice: Invoice, route: Route) {
     if (this.#busy || this.#issue || this.#invoice !== invoice || !canPay(invoice)) return;
     const name = route === "mobile" ? "Mobile wallet" : this.#options.walletName + " review";
-    const dialog = reviewDialog(invoice, name, this.#options.notices?.review, () => void this.#handoff(invoice, route), () => {
-      if (this.#invoice === invoice) this.#feedback("Cancelled. Wallet request closed.");
-    });
+    const dialog = reviewDialog(invoice, name, this.#options.notices?.review,
+      review => void this.#handoff(invoice, route, review),
+      () => {
+        if (this.#invoice === invoice) this.#feedback("Cancelled. Wallet request closed.");
+      });
     this.#content.append(dialog);
     dialog.showModal();
   }
 
-  async #handoff(invoice: Invoice, route: Route) {
-    if (this.#busy || this.#invoice !== invoice || this.#issue) return;
+  async #handoff(invoice: Invoice, route: Route, dialog: HTMLDialogElement) {
+    // Keep Cancel and Escape available through the final read. A changed
+    // invoice closes the review with the same notice as an automatic poll.
+    await this.#refresh();
+    if (!dialog.open || !this.isConnected || this.#busy || this.#invoice !== invoice || this.#issue) return;
+    dialog.close("continue");
     this.#busy = true;
-    let revision = this.#revision;
+    this.#issue = "PENDING";
+    this.#render();
+    const revision = this.#revision;
     const current = () => this.isConnected && this.#revision === revision;
     try {
-      await this.#refresh();
-      if (!current()) return;
-      // Remove all send paths while awaiting the wallet, including the QR.
-      this.#issue = "PENDING";
-      this.#render();
-      revision = this.#revision;
       const result = await sendPayment(invoice, this.#options.nonce, this.#options[route],
         () => current() && snapshot(invoice) === snapshot(this.#latest));
       if (current() && "noTxid" in result) {
@@ -222,10 +223,14 @@ export class ZenvoyCheckout extends HTMLElement {
       }
     } catch (error) {
       if (!current()) return;
-      this.#issue = error instanceof InvalidInvoice ? undefined
-        : error instanceof WalletError ? error.reason : "UNKNOWN";
-      if (error instanceof InvalidInvoice) this.#invoice = null;
-      this.#render();
+      if (error instanceof InvalidInvoice) {
+        this.#invoice = this.#latest;
+        this.#issue = undefined;
+        this.#render(this.#invoice ? "The invoice changed or expired. The wallet request stopped." : "");
+      } else {
+        this.#issue = error instanceof WalletError ? error.reason : "UNKNOWN";
+        this.#render();
+      }
     } finally {
       this.#busy = false;
     }
