@@ -18,6 +18,8 @@ test("the receiver list must contain Orchard, even with a valid testnet prefix a
     "utest1eg8xn8elv57zj668gquxekx0hp9j66mczqunfnct6wptr7qc5hgydzzea89sftc9zqw08akv8a85l2jsyfshdgnquyclkadely0zta30", // Sapling only
     "utest18807gf6a4du8ndmhgu5pclhr9x646t7yw4ufwwz7904n87c6q4ve97rywjqlsfgduksuugqqrx9tx3wr55p8rv4wdr78clpc82fpy0830d7f3c66gmutgslu46573x5le6e2v6xufzv8rz38n8yvld2r9my4tlj65r57trecqukffk8m", // Orchard before Sapling
     "utest16agglsr92y7my3srsxtwnprdq4ymm8p658g2z9cxpvwkunt7j0tmku9w9mq7vw3g20laz0gm2hdj909qrdncvjja274u5hjvq5fwv3ma", // Wrong Orchard length
+    "utest1tljex4s9tjwcvyjajyk44s5lx902zucj3nx8wph046d85tfa3qetm0xk6f4sha6h6k3elmlfcwjx32ma3c40xfhv5ed6x9qdjr9rqq9rvnc5c7r4f0763k3xv4c5zsru2hdpmy35a63m6luvxclh87nmlvt2mt0y7ry47a6uda6wd3", // Both transparent receiver types
+    address.replace("utest1", "xtest1"), address.replace("utest1", "utest2"),
     "utest1q", "utest1bio1", address + "q".repeat(5000), address.slice(0, -1) + "q",
     address.toUpperCase(), address.replace("utest1", "u1"), address.replace("utest1", "utest1i"),
   ]) assert.throws(() => zip321(invalid, 1n, ""), /Orchard/);

@@ -144,6 +144,7 @@ test("each state renders and announces its heading, including settlement evidenc
       const invoice = (await source.get(sampleNonce))!;
       assert.equal(invoice.state, "SETTLED");
       assert.equal(view.querySelector("a").href, invoice.explorerUrl);
+      assert.equal(view.querySelector("a").referrerPolicy, "no-referrer");
       assert.ok(view.textContent.includes(invoice.invoiceKey));
       assert.ok(view.querySelector("a").textContent.includes(new URL(invoice.explorerUrl).host));
       view.clickButton("How to access the report");
@@ -667,4 +668,43 @@ test("a failed session write blocks wallet dispatch and a decline releases the n
   await setImmediate();
   assert.equal(pay.mock.callCount(), 0);
   assert.match(view.textContent, /Do not send again/);
+});
+
+test("stale review and handoff controls cannot submit a superseded balance", async t => {
+  const source = new FakeInvoiceSource();
+  const { view, options } = await mount("", source);
+  const connect = t.mock.method(options.browser, "connect");
+  const oldButton = view.querySelectorAll("button").find(b => b.textContent === "Open in wallet")!;
+  view.clickButton("Pay with NoirWallet");
+  const dialog = view.querySelector("dialog");
+  source.state = "UNDERPAID";
+  poll();
+  await setImmediate();
+  oldButton.dispatchEvent(new Event("click"));
+  assert.equal(view.querySelector("dialog"), undefined);
+  const balanceQr = view.querySelector(".qr");
+  assert.ok(balanceQr);
+  dialog.showModal();
+  dialog.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.equal(connect.mock.callCount(), 0);
+  assert.equal(view.querySelector(".qr"), balanceQr);
+});
+
+test("an old return action cannot clear a newer unknown result", async () => {
+  const { view, options } = await mount("wallet=declined");
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  const back = view.querySelector("button");
+  view.clickButton("Back to invoice");
+  await setImmediate();
+  options.browser.pay = async () => { throw Error(); };
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  back.dispatchEvent(new Event("click"));
+  await setImmediate();
+  assert.match(view.textContent, /Unknown outcome/);
+  assert.equal(view.querySelector(".qr"), undefined);
 });

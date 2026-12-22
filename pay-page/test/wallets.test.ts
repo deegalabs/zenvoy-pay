@@ -46,7 +46,7 @@ test("mainnet blocks pay, even after a successful connection", async () => {
   assert.equal(pay.mock.callCount(), 0);
 });
 
-test("a changed quote or expired deadline during network detection blocks pay", async () => {
+test("a changed quote during network detection or a closed invoice blocks pay", async () => {
   let valid = true;
   const pay = mock.fn(async () => ({ txid: "unexpected" }));
   const wallet: Wallet = { async connect() {}, async network() { valid = false; return "testnet"; }, pay };
@@ -133,8 +133,35 @@ test("an unknown network blocks both the browser wallet and protocol handler", a
 
 test("merchant and support reject bidi controls and invisible characters", () => {
   for (const field of ["merchant", "supportContact"]) {
-    for (const control of ["\u034f", "\u200b", "\u202e", "\u2066", "\u2069", "\ufeff", "\ufe0f", "\u3164"]) {
+    for (const control of ["\u0600", "\u034f", "\u200b", "\u202e", "\u2066", "\u2069", "\ufeff", "\ufe0f", "\u3164"]) {
       assert.throws(() => validateInvoice({ ...sample, [field]: "a" + control + "b" }, sampleNonce), InvalidInvoice);
     }
   }
+});
+
+test("source amounts must be bigint and state must belong to the invoice contract", () => {
+  for (const override of [{ amountZatoshis: 1 }, { state: "PAID" }]) {
+    assert.throws(() => validateInvoice({ ...sample, ...override }, sampleNonce), InvalidInvoice);
+  }
+});
+
+test("a missing Noir send result is an uncertain handoff", async () => {
+  const wallet = noirWallet({
+    async connect() {}, async network() { return "testnet"; },
+    zcash: { async sendTransaction() { return undefined; } },
+  });
+  await assert.rejects(wallet.pay(expected), { reason: "UNKNOWN" });
+});
+
+test("the payment deadline passes during network detection with the same invoice", async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const pay = mock.fn();
+  const wallet: Wallet = {
+    async connect() {},
+    async network() { t.mock.timers.tick(100); return "testnet"; },
+    pay,
+  };
+  await assert.rejects(sendPayment({ ...sample, expiresAt: now + 100 }, sampleNonce, wallet, current), InvalidInvoice);
+  assert.equal(pay.mock.callCount(), 0);
 });
