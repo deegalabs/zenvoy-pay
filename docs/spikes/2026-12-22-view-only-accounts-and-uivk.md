@@ -37,9 +37,9 @@ Facts the watcher depends on:
 
 - **The scan alone does not give the memo.** After `sync::run` the memo column was empty for both notes. The watcher must fetch the full transaction and store it.
 - **An address the database never issued is still detected.** The hosted payment went to diversifier index 7, computed outside the database.
-- **Do not compare address strings from the database.** For a detected index the database records an address with every receiver the key has, so it contains a Sapling receiver whenever that index has a valid Sapling diversifier. The strings were equal for the two indexes paid here, but the source does not make that a rule (`zcash_client_sqlite` 0.24.0, `wallet/orchard.rs`). Compare the 43-byte Orchard receiver, or the account and the diversifier index.
+- **Do not compare address strings from the database.** For a detected index the database records an address with every receiver the key has, so it contains a Sapling receiver whenever that index has a valid Sapling diversifier. The strings were equal for the two indexes paid here. By the source (`zcash_client_sqlite` 0.24.0, `wallet/orchard.rs`), that means neither index has a Sapling diversifier for these keys, a one-in-four outcome; the unequal case was not observed. A row that already exists for an index keeps its string. Compare the 43-byte Orchard receiver, or the account and the diversifier index.
 - **Nothing below the birthday is scanned.** An account imported with a birthday above a payment does not see it. By default `import` takes the current tip rounded down to 100, so a late import needs `--birthday`.
-- **The database is a viewing-key file.** It stores the UFVKs in clear text, and SQLite creates it with the process umask (0644 in the first run). The spike now creates it with mode 0600; the watcher must do the same.
+- **The database is a viewing-key file.** It stores the UFVKs in clear text, and SQLite creates it with the process umask (0644 in the first run). The spike now creates a new database with mode 0600 but does not change the mode of an existing file. The watcher must do the first and refuse or correct the second.
 
 ## Spike 2: what ran
 
@@ -50,11 +50,11 @@ Facts the watcher depends on:
 - Negative control: each UIVK opened 0 outputs of the other account's transaction.
 - `zcash_keys` 0.18.1 writes the prefix `uivktest` (ZIP 316 Revision 0) for these keys. They hold a Sapling and an Orchard item; only the addresses are Orchard-only. `zcash_client_backend` and `zcash_client_sqlite` both require the `sapling` feature of `zcash_keys`, so an Orchard-only UIVK is not a feature switch. A test checks the prefix and that the file does not decode as a UFVK.
 
-Only the Ironwood bundle is tried. A verifier should compare receiver bytes rather than the re-encoded address string.
+The printed index comes from `orchard::keys::IncomingViewingKey::diversifier_index`. Only the Ironwood bundle is tried. A verifier should compare receiver bytes rather than the re-encoded address string.
 
 ## Commands and output
 
-Run on 2026-12-22 in a private mount namespace (`unshare -rm`) with an empty file system over `/home`. `h` held the two UFVK files and the new database; it was hidden before the `uivk-decrypt` commands, and `u` held the two UIVK files.
+Run on 2026-12-22 in a private mount namespace (`unshare -rm`) with an empty file system over `/home`. `h` held the two UFVK files and the new database; it was hidden before the `uivk-decrypt` commands, and `u` held the two UIVK files. The block leaves out the file listing, which showed mode 600 for `watch.sqlite` and both UFVK files.
 
 ```text
 $ viewonly-spike import --host h --birthday 4771600
