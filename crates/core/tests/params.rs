@@ -37,6 +37,60 @@ fn the_settlement_chain_id_is_written_only_in_params() {
     }
 }
 
+/// Records of what was deployed: the only files besides `params.rs` that name the addresses.
+const ADDRESS_RECORDS: [&str; 3] = [
+    "README.md",
+    "docs/spikes/2026-12-22-bsc-testnet-evm-target.md",
+    "evidence/PROOF.md",
+];
+
+#[test]
+fn the_deployed_addresses_are_written_only_in_params_and_the_records() {
+    let text = |address: Option<[u8; 20]>| {
+        let bytes = address.unwrap();
+        let digits: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_ne!(digits, "0".repeat(40));
+        digits
+    };
+    let settlement = TESTNET.settlement;
+    let (contract, token) = (text(settlement.contract), text(settlement.token));
+
+    let kinds = [
+        "html", "js", "json", "md", "rs", "sh", "sol", "toml", "ts", "tsx", "yml",
+    ];
+    let wanted = |name: &str| {
+        let kind = name.rsplit_once('.').map_or("", |(_, kind)| kind);
+        kinds.contains(&kind)
+    };
+    // Dependencies and build output of Foundry.
+    let skipped = ["contracts/lib/", "contracts/out/", "contracts/cache/"];
+    let mut named = Vec::new();
+    for path in common::files(&common::root(), &wanted) {
+        let path = common::rel(&path);
+        if skipped.iter().any(|dir| path.starts_with(dir)) {
+            continue;
+        }
+        let file = common::read(&path).to_lowercase();
+        let found = [&contract, &token].map(|address| file.contains(address.as_str()));
+        if found != [false, false] {
+            assert_eq!(found, [true, true], "{path} names only one of the two");
+            named.push(path);
+        }
+    }
+    let mut expected = [&[PARAMS], &ADDRESS_RECORDS[..]].concat();
+    expected.sort_unstable();
+    named.sort_unstable();
+    assert_eq!(named, expected);
+
+    // The two places a reader copies from give each address its right name.
+    let readme = common::read("README.md").to_lowercase();
+    assert!(readme.contains(&format!("`settlement`: `0x{contract}`")));
+    assert!(readme.contains(&format!("tusdt (mock), `0x{token}`")));
+    let proof = common::read("evidence/PROOF.md").to_lowercase();
+    assert!(proof.contains(&format!("\nsettlement=0x{contract}\n")));
+    assert!(proof.contains(&format!("\ntoken=0x{token}\n")));
+}
+
 #[test]
 fn the_literal_search_reads_suffixes_and_every_base() {
     for yes in [

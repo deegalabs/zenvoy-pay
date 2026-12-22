@@ -36,9 +36,10 @@ pub struct ZcashParams {
 #[non_exhaustive]
 pub struct SettlementParams {
     pub chain_id: u64,
-    /// Settlement contract, `None` until this file names the deployed one.
+    /// The deployed settlement contract. `None` on a chain without one.
     pub contract: Option<[u8; 20]>,
-    /// Payout token (a mock), `None` until this file names the deployed one.
+    /// The token that contract pays in (a mock), for people and pages to name: a payout is sent to the
+    /// contract, which knows its token. `None` on a chain without one.
     pub token: Option<[u8; 20]>,
     pub token_decimals: u8,
 }
@@ -56,6 +57,26 @@ pub struct InvoiceParams {
     pub client_retry_window_secs: u32,
 }
 
+/// The bytes of an address written as 40 hex digits. Text of another form does not compile.
+const fn address(text: &str) -> [u8; 20] {
+    let text = text.as_bytes();
+    assert!(text.len() == 40, "an address has 40 hex digits");
+    let mut bytes = [0; 20];
+    let mut at = 0;
+    while at < 40 {
+        let c = text[at].to_ascii_lowercase();
+        assert!(c.is_ascii_hexdigit(), "not a hex digit");
+        let digit = if c.is_ascii_digit() {
+            c - b'0'
+        } else {
+            c - b'a' + 10
+        };
+        bytes[at / 2] = bytes[at / 2] << 4 | digit;
+        at += 1;
+    }
+    bytes
+}
+
 /// The only value of [`ChainParams`]: Zcash testnet and BSC testnet.
 pub const TESTNET: ChainParams = ChainParams {
     zcash: ZcashParams {
@@ -67,8 +88,8 @@ pub const TESTNET: ChainParams = ChainParams {
     },
     settlement: SettlementParams {
         chain_id: 97,
-        contract: None,
-        token: None,
+        contract: Some(address("4E4fB71156Fbe863531fc77B44da4071dC87a283")),
+        token: Some(address("DD1e1664dC44E4B09F085fF0932fa17836b18cF5")),
         token_decimals: 18,
     },
     invoice: InvoiceParams {

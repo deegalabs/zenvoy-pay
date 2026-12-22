@@ -4,7 +4,7 @@
 |---|---|---|
 | `core` (`pay-core`) | what more than one crate needs: chain parameters, the settlement trait, the secret file loader, the TLS provider | written |
 | `bsc-settle` | the settlement adapter for BNB Smart Chain; the only crate that may use EVM code | written |
-| `facilitator` | the service: invoices, verification, serve once, the payout queue | only the command `check`, for the settler key, the BSC node and the contract. Today it always refuses, because `pay_core::params` does not name the deployed contract yet |
+| `facilitator` | the service: invoices, verification, serve once, the payout queue | only the command `check`, for the settler key, the BSC node and the contract |
 | `zcash-watch` | view-only Zcash scanning and memo reading | empty |
 | `merchant-client` | canonical bytes of the request digest and of the API MAC | empty |
 | `merchant` | the merchant command, with the reverse proxy `merchant serve` | prints "not implemented yet" |

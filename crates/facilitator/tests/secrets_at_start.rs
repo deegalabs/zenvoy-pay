@@ -10,7 +10,8 @@ use std::process::{Command, Output};
 const CANARY: &str = "canary-not-a-key";
 /// Account 1 of the published anvil mnemonic.
 const KEY: &str = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
-const URL: &str = "https://node.example/canary-not-a-key";
+/// No program listens there, so no test leaves this machine.
+const URL: &str = "http://127.0.0.1:1/canary-not-a-key";
 
 fn check(args: &[(&str, &Path)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_facilitator"));
@@ -23,8 +24,8 @@ fn check(args: &[(&str, &Path)]) -> Output {
     cmd.output().unwrap()
 }
 
-/// Runs `check` with these file contents and modes, and returns its error. It cannot succeed: the
-/// contract has no address yet, and the files are read before that is noticed.
+/// Runs `check` with these file contents and modes, and returns its error. It cannot succeed:
+/// nothing answers at [`URL`].
 fn refusal(key: (&str, u32), url: (&str, u32)) -> String {
     let dir = tempfile::tempdir().unwrap();
     let write = |name: &str, (content, mode): (&str, u32)| {
@@ -37,7 +38,7 @@ fn refusal(key: (&str, u32), url: (&str, u32)) -> String {
     let out = check(&[("--settler-key-file", &key), ("--bsc-rpc-url-file", &url)]);
     assert!(!out.status.success());
     let text = text(&out);
-    for secret in [CANARY, KEY, "node.example"] {
+    for secret in [CANARY, KEY, "127.0.0.1"] {
         assert!(!text.contains(secret), "{text}");
     }
     text
@@ -66,7 +67,7 @@ fn the_files_are_decoded_and_nothing_in_them_is_printed() {
     assert!(refusal((CANARY, 0o600), (URL, 0o600)).contains("settler key: "));
     assert!(refusal((KEY, 0o600), (CANARY, 0o600)).contains("BSC node: "));
     let text = refusal((KEY, 0o600), (URL, 0o600));
-    assert!(text.contains("no settlement contract is configured"));
+    assert!(text.contains("no connection to the node"));
 }
 
 #[test]
