@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 description = "Throwaway M1 spikes: view-only accounts and UIVK-only decryption on Zcash testnet. Not production code."
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 
 # Standalone: never a member of the product workspace, never imported by it.
 [workspace]

@@ -6,12 +6,12 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.91"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 repository = "https://github.com/deegalabs/zenvoy-pay"
 publish = false
 
 [workspace.dependencies]
-# Zcash stack: exact pins, equal to Zenvoy402's (compared weekly by .github/workflows/weekly.yml).
+# Zcash stack: exact pins, equal to Zenvoy402's (compared by .github/workflows/weekly.yml).
 # Bump them in both repositories, together. The `tor` feature Zenvoy402 enables is left out: this
 # service does not use Tor.
 zcash_client_backend = { version = "=0.26.0", features = ["lightwalletd-tonic", "lightwalletd-tonic-tls-webpki-roots", "orchard", "sync"] }
