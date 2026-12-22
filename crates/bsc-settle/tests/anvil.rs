@@ -106,7 +106,7 @@ async fn mined(chain: &BscSettlement, tx: PayoutTxId) -> Receipt {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Foundry; the settlement job of CI runs it"]
+#[ignore = "needs Foundry; run by the settlement job of the CI workflow"]
 async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     pay_core::tls::install_tls_provider().unwrap();
     let anvil = Anvil::start();

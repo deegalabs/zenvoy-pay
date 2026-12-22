@@ -1,6 +1,6 @@
 # x402 `exact` vectors for Zcash
 
-Copied from Zenvoy402's client test fixtures. Each file wraps one fixture:
+Copied from Zenvoy402's client test fixtures. That repository is not public yet. Each file wraps one fixture:
 
 - `source`: repository, commit and path the fixture was copied from.
 - `kind`: `challenge` (a `PAYMENT-REQUIRED` body) or `settlement` (a `PAYMENT-RESPONSE` body).

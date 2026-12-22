@@ -1,5 +1,5 @@
 //! Settlement adapter for BSC testnet: the one crate of the workspace that holds EVM code
-//! (ADR-0001).
+//! (ADR-0001). The code is EVM-generic; `crates/README.md` says what another EVM chain needs.
 
 mod abi;
 mod hash;

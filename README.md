@@ -13,13 +13,13 @@ contract are here. The service and the pay page are not written yet.
 
 | Directory | What lives there |
 |---|---|
-| `spec/` | specification, test vectors, contract ABI |
+| `spec/` | specification, the memo-binding rules it builds on, test vectors, contract ABI |
 | `crates/` | Rust workspace ([list](crates/README.md)) |
 | `contracts/` | settlement contract and mock token (Foundry) |
-| `pay-page/` | the page a person pays on (one npm package, on its way) |
-| `deploy/` | the hosted testnet demo |
-| `evidence/` | recorded payments and settlements |
+| `deploy/` | the pinned container image for the hosted testnet demo, which is not written yet |
+| `evidence/` | the main claims with their proofs, and how the contract was funded |
 | `docs/adr/` | decision records |
+| `docs/spikes/`, `spikes/` | results of experiments, and their throwaway code |
 
 ## On BSC testnet
 
@@ -30,7 +30,7 @@ tUSDT (mock), `0xDD1e1664dC44E4B09F085fF0932fa17836b18cF5`.
 |---|---|
 | `0xAabbd0b3e1a37CBfcd9784658b287dBb63De2EfB` | deployer: no role after the deployment |
 | `0xc8e39Fd3c72586463Ee5dC2e57373f62f0bb2248` | owner: merchants, daily cap, pause, ownership transfer |
-| `0x2f97FA52C224F503AFE3870aD5B5Df59A6a1B925` | settler: calls `settle`, nothing else |
+| `0x2f97FA52C224F503AFE3870aD5B5Df59A6a1B925` | settler: the only role that can call `settle`; also holds gas |
 
 The token has no value and these are throwaway testnet keys. The contract source is not verified on BscScan yet.
 
@@ -40,7 +40,9 @@ What each key can do: [`contracts/README.md`](contracts/README.md). How it was f
 
 ## Checks
 
-CI runs the same commands on every pull request:
+GitHub Actions is set up to run these commands on every pull request, but it is not starting jobs on this
+repository at the moment. Until it does, a maintainer runs the ones a change calls for before the merge, and the
+pull request should say which ones ran:
 
 ```sh
 .github/ci/check-repo.sh
@@ -56,10 +58,17 @@ git submodule update --init && (cd contracts && forge fmt --check && forge test)
 cargo test -p bsc-settle --test anvil --locked -- --ignored
 ```
 
-A weekly job compares the Zcash pins and the Rust toolchain with Zenvoy402's and checks the dependencies
-for new advisories.
+A weekly workflow is written but does not work yet: GitHub Actions is not starting jobs here, and the token it
+needs to read Zenvoy402, which is not public yet, is not set. It checks the dependencies for new advisories, and
+compares the Zcash pins and the Rust toolchain with those of Zenvoy402.
 
 ## Secrets
 
 Every secret is a file with mode 0600, never an environment variable or an argument. The process refuses a
 file that another user owns or that others can read.
+
+To report a vulnerability: [`SECURITY.md`](SECURITY.md).
+
+## License
+
+[Apache-2.0](LICENSE), except `contracts/`, which is [MIT](contracts/LICENSE). The libraries in `contracts/lib/` keep their own licenses.

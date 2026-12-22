@@ -1,11 +1,23 @@
 # crates
 
-| Directory | What lives there |
-|---|---|
-| `core` (`pay-core`) | what more than one crate needs: chain parameters, the settlement trait, the secret file loader, the TLS provider |
-| `facilitator` | the service: invoices, verification, serve once, the payout queue |
-| `zcash-watch` | view-only Zcash scanning and memo reading |
-| `bsc-settle` | the settlement adapter for BNB Smart Chain; the only crate that may use EVM code |
-| `merchant-client` | canonical bytes of the request digest and of the API MAC |
-| `merchant` | the merchant command, with the reverse proxy `merchant serve` |
-| `verify-evidence` | checks a published payment against its settlement |
+| Directory | What it is for | State |
+|---|---|---|
+| `core` (`pay-core`) | what more than one crate needs: chain parameters, the settlement trait, the secret file loader, the TLS provider | written |
+| `bsc-settle` | the settlement adapter for BNB Smart Chain; the only crate that may use EVM code | written |
+| `facilitator` | the service: invoices, verification, serve once, the payout queue | only the command `check`, for the settler key, the BSC node and the contract. Today it always refuses, because `pay_core::params` does not name the deployed contract yet |
+| `zcash-watch` | view-only Zcash scanning and memo reading | empty |
+| `merchant-client` | canonical bytes of the request digest and of the API MAC | empty |
+| `merchant` | the merchant command, with the reverse proxy `merchant serve` | prints "not implemented yet" |
+| `verify-evidence` | checks a published payment against its settlement | prints "not implemented yet" |
+
+`bsc-settle` is EVM-generic: its encoding, signing and calls hold nothing that only BSC has. Another EVM test
+network that takes legacy transactions and supports the `cancun` EVM version needs a new decision record and:
+
+- its values in `pay_core::params`, which holds one network today;
+- its chain id in the two lists of allowed chains, in the adapter and in `contracts/script/TestnetOnly.sol`. They
+  are in the code on purpose, and hold only BSC testnet and a local development node;
+- a check of the gas limits and of the gas price ceiling;
+- the same contract, deployed there.
+
+The adapter trusts the latest block, which is acceptable only on a test network. A main network also needs a rule
+for how many blocks to wait.
