@@ -31,7 +31,7 @@ Before contacting a wallet the checkout records a nonce marker in tab session st
 
 ## Hosting requirements
 
-Use `pay-page/` as the Vercel project root and keep the files outside it available to the build, because the bundle includes `../spec/vectors/states.json`. The install runs `npm ci` with dependency scripts disabled. The output directory is `hosted/`, which includes the labelled preview at `/demo.html`. Restrict preview access and exclude the demo and its bundle before enabling live payments.
+Use `pay-page/` as the Vercel project root and keep the files outside it available to the build (**Include source files outside of the Root Directory in the Build Step**), because the bundle includes `../spec/vectors/states.json`. The install runs `npm ci` with dependency scripts disabled. The output directory is `hosted/`, which includes the labelled preview at `/demo.html`. Restrict preview access and exclude the demo and its bundle before enabling live payments.
 
 `vercel.json` sets the content security policy, framing denial, no referrer, MIME sniffing protection and a restrictive permissions policy on all paths. Verify deployed responses before release. The local Python server supplies no framing headers.
 

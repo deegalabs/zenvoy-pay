@@ -1,5 +1,5 @@
 import {
-  asksForPayment, canPay, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong, regressed, validateInvoice,
+  asksForPayment, canPay, endsPayment, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong, regressed, validateInvoice,
   type Invoice, type InvoiceSource,
 } from "../core/invoice-source.ts";
 import { preparePayment, sendPayment } from "../core/payment.ts";
@@ -145,6 +145,8 @@ export class ZenvoyCheckout extends HTMLElement {
       }
       if (!invoice) issue ??= "EMPTY";
     } catch (error) {
+      if (invoice?.nonce === nonce && endsPayment(invoice.state) &&
+          !(this.#progress && regressed(this.#progress, invoice))) this.#progress = invoice;
       invoice = null;
       issue = error instanceof MemoTooLong ? "INVALID_MEMO"
         : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
@@ -156,7 +158,10 @@ export class ZenvoyCheckout extends HTMLElement {
     }
     if (invoice) this.#progress = invoice;
     this.#latest = invoice;
-    if (invoice && snapshot(invoice) === snapshot(this.#invoice)) return;
+    // The timer can be late, for example after the computer slept, and another view can hide the cutoff.
+    const wasClosed = this.#windowClosed;
+    if (this.#quote) this.#closeWindow(this.#quote);
+    if (invoice && wasClosed === this.#windowClosed && snapshot(invoice) === snapshot(this.#invoice)) return;
     if (!invoice && !this.#invoice && this.#issue === issue) return;
 
     // An uncertain handoff must stay blocked even through a failed status poll.
@@ -213,8 +218,12 @@ export class ZenvoyCheckout extends HTMLElement {
 
   // The cutoff only withdraws payment: the facilitator alone says how the invoice ends. Setting the
   // clock back does not open payment again.
-  #payable(invoice: Invoice, now = Date.now()) {
+  #closeWindow(invoice: Invoice, now = Date.now()) {
     this.#windowClosed ||= now >= invoice.expiresAt;
+  }
+
+  #payable(invoice: Invoice, now = Date.now()) {
+    this.#closeWindow(invoice, now);
     return !this.#windowClosed && canPay(invoice, now);
   }
 
@@ -226,7 +235,9 @@ export class ZenvoyCheckout extends HTMLElement {
     if (dialog?.open) {
       explanation = this.#issue === "CHANGED" ? "The invoice changed. The dialog closed. Contact the merchant."
         : this.#invoice ? "The invoice changed. The dialog closed." : "The invoice is unavailable. The dialog closed.";
-      if (this.#invoice && this.#payable(this.#invoice)) explanation += " Review the details again before paying.";
+      if (this.#invoice && !this.#issue && asksForPayment(this.#invoice.state) && !this.#payable(this.#invoice)) {
+        explanation = "The payment window ended. The dialog closed.";
+      } else if (this.#invoice && this.#payable(this.#invoice)) explanation += " Review the details again before paying.";
       dialog.close("changed");
     }
     const invoice = this.#invoice;

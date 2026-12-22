@@ -64,7 +64,7 @@ test("a review needs a known reason, transaction ids and a possible amount", asy
   const id = "0123456789abcdef".repeat(4);
   for (const reason of reviewReasons) {
     for (const receivedZatoshis of [0n, 1n, sample.amountZatoshis * 2n]) {
-      validateInvoice({ ...sample, reason, receivedZatoshis, transactionIds: [id, id] }, sampleNonce);
+      validateInvoice({ ...sample, reason, receivedZatoshis, transactionIds: [id, id.replace("0", "1")] }, sampleNonce);
     }
   }
   for (const change of [
@@ -72,6 +72,7 @@ test("a review needs a known reason, transaction ids and a possible amount", asy
     { transactionIds: [] }, { transactionIds: undefined }, { transactionIds: id },
     { transactionIds: [id.toUpperCase()] }, { transactionIds: ["0x" + id] }, { transactionIds: [id, id + "\n"] },
     { transactionIds: [id.slice(1)] }, { transactionIds: [7] },
+    { transactionIds: [id, id] }, { transactionIds: new Array(2) },
     { receivedZatoshis: -1n }, { receivedZatoshis: 1 }, { receivedZatoshis: undefined },
     { receivedZatoshis: 2_100_000_000_000_001n },
   ]) {

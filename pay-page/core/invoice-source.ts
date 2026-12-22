@@ -30,6 +30,8 @@ export type Invoice = Quote & (
 );
 
 export const asksForPayment = (state: State) => graph[state].payable;
+// Also for a record that failed validation: a known state that ends payment counts whatever its details are.
+export const endsPayment = (state: State) => states.includes(state) && !asksForPayment(state);
 export const isFinal = (state: State) => graph[state].next.length === 0;
 
 // Polls can skip intermediate states, so every state that a path leads to is accepted.
@@ -90,7 +92,8 @@ function validReview({ reason, transactionIds, receivedZatoshis }: Invoice & { s
   if (receivedZatoshis !== 0n) amountZec(receivedZatoshis);
   return reviewReasons.includes(reason) && typeof receivedZatoshis === "bigint" &&
     Array.isArray(transactionIds) && transactionIds.length > 0 &&
-    transactionIds.every(id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id));
+    new Set(transactionIds).size === transactionIds.length &&
+    Array.from(transactionIds).every(id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id));
 }
 
 // Keep a payable deadline within one browser timer interval.

@@ -570,6 +570,8 @@ for (const state of ["CREATED", "UNDERPAID"] as const) {
     assert.equal(dialog.open, true);
     t.mock.timers.tick(1);
     assert.equal(dialog.open, false);
+    assert.match(view.querySelector(".notice").textContent, /payment window ended/i);
+    assert.doesNotMatch(view.textContent, /invoice changed/);
     assert.equal(view.querySelector("h1").textContent, "Payment window closed");
     assert.ok(view.textContent.includes("Payment window ended " + deadline));
     assert.equal(view.querySelector(".qr"), undefined);
@@ -839,6 +841,7 @@ for (const state of ["CREATED", "UNDERPAID"] as const) {
     }
     t.mock.timers.tick(600_000);
     assert.equal(heading(), "Payment window closed");
+    assert.equal(/Received 0\.0400 of 0\.0412 ZEC\./.test(view.textContent), state === "UNDERPAID");
     withdrawn();
 
     // A clock that is set back, an outage and an old button cannot reopen payment.
@@ -878,8 +881,10 @@ test("a payment under review shows its reason, ids and amount, and follows new e
   assert.equal(base.state, "UNDER_REVIEW");
   const first = "1".repeat(64), second = "2".repeat(64);
   const shown = new Set<string>();
-  for (const [reason, receivedZatoshis, received] of [
-    ["dropped", 0n, "0 ZEC"], ["underpaid", 4_000_000n, "0.04 ZEC"], ["late", 4_120_000n, "0.0412 ZEC"],
+  for (const [reason, receivedZatoshis, received, sentence] of [
+    ["dropped", 0n, "0 ZEC", /payment that we saw is not on the Zcash chain/],
+    ["underpaid", 4_000_000n, "0.04 ZEC", /less than the amount due/],
+    ["late", 4_120_000n, "0.0412 ZEC", /reached the Zcash chain after the deadline/],
   ] as const) {
     source.get = async () => ({ ...base, reason, receivedZatoshis, transactionIds: [first, second] });
     poll();
@@ -890,9 +895,11 @@ test("a payment under review shows its reason, ids and amount, and follows new e
     }
     const values = view.querySelectorAll("dd").map(node => node.textContent);
     assert.ok(values.includes(received), received);
+    assert.match(view.textContent, /Amount due\s*0\.0412 ZEC/);
+    assert.match(view.querySelector("p").textContent, sentence);
     assert.equal(view.querySelector(".pay-control"), undefined);
     assert.equal(view.querySelector(".qr"), undefined);
-    shown.add(view.querySelector("p").textContent);
+    shown.add(reason);
   }
   assert.ok(view.querySelectorAll("button").some(button => button.textContent === "Check status"));
   assert.equal(shown.size, sharedStates.review_reasons.length);
@@ -909,4 +916,156 @@ test("a review replaces an uncertain wallet result", async () => {
   poll();
   await setImmediate();
   assert.equal(view.querySelector("h1").textContent, "Payment under review");
+});
+
+test("a poll withdraws payment when the clock passes the deadline before the timer", async t => {
+  for (const state of ["CREATED", "UNDERPAID"]) {
+    const { view, options } = await mount("state=" + state);
+    const { expiresAt } = (await options.source.get(sampleNonce))!;
+    assert.ok(view.querySelector(".qr"));
+    const clock = t.mock.method(Date, "now", () => expiresAt);
+    poll();
+    await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+    assert.equal(view.querySelector(".qr"), undefined);
+    assert.doesNotMatch(view.textContent, /zcash:/);
+    clock.mock.restore();
+    poll();
+    await setImmediate();
+    assert.equal(view.querySelector(".qr"), undefined);
+  }
+});
+
+test("a deadline that passes behind another view still withdraws payment", async t => {
+  for (const hidden of ["outage", "declined", "opened"]) {
+    session.clear();
+    const { view, options } = await mount("wallet=declined");
+    const source = options.source;
+    const { expiresAt } = (await source.get(sampleNonce))!;
+    if (hidden === "outage") options.source = { async get() { throw new Error("offline"); } };
+    else {
+      if (hidden === "opened") options.browser.pay = async () => ({ noTxid: true });
+      view.clickButton("Pay with NoirWallet");
+      view.clickButton("Continue to wallet");
+      await setImmediate();
+    }
+    const clock = t.mock.method(Date, "now", () => expiresAt);
+    poll();
+    await setImmediate();
+    clock.mock.restore();
+    options.source = source;
+    poll();
+    await setImmediate();
+    if (hidden === "opened") {
+      assert.equal(view.querySelector(".qr"), undefined);
+      view.clickButton("I did not send. Back to invoice");
+      await setImmediate();
+    }
+    assert.equal(view.querySelector("h1").textContent, "Payment window closed", hidden);
+    assert.equal(view.querySelector(".qr"), undefined);
+  }
+});
+
+test("a deadline that passes while the wallet connects stops the request", async t => {
+  const { view, options } = await mount();
+  const { expiresAt } = (await options.source.get(sampleNonce))!;
+  const connected = Promise.withResolvers<void>();
+  const connect = options.browser.connect.bind(options.browser);
+  options.browser.connect = async () => { await connected.promise; return connect(); };
+  const pay = t.mock.method(options.browser, "pay");
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  const clock = t.mock.method(Date, "now", () => expiresAt);
+  poll();
+  await setImmediate();
+  clock.mock.restore();
+  connected.resolve();
+  await setImmediate();
+  assert.equal(pay.mock.callCount(), 0);
+  assert.equal(view.querySelector(".qr"), undefined);
+});
+
+test("a new start does not inherit the closed window of the previous invoice", async t => {
+  const { view, options } = await mount();
+  const { expiresAt } = (await options.source.get(sampleNonce))!;
+  const clock = t.mock.method(Date, "now", () => expiresAt);
+  poll();
+  await setImmediate();
+  assert.equal(view.querySelector(".qr"), undefined);
+  clock.mock.restore();
+  (view as unknown as ZenvoyCheckout).start(options);
+  await setImmediate();
+  assert.ok(view.querySelector(".qr"));
+});
+
+test("a closing state with malformed details still withdraws payment", async () => {
+  const created = (await new FakeInvoiceSource().get(sampleNonce))!;
+  for (const [state, change] of [
+    ["UNDER_REVIEW", { transactionIds: [] }], ["UNDER_REVIEW", { reason: "other" }], ["SETTLED", { invoiceKey: "bad" }],
+  ] as const) {
+    for (const first of [true, false]) {
+      const closing = { ...(await new FakeInvoiceSource(state).get(sampleNonce))!, ...change,
+        expiresAt: created.expiresAt } as unknown as Invoice;
+      const { view, options } = await mount("", { async get() { return first ? closing : created; } });
+      options.source = { async get() { return closing; } };
+      poll();
+      await setImmediate();
+      assert.equal(view.querySelector(".qr"), undefined);
+      options.source = { async get() { return created; } };
+      poll();
+      await setImmediate();
+      assert.match(view.textContent, /status moved backwards/i, state);
+      assert.equal(view.querySelector(".qr"), undefined);
+      assert.equal(view.querySelector(".pay-control"), undefined);
+    }
+  }
+});
+
+test("the views that end payment keep their warnings, support contact and evidence", async t => {
+  const text = async (query: string) => (await mount(query)).view;
+  const support = /support@example\.com/;
+  for (const [state, wanted, canCheck] of [
+    ["EXPIRED", [/Do not send to this invoice/, support], false],
+    ["FAILED_PAYOUT", [/We received your Zcash payment\. Do not send more/, support], true],
+    ["PAYOUT_MISMATCH", [/We received your Zcash payment\. Do not send more/, /does not match this invoice/, support], false],
+  ] as const) {
+    const view = await text("state=" + state);
+    for (const pattern of wanted) assert.match(view.textContent, pattern, state);
+    assert.equal(view.querySelectorAll("button").some(b => b.textContent === "Check status"), canCheck, state);
+  }
+  const { view, options } = await mount();
+  const { expiresAt } = (await options.source.get(sampleNonce))!;
+  t.mock.method(Date, "now", () => expiresAt);
+  poll();
+  await setImmediate();
+  for (const pattern of [/Do not send to this invoice now/, support]) assert.match(view.textContent, pattern);
+  assert.ok(view.querySelectorAll("button").some(b => b.textContent === "Check status"));
+});
+
+test("a checkout that stopped on a backward status does not resume", async () => {
+  const source = new FakeInvoiceSource("SEEN");
+  const { view } = await mount("", source);
+  for (const state of ["CREATED", "SEEN", "CONFIRMED"] as const) {
+    source.state = state;
+    poll();
+    await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, "Payment status moved backwards", state);
+  }
+});
+
+test("a late answer of a previous start is ignored", async () => {
+  const { view, options } = await mount();
+  for (const late of ["SETTLED", "error"]) {
+    const answer = Promise.withResolvers<Invoice>();
+    const checkout = view as unknown as ZenvoyCheckout;
+    checkout.start({ ...options, source: { get: () => answer.promise } });
+    checkout.start(options);
+    await setImmediate();
+    assert.ok(view.querySelector(".qr"));
+    if (late === "error") answer.reject(new Error("offline"));
+    else answer.resolve((await new FakeInvoiceSource("SETTLED").get(sampleNonce))!);
+    await setImmediate();
+    assert.ok(view.querySelector(".qr"), late);
+  }
 });
