@@ -96,6 +96,7 @@ fn address(value: &Address) -> Word {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     const MERCHANT: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
 
@@ -161,6 +162,74 @@ mod tests {
             "3c8e904cdb19937d60d41c8d984b1a8803ad6e0891b4f9e032dcec2a22c2c7f5"
         );
         assert_eq!(payment_of(&key), [PAYMENT_OF.as_slice(), &key].concat());
+    }
+
+    /// The entries of `kind` in the committed ABI.
+    fn abi_entries(kind: &str) -> Vec<Value> {
+        let abi: Vec<Value> =
+            serde_json::from_str(include_str!("../../../spec/abi/Settlement.json")).unwrap();
+        abi.into_iter().filter(|e| e["type"] == kind).collect()
+    }
+
+    /// `field` of every input of an ABI entry, in order.
+    fn inputs<'a>(entry: &'a Value, field: &str) -> Vec<&'a str> {
+        let inputs = entry["inputs"].as_array().unwrap().iter();
+        inputs.map(|i| i[field].as_str().unwrap()).collect()
+    }
+
+    /// Selector and name of every entry of `kind` in the committed ABI.
+    fn abi_selectors(kind: &str) -> Vec<(Selector, String)> {
+        let entries = abi_entries(kind).into_iter();
+        entries
+            .map(|entry| {
+                let name = entry["name"].as_str().unwrap();
+                let types = inputs(&entry, "type").join(",");
+                let hash = keccak256(format!("{name}({types})").as_bytes());
+                (hash[..4].try_into().unwrap(), name.to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_function_selector_is_in_the_committed_abi() {
+        let functions = abi_selectors("function");
+        for (selector, name) in [
+            (SETTLE, "settle"),
+            (PAYMENT_OF, "paymentOf"),
+            (OWNER, "owner"),
+            (SETTLER, "settler"),
+        ] {
+            assert!(functions.contains(&(selector, name.to_owned())), "{name}");
+        }
+    }
+
+    /// Two arguments of `settle` are `uint256`: swapping them would leave its selector unchanged.
+    #[test]
+    fn settle_takes_its_arguments_in_the_order_of_the_committed_abi() {
+        let functions = abi_entries("function");
+        let settle = functions.iter().find(|f| f["name"] == "settle").unwrap();
+        let expected = ["nonceHash", "invoiceChainId", "merchant", "amount"];
+        assert_eq!(inputs(settle, "name"), expected);
+    }
+
+    /// A new error in the contract fails here until it is sorted into one of the two lists.
+    #[test]
+    fn every_error_of_the_committed_abi_is_named_or_never_raised_by_settle() {
+        let not_raised_by_settle = [
+            "ExpectedPause",
+            "InvalidMerchant",
+            "OwnableInvalidOwner",
+            "OwnableUnauthorizedAccount",
+            "OwnerRequired",
+            "SettlerIsOwner",
+            "ZeroAddress",
+        ];
+        let mut expected = abi_selectors("error");
+        expected.retain(|(_, name)| !not_raised_by_settle.contains(&name.as_str()));
+        let mut named: Vec<_> = REVERTS.iter().map(|(s, n)| (*s, (*n).to_owned())).collect();
+        expected.sort();
+        named.sort();
+        assert_eq!(named, expected);
     }
 
     #[test]
