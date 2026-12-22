@@ -30,7 +30,7 @@ export function recoveryCopy(wallet: string) {
   } satisfies Record<Issue, [Icon, string, string, string, string]>;
 }
 
-export function walletHelp(wallet: string) {
+export function walletHelp(wallet: string, container: HTMLElement) {
   const messages = recoveryCopy(wallet);
   openDialog("Wallet help", [
     p("If status is uncertain, reconcile the original invoice first."),
@@ -38,10 +38,10 @@ export function walletHelp(wallet: string) {
       const [symbol, , title, body] = messages[key];
       return div("stack compact rule", el("h3", "row", icon(symbol, 20), title), p(body, "small"));
     }),
-  ], "Close");
+  ], "Close", container);
 }
 
-export function recovery(issue: Issue, wallet: string, resume: () => void) {
+export function recovery(issue: Issue, wallet: string, resume: () => void, container: HTMLElement) {
   const [symbol, category, title, body, action] = recoveryCopy(wallet)[issue];
   function next() {
     switch (issue) {
@@ -49,11 +49,11 @@ export function recovery(issue: Issue, wallet: string, resume: () => void) {
       case "INVALID_MEMO":
       case "INVALID":
         openDialog(action, [p("Return to the merchant and open the report again."),
-          p("Check the merchant, price, network and expiry.")], "Close");
+          p("Check the merchant, price, network and expiry.")], "Close", container);
         break;
       case "LOADING":
         openDialog(action, [p("Review the price and expiry before opening your wallet."),
-          p("Wait for confirmation. Check access without paying again.")], "Close");
+          p("Wait for confirmation. Check access without paying again.")], "Close", container);
         break;
       case "WRONG_NETWORK":
       case "NO_HANDLER":
@@ -64,7 +64,7 @@ export function recovery(issue: Issue, wallet: string, resume: () => void) {
             dialog.close();
             resume();
           }),
-        ], "Close");
+        ], "Close", container);
         break;
       default: resume();
     }

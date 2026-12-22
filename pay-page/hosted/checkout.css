@@ -8,7 +8,7 @@
   --fg: #f3f4f7;
   --copy: #d1d5df;
   --muted: #adb5c4;
-  --accent: #bd9aff;
+  --accent: #BD9AFF;
   --ink: #0b0d11;
   --wash: color-mix(in srgb, var(--accent) 6%, transparent);
   --halo: color-mix(in srgb, var(--accent) 34%, transparent);
@@ -302,7 +302,8 @@ dialog .qr { align-self: center; }
 @media (width < 48rem) {
   .desktop { display: none !important; }
   body { max-width: 34rem; padding: 0 24px 24px; }
-  .mast { min-height: 68px; padding-bottom: 0; margin-bottom: 20px; }
+  .mast { min-height: 68px; padding-block: 12px; margin-bottom: 20px; }
+  .mast .row { gap: 8px; }
   .logo { font-size: 1.25rem; }
   .logo svg { width: 28px; height: 28px; }
   .top { padding: 0; }

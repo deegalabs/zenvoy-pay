@@ -6,7 +6,7 @@ import { WalletError, type Payment, type Wallet } from "../wallets/types.ts";
 import { div, el } from "./elements.ts";
 import type { Encoder } from "./qr.ts";
 import { recovery, type Issue } from "./recovery.ts";
-import { checkout, reviewDialog, type Actions, type Route } from "./request.ts";
+import { checkout, reviewDialog, type Actions, type Notices, type Route } from "./request.ts";
 import { statusView } from "./status.ts";
 
 export interface CheckoutOptions {
@@ -19,6 +19,7 @@ export interface CheckoutOptions {
   uri: (payment: Payment) => string;
   encoder: Encoder;
   initialIssue?: Issue;
+  notices?: Notices;
 }
 
 // Preserve keyboard focus and open dialogs across unchanged polls.
@@ -140,12 +141,13 @@ export class ZenvoyCheckout extends HTMLElement {
     const { nonce, walletName, detected, encoder, uri } = this.#options;
     let view: HTMLElement;
     if (!invoice || this.#issue) {
-      view = recovery(this.#issue ?? "LOADING", walletName, this.#resume);
+      view = recovery(this.#issue ?? "LOADING", walletName, this.#resume, this.#content);
     } else {
       const now = Date.now();
       const payable = canPay(invoice, now);
       const actions: Actions = {
-        walletName, detected, encoder, check: this.#check,
+        walletName, detected, encoder, check: this.#check, notices: this.#options.notices,
+        container: this.#content,
         href: payable ? uri(preparePayment(invoice, nonce, now)) : "",
         review: route => this.#review(invoice, route),
       };
@@ -170,7 +172,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #review(invoice: Invoice, route: Route) {
     if (this.#busy || this.#issue || this.#invoice !== invoice || !canPay(invoice)) return;
     const name = route === "mobile" ? "Mobile wallet" : this.#options.walletName + " review";
-    const dialog = reviewDialog(invoice, name, () => void this.#send(invoice, route), () => {
+    const dialog = reviewDialog(invoice, name, this.#options.notices?.review, () => void this.#send(invoice, route), () => {
       if (this.#invoice === invoice) this.#feedback("Cancelled. No funds sent.");
     });
     this.#content.append(dialog);

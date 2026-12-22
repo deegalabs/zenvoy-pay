@@ -33,6 +33,11 @@ export function demoOptions(params: URLSearchParams): CheckoutOptions {
     fake.simulatePayment();
   }
   return {
+    notices: {
+      invoice: "Sample invoice · No funds move in this preview.",
+      review: "Fictional address · No funds move in this preview.",
+      receipt: "Sample payout · No transaction was broadcast.",
+    },
     nonce: params.get("nonce") ?? sampleNonce,
     source, initialIssue, walletName: "NoirWallet", detected: wallet !== "missing",
     browser: noirWallet(wallet === "missing" ? undefined : {

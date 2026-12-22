@@ -9,7 +9,7 @@ import {
 
 const explanation = "Your wallet shows the Zcash payment you made. This shows the payout it caused. The published viewing key does not open payments made here.";
 
-function settled(invoice: Invoice & { state: "SETTLED" }) {
+function settled(invoice: Invoice & { state: "SETTLED" }, { notices, container }: Actions) {
   const { payout } = invoice;
   const explorer = el("a", "link", "View payout on " + payout.chain + " testnet", icon("external"));
   explorer.href = invoice.explorerUrl;
@@ -19,15 +19,16 @@ function settled(invoice: Invoice & { state: "SETTLED" }) {
       p(invoice.merchant + " · Merchant paid"),
       field("Shielded Zcash", total(invoice)), field(payout.chain + " testnet", payout.amount),
       field("Memo", invoice.memo, true),
-      p("This preview uses test coins and a mock payout. Keep the original invoice to check delivery with the merchant.", "small"),
-    ], "Close receipt");
+      p("Keep the original invoice to check delivery with the merchant.", "small"),
+      ...(notices ? [p(notices.receipt, "small muted")] : []),
+    ], "Close receipt", container);
   }
   function access() {
     openDialog("How to access the report", [
       p("Return to the report and save both network records."),
       p("The merchant decides when to release the report. Keep this invoice."),
       p("Wait for confirmation. Check access without paying again."),
-    ], "Close");
+    ], "Close", container);
   }
   return div("status stack",
     div("stack center success", div("seal", icon("check", 40)), el("h1", "", "Merchant paid"),
@@ -39,7 +40,7 @@ function settled(invoice: Invoice & { state: "SETTLED" }) {
     p(`The receipt shows both amounts. The merchant and payout amount are public on ${payout.chain}.`, "small muted"),
     div("stack panel evidence",
       field("Nonce", invoice.nonce, true), field("invoiceKey", invoice.invoiceKey, true),
-      explorer, p("Sample payout · No transaction was broadcast.", "small muted"),
+      explorer, ...(notices ? [p(notices.receipt, "small muted")] : []),
       el("code", "command", `verify-evidence --nonce ${invoice.nonce}`), p(explanation)),
     div("row controls", button("How to access the report", access), button("View receipt", showReceipt)));
 }
@@ -75,7 +76,7 @@ function progress(invoice: Invoice, actions: Actions) {
     })),
     notice("The merchant decides when to release the report. Keep this invoice.", "merchant"),
     checkButton("Check status", actions.check),
-    button("Wallet help", () => walletHelp(actions.walletName), "link"));
+    button("Wallet help", () => walletHelp(actions.walletName, actions.container), "link"));
 }
 
 function underpaid(invoice: Invoice & { state: "UNDERPAID" }, actions: Actions) {
@@ -102,7 +103,8 @@ function underpaid(invoice: Invoice & { state: "UNDERPAID" }, actions: Actions) 
     el("h1", "", "Amount still due"),
     p(`Received ${received} of ${total(invoice)}. Check for pending sends first. Do not pay the full amount again.`),
     p(`Use the original memo before ${expiry(invoice)}. Full payment returns the invoice to SEEN.`, "small muted"),
-    p("Switch your wallet to testnet. Test coins only. No funds move in this preview.", "small"),
+    p("Switch your wallet to testnet. Test coins only.", "small"),
+    ...(actions.notices ? [p(actions.notices.invoice, "small muted")] : []),
     div("mobile", payControl(link)),
     div("desktop row", payControl(button(title, () => actions.review("browser"))), button("View QR code", scan, "link")),
     div("feedback"), checkButton("Check status", actions.check));
@@ -121,7 +123,7 @@ function exception(invoice: Invoice, actions: Actions, cutoff: boolean) {
         p(`Wait for confirmation and start the ${chain} payout.`),
         p("Record settlement or retry a failed payout under the same key."),
         p("Check access without paying again."),
-      ], "Close")), checkButton("Check status", actions.check));
+      ], "Close", actions.container)), checkButton("Check status", actions.check));
   } else if (invoice.state === "UNDERPAID" && !cutoff) {
     card.append(underpaid(invoice, actions));
   } else {
@@ -138,7 +140,7 @@ function exception(invoice: Invoice, actions: Actions, cutoff: boolean) {
 
 export function statusView(invoice: Invoice, actions: Actions, cutoff: boolean) {
   switch (invoice.state) {
-    case "SETTLED": return settled(invoice);
+    case "SETTLED": return settled(invoice, actions);
     case "SEEN":
     case "CONFIRMED":
     case "SETTLING": return progress(invoice, actions);

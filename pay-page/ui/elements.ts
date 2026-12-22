@@ -67,7 +67,7 @@ export function notice(text: string, name: Icon = "warning") {
   return div("notice small", icon(name, 20), p(text));
 }
 
-export function openDialog(title: string, content: Child[], close: string, container: HTMLElement = document.body) {
+export function openDialog(title: string, content: Child[], close: string, container: HTMLElement) {
   const heading = el("h2", "", title);
   heading.id = "dialog-heading";
   heading.tabIndex = -1;

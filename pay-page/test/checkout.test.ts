@@ -4,6 +4,8 @@ import { after, mock, test } from "node:test";
 import { states, type Invoice } from "../core/invoice-source.ts";
 import { demoOptions } from "../hosted/demo.ts";
 import { FakeInvoiceSource, sampleNonce } from "../hosted/fake-source.ts";
+import { noirWallet } from "../wallets/noir.ts";
+import { paymentUri, zip321Wallet } from "../wallets/zip321.ts";
 
 // A small recording DOM exercises the real custom element without a browser dependency.
 class ElementStub extends EventTarget {
@@ -162,4 +164,33 @@ test("an unknown outcome stays blocked through an outage and an unchanged invoic
   poll();
   await setImmediate();
   assert.equal(view.querySelector("h1").textContent, "Payment detected");
+});
+
+test("only the demo wiring supplies preview notices, including in dialogs and receipts", async () => {
+  const preview = /Fictional|Sample|No funds move|mock payout|No transaction was broadcast|this preview/i;
+  const demo = await mount();
+  assert.match(demo.view.textContent, /Sample invoice/);
+  demo.view.clickButton("Pay with NoirWallet");
+  assert.match(demo.view.querySelector("dialog").textContent, /Fictional address/);
+  assert.match((await mount("state=SETTLED")).view.textContent, /No transaction was broadcast/);
+
+  const checkout = new ZenvoyCheckout();
+  const view = checkout as unknown as ElementStub;
+  for (const state of states) {
+    checkout.start({
+      nonce: sampleNonce, source: new FakeInvoiceSource(state), walletName: "NoirWallet", detected: true,
+      browser: noirWallet({
+        async connect() {}, async network() { return "testnet"; },
+        zcash: { async sendTransaction() { assert.fail("review must not call the wallet"); } },
+      }),
+      mobile: zip321Wallet(() => assert.fail("review must not open a wallet")),
+      uri: paymentUri, encoder: demo.options.encoder,
+    });
+    await setImmediate();
+    assert.doesNotMatch(view.textContent, preview);
+    if (state === "CREATED") view.clickButton("Pay with NoirWallet");
+    if (state === "UNDERPAID") view.clickButton("Review 0.0012 ZEC balance");
+    if (state === "SETTLED") view.clickButton("View receipt");
+    assert.doesNotMatch(view.textContent, preview);
+  }
 });
