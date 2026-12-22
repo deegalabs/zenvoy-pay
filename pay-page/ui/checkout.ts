@@ -67,6 +67,18 @@ export class ZenvoyCheckout extends HTMLElement {
   #content = div("");
   #live = el("div", "sr-only announcements");
 
+  get #pendingKey() {
+    return "zenvoy:pending:" + this.#options.nonce;
+  }
+
+  #clearPending() {
+    try {
+      window.sessionStorage.removeItem(this.#pendingKey);
+    } catch {
+      // A stale marker keeps the next load blocked.
+    }
+  }
+
   start(options: CheckoutOptions) {
     window.clearInterval(this.#poll);
     this.#invoice = null;
@@ -80,7 +92,11 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#live.setAttribute("aria-live", "polite");
     this.#live.setAttribute("aria-atomic", "true");
     this.replaceChildren(this.#content, this.#live);
-    this.#issue = undefined;
+    try {
+      this.#issue = window.sessionStorage.getItem(this.#pendingKey) ? "UNKNOWN" : undefined;
+    } catch {
+      this.#issue = "UNKNOWN";
+    }
     this.#render();
     void this.#refresh();
     this.#poll = window.setInterval(() => void this.#refresh(), 2000);
@@ -186,6 +202,7 @@ export class ZenvoyCheckout extends HTMLElement {
     }
     // A protocol handler cannot tell us whether the payer cancelled. Only
     // restore the latest validated quote after an explicit return and a read.
+    this.#clearPending();
     this.#invoice = structuredClone(this.#latest);
     this.#issue = undefined;
     this.#render();
@@ -271,6 +288,8 @@ export class ZenvoyCheckout extends HTMLElement {
     const revision = this.#revision;
     const current = () => this.isConnected && this.#revision === revision;
     try {
+      // Persist only the nonce marker, before any asynchronous wallet work.
+      window.sessionStorage.setItem(this.#pendingKey, "1");
       const result = await sendPayment(invoice, this.#options.nonce, this.#options[route],
         () => current() && snapshot(invoice) === snapshot(this.#latest));
       if (current() && "noTxid" in result) {
@@ -279,6 +298,9 @@ export class ZenvoyCheckout extends HTMLElement {
       }
     } catch (error) {
       if (!current()) return;
+      if (error instanceof InvalidInvoice || (error instanceof WalletError && error.reason !== "UNKNOWN")) {
+        this.#clearPending();
+      }
       if (error instanceof InvalidInvoice) {
         this.#invoice = this.#latest;
         this.#issue = undefined;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
-import { after, mock, test } from "node:test";
+import { after, beforeEach, mock, test } from "node:test";
 import { states, type InvoiceSource, type Invoice } from "../core/invoice-source.ts";
 import { demoOptions } from "../hosted/demo.ts";
 import { FakeInvoiceSource, sampleNonce } from "../hosted/fake-source.ts";
@@ -51,6 +51,8 @@ class ElementStub extends EventTarget {
 }
 
 let poll: () => void;
+const session = new Map<string, string>();
+beforeEach(() => session.clear());
 const globals = {
   HTMLElement: ElementStub,
   customElements: { define() {} },
@@ -60,6 +62,11 @@ const globals = {
     createElementNS: (_namespace: string, tag: string) => new ElementStub(tag),
   },
   window: {
+    sessionStorage: {
+      getItem: (key: string) => session.get(key) ?? null,
+      setItem: (key: string, value: string) => session.set(key, value),
+      removeItem: (key: string) => session.delete(key),
+    },
     requestAnimationFrame(fn: () => void) { queueMicrotask(fn); },
     setInterval(fn: () => void) { poll = fn; },
     setTimeout() {}, clearTimeout() {}, clearInterval() {},
@@ -346,6 +353,7 @@ test("each QR, keyboard copy action and wallet receives the same complete reques
     value: { async writeText(text: string) { copied.push(text); } } });
   try {
     for (const state of ["CREATED", "UNDERPAID"]) {
+      session.clear();
       const { view, encoded, options } = await mount("state=" + state);
       const invoice = (await options.source.get(sampleNonce))!;
       const amount = state === "CREATED" ? "0.0412" : "0.0012";
@@ -567,6 +575,7 @@ test("the original terms stay pinned across progress, repeated reads and a missi
 
 test("a changed invoice cannot replace wallet uncertainty or invite a retry", async () => {
   for (const wallet of ["unknown", "opened", "pending"]) {
+    session.clear();
     const { view, options } = await mount("wallet=unknown");
     const invoice = (await options.source.get(sampleNonce))!;
     if (wallet !== "unknown") options.browser.pay = async () =>
@@ -624,4 +633,38 @@ test("backward invoice transitions stop payment even across unavailable reads", 
       }
     }
   }
+});
+
+test("reloading a nonce during or after a wallet request never presents another QR", async () => {
+  for (const result of ["unknown", "opened", "pending"]) {
+    session.clear();
+    const { view, options } = await mount("wallet=unknown");
+    if (result === "opened") options.browser.pay = async () => ({ noTxid: true });
+    if (result === "pending") options.browser.pay = () => new Promise(() => {});
+    view.clickButton("Pay with NoirWallet");
+    view.clickButton("Continue to wallet");
+    await setImmediate();
+    const reload = await mount("state=UNDERPAID");
+    assert.match(reload.view.textContent, /Do not send again/);
+    assert.deepEqual(reload.encoded, []);
+    assert.equal(reload.view.querySelector(".pay-control"), undefined);
+    assert.match((await mount("state=SEEN")).view.textContent, /Payment detected/);
+  }
+});
+
+test("a failed session write blocks wallet dispatch and a decline releases the nonce", async t => {
+  const { view, options } = await mount("wallet=declined");
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.ok((await mount()).view.querySelector(".qr"));
+  view.clickButton("Back to invoice");
+  await setImmediate();
+  const pay = t.mock.method(options.browser, "pay");
+  t.mock.method(globals.window.sessionStorage, "setItem", () => { throw Error("quota"); });
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.equal(pay.mock.callCount(), 0);
+  assert.match(view.textContent, /Do not send again/);
 });
