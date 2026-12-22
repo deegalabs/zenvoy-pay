@@ -59,6 +59,7 @@ pub struct InvoiceParams {
 }
 
 /// The bytes of an address written as 40 hex digits. Text of another form does not compile.
+/// The checksum in the case of the letters is not checked.
 const fn address(text: &str) -> [u8; 20] {
     let text = text.as_bytes();
     assert!(text.len() == 40, "an address has 40 hex digits");
