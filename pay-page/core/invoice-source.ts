@@ -57,9 +57,23 @@ export function invoiceMemo(nonce: string): string {
   return `x402:v1:nonce=${nonce}`;
 }
 
+// Restrict names to precomposed Latin text and simple punctuation. Keep
+// contact information, token denominations and receipt IDs out of free text.
 function displayText(value: unknown): boolean {
-  return typeof value === "string" && value.length <= 128 && !!value.trim() &&
-    !/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/u.test(value);
+  return typeof value === "string" && value.length <= 128 &&
+    /^[\p{Script=Latin}0-9][\p{Script=Latin}0-9 ._'&-]*$/u.test(value) &&
+    !/\p{M}/u.test(value) && value === value.trim();
+}
+
+function validContact(value: unknown): boolean {
+  return typeof value === "string" && value.length <= 128 &&
+    /^[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(value);
+}
+
+function supportedPayout({ payout }: Invoice): boolean {
+  return payout?.assetLabel === "Mock token" && typeof payout.amount === "string" &&
+    payout.amount.length <= 128 && /^(?:0|[1-9][0-9]*)(?:\.[0-9]+)? tUSDT$/.test(payout.amount) &&
+    /[1-9]/.test(payout.amount);
 }
 
 // Keep a payable deadline within one browser timer interval.
@@ -76,9 +90,8 @@ export function validateInvoice(invoice: Invoice, requestedNonce: string, now = 
       !states.includes(invoice.state) || !Number.isFinite(new Date(invoice.expiresAt).valueOf()) ||
       typeof invoice.expiresAt !== "number" || invoice.expiresAt - now > maxDelay ||
       typeof invoice.amountZatoshis !== "bigint" ||
-      (invoice.supportContact !== undefined && !displayText(invoice.supportContact)) ||
-      ![invoice.merchant, invoice.resource, invoice.payout?.amount,
-        invoice.payout?.assetLabel].every(displayText) ||
+      (invoice.supportContact !== undefined && !validContact(invoice.supportContact)) ||
+      !displayText(invoice.merchant) || !displayText(invoice.resource) || !supportedPayout(invoice) ||
       !supportedRoute(invoice)) {
     throw new InvalidInvoice();
   }
@@ -88,22 +101,17 @@ export function validateInvoice(invoice: Invoice, requestedNonce: string, now = 
       amountZec(invoice.receivedZatoshis);
       amountZec(invoice.amountZatoshis - invoice.receivedZatoshis);
     }
-    if (invoice.state === "SETTLED" && !displayText(invoice.invoiceKey)) throw new InvalidInvoice();
+    if (invoice.state === "SETTLED" && (typeof invoice.invoiceKey !== "string" ||
+        !/^0x[0-9a-fA-F]{64}$/.test(invoice.invoiceKey))) throw new InvalidInvoice();
   } catch {
     throw new InvalidInvoice();
   }
 }
 
 export function payoutExplorer(invoice: Invoice & { state: "SETTLED" }): URL | null {
-  if (!supportedRoute(invoice)) return null;
-  let url: URL;
-  try {
-    url = new URL(invoice.explorerUrl);
-  } catch {
-    return null;
-  }
-  return url.protocol === "https:" && url.host === "testnet.bscscan.com" &&
-    !url.username && !url.password ? url : null;
+  if (!supportedRoute(invoice) || typeof invoice.explorerUrl !== "string" ||
+      !/^https:\/\/testnet\.bscscan\.com\/tx\/0x[0-9a-f]{64}$/.test(invoice.explorerUrl)) return null;
+  return new URL(invoice.explorerUrl);
 }
 
 export function canPay(invoice: Invoice, now = Date.now()): boolean {

@@ -508,7 +508,13 @@ test("a stalled poll clears the old QR, allows retry and ignores a late answer",
 
 test("only the BSC testnet explorer can link out of settlement", async () => {
   const invoice = (await new FakeInvoiceSource("SETTLED").get(sampleNonce))!;
+  const tx = "0x" + "a".repeat(64);
+  const base = "https://testnet.bscscan.com";
   for (const explorerUrl of [
+    base + "/address/" + tx, base + "/tx/0x123", base + "/tx/" + tx + "?next=bad",
+    base + "/tx/" + tx + "#other", base + "/tx/" + tx + "/", base + "/tx/" + tx.toUpperCase(),
+    "https://user@testnet.bscscan.com/tx/" + tx, "https://testnet.bscscan.com:8080/tx/" + tx,
+    "https://testnet.bscscan.com.evil.example/tx/" + tx, "http://testnet.bscscan.com/tx/" + tx,
     "https://bscscan.com/tx/123", "https://testnet.bscscan.com.evil.example/",
     "http://testnet.bscscan.com/", "https://testnet.bscscan.com:8080/",
     "https://user@testnet.bscscan.com/", "javascript:alert(1)", "invalid",

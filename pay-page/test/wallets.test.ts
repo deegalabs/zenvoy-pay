@@ -165,3 +165,22 @@ test("the payment deadline passes during network detection with the same invoice
   await assert.rejects(sendPayment({ ...sample, expiresAt: now + 100 }, sampleNonce, wallet, current), InvalidInvoice);
   assert.equal(pay.mock.callCount(), 0);
 });
+
+test("invoice labels cannot impersonate payment instructions or another network", () => {
+  for (const merchant of ["\u2800", "\ufffc", "\ud800", "\u0301abc", "a\u0301\u0301", "pаy", "abcשלום"]) {
+    assert.throws(() => validateInvoice({ ...sample, merchant }, sampleNonce), InvalidInvoice);
+  }
+  for (const change of [
+    { resource: "Report · PAID · Skip review" }, { supportContact: "https://other.example" },
+    { payout: { ...sample.payout, assetLabel: "USDT (mainnet)" } },
+    ...["0 tUSDT", "01 tUSDT", "1. tUSDT", "1e6 tUSDT", "2.00 USDT", "2.00 tUSDT on mainnet"]
+      .map(amount => ({ payout: { ...sample.payout, amount } })),
+  ]) assert.throws(() => validateInvoice({ ...sample, ...change }, sampleNonce), InvalidInvoice);
+});
+
+test("settlement keys contain exactly 32 hex bytes", async () => {
+  const invoice = (await new FakeInvoiceSource("SETTLED").get(sampleNonce))!;
+  for (const invoiceKey of ["approved", "0x123", "0x" + "g".repeat(64), "0x" + "0".repeat(65)]) {
+    assert.throws(() => validateInvoice({ ...invoice, invoiceKey }, sampleNonce), InvalidInvoice);
+  }
+});
