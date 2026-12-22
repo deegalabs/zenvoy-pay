@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'pay-page/**'
+      - 'spec/**'
       - '.github/workflows/pay-page.yml'
   workflow_dispatch:
 

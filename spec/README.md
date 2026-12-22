@@ -6,5 +6,5 @@
 - `vectors/`: test vectors shared by every implementation of the spec. `states.json` and `deadline.json` hold sections 3 and 2.4 of `v1.md`.
   `keys.json` holds section 2.2 of `v1.md`.
   `memo.json` holds the memo of section 2.3 of
-  `v1.md` and the nonces that a client accepts (section 2.2); no test reads it until a component builds or reads a memo.
+  `v1.md` and the nonces that a client accepts (section 2.2). Until the facilitator reads memos, only the pay page's tests read it.
 - `abi/`: ABI of the settlement contract, the single source for the Rust side.

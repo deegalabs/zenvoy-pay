@@ -1,9 +1,9 @@
-import { due, payoutExplorer, type Invoice } from "../core/invoice-source.ts";
+import { due, payoutExplorer, type Invoice, type ReviewReason } from "../core/invoice-source.ts";
 import { amountZec } from "../core/zip321.ts";
 import { button, div, el, icon, label, notice, openDialog, p, tag } from "./elements.ts";
 import { walletHelp } from "./recovery.ts";
 import {
-  checkButton, copyField, disclosure, expiry, field, merchant, recipient, total, walletOptions, type Actions,
+  checkButton, checkout, copyField, disclosure, expiry, field, merchant, recipient, total, walletOptions, type Actions,
 } from "./request.ts";
 
 const explanation = "Your wallet shows the Zcash payment you made. This shows the payout it caused. The published viewing key does not open payments made here.";
@@ -79,49 +79,95 @@ function progress(invoice: Invoice, actions: Actions) {
     button("Wallet help", () => walletHelp(actions.walletName, actions.container), "link"));
 }
 
-function underpaid(invoice: Invoice & { state: "UNDERPAID" }, actions: Actions) {
-  const amount = amountZec(due(invoice));
+// Show the same number of decimals as the invoice total.
+function receivedSoFar(invoice: Invoice & { state: "UNDERPAID" }) {
   const precision = amountZec(invoice.amountZatoshis).split(".")[1]?.length ?? 0;
   const [whole, fraction = ""] = amountZec(invoice.receivedZatoshis).split(".");
   const digits = fraction.padEnd(precision, "0");
-  const received = digits ? whole + "." + digits : whole;
+  return `Received ${digits ? whole + "." + digits : whole} of ${total(invoice)}.`;
+}
+
+function underpaid(invoice: Invoice & { state: "UNDERPAID" }, actions: Actions) {
+  const amount = amountZec(due(invoice));
   return div("status stack",
     el("h1", "", "Amount still due"),
     div("value", amount + " ZEC"),
-    p(`Received ${received} of ${total(invoice)}. Check for pending payments first. Do not pay the full amount again.`),
+    p(`${receivedSoFar(invoice)} Check for pending payments first. Do not pay the full amount again.`),
     p(`Use the original memo before ${expiry(invoice)}.`, "small muted"),
     ...(actions.notices ? [p(actions.notices.invoice, "small muted")] : []),
     div("receipt stack", merchant(invoice), recipient(invoice)),
     walletOptions(actions), disclosure(invoice));
 }
 
-function exception(invoice: Invoice, actions: Actions) {
-  const support = invoice.supportContact ?? "[merchant support contact]";
-  const card = div("status stack panel");
-  if (invoice.state === "FAILED_PAYOUT") {
-    card.append(el("h1", "", "Merchant payout failed"),
-      p("We received your Zcash payment. Do not send more."),
-      p(`Keep your invoice and contact merchant support at ${support}.`),
-      checkButton("Check status", actions.check));
-  } else {
-    card.append(el("h1", "", "The invoice closed"),
-      p("Payment window ended " + expiry(invoice), "small muted"),
-      p(`Do not send to this invoice. If you already sent funds, check with merchant support at ${support} before starting over.`),
-      p("A new invoice needs a new memo. Late payments may be lost.", "small muted"),
-      ...(invoice.state === "EXPIRED" ? [] : [checkButton("Check status", actions.check)]));
-  }
-  card.append(div("stack rule", merchant(invoice), copyField("Memo", invoice.memo, "memo")),
-    disclosure(invoice));
-  return card;
+function support(invoice: Invoice) {
+  return invoice.supportContact ?? "[merchant support contact]";
 }
 
-export function statusView(invoice: Invoice, actions: Actions) {
+function panel(invoice: Invoice, title: string, ...content: Node[]) {
+  return div("status stack panel", el("h1", "", title), ...content,
+    div("stack rule", merchant(invoice), copyField("Memo", invoice.memo, "memo")),
+    disclosure(invoice));
+}
+
+// The facilitator accepts a payment for some time after the page stops asking for one.
+function windowClosed(invoice: Invoice, { check }: Actions) {
+  return panel(invoice, "Payment window closed",
+    p("Payment window ended " + expiry(invoice), "small muted"),
+    ...(invoice.state === "UNDERPAID" ? [p(receivedSoFar(invoice))] : []),
+    p("Do not send to this invoice now. If you already sent your payment, keep this page open. We are still checking for it."),
+    p(`If nothing changes, contact merchant support at ${support(invoice)} before starting over.`),
+    checkButton("Check status", check));
+}
+
+const reviewReason: Record<ReviewReason, string> = {
+  late: "Your payment reached the Zcash chain after the deadline of this invoice.",
+  dropped: "A payment that we saw is not on the Zcash chain.",
+  underpaid: "The payments that we found are less than the amount due.",
+};
+
+function review(invoice: Invoice & { state: "UNDER_REVIEW" }, { check }: Actions) {
+  const { receivedZatoshis } = invoice;
+  return panel(invoice, "Payment under review",
+    p(reviewReason[invoice.reason]),
+    p(`Do not send again. Contact merchant support at ${support(invoice)} and give them these details.`),
+    field("Amount due", total(invoice)),
+    field("Received", (receivedZatoshis ? amountZec(receivedZatoshis) : "0") + " ZEC"),
+    ...invoice.transactionIds.map(id => field("Zcash transaction", id, true)),
+    checkButton("Check status", check));
+}
+
+function failedPayout(invoice: Invoice, { check }: Actions) {
+  return panel(invoice, "Merchant payout failed",
+    p("We received your Zcash payment. Do not send more."),
+    p(`Keep your invoice and contact merchant support at ${support(invoice)}.`),
+    checkButton("Check status", check));
+}
+
+function payoutMismatch(invoice: Invoice) {
+  return panel(invoice, "Merchant payout needs review",
+    p("We received your Zcash payment. Do not send more."),
+    p(`The payout on record does not match this invoice. Keep your invoice and contact merchant support at ${support(invoice)}.`));
+}
+
+function expired(invoice: Invoice) {
+  return panel(invoice, "The invoice closed",
+    p("Payment window ended " + expiry(invoice), "small muted"),
+    p(`Do not send to this invoice. If you already sent funds, check with merchant support at ${support(invoice)} before starting over.`),
+    p("A new invoice needs a new memo. Late payments may be lost.", "small muted"));
+}
+
+// No default: a state added to the shared table fails the type check until it has a view.
+export function statusView(invoice: Invoice, actions: Actions, payable: boolean): HTMLElement {
   switch (invoice.state) {
-    case "SETTLED": return settled(invoice, actions);
+    case "CREATED": return payable ? checkout(invoice, actions) : windowClosed(invoice, actions);
+    case "UNDERPAID": return payable ? underpaid(invoice, actions) : windowClosed(invoice, actions);
     case "SEEN":
     case "CONFIRMED":
     case "SETTLING": return progress(invoice, actions);
-    case "UNDERPAID": return underpaid(invoice, actions);
-    default: return exception(invoice, actions);
+    case "UNDER_REVIEW": return review(invoice, actions);
+    case "FAILED_PAYOUT": return failedPayout(invoice, actions);
+    case "PAYOUT_MISMATCH": return payoutMismatch(invoice);
+    case "SETTLED": return settled(invoice, actions);
+    case "EXPIRED": return expired(invoice);
   }
 }

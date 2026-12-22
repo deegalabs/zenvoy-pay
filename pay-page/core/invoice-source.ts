@@ -1,9 +1,13 @@
+import table from "../../spec/vectors/states.json" with { type: "json" };
 import { amountZec, zip321 } from "./zip321.ts";
 
-export const states = [
-  "CREATED", "SEEN", "CONFIRMED", "SETTLING", "SETTLED", "EXPIRED", "UNDERPAID", "FAILED_PAYOUT",
-] as const;
-export type State = typeof states[number];
+// Section 3 of the facilitator spec owns the states. This page reads the same file as the facilitator's tests.
+export type State = keyof typeof table.states;
+const graph: Record<State, { payable: boolean; next: readonly string[] }> = table.states;
+export const states = Object.keys(graph) as State[];
+
+export const reviewReasons = ["late", "dropped", "underpaid"] as const;
+export type ReviewReason = typeof reviewReasons[number];
 
 type Quote = {
   nonce: string;
@@ -19,22 +23,29 @@ type Quote = {
 };
 
 export type Invoice = Quote & (
-  | { state: Exclude<State, "UNDERPAID" | "SETTLED"> }
+  | { state: Exclude<State, "UNDERPAID" | "UNDER_REVIEW" | "SETTLED"> }
   | { state: "UNDERPAID"; receivedZatoshis: bigint }
+  | { state: "UNDER_REVIEW"; reason: ReviewReason; transactionIds: string[]; receivedZatoshis: bigint }
   | { state: "SETTLED"; explorerUrl: string; invoiceKey: string }
 );
 
-// Polls can skip intermediate states. A closed invoice has no successors.
-const stages: Record<State, number> = {
-  CREATED: 0, UNDERPAID: 1, SEEN: 2, CONFIRMED: 3, SETTLING: 4,
-  FAILED_PAYOUT: 5, SETTLED: 6, EXPIRED: 6,
-};
+export const asksForPayment = (state: State) => graph[state].payable;
+// Also for a record that failed validation: a known state that ends payment counts whatever its details are.
+export const endsPayment = (state: State) => states.includes(state) && !asksForPayment(state);
+export const isFinal = (state: State) => graph[state].next.length === 0;
+
+// Polls can skip intermediate states, so every state that a path leads to is accepted.
+function canReach(from: State, to: State): boolean {
+  const reached = new Set<string>([from]);
+  // The loop also visits the states that it adds.
+  for (const state of reached) for (const next of graph[state as State].next) reached.add(next);
+  return reached.has(to);
+}
 
 export function regressed(previous: Invoice, next: Invoice): boolean {
   return (previous.state === "UNDERPAID" && next.state === "UNDERPAID" &&
       next.receivedZatoshis < previous.receivedZatoshis) ||
-    stages[next.state] < stages[previous.state] ||
-    (next.state === "EXPIRED" && stages[previous.state] >= stages.SEEN);
+    !canReach(previous.state, next.state);
 }
 
 export interface InvoiceSource {
@@ -76,6 +87,15 @@ function supportedPayout({ payout }: Invoice): boolean {
     /[1-9]/.test(payout.amount);
 }
 
+// The payments found so far. A dropped payment can leave nothing received.
+function validReview({ reason, transactionIds, receivedZatoshis }: Invoice & { state: "UNDER_REVIEW" }) {
+  if (receivedZatoshis !== 0n) amountZec(receivedZatoshis);
+  return reviewReasons.includes(reason) && typeof receivedZatoshis === "bigint" &&
+    Array.isArray(transactionIds) && transactionIds.length > 0 &&
+    new Set(transactionIds).size === transactionIds.length &&
+    Array.from(transactionIds).every(id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id));
+}
+
 // Keep a payable deadline within one browser timer interval.
 const maxDelay = 2_147_483_647;
 
@@ -101,6 +121,7 @@ export function validateInvoice(invoice: Invoice, requestedNonce: string, now = 
       amountZec(invoice.receivedZatoshis);
       amountZec(invoice.amountZatoshis - invoice.receivedZatoshis);
     }
+    if (invoice.state === "UNDER_REVIEW" && !validReview(invoice)) throw new InvalidInvoice();
     if (invoice.state === "SETTLED" && (typeof invoice.invoiceKey !== "string" ||
         !/^0x[0-9a-fA-F]{64}$/.test(invoice.invoiceKey))) throw new InvalidInvoice();
   } catch {
@@ -115,8 +136,7 @@ export function payoutExplorer(invoice: Invoice & { state: "SETTLED" }): URL | n
 }
 
 export function canPay(invoice: Invoice, now = Date.now()): boolean {
-  return supportedRoute(invoice) && now < invoice.expiresAt &&
-    (invoice.state === "CREATED" || invoice.state === "UNDERPAID");
+  return supportedRoute(invoice) && now < invoice.expiresAt && asksForPayment(invoice.state);
 }
 
 export function due(invoice: Invoice): bigint {

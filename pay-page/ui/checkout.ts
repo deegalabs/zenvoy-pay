@@ -1,12 +1,13 @@
 import {
-  canPay, InvalidInvoice, invoiceMemo, MemoTooLong, regressed, validateInvoice, type Invoice, type InvoiceSource,
+  asksForPayment, canPay, endsPayment, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong, regressed, validateInvoice,
+  type Invoice, type InvoiceSource,
 } from "../core/invoice-source.ts";
 import { preparePayment, sendPayment } from "../core/payment.ts";
 import { WalletError, type Payment, type Wallet } from "../wallets/types.ts";
 import { div, el, notice } from "./elements.ts";
 import type { Encoder } from "./qr.ts";
 import { recovery, type Issue } from "./recovery.ts";
-import { checkout, reviewDialog, type Actions, type Notices, type Route } from "./request.ts";
+import { reviewDialog, type Actions, type Notices, type Route } from "./request.ts";
 import { statusView } from "./status.ts";
 
 export interface CheckoutOptions {
@@ -63,6 +64,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #latest: Invoice | null = null;
   #poll?: number;
   #deadline?: number;
+  #windowClosed = false;
   #reading?: Promise<void>;
   #content = div("");
   #live = el("div", "sr-only announcements");
@@ -86,6 +88,7 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#stopReason = undefined;
     this.#progress = undefined;
     this.#latest = null;
+    this.#windowClosed = false;
     this.#reading = undefined;
     this.#options = options;
     this.#live.setAttribute("role", "status");
@@ -109,7 +112,7 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   get #stopped() {
-    return !!this.#stopReason || this.#invoice?.state === "SETTLED" || this.#invoice?.state === "EXPIRED";
+    return !!this.#stopReason || (!!this.#invoice && isFinal(this.#invoice.state));
   }
 
   #refresh(): Promise<void> {
@@ -142,6 +145,8 @@ export class ZenvoyCheckout extends HTMLElement {
       }
       if (!invoice) issue ??= "EMPTY";
     } catch (error) {
+      if (invoice?.nonce === nonce && endsPayment(invoice.state) &&
+          !(this.#progress && regressed(this.#progress, invoice))) this.#progress = invoice;
       invoice = null;
       issue = error instanceof MemoTooLong ? "INVALID_MEMO"
         : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
@@ -153,7 +158,11 @@ export class ZenvoyCheckout extends HTMLElement {
     }
     if (invoice) this.#progress = invoice;
     this.#latest = invoice;
-    if (invoice && snapshot(invoice) === snapshot(this.#invoice)) return;
+    // The timer can be late, for example after the computer slept, and another view can hide the cutoff.
+    const wasClosed = this.#windowClosed;
+    if (this.#quote) this.#closeWindow(this.#quote);
+    if (invoice && snapshot(invoice) === snapshot(this.#invoice) &&
+        (wasClosed === this.#windowClosed || !asksForPayment(invoice.state))) return;
     if (!invoice && !this.#invoice && this.#issue === issue) return;
 
     // An uncertain handoff must stay blocked even through a failed status poll.
@@ -161,7 +170,7 @@ export class ZenvoyCheckout extends HTMLElement {
     if (issue === "CHANGED" || issue === "REGRESSED") {
       this.#stopReason = issue;
       if (uncertain) issue = "UNKNOWN";
-    } else if (uncertain && (!invoice || invoice.state === "CREATED" || invoice.state === "UNDERPAID")) {
+    } else if (uncertain && (!invoice || asksForPayment(invoice.state))) {
       return;
     }
     // Keep the quote that was actually rendered, even if a source reuses objects.
@@ -208,6 +217,17 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#render();
   };
 
+  // The cutoff only withdraws payment: the facilitator alone says how the invoice ends. Setting the
+  // clock back does not open payment again.
+  #closeWindow(invoice: Invoice, now = Date.now()) {
+    this.#windowClosed ||= now >= invoice.expiresAt;
+  }
+
+  #payable(invoice: Invoice, now = Date.now()) {
+    this.#closeWindow(invoice, now);
+    return !this.#windowClosed && canPay(invoice, now);
+  }
+
   #render(explanation = "") {
     this.#revision++;
     window.clearTimeout(this.#deadline);
@@ -216,7 +236,9 @@ export class ZenvoyCheckout extends HTMLElement {
     if (dialog?.open) {
       explanation = this.#issue === "CHANGED" ? "The invoice changed. The dialog closed. Contact the merchant."
         : this.#invoice ? "The invoice changed. The dialog closed." : "The invoice is unavailable. The dialog closed.";
-      if (this.#invoice && canPay(this.#invoice)) explanation += " Review the details again before paying.";
+      if (this.#invoice && !this.#issue && asksForPayment(this.#invoice.state) && !this.#payable(this.#invoice)) {
+        explanation = "The payment window ended. The dialog closed.";
+      } else if (this.#invoice && this.#payable(this.#invoice)) explanation += " Review the details again before paying.";
       dialog.close("changed");
     }
     const invoice = this.#invoice;
@@ -226,19 +248,14 @@ export class ZenvoyCheckout extends HTMLElement {
       view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume, !!this.#stopReason);
     } else {
       const now = Date.now();
-      const payable = canPay(invoice, now);
+      const payable = this.#payable(invoice, now);
       const actions: Actions = {
         walletName, detected, encoder, check: this.#check, notices: this.#options.notices,
         container: this.#content,
         href: payable ? uri(preparePayment(invoice, nonce, now)) : "",
         review: route => this.#review(invoice, route),
       };
-      if (!payable && (invoice.state === "CREATED" || invoice.state === "UNDERPAID")) {
-        this.#invoice = { ...invoice, state: "EXPIRED" };
-        window.clearInterval(this.#poll);
-      }
-      view = invoice.state === "CREATED" && payable ? checkout(invoice, actions)
-        : statusView(this.#invoice!, actions);
+      view = statusView(invoice, actions, payable);
       if (payable) {
         this.#deadline = window.setTimeout(() => this.#render(),
           Math.min(2_147_483_647, Math.max(0, invoice.expiresAt - Date.now())));
@@ -269,7 +286,9 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   #review(invoice: Invoice, route: Route) {
-    if (this.#busy || this.#issue || this.#invoice !== invoice || !canPay(invoice)) return;
+    if (this.#busy || this.#issue || this.#invoice !== invoice) return;
+    // The click can notice the cutoff first. The next read sees no change, so show it now.
+    if (!this.#payable(invoice)) return this.#render();
     const name = route === "mobile" ? "Mobile wallet" : this.#options.walletName + " review";
     const dialog = reviewDialog(invoice, name, this.#options.notices?.review,
       review => void this.#handoff(invoice, route, review),
@@ -295,7 +314,7 @@ export class ZenvoyCheckout extends HTMLElement {
       // Persist only the nonce marker, before any asynchronous wallet work.
       window.sessionStorage.setItem(this.#pendingKey, "1");
       const result = await sendPayment(invoice, this.#options.nonce, this.#options[route],
-        () => current() && snapshot(invoice) === snapshot(this.#latest));
+        () => current() && this.#payable(invoice) && snapshot(invoice) === snapshot(this.#latest));
       if (current() && "noTxid" in result) {
         this.#issue = "OPENED";
         this.#render();
