@@ -1,33 +1,35 @@
 import { button, div, el, icon, label, openDialog, p, type Icon } from "./elements.ts";
 import type { WalletError } from "../wallets/types.ts";
 
-export type Issue = WalletError["reason"] | "LOADING" | "EMPTY" | "INVALID_MEMO" | "INVALID" | "OFFLINE" | "PENDING";
+export type Issue = WalletError["reason"] | "LOADING" | "EMPTY" | "INVALID_MEMO" | "INVALID" | "OFFLINE" | "PENDING" | "OPENED";
 
-export function recoveryCopy(wallet: string) {
+function recoveryCopy(wallet: string) {
   return {
     LOADING: ["pending", "Loading invoice", "Retrieving your invoice",
-      "Wait for the amount and expiration time. Wallet actions stay off until the invoice loads.", "Invoice guide"],
+      "Wait for the amount and expiration time. Wallet actions stay off until the invoice loads.", ""],
     EMPTY: ["empty", "Empty", "No invoice here",
-      "This link has no payment request. Return to the merchant and open the report again.", "Merchant steps"],
+      "This link has no payment request. Return to the merchant and open the report again.", "check"],
     UNKNOWN: ["offline", "Error", "Unknown outcome",
-      "A wallet response is missing. Check the original invoice and wallet history. Do not send again.", "Check invoice states"],
+      "A wallet response is missing. Check the original invoice and wallet history. Do not send again.", "check"],
     DECLINED: ["refused", "Refused", "Wallet declined",
-      "The wallet declined this request. Check your wallet history before opening the invoice again.", "View invoice"],
+      "The wallet declined this request. Check your wallet history before opening the invoice again.", "back"],
     MISSING_WALLET: ["wallet", "Missing wallet", wallet + " unavailable",
-      "Scan the QR code with a shielded mobile wallet on testnet. Keep the memo unchanged.", "View QR code"],
+      "Scan the QR code with a shielded mobile wallet on testnet. Keep the memo unchanged.", "back"],
     WRONG_NETWORK: ["network", "Wrong network", "Switch to testnet",
-      `${wallet} is on mainnet. This testnet invoice is blocked. Switch to testnet in ${wallet} settings.`, "View wallet steps"],
+      `${wallet} is on mainnet. This testnet invoice is blocked. Switch to testnet in ${wallet} settings.`, "back"],
     INVALID_MEMO: ["warning", "Invalid memo", "Memo too long",
-      "The memo exceeds 512 bytes. Keep it intact and ask the merchant to correct the invoice before you send funds.", "Merchant steps"],
-    NO_HANDLER: ["confirmed", "Wallet required", "No ZIP-321 handler",
-      "Open the invoice on a computer. Scan the QR with a compatible shielded wallet.", "View desktop steps"],
+      "The memo exceeds 512 bytes. Keep it intact and ask the merchant to correct the invoice before you send funds.", "check"],
+    NO_HANDLER: ["wallet", "Wallet required", "Wallet did not open",
+      "Return to the invoice to scan the QR code or choose a browser wallet on testnet.", "back"],
     INVALID: ["warning", "Invoice error", "Invalid invoice",
-      "Do not send to this invoice. Ask the merchant to correct the payment request.", "Merchant steps"],
+      "Do not send to this invoice. Ask the merchant to correct the payment request.", "check"],
     OFFLINE: ["offline", "Invoice error", "Cannot check invoice status",
-      "Keep the original invoice. Check your wallet history before sending again.", "Check status"],
-    PENDING: ["clock", "Await payment", "Check invoice status",
-      "Check the original invoice and wallet history. Do not send again.", "Check status"],
-  } satisfies Record<Issue, [Icon, string, string, string, string]>;
+      "Keep the original invoice. Check your wallet history before sending again.", "check"],
+    PENDING: ["clock", "Wallet", "Waiting for payment",
+      "Check your wallet for a confirmation request or a pending payment. Do not pay twice.", "check"],
+    OPENED: ["wallet", "Wallet", "Check your wallet",
+      "If you confirmed, wait for the invoice to update. If the wallet did not open or you cancelled, check your wallet history before returning.", "check"],
+  } satisfies Record<Issue, [Icon, string, string, string, "" | "check" | "back"]>;
 }
 
 export function walletHelp(wallet: string, container: HTMLElement) {
@@ -41,35 +43,13 @@ export function walletHelp(wallet: string, container: HTMLElement) {
   ], "Close", container);
 }
 
-export function recovery(issue: Issue, wallet: string, resume: () => void, container: HTMLElement) {
+export function recovery(issue: Issue, wallet: string, check: () => void, resume: () => void) {
   const [symbol, category, title, body, action] = recoveryCopy(wallet)[issue];
-  function next() {
-    switch (issue) {
-      case "EMPTY":
-      case "INVALID_MEMO":
-      case "INVALID":
-        openDialog(action, [p("Return to the merchant and open the report again."),
-          p("Check the merchant, price, network and expiry.")], "Close", container);
-        break;
-      case "LOADING":
-        openDialog(action, [p("Review the price and expiry before opening your wallet."),
-          p("Wait for confirmation. Check access without paying again.")], "Close", container);
-        break;
-      case "WRONG_NETWORK":
-      case "NO_HANDLER":
-        const dialog = openDialog(action, [
-          p(`Switch ${wallet} to testnet in its settings. This page cannot change the network for you.`),
-          p("Use a shielded ZIP-321 wallet on testnet. Verify the address, amount and memo before confirming in your wallet."),
-          button("View invoice", () => {
-            dialog.close();
-            resume();
-          }),
-        ], "Close", container);
-        break;
-      default: resume();
-    }
-  }
-  return el("section", "panel stack recovery",
+  const card = el("section", "panel stack recovery",
     div("split", el("span", "tile", icon(symbol, 24)), label(category)),
-    el("h1", "", title), p(body), button(action, next));
+    el("h1", "", title), p(body));
+  if (action === "back") card.append(button("Back to invoice", resume));
+  if (action === "check") card.append(button("Check status", check));
+  if (issue === "OPENED") card.append(button("I did not send. Back to invoice", resume));
+  return card;
 }

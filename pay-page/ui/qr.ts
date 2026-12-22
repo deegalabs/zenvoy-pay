@@ -25,8 +25,8 @@ export async function qrPath(href: string, encode: Encoder = encodeQr) {
   return { path, size: count + 8 };
 }
 
-export async function renderQr(link: HTMLAnchorElement, encode: Encoder) {
-  const { path, size } = await qrPath(link.href, encode);
+export async function renderQr(href: string, encode: Encoder) {
+  const { path, size } = await qrPath(href, encode);
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   const modules = document.createElementNS(svg.namespaceURI, "path");
   modules.setAttribute("d", path);

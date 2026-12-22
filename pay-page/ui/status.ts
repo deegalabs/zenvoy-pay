@@ -4,7 +4,7 @@ import { button, div, el, icon, label, notice, openDialog, p, tag } from "./elem
 import { renderQr } from "./qr.ts";
 import { walletHelp } from "./recovery.ts";
 import {
-  checkButton, disclosure, expiry, field, merchant, mobileLink, payControl, total, type Actions,
+  checkButton, disclosure, expiry, field, merchant, mobileButton, payControl, total, type Actions,
 } from "./request.ts";
 
 const explanation = "Your wallet shows the Zcash payment you made. This shows the payout it caused. The published viewing key does not open payments made here.";
@@ -86,7 +86,7 @@ function underpaid(invoice: Invoice & { state: "UNDERPAID" }, actions: Actions) 
   const digits = fraction.padEnd(precision, "0");
   const received = digits ? whole + "." + digits : whole;
   const title = `Review ${amount} ZEC balance`;
-  const link = mobileLink(title, actions);
+  const link = mobileButton(title, actions);
   const card = div("stack");
   function scan() {
     const figure = el("figure", "qr");
@@ -94,7 +94,7 @@ function underpaid(invoice: Invoice & { state: "UNDERPAID" }, actions: Actions) 
       p("Switch your wallet to testnet. Keep the memo unchanged.", "small"),
       figure, field("Balance", amount + " ZEC"), el("bdi", "address", invoice.address),
       field("Memo", invoice.memo, true), p("Invoice expires at " + expiry(invoice), "small")], "Close", card);
-    renderQr(link, actions.encoder).then(svg => figure.append(svg)).catch(() => {
+    renderQr(actions.href, actions.encoder).then(svg => figure.append(svg)).catch(() => {
       figure.replaceWith(notice("QR code unavailable. Use the wallet link on your phone."));
     });
   }

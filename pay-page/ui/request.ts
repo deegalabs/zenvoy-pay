@@ -72,21 +72,15 @@ export function payControl(control: HTMLElement) {
   return div("row pay-control", control, tag("Testnet", "network"));
 }
 
-export function mobileLink(title: string, actions: Actions) {
-  const link = el("a", "btn primary", title);
-  link.href = actions.href;
-  link.addEventListener("click", event => {
-    event.preventDefault();
-    actions.review("mobile");
-  });
-  return link;
+export function mobileButton(title: string, actions: Actions) {
+  return button(title, () => actions.review("mobile"), "btn primary");
 }
 
 function options(invoice: Invoice, actions: Actions) {
   const { walletName, check, review } = actions;
-  const link = mobileLink("Open in wallet", actions);
+  const open = mobileButton("Open in wallet", actions);
   const figure = el("figure", "qr");
-  renderQr(link, actions.encoder).then(svg => figure.append(svg)).catch(() => {
+  renderQr(actions.href, actions.encoder).then(svg => figure.append(svg)).catch(() => {
     figure.replaceWith(notice("QR code unavailable. Use the wallet link on your phone."));
   });
   const help = button("Wallet help", () => walletHelp(walletName, actions.container), "link");
@@ -98,9 +92,9 @@ function options(invoice: Invoice, actions: Actions) {
       div("row small", icon("clock"), el("b", "", "Expires at " + expiry(invoice))),
       p("Keep the memo. Sent funds cannot be recalled. Late payments may be lost.", "small"),
       p("Switch your wallet to testnet. Test coins only.", "small"),
-      payControl(link),
+      payControl(open),
       div("feedback center"),
-      p(`ZIP-321 fills the details. Choose Cancel or Confirm send of ${total(invoice)} in your wallet.`, "small muted center")),
+      p("ZIP-321 fills in the details. Confirm or cancel in your wallet.", "small muted center")),
     el("section", "desktop panel row scan", figure, div("stack",
       label("Option 01   /   Mobile wallet", "accent"),
       el("h2", "", "Scan with your phone"),
@@ -110,7 +104,7 @@ function options(invoice: Invoice, actions: Actions) {
       div("split", label("Option 02   /   Browser wallet", "accent"),
         actions.detected ? tag("Detected", "check") : tag("Unavailable", "refused")),
       el("h2", "", "Review in " + walletName), network,
-      p(`Opening the wallet sends nothing. Review the full payee, then choose Cancel or Confirm send of ${total(invoice)}.`, "small"),
+      p("Review the address, amount and memo. Confirm or cancel in your wallet.", "small"),
       div("feedback"),
       div("row", payControl(button("Pay with " + walletName, () => review("browser"), "btn primary")), help)),
     div("split check", "Already sent your payment?", checkButton("Check invoice status", check)),
@@ -136,31 +130,31 @@ export function checkout(invoice: Invoice, actions: Actions) {
         label("Created · Await payment"))));
 }
 
-export function reviewDialog(invoice: Invoice, name: string, notice: string | undefined, confirm: () => void, cancel: () => void) {
+export function reviewDialog(invoice: Invoice, name: string, notice: string | undefined, proceed: () => void, cancel: () => void) {
   const balance = invoice.state === "UNDERPAID";
   const amount = amountZec(due(invoice)) + " ZEC";
-  const title = el("h2", "", balance ? "Confirm remaining balance?" : "Confirm payment?");
+  const title = el("h2", "", "Review before opening your wallet");
   title.tabIndex = -1;
   title.autofocus = true;
   title.id = "review-title";
   const cancelButton = button("Cancel", () => dialog.close());
-  const submit = button("Confirm send of " + amount, () => {
-    dialog.close("confirmed");
-    confirm();
+  const submit = button("Continue to wallet", () => {
+    dialog.close("continue");
+    proceed();
   }, "btn light");
   const detail = div("stack",
     div("", div("value", amount), p("Shielded Zcash · Testnet · Test coins")),
     div("stack compact", recipient(invoice, true),
       p(`Merchant payout · ${invoice.payout.amount} on ${invoice.payout.chain} testnet`, "small muted"),
       p("Invoice expires at " + expiry(invoice), "small")),
-    p(balance ? "Cancel if the invoice has expired or a send is pending. This sends only the balance. It cannot be recalled after broadcast."
-      : `This sends shielded ZEC to the facilitator for this invoice. The ${invoice.payout.chain} payout is separate. You cannot recall the payment after broadcast.`),
+    p("Your wallet will show the payment and ask for confirmation. Nothing is sent until you confirm in your wallet."),
+    p(balance ? "Check that only the remaining balance is due. Cancel if a payment is pending."
+      : "Check the address, amount and memo. You cannot recall the payment after broadcast.", "small"),
     ...(notice ? [p(notice, "small muted")] : []));
   detail.id = "review-details";
   const dialog = el("dialog", "review", div("stack",
     div("split", tag("Testnet", "network"), label(balance ? "Remaining balance" : name)), title, detail,
     div("row controls", cancelButton, div("row pay-control", submit, tag("Testnet", "network")))));
-  dialog.setAttribute("role", "alertdialog");
   dialog.setAttribute("aria-labelledby", title.id);
   dialog.setAttribute("aria-describedby", detail.id);
   dialog.addEventListener("close", () => {

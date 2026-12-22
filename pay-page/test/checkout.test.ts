@@ -90,7 +90,7 @@ test("polls render each state and announce changes, including settlement evidenc
     assert.equal(live.attributes.get("aria-live"), "polite");
     assert.equal(live.textContent, titles[index]);
     if (state === "CREATED") {
-      assert.equal(encoded.at(-1), view.querySelector("a").href);
+      assert.equal(view.querySelector("a"), undefined);
       assert.match(encoded.at(-1)!, /^zcash:.*\?amount=0\.0412&memo=/);
     }
     if (state !== "CREATED" && state !== "UNDERPAID") {
@@ -123,7 +123,7 @@ test("a changed quote during wallet connection cancels the handoff before pay", 
     pay,
   };
   view.clickButton("Pay with NoirWallet");
-  view.clickButton("Confirm send of 0.0412 ZEC");
+  view.clickButton("Continue to wallet");
   await setImmediate();
   await setImmediate();
   assert.equal(pay.mock.callCount(), 0);
@@ -134,7 +134,7 @@ test("the checkout blocks mainnet, invalid memos and invalid nonces", async () =
   const { view, options } = await mount("wallet=mainnet");
   const pay = mock.method(options.browser, "pay");
   view.clickButton("Pay with NoirWallet");
-  view.clickButton("Confirm send of 0.0412 ZEC");
+  view.clickButton("Continue to wallet");
   await setImmediate();
   assert.equal(view.querySelector("h1").textContent, "Switch to testnet");
   assert.equal(pay.mock.callCount(), 0);
@@ -149,7 +149,7 @@ test("an unknown outcome stays blocked through an outage and an unchanged invoic
   const { view, options } = await mount("wallet=unknown");
   const source = options.source;
   view.clickButton("Pay with NoirWallet");
-  view.clickButton("Confirm send of 0.0412 ZEC");
+  view.clickButton("Continue to wallet");
   await setImmediate();
   assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
   options.source = { async get() { throw new Error("Offline"); } };
@@ -192,5 +192,59 @@ test("only the demo wiring supplies preview notices, including in dialogs and re
     if (state === "UNDERPAID") view.clickButton("Review 0.0012 ZEC balance");
     if (state === "SETTLED") view.clickButton("View receipt");
     assert.doesNotMatch(view.textContent, preview);
+  }
+});
+
+for (const state of ["CREATED", "UNDERPAID"]) {
+  test(`${state} lets the wallet confirm and rechecks before returning after cancellation`, async () => {
+    const { view, options, encoded } = await mount("state=" + state);
+    const opened: string[] = [];
+    options.mobile = zip321Wallet(uri => { opened.push(uri); });
+    view.clickButton(state === "CREATED" ? "Open in wallet" : "Review 0.0012 ZEC balance");
+    const review = view.querySelector("dialog");
+    assert.match(review.textContent, /Nothing is sent until you confirm in your wallet/);
+    assert.doesNotMatch(view.textContent, /confirm send|confirm payment|this sends/i);
+    for (const group of view.querySelectorAll(".pay-control")) assert.match(group.textContent, /Testnet/);
+    assert.deepEqual(opened, []);
+    view.clickButton("Continue to wallet");
+    await setImmediate();
+    assert.equal(opened.length, 1);
+    assert.equal(view.querySelector(".pay-control"), undefined);
+    const source = options.source;
+    options.source = { async get() { throw new Error("offline"); } };
+    view.clickButton("I did not send. Back to invoice");
+    await setImmediate();
+    assert.equal(view.querySelector(".pay-control"), undefined);
+    options.source = source;
+    view.clickButton("I did not send. Back to invoice");
+    await setImmediate();
+    assert.ok(view.querySelector(".pay-control"));
+    if (state === "CREATED") assert.equal(opened[0], encoded[0]);
+  });
+}
+
+test("returning after a protocol handoff cannot reopen a paid invoice", async () => {
+  const { view, options } = await mount();
+  options.mobile = zip321Wallet(() => {});
+  view.clickButton("Open in wallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  options.source = new FakeInvoiceSource("SEEN");
+  view.clickButton("I did not send. Back to invoice");
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Payment detected");
+  assert.equal(view.querySelector(".pay-control"), undefined);
+});
+
+test("a missing protocol handler or declined wallet returns directly to available options", async () => {
+  for (const scenario of ["no-handler", "declined"]) {
+    const { view } = await mount("wallet=" + scenario);
+    view.clickButton(scenario === "declined" ? "Pay with NoirWallet" : "Open in wallet");
+    view.clickButton("Continue to wallet");
+    await setImmediate();
+    view.clickButton("Back to invoice");
+    await setImmediate();
+    assert.ok(view.querySelector(".pay-control"));
+    assert.ok(view.querySelector(".qr"));
   }
 });
