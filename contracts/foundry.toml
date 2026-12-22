@@ -13,3 +13,8 @@ remappings = [
   "forge-std/=lib/forge-std/src/",
   "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
 ]
+# For test/Abi.t.sol only.
+fs_permissions = [
+  { access = "read", path = "./out" },
+  { access = "read", path = "../spec/abi" },
+]
