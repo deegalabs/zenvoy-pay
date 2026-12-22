@@ -11,7 +11,7 @@ repository = "https://github.com/deegalabs/zenvoy-pay"
 publish = false
 
 [workspace.dependencies]
-# Zcash stack: exact pins, equal to Zenvoy402's (compared by .github/workflows/weekly.yml).
+# Zcash stack: exact pins, equal to Zenvoy402's (.github/workflows/weekly.yml is written to compare them).
 # Bump them in both repositories, together. The `tor` feature Zenvoy402 enables is left out: this
 # service does not use Tor.
 zcash_client_backend = { version = "=0.26.0", features = ["lightwalletd-tonic", "lightwalletd-tonic-tls-webpki-roots", "orchard", "sync"] }

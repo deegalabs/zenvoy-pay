@@ -13,7 +13,7 @@ contract are here. The service and the pay page are not written yet.
 
 | Directory | What lives there |
 |---|---|
-| `spec/` | specification, the client rules it builds on, test vectors, contract ABI |
+| `spec/` | specification, the memo-binding rules it builds on, test vectors, contract ABI |
 | `crates/` | Rust workspace ([list](crates/README.md)) |
 | `contracts/` | settlement contract and mock token (Foundry) |
 | `deploy/` | the pinned container image for the hosted testnet demo, which is not written yet |
@@ -30,7 +30,7 @@ tUSDT (mock), `0xDD1e1664dC44E4B09F085fF0932fa17836b18cF5`.
 |---|---|
 | `0xAabbd0b3e1a37CBfcd9784658b287dBb63De2EfB` | deployer: no role after the deployment |
 | `0xc8e39Fd3c72586463Ee5dC2e57373f62f0bb2248` | owner: merchants, daily cap, pause, ownership transfer |
-| `0x2f97FA52C224F503AFE3870aD5B5Df59A6a1B925` | settler: calls `settle`, nothing else |
+| `0x2f97FA52C224F503AFE3870aD5B5Df59A6a1B925` | settler: the only role that can call `settle`; also holds gas |
 
 The token has no value and these are throwaway testnet keys. The contract source is not verified on BscScan yet.
 
@@ -41,8 +41,8 @@ What each key can do: [`contracts/README.md`](contracts/README.md). How it was f
 ## Checks
 
 GitHub Actions is set up to run these commands on every pull request, but it is not starting jobs on this
-repository at the moment. Until it does, they are run on a maintainer's machine before a merge, and the pull
-request says which ones ran:
+repository at the moment. Until it does, a maintainer runs the ones a change calls for before the merge, and the
+pull request should say which ones ran:
 
 ```sh
 .github/ci/check-repo.sh
@@ -58,9 +58,9 @@ git submodule update --init && (cd contracts && forge fmt --check && forge test)
 cargo test -p bsc-settle --test anvil --locked -- --ignored
 ```
 
-A weekly workflow is written but does not work yet, for the same reason. It checks the dependencies for new
-advisories, and compares the Zcash pins and the Rust toolchain with those of Zenvoy402, which it needs a token
-to read because that repository is not public yet.
+A weekly workflow is written but does not work yet: GitHub Actions is not starting jobs here, and the token it
+needs to read Zenvoy402, which is not public yet, is not set. It checks the dependencies for new advisories, and
+compares the Zcash pins and the Rust toolchain with those of Zenvoy402.
 
 ## Secrets
 
@@ -71,5 +71,4 @@ To report a vulnerability: [`SECURITY.md`](SECURITY.md).
 
 ## License
 
-[Apache-2.0](LICENSE), except the contracts, scripts and tests in `contracts/`, which are [MIT](contracts/LICENSE)
-as each file says. The libraries in `contracts/lib/` keep their own licenses.
+[Apache-2.0](LICENSE), except `contracts/`, which is [MIT](contracts/LICENSE). The libraries in `contracts/lib/` keep their own licenses.

@@ -29,8 +29,8 @@ token on BSC testnet. It was started for the BNB Privacy Hackathon, so the scope
   rest of the workspace stores and shows as text.
 - `crates/bsc-settle` is its first adapter and holds all EVM code. No chain type appears outside an
   adapter crate, and `crates/core/tests/evm_boundary.rs` fails when a chain crate does.
-- An EVM chain can reuse `bsc-settle` with its own deployment of the contract and its own parameters. Any other
-  chain is another adapter crate behind the same trait. Either is added only when there is a reason to.
+- An EVM test network can reuse `bsc-settle`, with its own deployment of the contract, its own parameters and the code
+  changes listed in `crates/README.md`. Any other chain is another adapter crate behind the same trait. Either is added only when there is a reason to.
 - One adapter value serves one deployed contract. An invoice stores the adapter's name for its chain and
   contract, because another contract knows nothing of earlier payouts. The adapter refuses a payout that
   names another one.
@@ -91,9 +91,10 @@ Chosen on 2026-12-22:
 - **The facilitator is custodial.** It receives the ZEC and pays from its own float. A merchant trusts it
   to pay out.
 - **It sees every payment**: amount, time, merchant and memo.
-- **Its host holds the viewing keys of its Zcash accounts and the settler key; the seed is kept off the host.**
-  Whoever controls the host reads every payment received, can call `settle` within the contract's limits, and
-  can put another address in new invoices. The ZEC already received cannot be spent from there.
+- **Its host will hold the viewing keys of its Zcash accounts and the settler key; the seed stays off the host.**
+  Whoever controls the host sees the payments of those accounts, received and sent. They can pay registered
+  merchants from the float for payments that never happened, within the daily cap. They can put their own address
+  in new invoices, so that the ZEC of those payments goes to them. They cannot spend the ZEC already received.
 - **Only the payer's Zcash address stays hidden.** The merchant's address and the amount of every payout are
   public on BSC. Time and amount can link a payout to a request that someone else observed. The facilitator
   can test the request digest against URLs it guesses.

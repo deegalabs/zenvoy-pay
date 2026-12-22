@@ -36,9 +36,9 @@ pub struct ZcashParams {
 #[non_exhaustive]
 pub struct SettlementParams {
     pub chain_id: u64,
-    /// Settlement contract, `None` until it is deployed.
+    /// Settlement contract, `None` until this file names the deployed one.
     pub contract: Option<[u8; 20]>,
-    /// Payout token (a mock), `None` until it is deployed.
+    /// Payout token (a mock), `None` until this file names the deployed one.
     pub token: Option<[u8; 20]>,
     pub token_decimals: u8,
 }

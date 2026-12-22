@@ -4,14 +4,18 @@ Zenvoy Pay runs on Zcash testnet and BSC testnet only. It has not been audited b
 
 ## Reporting a vulnerability
 
-Do not open a public issue, pull request or discussion. Write to security@deegalabs.com. Email is not
-encrypted: say what is affected, and send the details after we reply.
+Do not open a public issue, pull request or discussion. Write to security@deegalabs.com with
+`[security]` in the subject, and encrypt the details with [our PGP key](https://www.deegalabs.com/.well-known/pgp-key.txt), fingerprint
+`E266 E6A9 3F09 1314 EDFC  AD07 B51B FE1A C8C2 B361`. Without PGP, say only what is affected and ask for another
+channel.
 
 When this repository's Security tab shows "Report a vulnerability", you can use that form instead.
 
-We answer within 5 working days. Never send a private key or a seed.
+We acknowledge a report within 72 hours, as for [every DeegaLabs repository](https://www.deegalabs.com/security).
+Never send a private key or a seed.
 
 ## Scope
 
-The code on the `main` branch in `crates/` and `contracts/`, and the workflows and scripts in `.github/`.
-There is no release yet. Code under `spikes/` is throwaway and is not part of the product.
+What is on the `main` branch in `crates/`, `contracts/`, `spec/` and `deploy/`, the workflows and scripts in
+`.github/`, and the contracts deployed on BSC testnet. There is no release yet. Code under `spikes/` is throwaway
+and is not part of the product.
