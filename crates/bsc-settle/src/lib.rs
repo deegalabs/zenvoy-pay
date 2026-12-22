@@ -210,11 +210,11 @@ impl Settlement for BscSettlement {
 
 /// Names the contract's own error when the node returned one.
 fn refusal(error: RpcError) -> SettleError {
-    let data = match &error {
-        RpcError::Node { data, .. } => data.as_deref(),
+    let selector = match &error {
+        RpcError::Node { selector, .. } => *selector,
         _ => None,
     };
-    match data.and_then(abi::revert_name) {
+    match selector.and_then(abi::revert_name) {
         Some(name) => SettleError::Refused(name),
         None => error.into(),
     }

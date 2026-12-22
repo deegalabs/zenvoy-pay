@@ -50,7 +50,7 @@ and what the start-up check reads: chain id, account nonce, gas price, and the c
 | | Narrow client (primary) | `alloy` (fallback) |
 |---|---|---|
 | Crates | `secp256k1` 0.33, `sha3` 0.10, `reqwest` 0.12 with `rustls-tls-webpki-roots-no-provider` | `alloy` `=2.9.0`, default features off, exactly `std, contract, provider-http, reqwest, reqwest-rustls-tls, signer-local, sol-types, rpc-types` |
-| Packages added | 36 | 138 |
+| Packages added | 34 (36 in `Cargo.lock`) | 138 |
 | Advisory exceptions | none | RUSTSEC-2026-0387 and RUSTSEC-2024-0436, each with its own reason |
 | Our code | about 900 lines without tests | less |
 

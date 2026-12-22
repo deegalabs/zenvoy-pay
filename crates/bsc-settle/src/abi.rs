@@ -60,12 +60,11 @@ pub(crate) fn word_address(word: &Word) -> Option<Address> {
     Address::from_bytes(bytes.try_into().ok()?)
 }
 
-/// The contract's name for a revert, from the data the node returns with it.
-pub(crate) fn revert_name(data: &[u8]) -> Option<&'static str> {
-    let selector = data.get(..4)?;
+/// The contract's name for a revert, from the first four bytes of its data.
+pub(crate) fn revert_name(selector: Selector) -> Option<&'static str> {
     REVERTS
         .iter()
-        .find(|(known, _)| known.as_slice() == selector)
+        .find(|(known, _)| *known == selector)
         .map(|(_, name)| *name)
 }
 
@@ -179,9 +178,8 @@ mod tests {
 
     #[test]
     fn a_revert_is_named_only_when_its_selector_is_known() {
-        let data = [&[0xb1, 0x96, 0xa4, 0x4a][..], &[0; 32]].concat();
-        assert_eq!(revert_name(&data), Some("AlreadySettled"));
-        assert_eq!(revert_name(&data[..3]), None);
-        assert_eq!(revert_name(&[0; 4]), None);
+        let known = [0xb1, 0x96, 0xa4, 0x4a];
+        assert_eq!(revert_name(known), Some("AlreadySettled"));
+        assert_eq!(revert_name([0; 4]), None);
     }
 }

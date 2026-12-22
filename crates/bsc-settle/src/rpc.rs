@@ -53,8 +53,8 @@ pub enum RpcError {
         code: i64,
         /// One of [`KNOWN_REFUSALS`], or a fixed text for any other.
         reason: &'static str,
-        /// What a reverted call returned.
-        data: Option<Vec<u8>>,
+        /// The first four bytes of what a reverted call returned, which name the error.
+        selector: Option<[u8; 4]>,
     },
 }
 
@@ -230,7 +230,7 @@ fn node_error(method: &'static str, error: &Value) -> RpcError {
         method,
         code: error["code"].as_i64().unwrap_or_default(),
         reason: known.copied().unwrap_or("(reason not shown)"),
-        data: bytes(&error["data"]),
+        selector: bytes(&error["data"]).and_then(|data| data.first_chunk().copied()),
     }
 }
 
@@ -273,7 +273,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
-    use std::time::Instant;
 
     const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -428,7 +427,7 @@ mod tests {
             ("execution reverted: /key-in-path", "execution reverted"),
             ("no such key: /key-in-path", "(reason not shown)"),
         ] {
-            let error = json!({ "code": 3, "message": text, "data": "0x01020304" });
+            let error = json!({ "code": 3, "message": text, "data": "0x0102030405" });
             // A result next to the error does not count.
             let body = json!({ "jsonrpc": "2.0", "id": 1, "error": error, "result": "0x" });
             let (rpc, _) = answering(http("200 OK", &body.to_string()));
@@ -436,7 +435,7 @@ mod tests {
                 method: "eth_call",
                 code: 3,
                 reason: shown,
-                data: Some(vec![1, 2, 3, 4]),
+                selector: Some([1, 2, 3, 4]),
             };
             assert_eq!(rpc.read(address(1), &[]).await, Err(refused));
         }
@@ -452,7 +451,7 @@ mod tests {
         let (rpc, _) = answering(moved.to_owned());
         assert_eq!(rpc.chain_id().await, Err(RpcError::Status(307)));
 
-        let (rpc, _) = answering(http("200 OK", &" ".repeat(MAX_ANSWER_BYTES + 1)));
+        let (rpc, _) = answering(http("200 OK", &" ".repeat(256 * 1024 + 1)));
         assert_eq!(rpc.chain_id().await, Err(RpcError::TooLarge));
     }
 
@@ -468,10 +467,9 @@ mod tests {
                 // Holds the connection open until the client gives up.
                 let _ = stream.read(&mut [0]);
             });
-            let start = Instant::now();
-            let answer = client(&address, deadline).chain_id().await;
-            assert_eq!(answer, Err(RpcError::Timeout), "{sent:?}");
-            assert!(start.elapsed() < DEADLINE);
+            let rpc = client(&address, deadline);
+            let answer = tokio::time::timeout(DEADLINE, rpc.chain_id()).await;
+            assert_eq!(answer, Ok(Err(RpcError::Timeout)), "{sent:?}");
             thread.join().unwrap();
         }
     }
