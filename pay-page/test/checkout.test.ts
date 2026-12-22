@@ -168,7 +168,7 @@ test("the final status check keeps the review cancellable and explains a changed
       assert.match(view.querySelector(".announcements").textContent, /Cancelled/);
     } else {
       assert.match(view.querySelector(".announcements").textContent, /invoice changed/);
-      assert.match(view.querySelector(".notice").textContent, /Review the details again/);
+      assert.match(view.querySelector(".notice").textContent, /Reload/);
       assert.equal(globals.document.activeElement, view.querySelector("h1"));
     }
   }
@@ -194,8 +194,8 @@ test("a changed quote during wallet connection cancels the handoff before pay", 
   await setImmediate();
   await setImmediate();
   assert.equal(pay.mock.callCount(), 0);
-  assert.ok(view.textContent.includes("0.00000001 ZEC"));
-  assert.match(view.querySelector(".notice").textContent, /invoice changed/);
+  assert.equal(view.querySelector("h1").textContent, "This invoice changed");
+  assert.equal(view.querySelector(".qr"), undefined);
 });
 
 test("the checkout blocks mainnet, invalid memos and invalid nonces", async () => {
@@ -428,5 +428,34 @@ test("a changed invoice closes review and help dialogs with a reason and focus",
     assert.equal(globals.document.activeElement, view.querySelector("h1"));
     assert.match(view.querySelector(".notice").textContent, /invoice changed/);
     assert.match(view.querySelector(".announcements").textContent, /invoice changed/);
+  }
+});
+
+test("a changed quote requires reload even after an outage or a later matching read", async () => {
+  const original = (await new FakeInvoiceSource().get(sampleNonce))!;
+  for (const change of [
+    { amountZatoshis: 1n }, { merchant: "other.example" }, { network: "mainnet" },
+    { address: "utest1dfkshvmgz9pnclw7u5dqlqlxuucfzdjyemql97h52cn34t4phtxv7ne658hnen39wjzdg7erpnxl2dvamvxe0p9ddacq57ffjwnvtq73c2h78x354szr9spy9tn7qn9f7dqgs79c84x" },
+    { payout: { ...original.payout, chain: "other" } },
+    { payout: { ...original.payout, amount: "1 tUSDT" } },
+  ]) {
+    const shared = structuredClone(original);
+    const { view, encoded, options } = await mount("", { async get() { return shared; } });
+    const source = options.source;
+    options.source = { async get() { throw new Error("offline"); } };
+    poll();
+    await setImmediate();
+    options.source = source;
+    Object.assign(shared, change);
+    for (const next of [shared, original]) {
+      Object.assign(shared, next);
+      poll();
+      await setImmediate();
+      assert.equal(view.querySelector("h1").textContent, "This invoice changed");
+      assert.match(view.textContent, /reload/i);
+      assert.equal(view.querySelector(".qr"), undefined);
+      assert.equal(view.querySelector(".pay-control"), undefined);
+      assert.equal(encoded.length, 1);
+    }
   }
 });

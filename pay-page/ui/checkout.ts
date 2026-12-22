@@ -27,9 +27,18 @@ function snapshot(invoice: Invoice | null) {
   return JSON.stringify(invoice, (_, value) => typeof value === "bigint" ? String(value) : value);
 }
 
+// Compare the original terms, independently of outages and balance updates.
+function changedQuote(first: Invoice, next: Invoice) {
+  return first.address !== next.address || first.amountZatoshis !== next.amountZatoshis ||
+    first.network !== next.network || first.merchant !== next.merchant ||
+    first.resource !== next.resource || first.payout.chain !== next.payout?.chain ||
+    first.payout.amount !== next.payout.amount || first.payout.assetLabel !== next.payout.assetLabel;
+}
+
 export class ZenvoyCheckout extends HTMLElement {
   #options!: CheckoutOptions;
   #invoice: Invoice | null = null;
+  #quote?: Invoice;
   #issue?: Issue;
   #revision = 0;
   #busy = false;
@@ -43,6 +52,7 @@ export class ZenvoyCheckout extends HTMLElement {
   start(options: CheckoutOptions) {
     window.clearInterval(this.#poll);
     this.#invoice = null;
+    this.#quote = undefined;
     this.#latest = null;
     this.#reading = undefined;
     this.#options = options;
@@ -62,8 +72,12 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#revision++;
   }
 
+  get #stopped() {
+    return this.#issue === "CHANGED" || this.#invoice?.state === "SETTLED" || this.#invoice?.state === "EXPIRED";
+  }
+
   #refresh(): Promise<void> {
-    if (this.#invoice?.state === "SETTLED" || this.#invoice?.state === "EXPIRED") return Promise.resolve();
+    if (this.#stopped) return Promise.resolve();
     const options = this.#options;
     this.#reading ??= this.#read().finally(() => {
       if (options === this.#options) this.#reading = undefined;
@@ -80,9 +94,12 @@ export class ZenvoyCheckout extends HTMLElement {
       if (nonce) {
         invoiceMemo(nonce);
         invoice = await source.get(nonce);
-        if (invoice) validateInvoice(invoice, nonce);
+        if (invoice && this.#quote && changedQuote(this.#quote, invoice)) {
+          invoice = null;
+          issue = "CHANGED";
+        } else if (invoice) validateInvoice(invoice, nonce);
       }
-      if (!invoice) issue = "EMPTY";
+      if (!invoice) issue ??= "EMPTY";
     } catch (error) {
       invoice = null;
       issue = error instanceof MemoTooLong ? "INVALID_MEMO"
@@ -90,11 +107,12 @@ export class ZenvoyCheckout extends HTMLElement {
     }
     if (!this.isConnected || options !== this.#options) return;
     this.#latest = structuredClone(invoice);
+    if (this.#latest) this.#quote ??= this.#latest;
     if (invoice && snapshot(invoice) === snapshot(this.#invoice)) return;
     if (!invoice && !this.#invoice && this.#issue === issue) return;
 
     // An uncertain handoff must stay blocked even through a failed status poll.
-    if (this.#issue === "UNKNOWN" || this.#issue === "PENDING" || this.#issue === "OPENED") {
+    if (issue !== "CHANGED" && (this.#issue === "UNKNOWN" || this.#issue === "PENDING" || this.#issue === "OPENED")) {
       if (!invoice || invoice.state === "CREATED") return;
       if (invoice.state === "UNDERPAID" && (this.#busy || this.#issue === "UNKNOWN" ||
           (this.#invoice?.state === "UNDERPAID" && invoice.receivedZatoshis <= this.#invoice.receivedZatoshis))) return;
@@ -102,8 +120,8 @@ export class ZenvoyCheckout extends HTMLElement {
     if (!this.#invoice && invoice && !this.#issue) issue = options.initialIssue;
     // Keep the quote that was actually rendered, even if a source reuses objects.
     this.#invoice = this.#latest;
-    if (invoice?.state === "SETTLED" || invoice?.state === "EXPIRED") window.clearInterval(this.#poll);
     this.#issue = issue;
+    if (this.#stopped) window.clearInterval(this.#poll);
     this.#render();
   }
 
@@ -128,7 +146,7 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   #resume = async () => {
-    if (this.#busy || this.#issue === "UNKNOWN" || this.#issue === "PENDING") return;
+    if (this.#stopped || this.#busy || this.#issue === "UNKNOWN" || this.#issue === "PENDING") return;
     const revision = this.#revision;
     await this.#refresh();
     if (revision !== this.#revision) return;
@@ -149,7 +167,8 @@ export class ZenvoyCheckout extends HTMLElement {
     const dialog = this.#content.querySelector("dialog");
     const focused = this.#content.contains(document.activeElement) || !!dialog?.open;
     if (dialog?.open) {
-      explanation = this.#invoice ? "The invoice changed. The dialog closed." : "The invoice is unavailable. The dialog closed.";
+      explanation = this.#issue === "CHANGED" ? "The invoice changed. The dialog closed. Reload before paying."
+        : this.#invoice ? "The invoice changed. The dialog closed." : "The invoice is unavailable. The dialog closed.";
       if (this.#invoice && canPay(this.#invoice)) explanation += " Review the details again before paying.";
       dialog.close("changed");
     }
