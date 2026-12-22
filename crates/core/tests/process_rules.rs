@@ -16,15 +16,42 @@ const NO_TLS_YET: &[&str] = &["crates/merchant", "crates/verify-evidence"];
 
 /// How every other `main` starts: it installs the provider and does nothing else if that fails.
 const START: &str = "let tls = pay_core::tls::install_tls_provider();
-    match tls.context(\"TLS provider\").and_then(|()| run(";
+    match tls.context(\"TLS provider\").and_then(|()| run(Cli::parse())) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {";
+
+/// What follows the name of each `main` in `src`.
+fn mains_in(src: &str) -> Vec<&str> {
+    let rest = src.split_inclusive("fn main").scan(0, |at, part| {
+        *at += part.len();
+        Some(&src[*at..])
+    });
+    rest.filter(|r| r.trim_start().starts_with('(')).collect()
+}
+
+/// Whether a `main`, given what follows its name, starts as it must, prints an error and ends.
+fn installs_first(main: &str) -> bool {
+    let body = main.split_once('{').map_or("", |(_, body)| body);
+    let on_error = body.trim_start().strip_prefix(START);
+    let printed = on_error.and_then(|rest| rest.trim_start().strip_prefix("eprintln!("));
+    let end = printed.and_then(|rest| rest.split_once(");"));
+    end.is_some_and(|(_, end)| {
+        let end = end.trim_start().strip_prefix("ExitCode::FAILURE");
+        end.is_some_and(|end| end.starts_with("\n        }\n    }\n}"))
+    })
+}
+
+fn every_main_in(src: &str, holds: fn(&str) -> bool) -> bool {
+    mains_in(src).into_iter().all(holds)
+}
 
 #[test]
 fn every_main_installs_the_tls_provider_first() {
     let mut mains = 0;
     for (path, src) in common::product_sources() {
-        let Some((_, rest)) = src.split_once("fn main()") else {
+        if mains_in(&src).is_empty() {
             continue;
-        };
+        }
         // A build script runs on the build host and ships nothing.
         let Some((package, _)) = path.split_once("/src/") else {
             assert!(path.ends_with("/build.rs"), "{path}: a main outside src");
@@ -37,13 +64,36 @@ fn every_main_installs_the_tls_provider_first() {
             continue;
         }
         mains += 1;
-        let body = rest.split_once('{').unwrap().1.trim_start();
         assert!(
-            body.starts_with(START),
-            "{path}: main must start with:\n{START}"
+            every_main_in(&src, installs_first),
+            "{path}: main must start with this, then only print the error:\n{START}"
         );
     }
     assert!(mains > 0, "no binary checked");
+}
+
+#[test]
+fn the_main_check_reads_each_main_to_its_end() {
+    assert_eq!(mains_in("pub fn main () { fn main() {} }").len(), 2);
+    assert!(mains_in("fn main_loop() {}").is_empty());
+
+    let good = format!(
+        "() -> ExitCode {{\n    {START}\n            eprintln!(\"{{e}}\");\n            \
+         ExitCode::FAILURE\n        }}\n    }}\n}}\n"
+    );
+    assert!(installs_first(&good));
+    assert!(every_main_in(&format!("fn main{good}"), installs_first));
+    let second = format!("fn main{good}mod a {{ fn main() {{}} }}");
+    assert!(!every_main_in(&second, installs_first));
+    for (from, to) in [
+        ("let tls", "start();\n    let tls"),
+        ("eprintln!(", "start();\n            eprintln!("),
+        ("ExitCode::FAILURE", "start()"),
+        ("    }\n}", "    };\n    start()\n}"),
+        (".and_then(", ".or("),
+    ] {
+        assert!(!installs_first(&good.replace(from, to)), "{to}");
+    }
 }
 
 /// Names by which rustls, reqwest and tonic replace the provider, weaken what a client checks, or
@@ -116,6 +166,412 @@ fn the_tls_check_sees_each_way_to_change_a_client() {
     assert!(tls_names_in(plain).is_empty());
 }
 
+const RPC: &str = "crates/bsc-settle/src/rpc.rs";
+
+/// The only files that may name something that opens a connection, and each use they make of it,
+/// which appears once.
+const NETWORK_USES: &[(&str, &[&str])] = &[
+    (
+        RPC,
+        &[
+            "use reqwest::Url;",
+            "http: reqwest::Client,",
+            "reqwest::Client::builder()",
+            "http: reqwest::ClientBuilder,",
+            "reqwest::redirect::Policy::none()",
+            "error: &reqwest::Error)",
+        ],
+    ),
+    (
+        TLS,
+        &[
+            "use rustls::crypto::CryptoProvider;",
+            "use rustls::NamedGroup;",
+            "rustls::crypto::aws_lc_rs::default_provider()",
+        ],
+    ),
+];
+
+/// The direct dependencies of the crates, development ones aside. A new one is a new line here:
+/// if it can open a connection, its name goes into `NETWORK_NAMES` too.
+const DEPENDENCIES: &[&str] = &[
+    "anyhow",
+    "bsc_settle",
+    "clap",
+    "hex",
+    "orchard",
+    "pay_core",
+    "reqwest",
+    "rustix",
+    "rustls",
+    "secp256k1",
+    "serde_json",
+    "sha3",
+    "thiserror",
+    "tokio",
+    "zcash_client_backend",
+    "zcash_client_sqlite",
+    "zcash_keys",
+    "zeroize",
+];
+
+/// The features of the dependencies whose features decide how a client connects or whom it trusts;
+/// `default` stands for the default ones.
+const FEATURES: &[(&str, &[&str])] = &[
+    ("reqwest", &["rustls-tls-webpki-roots-no-provider"]),
+    ("rustix", &["default", "fs", "process"]),
+    (
+        "rustls",
+        &["aws_lc_rs", "prefer-post-quantum", "std", "tls12"],
+    ),
+    (
+        "zcash_client_backend",
+        &[
+            "default",
+            "lightwalletd-tonic",
+            "lightwalletd-tonic-tls-webpki-roots",
+            "orchard",
+            "sync",
+        ],
+    ),
+];
+
+/// Crates, types and functions that open a connection, do TLS or resolve a name.
+const NETWORK_NAMES: &[&str] = &[
+    "CompactTxStreamerClient",
+    "TcpSocket",
+    "TcpStream",
+    "UdpSocket",
+    "UnixDatagram",
+    "UnixSocket",
+    "UnixStream",
+    "lookup_host",
+    "reqwest",
+    "rustls",
+    "to_socket_addrs",
+    "tonic",
+];
+
+/// How the source names the type that starts another program, which could connect in its place.
+const PROGRAMS: &[&str] = &["process::Command", "process::{", "process::*"];
+
+/// The names in `src` that reach the network, the uses `NETWORK_USES` gives `path` aside.
+fn network_names_in(path: &str, src: &str) -> Vec<String> {
+    let mut rest = src.to_owned();
+    let uses = NETWORK_USES.iter().find(|(file, _)| *file == path);
+    for text in uses.into_iter().flat_map(|(_, texts)| *texts) {
+        rest = rest.replacen(text, "", 1);
+    }
+    let words = rest.split(|c: char| !c.is_alphanumeric() && c != '_');
+    let network = words.filter(|w| NETWORK_NAMES.contains(w));
+    let programs = PROGRAMS.iter().copied().filter(|p| src.contains(p));
+    network.chain(programs).map(str::to_owned).collect()
+}
+
+#[test]
+fn only_the_listed_files_reach_the_network() {
+    let sources = common::product_sources();
+    for (path, src) in &sources {
+        let found = network_names_in(path, src);
+        assert!(found.is_empty(), "{path} reaches the network: {found:?}");
+    }
+    for (file, uses) in NETWORK_USES {
+        let (_, src) = sources.iter().find(|(path, _)| path == file).unwrap();
+        for text in *uses {
+            assert_eq!(src.matches(text).count(), 1, "{file}: `{text}`");
+        }
+    }
+}
+
+#[test]
+fn the_network_check_refuses_a_client_that_is_not_listed() {
+    let elsewhere = "crates/facilitator/src/client.rs";
+    for src in [
+        "reqwest::Client::new()",
+        "use reqwest as http;",
+        "use reqwest::Url;",
+        "rustls::ClientConfig::builder()",
+        "tonic::transport::ClientTlsConfig::new()",
+        "CompactTxStreamerClient::connect(url)",
+        "std::net::TcpStream::connect(address)",
+        "use tokio::net::{TcpListener, TcpStream};",
+        "TcpSocket::new_v4()",
+        "UdpSocket::bind(address)",
+        "UnixDatagram::unbound()",
+        "UnixSocket::new_stream()",
+        "UnixStream::connect(path)",
+        "tokio::net::lookup_host(name)",
+        "name.to_socket_addrs()",
+        "std::process::Command::new(name)",
+        "use tokio::process::{Child, Command};",
+        "use std::process::*;",
+    ] {
+        assert!(!network_names_in(elsewhere, src).is_empty(), "{src}");
+    }
+    for src in [
+        "tokio::net::TcpListener::bind(address)",
+        "use std::net::SocketAddr;",
+        "tonics",
+        "use std::process::ExitCode;",
+        "Command::Check { key }",
+    ] {
+        assert!(network_names_in(elsewhere, src).is_empty(), "{src}");
+    }
+    // A listed file has its listed uses only, each of them once.
+    let one = "reqwest::Client::builder()";
+    assert!(network_names_in(RPC, one).is_empty());
+    assert_eq!(network_names_in(RPC, &one.repeat(2)), ["reqwest"]);
+    assert_eq!(network_names_in(RPC, "reqwest::get(url)"), ["reqwest"]);
+    assert_eq!(network_names_in(TLS, one), ["reqwest"]);
+}
+
+/// The dependencies of a manifest that ship, and their features in the form of `FEATURES`.
+fn shipped_dependencies(manifest: &str) -> Vec<(String, Vec<String>)> {
+    let mut table: toml::Table = manifest.parse().unwrap();
+    table.remove("dev-dependencies");
+    let mut out = Vec::new();
+    for (name, spec) in common::dependencies(&table.to_string()) {
+        let listed = spec.get("features").and_then(toml::Value::as_array);
+        let features = listed.into_iter().flatten().filter_map(|f| f.as_str());
+        let mut features: Vec<_> = features.map(str::to_owned).collect();
+        let default = ["default-features", "default_features"]
+            .iter()
+            .find_map(|key| spec.get(key).and_then(toml::Value::as_bool));
+        // Left out, it means yes, except in a member that takes the workspace's entry: that one
+        // decides then, and it is read as well.
+        if default.unwrap_or(spec.get("workspace").is_none()) {
+            features.push("default".to_owned());
+        }
+        out.push((name.replace('-', "_"), features));
+    }
+    // `dependency/feature` in the crate's own features.
+    let own = table.get("features").and_then(toml::Value::as_table);
+    for turned_on in own.into_iter().flat_map(toml::Table::values) {
+        for entry in turned_on.as_array().into_iter().flatten() {
+            if let Some((name, feature)) = entry.as_str().unwrap().split_once('/') {
+                let name = name.trim_end_matches('?').replace('-', "_");
+                out.push((name, vec![feature.to_owned()]));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_shipped_dependencies_are_the_listed_ones() {
+    use std::collections::BTreeSet;
+
+    let root = shipped_dependencies(&common::read("Cargo.toml"));
+    let mut members = Vec::new();
+    for path in common::files(&common::root().join("crates"), &|n| n == "Cargo.toml") {
+        members.extend(shipped_dependencies(
+            &std::fs::read_to_string(path).unwrap(),
+        ));
+    }
+    let names: BTreeSet<_> = members.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, DEPENDENCIES.iter().copied().collect());
+    for (name, expected) in FEATURES {
+        let of_it = root.iter().chain(&members).filter(|(n, _)| n == name);
+        let on: BTreeSet<_> = of_it.flat_map(|(_, f)| f).map(String::as_str).collect();
+        assert_eq!(on, expected.iter().copied().collect(), "features of {name}");
+    }
+}
+
+#[test]
+fn the_dependency_check_reads_every_way_to_turn_a_feature_on() {
+    for (manifest, features) in [
+        ("[dependencies]\na-b = \"1\"", vec!["default"]),
+        (
+            "[dependencies.a-b]\nversion = \"1\"\ndefault-features = false\nfeatures = [\"x\"]",
+            vec!["x"],
+        ),
+        ("[dependencies]\na-b = { workspace = true }", vec![]),
+        (
+            "[dependencies]\na-b = { workspace = true, default-features = true }",
+            vec!["default"],
+        ),
+        (
+            "[dependencies]\na-b = { workspace = true, default_features = true }",
+            vec!["default"],
+        ),
+        ("[build-dependencies]\na-b.workspace = true", vec![]),
+        ("[features]\ny = [\"a-b?/x\"]", vec!["x"]),
+        (
+            "[target.'cfg(unix)'.dependencies]\na-b = \"1\"",
+            vec!["default"],
+        ),
+    ] {
+        let features = features.into_iter().map(str::to_owned).collect();
+        let expected = [("a_b".to_owned(), features)];
+        assert_eq!(shipped_dependencies(manifest), expected, "{manifest}");
+    }
+    assert!(shipped_dependencies("[dev-dependencies]\na = \"1\"").is_empty());
+}
+
+/// How the one HTTP client is built, comments aside: provider check, address check, deadline, no
+/// redirect, no proxy, and nothing else.
+const CLIENT: &str = "    ) -> Result<Self, RpcError> {
+        pay_core::tls::check_installed()?;
+        let url = Url::parse(url).map_err(|_| RpcError::Url)?;
+        let user = !url.username().is_empty() || url.password().is_some();
+        let private = url.scheme() == \"https\" || (url.scheme() == \"http\" && is_loopback(&url));
+        if user || !private {
+            return Err(RpcError::Url);
+        }
+        let http = http
+            .timeout(deadline)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|_| RpcError::Client)?;
+        Ok(Self { http, url })
+    }
+";
+
+/// How often the source of the client has each text that makes the client, opens it to other code or
+/// changes a request.
+const CLIENT_TEXTS: &[(&str, usize)] = &[
+    (CLIENT, 1),
+    (
+        "Self::build(reqwest::Client::builder(), url, deadline)\n",
+        1,
+    ),
+    ("{\n    http: reqwest::Client,\n    url: Url,\n}", 1),
+    (".post(self.url.clone())\n", 1),
+    ("::build(", 1),
+    ("RpcClient {", 3),
+    ("Self {", 1),
+    ("Default", 0),
+    ("::default", 0),
+    (".http", 1),
+    (".url", 1),
+    (".timeout(", 1),
+    ("mod ", 0),
+];
+
+/// The texts that `src` has more or less often than the reviewed client.
+fn changed_in_client(src: &str) -> Vec<&'static str> {
+    let changed = |(text, times): &&(&str, usize)| src.matches(text).count() != *times;
+    let texts = CLIENT_TEXTS.iter().filter(changed);
+    texts.map(|(text, _)| *text).collect()
+}
+
+#[test]
+fn the_http_client_has_the_reviewed_settings() {
+    let sources = common::product_sources();
+    let (_, src) = sources.iter().find(|(path, _)| path == RPC).unwrap();
+    let changed = changed_in_client(src);
+    assert!(changed.is_empty(), "{RPC} changed at: {changed:#?}");
+
+    // Each text finds a change that no other one finds.
+    let [client, new, fields, post, ..] = CLIENT_TEXTS else {
+        unreachable!()
+    };
+    for (from, to, found) in [
+        (".no_proxy()", "", client.0),
+        ("url, deadline)\n", "url, deadline).map(f)\n", new.0),
+        (
+            "    http: reqwest::Client,",
+            "    pub http: reqwest::Client,",
+            fields.0,
+        ),
+        ("self.url.clone()", "self.url.clone().join(p)", post.0),
+    ] {
+        assert!(src.contains(from), "{from}");
+        assert_eq!(changed_in_client(&src.replacen(from, to, 1)), [found]);
+    }
+    for (added, found) in [
+        ("Self::build(b, url, LONG)", "::build("),
+        ("RpcClient { ..b }", "RpcClient {"),
+        ("Self { ..b }", "Self {"),
+        ("#[derive(Default)]", "Default"),
+        ("<_>::default()", "::default"),
+        ("self.http.get(b)", ".http"),
+        ("self.url = b", ".url"),
+        ("request.timeout(LONG)", ".timeout("),
+        ("mod node;", "mod "),
+    ] {
+        assert_eq!(changed_in_client(&format!("{src}\n{added}")), [found]);
+    }
+}
+
+/// The scans read files and names as they are written, so no crate gives a dependency another name,
+/// and none names a file to take code from.
+#[test]
+fn shipped_code_lies_where_the_scans_read_it() {
+    for (path, src) in common::product_sources() {
+        assert!(!takes_a_file(&src), "{path} takes code from a named file");
+    }
+    let crates = common::files(&common::root().join("crates"), &|n| n == "Cargo.toml");
+    for path in crates
+        .into_iter()
+        .chain([common::root().join("Cargo.toml")])
+    {
+        let name = common::rel(&path);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(moved_or_renamed(&text), None, "{name}");
+    }
+    for yes in [
+        "include!(\"a.inc\");",
+        "#[path = \"../tests/a.rs\"]\nmod a;",
+        "#[cfg_attr(\n    unix,\n    path = \"a.rs\"\n)]\nmod a;",
+    ] {
+        assert!(takes_a_file(yes), "{yes}");
+    }
+    for no in [
+        "include_str!(\"a.json\")",
+        "info!(id = 1, path = %p)",
+        "#[cfg_attr(unix, derive(Debug))]\nstruct A;\nlet path = 1;",
+    ] {
+        assert!(!takes_a_file(no), "{no}");
+    }
+    for yes in [
+        "[dependencies]\nhttp = { package = \"reqwest\", version = \"0.12\" }",
+        "[[bin]]\nname = \"a\"\npath = \"tests/a.rs\"",
+        "[lib]\npath = \"lib.txt\"",
+        "[lib]\npath = \"src/lib.txt\"",
+        "[lib]\npath = \"src/../tests/lib.rs\"",
+        "[lib]\npath = \"src/.a/lib.rs\"",
+        "[[example]]\nname = \"a\"\npath = \"tests/a.rs\"",
+        "[package]\nbuild = \"tests/build.rs\"",
+    ] {
+        assert!(moved_or_renamed(yes).is_some(), "{yes}");
+    }
+    let plain = "[package]\nbuild = false\n[lib]\npath = \"src/lib.rs\"\n[dependencies]\na = { path = \"../a\" }";
+    assert_eq!(moved_or_renamed(plain), None);
+}
+
+fn takes_a_file(src: &str) -> bool {
+    let conditional = |rest: &str| rest.split(")]").next().unwrap().contains("path =");
+    src.contains("include!")
+        || src.contains("#[path")
+        || src.split("#[cfg_attr(").skip(1).any(conditional)
+}
+
+/// The dependency a manifest renames, or the target whose source it takes from outside `src`.
+fn moved_or_renamed(manifest: &str) -> Option<String> {
+    let mut dependencies = common::dependencies(manifest).into_iter();
+    if let Some((name, _)) = dependencies.find(|(_, spec)| spec.get("package").is_some()) {
+        return Some(name);
+    }
+    let table: toml::Table = manifest.parse().unwrap();
+    let build = table.get("package").and_then(|p| p.get("build"));
+    if build.is_some_and(|b| b.as_bool() != Some(false) && b.as_str() != Some("build.rs")) {
+        return Some("build".to_owned());
+    }
+    let outside = |target: &toml::Value| {
+        let path = target.get("path").and_then(toml::Value::as_str);
+        path.is_some_and(|p| !p.starts_with("src/") || !p.ends_with(".rs") || p.contains("/."))
+    };
+    let targets = ["lib", "bin", "example"].into_iter();
+    let moved = |target: &&str| match table.get(*target) {
+        Some(toml::Value::Array(all)) => all.iter().any(outside),
+        Some(one) => outside(one),
+        None => false,
+    };
+    targets.filter(moved).map(str::to_owned).next()
+}
+
 /// The way `src` reads an environment variable, if it does. Program arguments, and what cargo sets
 /// at build time, are not the environment.
 fn environment_read(src: &str) -> Option<&'static str> {
@@ -135,6 +591,8 @@ fn environment_read(src: &str) -> Option<&'static str> {
         "Environment::default(",
         "Environment::with_",
         "/environ\"",
+        "home_dir",
+        "temp_dir",
     ];
     if let Some(found) = fixed.into_iter().find(|p| src.contains(p)) {
         return Some(found);
@@ -208,6 +666,8 @@ fn the_environment_search_leaves_other_code_alone() {
         "env!(\"KEY\")",
         "EnvFilter::from_default_env()",
         "\"/proc/self/environ\"",
+        "std::env::home_dir()",
+        "found.unwrap_or_else(std::env::temp_dir)",
     ] {
         assert!(environment_read(yes).is_some(), "{yes}");
     }
@@ -329,6 +789,9 @@ fn the_workspace_lints_cannot_be_left_out() {
         assert!(!turns_a_lint_off(no), "{no}");
     }
 
+    // Only a line of its own starts a test module.
+    let text = "let a = \"#[cfg(test)]\nmod tests {\";\nb();\n}\n";
+    assert!(common::product_part(text).contains("b();"));
     let module = "#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod tests {\n    a\n}\nfn b() {}";
     assert_eq!(common::product_part(module), "fn b() {}");
 }

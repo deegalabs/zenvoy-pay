@@ -105,7 +105,10 @@ pub fn product_sources() -> Vec<(String, String)> {
 
 pub fn product_part(src: &str) -> String {
     let marker = "#[cfg(test)]\n";
-    let module = src.match_indices(marker).find_map(|(at, _)| {
+    let mut lines = src
+        .match_indices(marker)
+        .filter(|(at, _)| *at == 0 || src[..*at].ends_with('\n'));
+    let module = lines.find_map(|(at, _)| {
         let mut rest = &src[at + marker.len()..];
         while rest.starts_with("#[") {
             rest = rest.split_once('\n')?.1;
