@@ -13,13 +13,13 @@ contract are here. The service and the pay page are not written yet.
 
 | Directory | What lives there |
 |---|---|
-| `spec/` | specification, test vectors, contract ABI |
+| `spec/` | specification, the client rules it builds on, test vectors, contract ABI |
 | `crates/` | Rust workspace ([list](crates/README.md)) |
 | `contracts/` | settlement contract and mock token (Foundry) |
-| `pay-page/` | the page a person pays on (one npm package, on its way) |
-| `deploy/` | the hosted testnet demo |
-| `evidence/` | recorded payments and settlements |
+| `deploy/` | the pinned container image for the hosted testnet demo, which is not written yet |
+| `evidence/` | the main claims with their proofs, and how the contract was funded |
 | `docs/adr/` | decision records |
+| `docs/spikes/`, `spikes/` | results of experiments, and their throwaway code |
 
 ## On BSC testnet
 
@@ -40,7 +40,9 @@ What each key can do: [`contracts/README.md`](contracts/README.md). How it was f
 
 ## Checks
 
-CI runs the same commands on every pull request:
+GitHub Actions is set up to run these commands on every pull request, but it is not starting jobs on this
+repository at the moment. Until it does, they are run on a maintainer's machine before a merge, and the pull
+request says which ones ran:
 
 ```sh
 .github/ci/check-repo.sh
@@ -56,10 +58,18 @@ git submodule update --init && (cd contracts && forge fmt --check && forge test)
 cargo test -p bsc-settle --test anvil --locked -- --ignored
 ```
 
-A weekly job compares the Zcash pins and the Rust toolchain with Zenvoy402's and checks the dependencies
-for new advisories.
+A weekly workflow is written but does not work yet, for the same reason. It checks the dependencies for new
+advisories, and compares the Zcash pins and the Rust toolchain with those of Zenvoy402, which it needs a token
+to read because that repository is not public yet.
 
 ## Secrets
 
 Every secret is a file with mode 0600, never an environment variable or an argument. The process refuses a
 file that another user owns or that others can read.
+
+To report a vulnerability: [`SECURITY.md`](SECURITY.md).
+
+## License
+
+[Apache-2.0](LICENSE), except the contracts, scripts and tests in `contracts/`, which are [MIT](contracts/LICENSE)
+as each file says. The libraries in `contracts/lib/` keep their own licenses.

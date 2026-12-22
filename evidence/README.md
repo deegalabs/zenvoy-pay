@@ -1,6 +1,6 @@
 # evidence
 
-Recorded payment and settlement pairs of the testnet demo, and the raw transactions they refer to (M5).
+What was recorded on the testnets. Pairs of a payment and its settlement come with the demo (M5); there is none yet.
 
 [PROOF.md](PROOF.md) lists, by milestone, the main claims of the repository, the proof of each and how to check it.
 

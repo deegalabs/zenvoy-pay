@@ -1,3 +1,4 @@
 # deploy
 
-Compose file, Caddyfile and service units of the hosted testnet demo (M5). `images.env` pins the images by digest.
+For the hosted testnet demo (M5). Only `images.env` is here, which pins the Caddy image by digest. The compose file,
+the Caddyfile and the service units are not written yet.
