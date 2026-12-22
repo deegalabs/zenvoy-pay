@@ -441,6 +441,8 @@ test("a changed quote requires reload even after an outage or a later matching r
     { amountZatoshis: 1n }, { merchant: "other.example" }, { network: "mainnet" },
     { address: "utest1dfkshvmgz9pnclw7u5dqlqlxuucfzdjyemql97h52cn34t4phtxv7ne658hnen39wjzdg7erpnxl2dvamvxe0p9ddacq57ffjwnvtq73c2h78x354szr9spy9tn7qn9f7dqgs79c84x" },
     { payout: { ...original.payout, chain: "other" } },
+    { payout: { ...original.payout, network: "mainnet" } },
+    { supportContact: "support@other.example" },
     { payout: { ...original.payout, amount: "1 tUSDT" } },
   ]) {
     const shared = structuredClone(original);
@@ -450,8 +452,7 @@ test("a changed quote requires reload even after an outage or a later matching r
     poll();
     await setImmediate();
     options.source = source;
-    Object.assign(shared, change);
-    for (const next of [shared, original]) {
+    for (const next of [change, original]) {
       Object.assign(shared, next);
       poll();
       await setImmediate();

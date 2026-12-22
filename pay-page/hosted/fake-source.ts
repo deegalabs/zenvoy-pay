@@ -36,7 +36,7 @@ export class FakeInvoiceSource implements InvoiceSource {
       memo: invoiceMemo(nonce),
       amountZatoshis: 4_120_000n,
       expiresAt: this.expiresAt,
-      payout: { amount: "2.00 tUSDT", chain: "BSC", assetLabel: "Mock token" },
+      payout: { amount: "2.00 tUSDT", chain: "BSC", network: "testnet", assetLabel: "Mock token" },
     };
     switch (this.state) {
       case "UNDERPAID":

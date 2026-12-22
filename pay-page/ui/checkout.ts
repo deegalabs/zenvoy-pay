@@ -30,7 +30,8 @@ function snapshot(invoice: Invoice | null) {
 function changedQuote(first: Invoice, next: Invoice) {
   return first.address !== next.address || first.amountZatoshis !== next.amountZatoshis ||
     first.network !== next.network || first.merchant !== next.merchant ||
-    first.resource !== next.resource || first.payout.chain !== next.payout?.chain ||
+    first.resource !== next.resource || first.supportContact !== next.supportContact ||
+    first.payout.chain !== next.payout?.chain || first.payout.network !== next.payout.network ||
     first.payout.amount !== next.payout.amount || first.payout.assetLabel !== next.payout.assetLabel;
 }
 

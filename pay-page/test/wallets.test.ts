@@ -108,6 +108,8 @@ test("only Zcash testnet and the BSC testnet settlement route can reach a wallet
   const wallet = { connect: mock.fn(), network: mock.fn(), pay: mock.fn() };
   for (const network of ["mainnet", "unknown", "not-mainnet", "testnet2", ""]) {
     await assert.rejects(sendPayment({ ...sample, network }, sampleNonce, wallet, current), InvalidInvoice);
+    await assert.rejects(sendPayment({ ...sample, payout: { ...sample.payout, network } },
+      sampleNonce, wallet, current), InvalidInvoice);
     const payout = { ...sample.payout, chain: network };
     await assert.rejects(sendPayment({ ...sample, payout }, sampleNonce, wallet, current), InvalidInvoice);
   }

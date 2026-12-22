@@ -15,7 +15,7 @@ type Quote = {
   address: string;
   memo: string;
   expiresAt: number; // Unix milliseconds
-  payout: { chain: string; amount: string; assetLabel: string };
+  payout: { chain: string; network: string; amount: string; assetLabel: string };
 };
 
 export type Invoice = Quote & (
@@ -52,6 +52,10 @@ function displayText(value: unknown): boolean {
 // Keep a payable deadline within one browser timer interval.
 const maxDelay = 2_147_483_647;
 
+function supportedRoute({ network, payout }: Invoice) {
+  return network === "testnet" && payout?.chain === "BSC" && payout.network === "testnet";
+}
+
 export function validateInvoice(invoice: Invoice, requestedNonce: string, now = Date.now()): void {
   const expected = invoiceMemo(requestedNonce);
   if (new TextEncoder().encode(invoice.memo).length > 512) throw new MemoTooLong();
@@ -60,9 +64,9 @@ export function validateInvoice(invoice: Invoice, requestedNonce: string, now = 
       typeof invoice.expiresAt !== "number" || invoice.expiresAt - now > maxDelay ||
       typeof invoice.amountZatoshis !== "bigint" ||
       (invoice.supportContact !== undefined && !displayText(invoice.supportContact)) ||
-      ![invoice.merchant, invoice.resource, invoice.payout?.chain, invoice.payout?.amount,
+      ![invoice.merchant, invoice.resource, invoice.payout?.amount,
         invoice.payout?.assetLabel].every(displayText) ||
-      invoice.network !== "testnet" || invoice.payout.chain !== "BSC") {
+      !supportedRoute(invoice)) {
     throw new InvalidInvoice();
   }
   try {
@@ -78,7 +82,7 @@ export function validateInvoice(invoice: Invoice, requestedNonce: string, now = 
 }
 
 export function payoutExplorer(invoice: Invoice & { state: "SETTLED" }): URL | null {
-  if (invoice.network !== "testnet" || invoice.payout.chain !== "BSC") return null;
+  if (!supportedRoute(invoice)) return null;
   let url: URL;
   try {
     url = new URL(invoice.explorerUrl);
