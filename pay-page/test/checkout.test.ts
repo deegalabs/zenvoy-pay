@@ -459,3 +459,27 @@ test("a changed quote requires reload even after an outage or a later matching r
     }
   }
 });
+
+test("a stalled poll clears the old QR, allows retry and ignores a late answer", async t => {
+  const { view, options, encoded } = await mount();
+  const source = options.source;
+  const stalled = Promise.withResolvers<Invoice>();
+  options.source = { get: () => stalled.promise };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(globals.window, "setTimeout", setTimeout);
+  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  poll();
+  t.mock.timers.tick(10_000);
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Cannot check invoice status");
+  assert.equal(view.querySelector(".qr"), undefined);
+  assert.equal(view.querySelector(".pay-control"), undefined);
+  options.source = source;
+  view.clickButton("Check status");
+  await setImmediate();
+  assert.ok(view.querySelector(".qr"));
+  assert.equal(encoded.length, 2);
+  stalled.resolve((await new FakeInvoiceSource("EXPIRED").get(sampleNonce))!);
+  await setImmediate();
+  assert.ok(view.querySelector(".qr"));
+});

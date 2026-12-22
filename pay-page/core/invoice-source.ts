@@ -25,7 +25,7 @@ export type Invoice = Quote & (
 );
 
 export interface InvoiceSource {
-  get(nonce: string): Promise<Invoice | null>;
+  get(nonce: string, signal?: AbortSignal): Promise<Invoice | null>;
 }
 
 export class HttpInvoiceSource implements InvoiceSource {

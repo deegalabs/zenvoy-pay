@@ -35,6 +35,22 @@ function changedQuote(first: Invoice, next: Invoice) {
     first.payout.amount !== next.payout.amount || first.payout.assetLabel !== next.payout.assetLabel;
 }
 
+async function readWithTimeout(source: InvoiceSource, nonce: string) {
+  const controller = new AbortController();
+  let timer: number | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      reject(new Error("Invoice read timed out"));
+      controller.abort();
+    }, 10_000);
+  });
+  try {
+    return await Promise.race([source.get(nonce, controller.signal), timeout]);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export class ZenvoyCheckout extends HTMLElement {
   #options!: CheckoutOptions;
   #invoice: Invoice | null = null;
@@ -93,7 +109,7 @@ export class ZenvoyCheckout extends HTMLElement {
     try {
       if (nonce) {
         invoiceMemo(nonce);
-        invoice = await source.get(nonce);
+        invoice = await readWithTimeout(source, nonce);
         if (invoice && this.#quote && changedQuote(this.#quote, invoice)) {
           invoice = null;
           issue = "CHANGED";
