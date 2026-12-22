@@ -3,7 +3,7 @@
 # - no phrase of banned-terms.txt in any other tracked file;
 # - every action of every workflow is pinned by full commit SHA;
 # - nothing in the repository can replace a Zcash pin;
-# - the vendored vectors are the files that were vendored;
+# - the vendored vectors and the vendored spec text are the files that were vendored;
 # - every hash and address in a table of evidence/PROOF.md is in a file that its row links.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -34,6 +34,10 @@ esac
 vectors=$(cd spec/vectors && find x402 -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
 if ! diff spec/vectors/x402.sha256 - <<<"$vectors"; then
   echo "spec/vectors/x402 is not what spec/vectors/x402.sha256 lists"
+  fail=1
+fi
+if ! (cd spec && sha256sum --check --strict --quiet x402-zcash-client.sha256); then
+  echo "spec/x402-zcash-client.md is not the text that was vendored"
   fail=1
 fi
 
