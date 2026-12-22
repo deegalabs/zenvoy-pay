@@ -58,3 +58,17 @@ test("Node 24 and registry integrity are pinned for clean installs", () => {
     assert.match(entry.integrity, /^sha512-[A-Za-z0-9+/]{86}==$/, path);
   }
 });
+
+test("Vercel covers every hosted path with the page policy and framing protections", () => {
+  const config = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8"));
+  const page = readFileSync(join(root, "hosted/index.html"), "utf8");
+  const policy = page.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)![1];
+  assert.equal(config.outputDirectory, "hosted");
+  const rule = config.headers.find(rule => rule.source === "/(.*)");
+  const headers = Object.fromEntries(rule.headers.map(({ key, value }) => [key, value]));
+  assert.equal(headers["Content-Security-Policy"], policy + "; frame-ancestors 'none'");
+  assert.equal(headers["X-Frame-Options"], "DENY");
+  assert.equal(headers["Referrer-Policy"], "no-referrer");
+  assert.equal(headers["X-Content-Type-Options"], "nosniff");
+  assert.equal(headers["Permissions-Policy"], "camera=(), microphone=(), geolocation=(), payment=()");
+});

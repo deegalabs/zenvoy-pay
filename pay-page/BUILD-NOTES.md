@@ -48,7 +48,7 @@ IDs follow each audit's pay-page section. The code review uses numbered items an
 | A-1 | fixed | Only the wallet confirms. A decline or an explicit return after a URI handoff rechecks the invoice. An uncertain outcome still blocks retries. |
 | A-2 | fixed | Preview notices come from `hosted/demo.ts`. Tests use both product adapters without those notices. |
 | A-3 | not fixed: npm registry metadata is absent from the offline cache | No lockfile or verified install. The README gives the generation and review steps. |
-| A-4 | fixed | README requires both response headers. A test guards against placing the framing directive in meta. Deployment remains host work. |
+| A-4 | config added, deployed headers unverified | `vercel.json` sets framing headers on all paths. `test/boundaries.test.ts` checks the policy. |
 | A-5 | fixed | A button opens review. The URI is separate, copyable text. |
 | A-6 | fixed | Display fields have a 128-code-unit limit and reject controls and formatting characters. Mainnet chain labels are refused. Chain enumeration belongs to the server adapter. |
 | A-7 | fixed | The HTTPS explorer link displays the parsed host and refuses URL credentials. |
