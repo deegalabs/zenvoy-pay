@@ -31,7 +31,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #issue?: Issue;
   #revision = 0;
   #busy = false;
-  #readFailed = false;
+  #latest: Invoice | null = null;
   #poll?: number;
   #deadline?: number;
   #reading?: Promise<void>;
@@ -41,6 +41,7 @@ export class ZenvoyCheckout extends HTMLElement {
   start(options: CheckoutOptions) {
     window.clearInterval(this.#poll);
     this.#invoice = null;
+    this.#latest = null;
     this.#reading = undefined;
     this.#options = options;
     this.#live.setAttribute("role", "status");
@@ -85,7 +86,7 @@ export class ZenvoyCheckout extends HTMLElement {
         : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
     }
     if (!this.isConnected || options !== this.#options) return;
-    this.#readFailed = !invoice;
+    this.#latest = invoice;
     if (invoice && snapshot(invoice) === snapshot(this.#invoice)) return;
     if (!invoice && !this.#invoice && this.#issue === issue) return;
 
@@ -95,7 +96,8 @@ export class ZenvoyCheckout extends HTMLElement {
       if (invoice.state === "UNDERPAID" && (this.#busy || this.#issue === "UNKNOWN")) return;
     }
     if (!this.#invoice && invoice && !this.#issue) issue = options.initialIssue;
-    this.#invoice = invoice;
+    // Keep the quote that was actually rendered, even if a source reuses objects.
+    this.#invoice = structuredClone(invoice);
     this.#issue = issue;
     this.#render();
   }
@@ -105,8 +107,8 @@ export class ZenvoyCheckout extends HTMLElement {
     await this.#refresh();
     if (revision !== this.#revision) return;
     const time = new Date().toISOString().slice(11, 19);
-    const message = this.#readFailed ? "Cannot check invoice status."
-      : `Checked at ${time} UTC · ${this.#invoice?.state ?? "No invoice here"}`;
+    const message = this.#latest ? `Checked at ${time} UTC · ${this.#latest.state}`
+      : "Cannot check invoice status.";
     this.#feedback(message);
   };
 
@@ -186,11 +188,13 @@ export class ZenvoyCheckout extends HTMLElement {
       this.#issue = "PENDING";
       this.#render();
       revision = this.#revision;
-      await sendPayment(invoice, this.#options.nonce, this.#options[route], current);
+      await sendPayment(invoice, this.#options.nonce, this.#options[route],
+        () => current() && snapshot(invoice) === snapshot(this.#latest));
     } catch (error) {
       if (!current()) return;
       this.#issue = error instanceof InvalidInvoice ? undefined
         : error instanceof WalletError ? error.reason : "UNKNOWN";
+      if (error instanceof InvalidInvoice) this.#invoice = null;
       this.#render();
     } finally {
       this.#busy = false;

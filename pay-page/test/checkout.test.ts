@@ -1,0 +1,144 @@
+import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
+import { after, mock, test } from "node:test";
+import { states, type Invoice } from "../core/invoice-source.ts";
+import { demoOptions } from "../hosted/demo.ts";
+import { FakeInvoiceSource, sampleNonce } from "../hosted/fake-source.ts";
+
+// A small recording DOM exercises the real custom element without a browser dependency.
+class ElementStub extends EventTarget {
+  tag: string;
+  children: (ElementStub | string)[] = [];
+  attributes = new Map<string, string>();
+  href = "";
+  className = "";
+  isConnected = true;
+  returnValue = "";
+
+  constructor(tag = "zenvoy-checkout") { super(); this.tag = tag; }
+  setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+  set textContent(text: string) { this.children = [text]; }
+  get textContent(): string {
+    return this.children.map(node => typeof node === "string" ? node : node.textContent).join("");
+  }
+  get innerText() { return this.textContent; }
+  append(...nodes: ElementStub[]) { this.children.push(...nodes); }
+  prepend(...nodes: ElementStub[]) { this.children.unshift(...nodes); }
+  replaceChildren(...nodes: ElementStub[]) { this.children = nodes; }
+  contains() { return false; }
+  showModal() {}
+  close(value = "") { this.returnValue = value; this.dispatchEvent(new Event("close")); }
+  remove() { this.isConnected = false; }
+  querySelectorAll(selector: string): ElementStub[] {
+    return this.children.flatMap(child => {
+      if (typeof child === "string" || !child.isConnected) return [];
+      const match = selector.startsWith(".") ? child.className.split(" ").includes(selector.slice(1)) : child.tag === selector;
+      return [...(match ? [child] : []), ...child.querySelectorAll(selector)];
+    });
+  }
+  querySelector(selector: string) { return this.querySelectorAll(selector)[0]; }
+  clickButton(label: string) {
+    const button = this.querySelectorAll("button").find(node => node.textContent === label);
+    assert.ok(button, label);
+    button.dispatchEvent(new Event("click"));
+  }
+}
+
+let poll: () => void;
+const globals = {
+  HTMLElement: ElementStub,
+  customElements: { define() {} },
+  document: {
+    createElement: (tag: string) => new ElementStub(tag),
+    createElementNS: (_namespace: string, tag: string) => new ElementStub(tag),
+  },
+  window: {
+    setInterval(fn: () => void) { poll = fn; },
+    setTimeout() {}, clearTimeout() {}, clearInterval() {},
+  },
+};
+Object.assign(globalThis, globals);
+after(() => { for (const key of Object.keys(globals)) Reflect.deleteProperty(globalThis, key); });
+const { ZenvoyCheckout } = await import("../ui/checkout.ts");
+
+async function mount(query = "") {
+  const options = demoOptions(new URLSearchParams(query));
+  const encoded: string[] = [];
+  options.encoder = uri => {
+    encoded.push(uri);
+    return { getModuleCount: () => 1, isDark: () => true };
+  };
+  const checkout = new ZenvoyCheckout();
+  checkout.start(options);
+  await setImmediate();
+  return { view: checkout as unknown as ElementStub, options, encoded };
+}
+
+test("polls render each state and announce changes, including settlement evidence", async () => {
+  const { view, options, encoded } = await mount();
+  const titles = ["Pay for the Market report", "Payment detected", "Zcash confirmed", "Paying merchant",
+    "Merchant paid", "The invoice closed", "Amount still due", "Merchant payout failed"];
+  for (const [index, state] of states.entries()) {
+    const source = new FakeInvoiceSource(state);
+    options.source = source;
+    poll();
+    await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, titles[index]);
+    const live = view.querySelector(".sr-only");
+    assert.equal(live.attributes.get("aria-live"), "polite");
+    assert.equal(live.textContent, titles[index]);
+    if (state === "CREATED") {
+      assert.equal(encoded.at(-1), view.querySelector("a").href);
+      assert.match(encoded.at(-1)!, /^zcash:.*\?amount=0\.0412&memo=/);
+    }
+    if (state !== "CREATED" && state !== "UNDERPAID") {
+      assert.equal(view.querySelector(".pay-control"), undefined);
+    }
+    if (state === "SETTLED") {
+      const invoice = (await source.get(sampleNonce))!;
+      assert.equal(invoice.state, "SETTLED");
+      assert.equal(view.querySelector("a").href, invoice.explorerUrl);
+      assert.ok(view.textContent.includes(invoice.invoiceKey));
+      assert.ok(view.textContent.includes("verify-evidence --nonce " + sampleNonce));
+      assert.ok(view.textContent.includes("Your wallet shows the Zcash payment you made. This shows the payout it caused. The published viewing key does not open payments made here."));
+    }
+  }
+});
+
+test("a changed quote during wallet connection cancels the handoff before pay", async () => {
+  const { view, options } = await mount();
+  const original = (await options.source.get(sampleNonce))!;
+  let invoice: Invoice = original;
+  options.source = { async get() { return invoice; } };
+  const pay = mock.fn(async () => ({ noTxid: true as const }));
+  options.browser = {
+    async connect() {
+      invoice = { ...original, amountZatoshis: 1n };
+      poll();
+      await setImmediate();
+    },
+    async network() { return "testnet"; },
+    pay,
+  };
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Confirm send of 0.0412 ZEC");
+  await setImmediate();
+  await setImmediate();
+  assert.equal(pay.mock.callCount(), 0);
+  assert.ok(view.textContent.includes("0.00000001 ZEC"));
+});
+
+test("the checkout blocks mainnet, invalid memos and invalid nonces", async () => {
+  const { view, options } = await mount("wallet=mainnet");
+  const pay = mock.method(options.browser, "pay");
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Confirm send of 0.0412 ZEC");
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Switch to testnet");
+  assert.equal(pay.mock.callCount(), 0);
+  for (const query of ["nonce=a%0A", "state=INVALID_MEMO"]) {
+    const { view, encoded } = await mount(query);
+    assert.equal(view.querySelector(".pay-control"), undefined);
+    assert.deepEqual(encoded, []);
+  }
+});
