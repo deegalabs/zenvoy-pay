@@ -74,6 +74,8 @@ pub enum SettleError {
     OtherDeployment { payout: String, adapter: String },
     #[error("the contract refuses the payout: {0}")]
     Refused(&'static str),
+    #[error("the contract holds too few tokens for this payout; send it more")]
+    FloatTooLow,
     #[error("the node asks for a gas price of {0} wei, which is not from 1 to {MAX_GAS_PRICE}")]
     GasPrice(u64),
     #[error("signing: {0}")]
@@ -142,7 +144,13 @@ async fn address_at(
     contract: Address,
     call: &[u8],
 ) -> Result<Address, ConnectError> {
-    let answer = rpc.read(contract, call).await?;
+    let answer = rpc.read(contract, call).await.map_err(|error| {
+        if error.is_revert() {
+            ConnectError::NotTheContract(contract)
+        } else {
+            error.into()
+        }
+    })?;
     abi::word(&answer)
         .and_then(|word| abi::word_address(&word))
         .ok_or(ConnectError::NotTheContract(contract))
@@ -208,12 +216,15 @@ impl Settlement for BscSettlement {
     }
 }
 
-/// Names the contract's own error when the node returned one.
+/// Names the error a payout reverted with, when this crate knows it.
 fn refusal(error: RpcError) -> SettleError {
     let selector = match &error {
         RpcError::Node { selector, .. } => *selector,
         _ => None,
     };
+    if selector == Some(abi::INSUFFICIENT_BALANCE) {
+        return SettleError::FloatTooLow;
+    }
     match selector.and_then(abi::revert_name) {
         Some(name) => SettleError::Refused(name),
         None => error.into(),

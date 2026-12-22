@@ -15,6 +15,7 @@ use crate::types::Address;
 
 /// Larger than any answer this client asks for.
 const MAX_ANSWER_BYTES: usize = 256 * 1024;
+const REVERTED: &str = "execution reverted";
 /// Refusals an operator can act on, as geth and its forks word them. Only these texts are shown: a
 /// provider may repeat the URL, with its access key, in its own.
 const KNOWN_REFUSALS: &[&str] = &[
@@ -22,7 +23,7 @@ const KNOWN_REFUSALS: &[&str] = &[
     "nonce too low",
     "already known",
     "underpriced",
-    "execution reverted",
+    REVERTED,
     "limit exceeded",
 ];
 
@@ -47,7 +48,7 @@ pub enum RpcError {
     TooLarge,
     #[error("the node's answer to {0} is not what the method returns")]
     Malformed(&'static str),
-    #[error("the node refused {method}: {code} {reason}")]
+    #[error("the node refused {method}: {code} {reason}{}", error_data(.selector))]
     Node {
         method: &'static str,
         code: i64,
@@ -56,6 +57,18 @@ pub enum RpcError {
         /// The first four bytes of what a reverted call returned, which name the error.
         selector: Option<[u8; 4]>,
     },
+}
+
+impl RpcError {
+    /// Whether the contract that was called reverted.
+    pub(crate) fn is_revert(&self) -> bool {
+        matches!(self, Self::Node { reason, .. } if *reason == REVERTED)
+    }
+}
+
+/// The selector as text, so that an error without a name here can be looked up.
+fn error_data(selector: &Option<[u8; 4]>) -> String {
+    selector.map_or_else(String::new, |s| format!(" (error {})", to_hex(&s)))
 }
 
 pub struct RpcClient {

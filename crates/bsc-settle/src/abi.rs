@@ -16,6 +16,10 @@ pub(crate) const OWNER: Selector = [0x8d, 0xa5, 0xcb, 0x5b];
 /// `settler()`
 pub(crate) const SETTLER: Selector = [0xab, 0x22, 0x1a, 0x76];
 
+/// `ERC20InsufficientBalance(address,uint256,uint256)` of ERC-6093: an error of the token. In a payout
+/// the tokens leave the contract, so it is the contract that holds too few.
+pub(crate) const INSUFFICIENT_BALANCE: Selector = [0xe4, 0x50, 0xd3, 0x8c];
+
 /// What one payout asks of the contract.
 pub(crate) fn settle(
     nonce_hash: &Word,
@@ -68,8 +72,8 @@ pub(crate) fn revert_name(selector: Selector) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
-/// The errors of the contract that `settle` can revert with. The token has its own, such as an empty
-/// float, which stay unnamed.
+/// The errors of the contract that `settle` can revert with. The token has its own; only
+/// [`INSUFFICIENT_BALANCE`] is known here.
 const REVERTS: &[(Selector, &str)] = &[
     ([0xf6, 0x04, 0xcf, 0xe7], "NotSettler"),
     ([0xbd, 0x40, 0x7d, 0xda], "WrongChain"),

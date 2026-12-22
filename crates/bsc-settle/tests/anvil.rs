@@ -85,6 +85,12 @@ impl Anvil {
     }
 }
 
+fn address_bytes(address: &str) -> [u8; 20] {
+    let mut bytes = [0; 20];
+    hex::decode_to_slice(&address[2..], &mut bytes).unwrap();
+    bytes
+}
+
 fn payout(chain: &BscSettlement, nonce: &str) -> PayoutOf<BscSettlement> {
     Payout {
         deployment: chain.deployment().to_owned(),
@@ -114,12 +120,9 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     let cap = "100000000000000000000";
     let contract = anvil.deploy("Settlement", &[&token, SETTLER, OWNER, cap]);
     anvil.send(&contract, &["registerMerchant(address)", MERCHANT]);
-    anvil.send(&token, &["transfer(address,uint256)", &contract, cap]);
 
     let mut params = TESTNET.settlement;
-    let mut bytes = [0; 20];
-    hex::decode_to_slice(&contract[2..], &mut bytes).unwrap();
-    params.contract = Some(bytes);
+    params.contract = Some(address_bytes(&contract));
     let url = secret(&anvil.url);
     let key = secret(SETTLER_KEY);
     let refused = BscSettlement::connect(&params, &url, &key).await;
@@ -129,7 +132,14 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     assert!(matches!(refused, Err(ConnectError::SettlerIsOwner(_))));
     let chain = BscSettlement::connect(&params, &url, &key).await.unwrap();
 
+    let mut the_token = params;
+    the_token.contract = Some(address_bytes(&token));
+    let refused = BscSettlement::connect(&the_token, &url, &key).await;
+    assert!(matches!(refused, Err(ConnectError::NotTheContract(_))));
+
     let first = payout(&chain, "nonce-1");
+    assert_eq!(chain.settle(&first).await, Err(SettleError::FloatTooLow));
+    anvil.send(&token, &["transfer(address,uint256)", &contract, cap]);
     assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::NotPaid));
     let tx = chain.settle(&first).await.unwrap();
     assert!(mined(&chain, tx).await.succeeded);
