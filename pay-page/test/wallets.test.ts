@@ -1,0 +1,96 @@
+import { test, mock } from "node:test";
+import assert from "node:assert/strict";
+import { HttpInvoiceSource, InvalidInvoice, invoiceMemo, states, validateInvoice } from "../core/invoice-source.ts";
+import { preparePayment, sendPayment } from "../core/payment.ts";
+import { FakeInvoiceSource, sampleNonce } from "../hosted/fake-source.ts";
+import { noirWallet } from "../wallets/noir.ts";
+import { paymentUri, zip321Wallet } from "../wallets/zip321.ts";
+import type { Wallet } from "../wallets/types.ts";
+
+const sample = (await new FakeInvoiceSource().get(sampleNonce))!;
+const expected = {
+  address: sample.address, amountZec: "0.0412", memo: "x402:v1:nonce=report-7J4D-6TW3",
+};
+const current = () => true;
+
+for (const adapter of ["zip321", "noir"]) {
+  test(`${adapter} wallet contract connects, reports its network and pays once`, async () => {
+    const sent: unknown[] = [];
+    const wallet: Wallet = adapter === "zip321"
+      ? zip321Wallet(uri => { sent.push(uri); })
+      : noirWallet({
+          async connect() {},
+          async network() { return "testnet"; },
+          zcash: { async sendTransaction(request) {
+            sent.push(request);
+            return { txid: "demo-tx" };
+          } },
+        });
+    await wallet.connect();
+    assert.equal(await wallet.network(), adapter === "zip321" ? "unknown" : "testnet");
+    const result = await wallet.pay(expected);
+    if (adapter === "zip321") {
+      assert.deepEqual(sent, [paymentUri(expected)]);
+      assert.deepEqual(result, { noTxid: true });
+    } else {
+      assert.deepEqual(sent, [{ to: sample.address, amount: "0.0412", memo: expected.memo }]);
+      assert.deepEqual(result, { txid: "demo-tx" });
+    }
+  });
+}
+
+test("mainnet blocks pay, even after a successful connection", async () => {
+  const pay = mock.fn(async () => ({ txid: "unexpected" }));
+  const wallet: Wallet = { async connect() {}, async network() { return "mainnet"; }, pay };
+  await assert.rejects(sendPayment(sample, sampleNonce, wallet, current), { reason: "WRONG_NETWORK" });
+  assert.equal(pay.mock.callCount(), 0);
+});
+
+test("a changed quote or expired deadline during network detection blocks pay", async () => {
+  let valid = true;
+  const pay = mock.fn(async () => ({ txid: "unexpected" }));
+  const wallet: Wallet = { async connect() {}, async network() { valid = false; return "testnet"; }, pay };
+  await assert.rejects(sendPayment(sample, sampleNonce, wallet, () => valid), InvalidInvoice);
+  await assert.rejects(sendPayment({ ...sample, expiresAt: Date.now() }, sampleNonce, wallet, current), InvalidInvoice);
+  assert.equal(pay.mock.callCount(), 0);
+});
+
+test("bad nonce, memo, recipient or amount fails before any wallet call", async () => {
+  const wallet = { connect: mock.fn(), network: mock.fn(), pay: mock.fn() };
+  for (const nonce of ["", "a".repeat(65), "a+b", "a:b", "a=b", "x\n", "x ", "x/y", "é", "%20"]) {
+    assert.throws(() => invoiceMemo(nonce));
+    await assert.rejects(sendPayment({ ...sample, nonce, memo: "x402:v1:nonce=" + nonce },
+      nonce, wallet, current), InvalidInvoice);
+  }
+  assert.equal(invoiceMemo("aZ_-00".padEnd(64, "0")).length, 78);
+  for (const override of [
+    { nonce: "other" }, { memo: "other" }, { memo: "é".repeat(257) }, { address: "u1main" },
+    { memo: sample.memo + "\n" }, { amountZatoshis: 0n }, { expiresAt: NaN },
+  ]) {
+    await assert.rejects(sendPayment({ ...sample, ...override }, sampleNonce, wallet, current), InvalidInvoice);
+  }
+  for (const method of Object.values(wallet)) assert.equal(method.mock.callCount(), 0);
+});
+
+test("only open invoices and outstanding balances are payable", async () => {
+  for (const state of states) {
+    const invoice = (await new FakeInvoiceSource(state).get(sampleNonce))!;
+    validateInvoice(invoice, sampleNonce);
+    if (state === "CREATED") assert.deepEqual(preparePayment(invoice, sampleNonce), expected);
+    else if (state === "UNDERPAID") {
+      const payment = preparePayment(invoice, sampleNonce);
+      assert.deepEqual(payment, { ...expected, amountZec: "0.0012" });
+      for (const receivedZatoshis of [-1n, 0n, invoice.amountZatoshis, invoice.amountZatoshis + 1n]) {
+        assert.throws(() => preparePayment({ ...invoice, state, receivedZatoshis }, sampleNonce));
+      }
+    } else assert.throws(() => preparePayment(invoice, sampleNonce), InvalidInvoice);
+  }
+});
+
+test("settlement requires an HTTPS explorer link and key, HTTP source is unwired", async () => {
+  const invoice = (await new FakeInvoiceSource("SETTLED").get(sampleNonce))!;
+  assert.equal(invoice.state, "SETTLED");
+  assert.throws(() => validateInvoice({ ...invoice, explorerUrl: "data:text/plain,hello" }, sampleNonce));
+  assert.throws(() => validateInvoice({ ...invoice, invoiceKey: "" }, sampleNonce));
+  await assert.rejects(new HttpInvoiceSource().get(sampleNonce), { message: "not wired yet" });
+});
