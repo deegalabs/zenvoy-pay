@@ -11,7 +11,8 @@ test("runtime budget and exact pins", () => {
   assert.ok(Object.keys(pkg.dependencies).length <= 2);
   assert.equal(pkg.dependencies["qrcode-generator"], "2.0.4");
   assert.equal(pkg.devDependencies.esbuild, "0.28.2");
-  assert.match(pkg.devDependencies.typescript, /^6\.\d+\.\d+$/);
+  assert.equal(pkg.devDependencies.typescript, "6.0.3");
+  assert.equal(pkg.devDependencies.jsqr, "1.4.0");
   for (const version of Object.values(pkg.dependencies)) assert.match(String(version), /^\d+\.\d+\.\d+$/);
 });
 
@@ -29,14 +30,17 @@ test("wallet SDK references stay inside wallets", () => {
 });
 
 test("the hosted page uses local scripts and styles under a restrictive CSP", () => {
-  const page = readFileSync(join(root, "hosted", "demo.html"), "utf8");
-  assert.match(page, /http-equiv="Content-Security-Policy"/);
-  assert.doesNotMatch(page, /<meta\b[^>]*frame-ancestors/i);
-  for (const directive of ["default-src 'none'", "script-src 'self'", "style-src 'self'", "base-uri 'none'"]) {
-    assert.ok(page.includes(directive), directive);
+  for (const name of ["demo.html", "index.html", "production.html"]) {
+    const page = readFileSync(join(root, "hosted", name), "utf8");
+    assert.match(page, /http-equiv="Content-Security-Policy"/);
+    assert.doesNotMatch(page, /<meta\b[^>]*frame-ancestors/i);
+    for (const directive of ["default-src 'none'", "script-src 'self'", "style-src 'self'", "base-uri 'none'"]) {
+      assert.ok(page.includes(directive), directive);
+    }
+    assert.doesNotMatch(page, /unsafe-inline|unsafe-eval|\son\w+=|<style\b|\sstyle=|(?:src|href)="(?:https?:)?\/\//i);
+    const entry = name === "demo.html" ? "main" : "production";
+    assert.deepEqual(page.match(/<script\b[^>]*>/gi), [`<script type="module" src="./assets/${entry}.js">`]);
   }
-  assert.doesNotMatch(page, /unsafe-inline|unsafe-eval|\son\w+=|<style\b|\sstyle=|(?:src|href)="(?:https?:)?\/\//i);
-  assert.match(page, /<script type="module" src="\.\/assets\/main\.js"><\/script>/);
   for (const dir of ["ui", "hosted", "core", "wallets"]) {
     for (const name of readdirSync(join(root, dir)).filter(name => name.endsWith(".ts"))) {
       const path = join(root, dir, name);
@@ -61,12 +65,14 @@ test("Node 24 and registry integrity are pinned for clean installs", () => {
 
 test("Vercel covers every hosted path with the page policy and framing protections", () => {
   const config = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8"));
-  const page = readFileSync(join(root, "hosted/index.html"), "utf8");
-  const policy = page.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)![1];
   assert.equal(config.outputDirectory, "hosted");
   const rule = config.headers.find(rule => rule.source === "/(.*)");
   const headers = Object.fromEntries(rule.headers.map(({ key, value }) => [key, value]));
-  assert.equal(headers["Content-Security-Policy"], policy + "; frame-ancestors 'none'");
+  for (const name of ["index.html", "production.html", "demo.html"]) {
+    const page = readFileSync(join(root, "hosted", name), "utf8");
+    const policy = page.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1];
+    assert.equal(headers["Content-Security-Policy"], policy + "; frame-ancestors 'none'", name);
+  }
   assert.equal(headers["X-Frame-Options"], "DENY");
   assert.equal(headers["Referrer-Policy"], "no-referrer");
   assert.equal(headers["X-Content-Type-Options"], "nosniff");
@@ -96,4 +102,14 @@ test("the deploy root uses the disabled production entry and cannot simulate a r
   assert.doesNotMatch(rootPage, /assets\/main\.js|zenvoy-checkout/);
   assert.equal(rootPage, readFileSync(join(root, "hosted/production.html"), "utf8"));
   assert.match(readFileSync(join(root, "hosted/demo.html"), "utf8"), /<title>Demo/);
+});
+
+test("both hosted entry scripts are included in the deploy build", () => {
+  const { scripts } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  const config = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8"));
+  assert.equal(config.buildCommand, "npm run build");
+  const args = scripts.build.split(/\s+/);
+  for (const required of ["hosted/main.ts", "hosted/production.ts", "--outdir=hosted/assets"]) {
+    assert.ok(args.includes(required), required);
+  }
 });
