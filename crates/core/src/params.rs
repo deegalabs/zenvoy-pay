@@ -56,6 +56,44 @@ pub struct InvoiceParams {
     pub client_retry_window_secs: u32,
 }
 
+/// The two heights stored with an invoice, and every question that is asked of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvoiceHeights {
+    /// E, [`ChainParams::payment_deadline`].
+    pub deadline: u32,
+    /// L, [`ChainParams::nonce_lifetime`].
+    pub lifetime: u32,
+}
+
+impl InvoiceHeights {
+    /// Whether a payment in the block at `mined` still settles.
+    pub const fn mined_in_time(&self, mined: u32) -> bool {
+        mined <= self.deadline
+    }
+
+    /// Whether a proof is still accepted while the chain tip is at `tip`.
+    pub const fn accepts_proof_at(&self, tip: u32) -> bool {
+        tip <= self.lifetime
+    }
+
+    /// Whether a payment that is only in the mempool may be served while the chain tip is at
+    /// `tip`. The next block must still be in time.
+    pub const fn serves_from_mempool_at(&self, tip: u32) -> bool {
+        tip < self.deadline
+    }
+
+    /// Whether every block in which a payment is in time was read, when `scanned` is the last
+    /// block read.
+    pub const fn scan_passed_deadline(&self, scanned: u32) -> bool {
+        scanned >= self.deadline
+    }
+
+    /// Whether every block up to L was read, when `scanned` is the last block read.
+    pub const fn scan_passed_lifetime(&self, scanned: u32) -> bool {
+        scanned >= self.lifetime
+    }
+}
+
 /// The only value of [`ChainParams`]: Zcash testnet and BSC testnet.
 pub const TESTNET: ChainParams = ChainParams {
     zcash: ZcashParams {
@@ -101,6 +139,32 @@ impl ChainParams {
         self.payment_deadline(issue_height)
             .saturating_add(self.blocks_for(retry))
             .saturating_add(self.zcash.confirmations)
+    }
+
+    /// Both heights of an invoice issued at `issue_height`.
+    pub fn invoice_heights(&self, issue_height: u32) -> InvoiceHeights {
+        InvoiceHeights {
+            deadline: self.payment_deadline(issue_height),
+            lifetime: self.nonce_lifetime(issue_height),
+        }
+    }
+
+    /// Whether a payment mined at `mined` is deep enough for its payout to be queued while the
+    /// chain tip is at `tip`. A payment in the tip block is 1 deep.
+    pub fn is_deep_enough(&self, mined: u32, tip: u32) -> bool {
+        tip.checked_sub(mined)
+            .is_some_and(|above| above.saturating_add(1) >= self.zcash.confirmations)
+    }
+
+    /// When the page stops asking for a payment, in Unix milliseconds. The heights above, not this
+    /// clock, decide whether a payment settles.
+    pub fn payment_closes_at_ms(&self, issued_ms: u64) -> u64 {
+        issued_ms.saturating_add(u64::from(self.invoice.max_timeout_secs) * 1_000)
+    }
+
+    /// Whether the page may still ask for a payment at `now_ms`.
+    pub fn takes_payment_at(&self, issued_ms: u64, now_ms: u64) -> bool {
+        now_ms < self.payment_closes_at_ms(issued_ms)
     }
 
     fn blocks_for(&self, secs: u32) -> u32 {

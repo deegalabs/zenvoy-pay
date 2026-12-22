@@ -8,9 +8,6 @@ use std::fmt::{Debug, Display};
 use std::future::Future;
 use std::str::FromStr;
 
-#[cfg(feature = "fake")]
-pub mod fake;
-
 /// Transaction id on the payout chain.
 pub type PayoutTxId = [u8; 32];
 
@@ -83,6 +80,10 @@ pub trait Settlement: Send + Sync {
 
     /// The form of an invoice nonce that goes on the payout chain.
     fn nonce_hash(&self, nonce: &str) -> [u8; 32];
+
+    /// What the contract files the payout of an invoice under, from its [`Self::nonce_hash`]. This is
+    /// the public name of the invoice's payout; no caller derives it on its own.
+    fn invoice_key(&self, nonce_hash: &[u8; 32]) -> [u8; 32];
 
     /// Sends the payout and returns its transaction id. Returning does not mean it was included.
     fn settle(

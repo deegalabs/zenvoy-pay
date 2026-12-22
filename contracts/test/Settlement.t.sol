@@ -98,13 +98,6 @@ contract SettlementTest is Test {
         assertEq(token.balanceOf(address(settlement)), FLOAT - 5e18);
     }
 
-    /// @dev Vector computed outside Solidity, like the one below.
-    function test_paymentHash_matchesVector() public view {
-        assertEq(
-            settlement.paymentHash(address(0xA2), 1), 0x81d8f2f10824eb75675811d7826e783f7cf810c7543489a244526c911237bbe6
-        );
-    }
-
     function test_settle_recordsWhatWasPaid() public {
         bytes32 key = settlement.invoiceKey(NONCE_HASH, CHAIN);
         assertEq(settlement.paymentOf(key), bytes32(0));
@@ -115,13 +108,29 @@ contract SettlementTest is Test {
         assertNotEq(settlement.paymentOf(key), settlement.paymentHash(merchant, 1));
     }
 
-    /// @dev Vector computed outside Solidity, with `cast keccak` and `cast abi-encode`.
-    function test_invoiceKey_matchesVector() public view {
-        bytes32 nonceHash = keccak256(bytes("zenvoy-test-nonce-0001"));
-        assertEq(nonceHash, 0xc21e6e5c72ecfe01cbaf78341025a9790ab096473b81c692c70eb668de0605b0);
-        assertEq(
-            settlement.invoiceKey(nonceHash, 97), 0xe70c04f79e0e57cc01480870e63c6f87335422b64c7c0138822dce1ddb2f82cc
-        );
+    /// @dev The file that the Rust side reads too, so both derive the same keys. Its values were computed outside
+    /// Solidity and Rust, with `cast keccak` and `cast abi-encode`; `on_chain` is a payout on BSC testnet.
+    function test_keys_matchSharedVectors() public view {
+        string memory json = vm.readFile("../spec/vectors/keys.json");
+        for (uint256 i; i < 4; ++i) {
+            string memory at = string.concat(".vectors[", vm.toString(i), "]");
+            string memory nonce = vm.parseJsonString(json, string.concat(at, ".nonce"));
+            assertEq(keccak256(bytes(nonce)), vm.parseJsonBytes32(json, string.concat(at, ".nonce_hash")));
+            _checkKeys(json, at);
+        }
+        assertFalse(vm.keyExistsJson(json, ".vectors[4]"), "a vector is not read");
+        _checkKeys(json, ".on_chain");
+    }
+
+    function _checkKeys(string memory json, string memory at) internal view {
+        bytes32 nonceHash = vm.parseJsonBytes32(json, string.concat(at, ".nonce_hash"));
+        uint256 chain = vm.parseJsonUint(json, string.concat(at, ".chain_id"));
+        bytes32 key = vm.parseJsonBytes32(json, string.concat(at, ".invoice_key"));
+        assertEq(settlement.invoiceKey(nonceHash, chain), key);
+        address to = vm.parseJsonAddress(json, string.concat(at, ".merchant"));
+        uint256 amount = vm.parseUint(vm.parseJsonString(json, string.concat(at, ".amount")));
+        bytes32 paid = vm.parseJsonBytes32(json, string.concat(at, ".payment_hash"));
+        assertEq(settlement.paymentHash(to, amount), paid);
     }
 
     /// @dev The whole log is compared, so an added field fails here.

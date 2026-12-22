@@ -354,6 +354,7 @@ dependencies = [
 name = "bsc-settle"
 version = "0.1.0"
 dependencies = [
+ "bsc-settle",
  "hex",
  "pay-core",
  "rcgen",

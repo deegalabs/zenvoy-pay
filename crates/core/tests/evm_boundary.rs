@@ -161,7 +161,7 @@ fn the_check_sees_every_way_to_declare_a_dependency() {
 /// The in-memory settlement chain must not reach a binary that ships.
 #[test]
 fn only_dev_dependencies_turn_on_the_fake_settlement() {
-    let parent = common::root().join("crates/core/src/settlement.rs");
+    let parent = common::root().join("crates/bsc-settle/src/lib.rs");
     let parent = std::fs::read_to_string(parent).unwrap();
     assert!(parent.contains("#[cfg(feature = \"fake\")]\npub mod fake;"));
     for path in common::files(&common::root(), &|n| n == "Cargo.toml") {
