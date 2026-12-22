@@ -121,3 +121,10 @@ test("deployment installs the lock without dependency lifecycle scripts", () => 
   assert.match(npmrc, /^ignore-scripts=true$/m);
   assert.match(npmrc, /^save-exact=true$/m);
 });
+
+test("local instructions link to the explicit demo and the versioned invoice profile", () => {
+  const guide = readFileSync(join(root, "README.md"), "utf8");
+  assert.match(guide, /http:\/\/127\.0\.0\.1:8080\/demo\.html/);
+  assert.match(guide, /\(spec\/v1\.md\)/);
+  assert.doesNotMatch(guide, /root page is a demo/i);
+});
