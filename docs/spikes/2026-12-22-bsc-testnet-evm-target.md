@@ -18,6 +18,7 @@ Opcode probes by `eth_call` with raw init code, on two public endpoints that run
 
 `Settlement` compiled for cancun, prague and osaka has the same size (3,696 bytes of creation code) and the same bytes
 up to the metadata trailer, which holds a hash that depends on the target. The choice changes no instruction in this contract.
+The mock token (2,695 bytes of creation code) is the same case.
 `eth_estimateGas` for its creation succeeds on chain 97: 791,459 gas for each target.
 
 `forge script script/Deploy.s.sol` against chain 97, without `--broadcast`, simulates to the end. Forge estimates about
@@ -30,12 +31,21 @@ owner key, settle, and a second settle refused.
 ## Deployed on BSC testnet, 2026-12-22
 
 Built from `contracts/` at commit `7aa810d`; the creation code in both deployment transactions equals that build. Every
-transaction below is legacy (type 0), so chain 97 mines them.
+transaction below is legacy (type 0) and was mined, so chain 97 accepts that type.
 
 | Contract | Address |
 |---|---|
 | tUSDT (mock) | `0xDD1e1664dC44E4B09F085fF0932fa17836b18cF5` |
 | Settlement | `0x4E4fB71156Fbe863531fc77B44da4071dC87a283` |
+
+| Input | Value |
+|---|---|
+| Deployer (holds no role) | `0xAabbd0b3e1a37CBfcd9784658b287dBb63De2EfB` |
+| Owner | `0xc8e39Fd3c72586463Ee5dC2e57373f62f0bb2248` |
+| Settler | `0x2f97FA52C224F503AFE3870aD5B5Df59A6a1B925` |
+| Merchant | `0x393Ee16ce488Cff430cde2817292E1438847dF4B` |
+| Supply, float, daily cap | 1,000,000, 1,000 and 100 tUSDT (mock) |
+| Invoice key | `0x45258947a795aff4c2ad868ad67904710b47f120bb3925f9e180a3e24dd02d77` |
 
 | Step | Transaction | Gas used | Result |
 |---|---|---|---|
@@ -57,4 +67,4 @@ transaction below is legacy (type 0), so chain 97 mines them.
 ## Decision
 
 Keep `evm_version = "cancun"`: BSC testnet runs it, and a newer target gains nothing here. The prague and osaka builds
-were not deployed, because they contain the same instructions.
+were not deployed: outside the metadata trailer, they are byte for byte the cancun build.

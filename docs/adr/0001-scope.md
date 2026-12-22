@@ -71,7 +71,8 @@ Chosen on 2026-12-22:
 - OpenZeppelin Contracts **v5.6.1** (`5fd1781`). v5.7.0 is newer, but the latest report in the project's
   `audits` folder, also at tag v5.7.0, covers v5.6.
 - Foundry v1.11.0 and forge-std v1.18.0 (`429be6e`). Foundry is the only contract tool.
-- `evm_version = "cancun"`, explicit, until a test deployment on BSC testnet confirms or changes it.
+- `evm_version = "cancun"`, explicit. A deployment on BSC testnet confirmed it on 2026-12-22
+  ([spike note](../spikes/2026-12-22-bsc-testnet-evm-target.md)).
 
 ## Rejected
 
