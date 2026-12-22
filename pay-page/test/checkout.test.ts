@@ -242,6 +242,7 @@ test("only the demo wiring supplies preview notices, including in dialogs and re
   const preview = /Fictional|Sample|No funds move|mock payout|No transaction was broadcast|this preview/i;
   const demo = await mount();
   assert.match(demo.view.textContent, /Sample invoice/);
+  assert.match(globals.document.title, /^Demo · /);
   demo.view.clickButton("Pay with NoirWallet");
   assert.match(demo.view.querySelector("dialog").textContent, /Fictional address/);
   assert.match((await mount("state=SETTLED")).view.textContent, /No transaction was broadcast/);

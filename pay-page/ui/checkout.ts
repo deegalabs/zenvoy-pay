@@ -232,7 +232,7 @@ export class ZenvoyCheckout extends HTMLElement {
     if (explanation) view.prepend(notice(explanation));
     this.#content.replaceChildren(view);
     const title = view.querySelector("h1")!;
-    document.title = title.innerText + " · Testnet · zenvoy402";
+    document.title = (this.#options.notices ? "Demo · " : "") + title.innerText + " · Testnet · zenvoy402";
     this.#live.textContent = "";
     if (focused) {
       title.tabIndex = -1;

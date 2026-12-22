@@ -29,7 +29,7 @@ test("wallet SDK references stay inside wallets", () => {
 });
 
 test("the hosted page uses local scripts and styles under a restrictive CSP", () => {
-  const page = readFileSync(join(root, "hosted", "index.html"), "utf8");
+  const page = readFileSync(join(root, "hosted", "demo.html"), "utf8");
   assert.match(page, /http-equiv="Content-Security-Policy"/);
   assert.doesNotMatch(page, /<meta\b[^>]*frame-ancestors/i);
   for (const directive of ["default-src 'none'", "script-src 'self'", "style-src 'self'", "base-uri 'none'"]) {
@@ -74,7 +74,7 @@ test("Vercel covers every hosted path with the page policy and framing protectio
 });
 
 test("the demo is labelled and production builds without payment or demo code", async () => {
-  const page = readFileSync(join(root, "hosted/index.html"), "utf8");
+  const page = readFileSync(join(root, "hosted/demo.html"), "utf8");
   assert.match(page, /<title>.*demo/i);
   assert.match(page, />Demo<\/span>/);
   assert.match(readFileSync(join(root, "README.md"), "utf8"), /^# .*demo/im);
@@ -87,6 +87,13 @@ test("the demo is labelled and production builds without payment or demo code", 
 });
 
 test("the hosted masthead has no board-specific desktop label", () => {
-  const page = readFileSync(join(root, "hosted/index.html"), "utf8");
+  const page = readFileSync(join(root, "hosted/demo.html"), "utf8");
   assert.doesNotMatch(page, /\bDesktop\b/);
+});
+
+test("the deploy root uses the disabled production entry and cannot simulate a receipt", () => {
+  const rootPage = readFileSync(join(root, "hosted/index.html"), "utf8");
+  assert.doesNotMatch(rootPage, /assets\/main\.js|zenvoy-checkout/);
+  assert.equal(rootPage, readFileSync(join(root, "hosted/production.html"), "utf8"));
+  assert.match(readFileSync(join(root, "hosted/demo.html"), "utf8"), /<title>Demo/);
 });
