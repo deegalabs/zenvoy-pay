@@ -1,5 +1,6 @@
-//! `tls <none|product|x25519> <url> [webpki|empty-roots]`: asks an RPC endpoint for its chain id through alloy, with the given
+//! `tls <none|product|x25519> <url> [webpki|empty-roots|ca.pem] [strict]`: asks an RPC endpoint for its chain id through alloy, with the given
 //! rustls provider installed as the process default, and optionally with a client whose roots the caller supplies.
+//! `strict` also refuses plain http, redirects and proxies.
 use alloy::{
     providers::{Provider, ProviderBuilder},
     transports::http::reqwest,
@@ -30,7 +31,10 @@ async fn main() {
                 .map(|der| reqwest::Certificate::from_der(der).unwrap())
                 .collect(),
         ),
-        Some(other) => panic!("unknown roots {other}"),
+        Some(path) => Some(vec![reqwest::Certificate::from_pem(
+            &std::fs::read(path).unwrap(),
+        )
+        .unwrap()]),
     };
     let result = match roots {
         None => {
@@ -40,10 +44,14 @@ async fn main() {
                 .await
         }
         Some(roots) => {
-            let client = reqwest::Client::builder()
-                .tls_certs_only(roots)
-                .build()
-                .unwrap();
+            let mut client = reqwest::Client::builder().tls_certs_only(roots);
+            if args.get(4).is_some_and(|a| a == "strict") {
+                client = client
+                    .https_only(true)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy();
+            }
+            let client = client.build().unwrap();
             ProviderBuilder::new()
                 .connect_reqwest(client, url)
                 .get_chain_id()

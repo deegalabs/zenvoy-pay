@@ -36,7 +36,10 @@ def pump(s,d):
         except OSError:pass
 def h(c):
     r=b''
-    while b'\r\n\r\n' not in r: r+=c.recv(4096)
+    while b'\r\n\r\n' not in r: 
+        x=c.recv(4096)
+        if not x: return
+        r+=x
     host,port=r.split()[1].decode().rsplit(':',1)
     u=socket.create_connection((host,int(port)),10); c.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
     threading.Thread(target=pump,args=(u,c),daemon=True).start(); pump(c,u)

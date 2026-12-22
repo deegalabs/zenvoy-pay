@@ -1,4 +1,4 @@
-# 2026-12-22T06:37:08Z
+# 2026-12-22T07:13:17Z
 # alloy v2.9.0
 # reqwest v0.13.5
 # rustls v0.23.49
@@ -29,16 +29,18 @@ $ HTTPS_PROXY=http://127.0.0.1:18999 tls x25519 https://bsc-testnet-dataseed.bnb
 ERR Transport(Custom(reqwest::Error { kind: Request, source: hyper_util::client::legacy::Error(Connect, Custom { kind: UnexpectedEof, error: "tls handshake eof" }) }))
   offered ['X25519']
 ## which roots
-$  tls product https://bsc-testnet-rpc.publicnode.com
+$ tls product https://bsc-testnet-rpc.publicnode.com
 chain id 97
 $ SSL_CERT_FILE=ca.pem tls product https://bsc-testnet-rpc.publicnode.com
 ERR Transport(Custom(reqwest::Error { kind: Request, source: hyper_util::client::legacy::Error(Connect, Custom { kind: Other, error: Custom { kind: InvalidData, error: InvalidCertificate(UnknownIssuer) } }) }))
-$  tls product https://localhost:18998
+$ tls product https://localhost:18998
 ERR Transport(Custom(reqwest::Error { kind: Request, source: hyper_util::client::legacy::Error(Connect, Custom { kind: Other, error: Custom { kind: InvalidData, error: InvalidCertificate(UnknownIssuer) } }) }))
 $ SSL_CERT_FILE=ca.pem tls product https://localhost:18998
 chain id 97
+$ SSL_CERT_DIR=dir tls product https://localhost:18998
+chain id 97
 ## roots supplied by the caller
-$  tls product https://bsc-testnet-rpc.publicnode.com webpki
+$ tls product https://bsc-testnet-rpc.publicnode.com webpki
 chain id 97
 $ SSL_CERT_FILE=ca.pem tls product https://bsc-testnet-rpc.publicnode.com webpki
 chain id 97
@@ -46,3 +48,33 @@ $ SSL_CERT_FILE=ca.pem tls product https://localhost:18998 webpki
 ERR Transport(Custom(reqwest::Error { kind: Request, source: hyper_util::client::legacy::Error(Connect, Custom { kind: Other, error: Custom { kind: InvalidData, error: InvalidCertificate(UnknownIssuer) } }) }))
 $ SSL_CERT_FILE=ca.pem tls product https://bsc-testnet-rpc.publicnode.com empty-roots
 ERR Transport(Custom(reqwest::Error { kind: Request, source: hyper_util::client::legacy::Error(Connect, Custom { kind: Other, error: Custom { kind: InvalidData, error: InvalidCertificate(UnknownIssuer) } }) }))
+## plain http, redirects and proxies, with the local CA as the only root
+$ tls product https://localhost:18998 ca.pem
+chain id 97
+$ tls product http://127.0.0.1:18997 ca.pem
+chain id 97
+  plain http server received {"method":"eth_chainId","id":0,"jsonrpc":"2.0"}
+$ tls product https://localhost:18998/redirect ca.pem
+chain id 97
+  plain http server received {"method":"eth_chainId","id":0,"jsonrpc":"2.0"}
+$ HTTPS_PROXY=http://127.0.0.1:18999 tls product https://localhost:18998 ca.pem
+chain id 97
+  negotiated TLS1.3 secp384r1
+  offered ['X25519MLKEM768', 'secp384r1', 'X25519', 'secp256r1']
+$ ALL_PROXY=http://127.0.0.1:18999 tls product https://localhost:18998 ca.pem
+chain id 97
+  negotiated TLS1.3 secp384r1
+  offered ['X25519MLKEM768', 'secp384r1', 'X25519', 'secp256r1']
+$ tls product https://localhost:18998 ca.pem strict
+chain id 97
+$ tls product http://127.0.0.1:18997 ca.pem strict
+ERR Transport(Custom(reqwest::Error { kind: Builder, source: BadScheme }))
+$ tls product https://localhost:18998/redirect ca.pem strict
+ERR Transport(HttpError(HttpError { status: 307, body: "" }))
+$ HTTPS_PROXY=http://127.0.0.1:18999 tls product https://localhost:18998 ca.pem strict
+chain id 97
+$ ALL_PROXY=http://127.0.0.1:18999 tls product https://localhost:18998 ca.pem strict
+chain id 97
+## strict client, public endpoint
+$ tls product https://bsc-testnet-rpc.publicnode.com webpki strict
+chain id 97

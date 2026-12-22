@@ -12,15 +12,17 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -su
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=localhost" -keyout "$tmp/leaf.key" -out "$tmp/leaf.csr" 2>/dev/null
 printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' >"$tmp/ext"
 openssl x509 -req -in "$tmp/leaf.csr" -CA "$tmp/ca.pem" -CAkey "$tmp/ca.key" -CAcreateserial -days 2 -extfile "$tmp/ext" -out "$tmp/leaf.pem" 2>/dev/null
-python3 -I proxy.py >>"$tmp/proxy.log" &
-python3 -I rpc_server.py "$tmp/leaf.pem" "$tmp/leaf.key" 2>/dev/null &
+mkdir "$tmp/dir" && cp "$tmp/ca.pem" "$tmp/dir/$(openssl x509 -hash -noout -in "$tmp/ca.pem").0"
+python3 -I proxy.py >>"$tmp/proxy.log" & pids=$!
+python3 -I rpc_server.py "$tmp/leaf.pem" "$tmp/leaf.key" >>"$tmp/proxy.log" & pids+=" $!"
 sleep 1
+for pid in $pids; do kill -0 "$pid"; done # both must have found their ports free
 public=https://bsc-testnet-rpc.publicnode.com
 t() { # [VAR=value] args of tls
   local e=(); while [[ $1 == *=* && $1 != http* ]]; do e+=("$1"); shift; done
-  echo "\$ ${e[*]/$tmp\//} tls $*"
+  echo "\$ ${e[*]/$tmp\//}${e:+ }tls ${*/$tmp\//}"
   : >"$tmp/proxy.log"
-  env "${e[@]}" timeout 40 "$bin" "$@" 2>&1 | grep -oE 'chain id [0-9]+|UnknownIssuer|tls handshake eof|ERR.*' | sort -u | head -3 || true
+  env "${e[@]}" timeout 40 "$bin" "$@" 2>&1 | grep -oE 'chain id [0-9]+|UnknownIssuer|tls handshake eof|BadScheme|HttpError \{ status: [0-9]+|ERR.*' | sort -u | head -3 || true
   sed 's/^/  /' "$tmp/proxy.log" | sort -u
 }
 {
@@ -35,9 +37,21 @@ t() { # [VAR=value] args of tls
   t SSL_CERT_FILE="$tmp/ca.pem" product $public
   t product https://localhost:18998
   t SSL_CERT_FILE="$tmp/ca.pem" product https://localhost:18998
+  t SSL_CERT_DIR="$tmp/dir" product https://localhost:18998
   echo "## roots supplied by the caller"
   t product $public webpki
   t SSL_CERT_FILE="$tmp/ca.pem" product $public webpki
   t SSL_CERT_FILE="$tmp/ca.pem" product https://localhost:18998 webpki
   t SSL_CERT_FILE="$tmp/ca.pem" product $public empty-roots
+  echo "## plain http, redirects and proxies, with the local CA as the only root"
+  local=https://localhost:18998 plain=http://127.0.0.1:18997 proxy=http://127.0.0.1:18999
+  for strict in "" strict; do
+    t product $local "$tmp/ca.pem" $strict
+    t product $plain "$tmp/ca.pem" $strict
+    t product $local/redirect "$tmp/ca.pem" $strict
+    t HTTPS_PROXY=$proxy product $local "$tmp/ca.pem" $strict
+    t ALL_PROXY=$proxy product $local "$tmp/ca.pem" $strict
+  done
+  echo "## strict client, public endpoint"
+  t product $public webpki strict
 } >output/tls.txt

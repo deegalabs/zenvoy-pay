@@ -1,4 +1,4 @@
-//! `ct <control|sign|load>`, under valgrind memcheck on x86_64. Marks a throwaway key as undefined memory, so memcheck reports
+//! `ct <control|sign|load|loadhex>`, under valgrind memcheck on x86_64. Marks a throwaway key as undefined memory, so memcheck reports
 //! every branch and every memory index that depends on it.
 use alloy::{
     primitives::B256,
@@ -59,6 +59,13 @@ fn main() {
             let bytes = B256::repeat_byte(0x43);
             mark_secret(&bytes);
             let address = PrivateKeySigner::from_bytes(&bytes).unwrap().address();
+            mark_public(&address);
+            assert!(!address.is_zero());
+        }
+        "loadhex" => {
+            let text = "43".repeat(32);
+            mark_secret(text.as_str());
+            let address = text.parse::<PrivateKeySigner>().unwrap().address();
             mark_public(&address);
             assert!(!address.is_zero());
         }

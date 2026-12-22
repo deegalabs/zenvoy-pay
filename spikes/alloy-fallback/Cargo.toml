@@ -12,8 +12,9 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 # The version and features ADR-0001 names for the fallback.
 alloy = { version = "=2.9.0", default-features = false, features = ["std", "contract", "provider-http", "reqwest", "reqwest-rustls-tls", "signer-local", "sol-types", "rpc-types"] }
-# The version alloy resolves to; named here only to reach the scalar type.
-k256 = "=0.13.4"
+# The version alloy resolves to; named here only to reach the scalar type. No default features: `precomputed-tables`
+# would select other code for k*G than the fallback has.
+k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa"] }
 # The version and features of the product.
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
