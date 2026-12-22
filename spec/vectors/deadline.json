@@ -1,0 +1,50 @@
+{
+  "heights": [
+    { "issued": 0, "deadline": 132, "lifetime": 152 },
+    { "issued": 1000, "deadline": 1132, "lifetime": 1152 },
+    { "issued": 3500000, "deadline": 3500132, "lifetime": 3500152 },
+    { "issued": 4294967295, "deadline": 4294967295, "lifetime": 4294967295 }
+  ],
+  "mined_in_time": [
+    { "issued": 1000, "mined": 1131, "expected": true },
+    { "issued": 1000, "mined": 1132, "expected": true },
+    { "issued": 1000, "mined": 1133, "expected": false }
+  ],
+  "proof_accepted": [
+    { "issued": 1000, "tip": 1151, "expected": true },
+    { "issued": 1000, "tip": 1152, "expected": true },
+    { "issued": 1000, "tip": 1153, "expected": false }
+  ],
+  "served_from_mempool": [
+    { "issued": 1000, "tip": 1130, "expected": true },
+    { "issued": 1000, "tip": 1131, "expected": true },
+    { "issued": 1000, "tip": 1132, "expected": false },
+    { "issued": 1000, "tip": 1133, "expected": false }
+  ],
+  "scan_passed_deadline": [
+    { "issued": 1000, "scanned": 1131, "expected": false },
+    { "issued": 1000, "scanned": 1132, "expected": true },
+    { "issued": 1000, "scanned": 1133, "expected": true }
+  ],
+  "scan_passed_lifetime": [
+    { "issued": 1000, "scanned": 1151, "expected": false },
+    { "issued": 1000, "scanned": 1152, "expected": true },
+    { "issued": 1000, "scanned": 1153, "expected": true }
+  ],
+  "deep_enough": [
+    { "mined": 1100, "tip": 1098, "expected": false },
+    { "mined": 1100, "tip": 1099, "expected": false },
+    { "mined": 1100, "tip": 1100, "expected": false },
+    { "mined": 1100, "tip": 1101, "expected": false },
+    { "mined": 1100, "tip": 1102, "expected": true },
+    { "mined": 1100, "tip": 1103, "expected": true },
+    { "mined": 0, "tip": 4294967295, "expected": true }
+  ],
+  "payment_window": [
+    { "issued_ms": 1766400000000, "closes_ms": 1766400300000, "now_ms": 1766400000000, "open": true },
+    { "issued_ms": 1766400000000, "closes_ms": 1766400300000, "now_ms": 1766400299999, "open": true },
+    { "issued_ms": 1766400000000, "closes_ms": 1766400300000, "now_ms": 1766400300000, "open": false },
+    { "issued_ms": 1766400000000, "closes_ms": 1766400300000, "now_ms": 1766400300001, "open": false },
+    { "issued_ms": 1766400000999, "closes_ms": 1766400300999, "now_ms": 1766400300998, "open": true }
+  ]
+}
