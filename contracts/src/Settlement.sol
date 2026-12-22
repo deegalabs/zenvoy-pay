@@ -22,8 +22,9 @@ contract Settlement is Ownable2Step, Pausable {
     /// @notice Amount paid out per UTC day (`block.timestamp / 1 days`).
     mapping(uint256 day => uint256 amount) public paidOnDay;
     mapping(address merchant => bool) public registered;
-    /// @notice True once the invoice is paid. The facilitator reads it to recover after a crash.
-    mapping(bytes32 invoiceKey => bool) public settled;
+    /// @notice What each invoice was paid, as `paymentHash(merchant, amount)`; zero until it is paid. Before closing an
+    /// invoice, compare this with the merchant and amount the invoice asks for.
+    mapping(bytes32 invoiceKey => bytes32) public paymentOf;
 
     /// @dev Carries nothing derived from a Zcash txid: txids are public, so a hash of one could be matched.
     event Settled(bytes32 indexed invoiceKey, address indexed merchant, uint256 amount);
@@ -59,7 +60,7 @@ contract Settlement is Ownable2Step, Pausable {
         if (msg.sender != settler) revert NotSettler(msg.sender);
         if (invoiceChainId != block.chainid) revert WrongChain(invoiceChainId);
         bytes32 key = invoiceKey(nonceHash, invoiceChainId);
-        if (settled[key]) revert AlreadySettled(key);
+        if (settled(key)) revert AlreadySettled(key);
         if (!registered[merchant]) revert UnknownMerchant(merchant);
         if (amount == 0) revert ZeroAmount();
 
@@ -68,10 +69,19 @@ contract Settlement is Ownable2Step, Pausable {
         uint256 available = dailyCap > paid ? dailyCap - paid : 0;
         if (amount > available) revert DailyCapExceeded(amount, available);
 
-        settled[key] = true;
+        paymentOf[key] = paymentHash(merchant, amount);
         paidOnDay[day] = paid + amount;
         emit Settled(key, merchant, amount);
         token.safeTransfer(merchant, amount);
+    }
+
+    /// @notice Whether an invoice key was used, which does not say who was paid or how much: see `paymentOf`.
+    function settled(bytes32 key) public view returns (bool) {
+        return paymentOf[key] != bytes32(0);
+    }
+
+    function paymentHash(address merchant, uint256 amount) public pure returns (bytes32) {
+        return keccak256(abi.encode(merchant, amount));
     }
 
     function invoiceKey(bytes32 nonceHash, uint256 invoiceChainId) public pure returns (bytes32) {

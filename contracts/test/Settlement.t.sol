@@ -96,6 +96,16 @@ contract SettlementTest is Test {
         assertEq(token.balanceOf(address(settlement)), FLOAT - 5e18);
     }
 
+    function test_settle_recordsWhatWasPaid() public {
+        bytes32 key = settlement.invoiceKey(NONCE_HASH, CHAIN);
+        assertEq(settlement.paymentOf(key), bytes32(0));
+        _settle(NONCE_HASH, merchant, 5e18);
+        assertEq(settlement.paymentOf(key), keccak256(abi.encode(merchant, 5e18)));
+        assertEq(settlement.paymentHash(merchant, 5e18), keccak256(abi.encode(merchant, 5e18)));
+        assertNotEq(settlement.paymentOf(key), settlement.paymentHash(merchant2, 5e18));
+        assertNotEq(settlement.paymentOf(key), settlement.paymentHash(merchant, 1));
+    }
+
     /// @dev Vector computed outside Solidity, with `cast keccak` and `cast abi-encode`.
     function test_invoiceKey_matchesVector() public view {
         bytes32 nonceHash = keccak256(bytes("zenvoy-test-nonce-0001"));
