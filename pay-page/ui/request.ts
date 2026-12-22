@@ -73,7 +73,7 @@ export function recipient(invoice: Invoice, review = false) {
 }
 
 export function disclosure(invoice: Invoice) {
-  return p(`Your address, amount and memo are shielded on Zcash. The facilitator sees each payment. The merchant and payout amount are public on ${invoice.payout.chain}.`, "small muted");
+  return p(`Your address, amount and memo are shielded on Zcash. The facilitator sees each payment. The merchant and payout amount are public on ${invoice.payout.chain} testnet.`, "small muted");
 }
 
 function quote(invoice: Invoice) {
@@ -88,7 +88,7 @@ function quote(invoice: Invoice) {
     recipient(invoice), div("tear"),
     div("desktop stack", label("Merchant receives"), el("b", "value", payout.amount),
       p(`${payout.assetLabel} · ${payout.chain} testnet`, "muted")),
-    div("desktop", p(`The merchant and payout amount are public on ${payout.chain}.`)),
+    div("desktop", p(`The merchant and payout amount are public on ${payout.chain} testnet.`)),
     div("mobile stack compact", field("Merchant receives", payout.amount),
       div("split small muted", payout.chain + " testnet", el("span", "", payout.assetLabel))),
     div("desktop push", notice("After broadcast you cannot recall this payment. Late or incomplete sends may be lost.")));

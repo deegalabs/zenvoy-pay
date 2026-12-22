@@ -36,9 +36,9 @@ function settled(invoice: Invoice & { state: "SETTLED" }, { notices, container }
       p("Check access with the merchant.", "small")),
     div("receipt stack", merchant(invoice), div("tear"),
       copyField("Memo", invoice.memo, "memo"), field("Paid on Zcash", total(invoice)),
-      field("Merchant received on " + payout.chain, payout.amount), div("row", icon("settled"), label("Payout complete"))),
+      field("Merchant received on " + payout.chain + " testnet", payout.amount), div("row", icon("settled"), label("Payout complete"))),
     p("Keep your receipt with both records."),
-    p(`The receipt shows both amounts. The merchant and payout amount are public on ${payout.chain}.`, "small muted"),
+    p(`The receipt shows both amounts. The merchant and payout amount are public on ${payout.chain} testnet.`, "small muted"),
     div("stack panel evidence",
       field("Nonce", invoice.nonce, true), field("invoiceKey", invoice.invoiceKey, true),
       ...(explorer ? [explorer] : []), ...(notices ? [p(notices.receipt, "small muted")] : []),
@@ -58,7 +58,7 @@ function progress(invoice: Invoice, actions: Actions) {
     ["Receipt", "View both network records."],
   ];
   const title = settling ? "Paying merchant" : confirmed ? "Zcash confirmed" : "Payment detected";
-  const summary = settling ? `The ${chain} payout is in progress. No further payment is needed.`
+  const summary = settling ? `The ${chain} testnet payout is in progress. No further payment is needed.`
     : confirmed ? "Your payment is confirmed. Merchant payout can begin."
     : "We found your payment on Zcash. Wait for confirmation.";
   return div("status stack",

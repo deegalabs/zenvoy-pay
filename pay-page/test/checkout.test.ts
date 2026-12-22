@@ -145,6 +145,7 @@ test("each state renders and announces its heading, including settlement evidenc
       const invoice = (await source.get(sampleNonce))!;
       assert.equal(invoice.state, "SETTLED");
       assert.equal(view.querySelector("a").href, invoice.explorerUrl);
+      assert.match(view.textContent, /Merchant received on BSC testnet/);
       assert.equal(view.querySelector("a").referrerPolicy, "no-referrer");
       assert.ok(view.textContent.includes(invoice.invoiceKey));
       assert.ok(view.querySelector("a").textContent.includes(new URL(invoice.explorerUrl).host));
