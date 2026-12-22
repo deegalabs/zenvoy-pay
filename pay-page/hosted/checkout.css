@@ -295,15 +295,18 @@ dialog .qr { align-self: center; }
   .quote { --gutter: 20px; }
   .payamount { font-size: 2.5rem; }
 }
-@media (min-width: 48rem) {
+@media (width >= 48rem) {
   .mobile { display: none !important; }
+  .resource { text-transform: lowercase; }
 }
-@media (max-width: 47.999rem) {
+@media (width < 48rem) {
   .desktop { display: none !important; }
   body { max-width: 34rem; padding: 0 24px 24px; }
   .mast { min-height: 68px; padding-bottom: 0; margin-bottom: 20px; }
   .logo { font-size: 1.25rem; }
   .logo svg { width: 28px; height: 28px; }
+  .top { padding: 0; }
+  .top h1 { font-size: var(--lead); letter-spacing: normal; line-height: 1.5; }
   .layout { display: flex; flex-direction: column; margin-top: 16px; gap: 16px; }
   .receipt { --gutter: 24px; padding-block: 20px; }
   .quote { gap: 8px; }
@@ -314,6 +317,7 @@ dialog .qr { align-self: center; }
   .address { font-size: var(--caption); line-height: 1.25rem; }
   .options { gap: 12px; }
   .mobile-payment { gap: 14px; }
+  .mobile-payment .feedback:empty { display: none; }
   .mobile-payment svg { color: var(--accent); }
   .mobile-payment .pay-control svg { color: currentColor; }
   .btn { width: 100%; min-height: 54px; }

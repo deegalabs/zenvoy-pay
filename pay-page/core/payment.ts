@@ -2,9 +2,9 @@ import { canPay, due, InvalidInvoice, validateInvoice, type Invoice } from "./in
 import { amountZec } from "./zip321.ts";
 import { WalletError, type Payment, type PayResult, type Wallet } from "../wallets/types.ts";
 
-export function preparePayment(invoice: Invoice, nonce: string): Payment {
+export function preparePayment(invoice: Invoice, nonce: string, now = Date.now()): Payment {
   validateInvoice(invoice, nonce);
-  if (!canPay(invoice)) throw new InvalidInvoice("Payment window closed");
+  if (!canPay(invoice, now)) throw new InvalidInvoice("Payment window closed");
   return { address: invoice.address, amountZec: amountZec(due(invoice)), memo: invoice.memo };
 }
 

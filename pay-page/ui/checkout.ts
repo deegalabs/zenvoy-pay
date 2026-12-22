@@ -31,6 +31,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #issue?: Issue;
   #revision = 0;
   #busy = false;
+  #readFailed = false;
   #poll?: number;
   #deadline?: number;
   #reading?: Promise<void>;
@@ -38,12 +39,15 @@ export class ZenvoyCheckout extends HTMLElement {
   #live = el("div", "sr-only");
 
   start(options: CheckoutOptions) {
+    window.clearInterval(this.#poll);
+    this.#invoice = null;
+    this.#reading = undefined;
     this.#options = options;
     this.#live.setAttribute("role", "status");
     this.#live.setAttribute("aria-live", "polite");
     this.#live.setAttribute("aria-atomic", "true");
     this.replaceChildren(this.#content, this.#live);
-    this.#issue = options.initialIssue;
+    this.#issue = undefined;
     this.#render();
     void this.#refresh();
     this.#poll = window.setInterval(() => void this.#refresh(), 2000);
@@ -56,12 +60,16 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   #refresh(): Promise<void> {
-    this.#reading ??= this.#read().finally(() => { this.#reading = undefined; });
+    const options = this.#options;
+    this.#reading ??= this.#read().finally(() => {
+      if (options === this.#options) this.#reading = undefined;
+    });
     return this.#reading;
   }
 
   async #read() {
-    const { source, nonce } = this.#options;
+    const options = this.#options;
+    const { source, nonce } = options;
     let invoice: Invoice | null = null;
     let issue: Issue | undefined;
     try {
@@ -76,17 +84,17 @@ export class ZenvoyCheckout extends HTMLElement {
       issue = error instanceof MemoTooLong ? "INVALID_MEMO"
         : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
     }
-    if (!this.isConnected) return;
+    if (!this.isConnected || options !== this.#options) return;
+    this.#readFailed = !invoice;
     if (invoice && snapshot(invoice) === snapshot(this.#invoice)) return;
     if (!invoice && !this.#invoice && this.#issue === issue) return;
 
     // An uncertain handoff must stay blocked even through a failed status poll.
     if (this.#issue === "UNKNOWN" || this.#issue === "PENDING") {
-      if (!invoice || canPay(invoice)) return;
+      if (!invoice || invoice.state === "CREATED") return;
+      if (invoice.state === "UNDERPAID" && (this.#busy || this.#issue === "UNKNOWN")) return;
     }
-    if (!this.#invoice && invoice && this.#issue === this.#options.initialIssue) {
-      issue = this.#options.initialIssue;
-    }
+    if (!this.#invoice && invoice && !this.#issue) issue = options.initialIssue;
     this.#invoice = invoice;
     this.#issue = issue;
     this.#render();
@@ -97,16 +105,19 @@ export class ZenvoyCheckout extends HTMLElement {
     await this.#refresh();
     if (revision !== this.#revision) return;
     const time = new Date().toISOString().slice(11, 19);
-    const message = this.#issue === "OFFLINE" ? "Cannot check invoice status."
+    const message = this.#readFailed ? "Cannot check invoice status."
       : `Checked at ${time} UTC · ${this.#invoice?.state ?? "No invoice here"}`;
-    this.#live.textContent = message;
-    let feedback = this.#content.querySelector("output");
-    if (!feedback) {
-      feedback = el("output", "feedback center");
-      this.#content.firstElementChild?.append(feedback);
-    }
-    feedback.textContent = message;
+    this.#feedback(message);
   };
+
+  #feedback(message: string) {
+    this.#live.textContent = message;
+    const targets = this.#content.querySelectorAll(".feedback");
+    if (!targets.length) {
+      this.#content.firstElementChild?.append(div("feedback center", message));
+    }
+    for (const target of targets) target.textContent = message;
+  }
 
   #resume = () => {
     if (this.#issue === "UNKNOWN" || this.#issue === "PENDING" || !this.#invoice) {
@@ -128,10 +139,11 @@ export class ZenvoyCheckout extends HTMLElement {
     if (!invoice || this.#issue) {
       view = recovery(this.#issue ?? "LOADING", walletName, this.#resume);
     } else {
-      const payable = canPay(invoice);
+      const now = Date.now();
+      const payable = canPay(invoice, now);
       const actions: Actions = {
         walletName, encoder, check: this.#check,
-        href: payable ? uri(preparePayment(invoice, nonce)) : "",
+        href: payable ? uri(preparePayment(invoice, nonce, now)) : "",
         review: route => this.#review(invoice, route),
       };
       view = invoice.state === "CREATED" && payable ? checkout(invoice, actions)
@@ -144,8 +156,8 @@ export class ZenvoyCheckout extends HTMLElement {
 
     this.#content.replaceChildren(view);
     const title = view.querySelector("h1")!;
-    document.title = title.textContent + " · Testnet · zenvoy402";
-    this.#live.textContent = title.textContent;
+    document.title = title.innerText + " · Testnet · zenvoy402";
+    this.#live.textContent = title.innerText;
     if (focused) {
       title.tabIndex = -1;
       title.focus();
@@ -156,34 +168,34 @@ export class ZenvoyCheckout extends HTMLElement {
     if (this.#busy || this.#issue || this.#invoice !== invoice || !canPay(invoice)) return;
     const name = route === "mobile" ? "Mobile wallet" : this.#options.walletName + " review";
     const dialog = reviewDialog(invoice, name, () => void this.#send(invoice, route), () => {
-      this.#live.textContent = "Cancelled. No funds sent.";
-      const output = this.#content.querySelector("output");
-      if (output) output.textContent = this.#live.textContent;
+      if (this.#invoice === invoice) this.#feedback("Cancelled. No funds sent.");
     });
     this.#content.append(dialog);
     dialog.showModal();
   }
 
   async #send(invoice: Invoice, route: Route) {
-    if (this.#busy) return;
+    if (this.#busy || this.#invoice !== invoice || this.#issue) return;
     this.#busy = true;
-    const revision = this.#revision;
+    let revision = this.#revision;
     const current = () => this.isConnected && this.#revision === revision;
     try {
       await this.#refresh();
       if (!current()) return;
-      await sendPayment(invoice, this.#options.nonce, this.#options[route], current);
-      if (!current()) return;
+      // Remove all send paths while awaiting the wallet, including the QR.
       this.#issue = "PENDING";
+      this.#render();
+      revision = this.#revision;
+      await sendPayment(invoice, this.#options.nonce, this.#options[route], current);
     } catch (error) {
       if (!current()) return;
       this.#issue = error instanceof InvalidInvoice ? undefined
         : error instanceof WalletError ? error.reason : "UNKNOWN";
+      this.#render();
     } finally {
       this.#busy = false;
     }
-    this.#render();
-    await this.#refresh();
+    if (this.isConnected) await this.#refresh();
   }
 }
 

@@ -95,6 +95,7 @@ function options(invoice: Invoice, actions: Actions) {
       p("Keep the memo. Sent funds cannot be recalled. Late payments may be lost.", "small"),
       p("Switch your wallet to testnet. Test coins only. No funds move in this preview.", "small"),
       payControl(link),
+      div("feedback center"),
       p(`ZIP-321 fills the details. Choose Cancel or Confirm send of ${total(invoice)} in your wallet.`, "small muted center")),
     el("section", "desktop panel row scan", figure, div("stack",
       label("Option 01   /   Mobile wallet", "accent"),
@@ -105,19 +106,20 @@ function options(invoice: Invoice, actions: Actions) {
       div("split", label("Option 02   /   Browser wallet", "accent"), tag("Detected", "check")),
       el("h2", "", "Review in " + walletName), network,
       p(`Opening the wallet sends nothing. Review the full payee, then choose Cancel or Confirm send of ${total(invoice)}.`, "small"),
-      el("output", "feedback"),
+      div("feedback"),
       div("row", payControl(button("Pay with " + walletName, () => review("browser"), "btn primary")), help)),
     div("split check", "Already sent your payment?", checkButton("Check invoice status", check)),
     div("mobile center", button("Wallet help", () => walletHelp(walletName), "link")));
 }
 
 export function checkout(invoice: Invoice, actions: Actions) {
-  const title = "Pay for the " + invoice.resource.toLowerCase();
+  const title = el("h1", "", el("span", "desktop", "Pay for the "), el("span", "resource", invoice.resource));
   return div("checkout",
-    div("desktop split top", div("", el("h1", "", title),
-      p(`Sample invoice · ${invoice.merchant} · Testnet only · No funds move`)),
-      tag("Expires at " + expiry(invoice), "clock", "current")),
-    div("mobile", el("h1", "sr-only", title), merchant(invoice)),
+    div("split top",
+      div("row merchant", el("span", "mobile tile", icon("file", 24)), div("", title,
+        p(`Sample invoice · ${invoice.merchant} · Testnet only · No funds move`, "desktop"),
+        div("mobile small muted", invoice.merchant))),
+      tag("Expires at " + expiry(invoice), "clock", "desktop current")),
     div("layout", quote(invoice), options(invoice, actions)),
     el("footer", "stack rule",
       div("desktop split", div("row", el("span", "tile lit", icon("code", 24)),

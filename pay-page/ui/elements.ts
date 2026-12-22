@@ -67,7 +67,7 @@ export function notice(text: string, name: Icon = "warning") {
   return div("notice small", icon(name, 20), p(text));
 }
 
-export function openDialog(title: string, content: Child[], close: string) {
+export function openDialog(title: string, content: Child[], close: string, container: HTMLElement = document.body) {
   const heading = el("h2", "", title);
   heading.id = "dialog-heading";
   heading.tabIndex = -1;
@@ -76,6 +76,7 @@ export function openDialog(title: string, content: Child[], close: string) {
     button(close, () => dialog.close())));
   dialog.setAttribute("aria-labelledby", heading.id);
   dialog.addEventListener("close", () => dialog.remove(), { once: true });
-  document.body.append(dialog);
+  container.append(dialog);
   dialog.showModal();
+  return dialog;
 }

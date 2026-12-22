@@ -57,11 +57,11 @@ export function recovery(issue: Issue, wallet: string, resume: () => void) {
         break;
       case "WRONG_NETWORK":
       case "NO_HANDLER":
-        openDialog(action, [
+        const dialog = openDialog(action, [
           p(`Switch ${wallet} to testnet in its settings. This page cannot change the network for you.`),
           p("Use a shielded ZIP-321 wallet on testnet. Verify the address, amount and memo before confirming in your wallet."),
           button("View invoice", () => {
-            document.querySelector<HTMLDialogElement>("dialog[open]")?.close();
+            dialog.close();
             resume();
           }),
         ], "Close");

@@ -86,15 +86,18 @@ function underpaid(invoice: Invoice & { state: "UNDERPAID" }, actions: Actions) 
   const received = digits ? whole + "." + digits : whole;
   const title = `Review ${amount} ZEC balance`;
   const link = mobileLink(title, actions);
+  const card = div("stack");
   function scan() {
     const figure = el("figure", "qr");
     openDialog("Scan with your phone", [p("Check for pending sends first. Do not pay the full amount again."),
-      figure, field("Balance", amount + " ZEC"), field("Memo", invoice.memo, true)], "Close");
+      p("Switch your wallet to testnet. Keep the memo unchanged.", "small"),
+      figure, field("Balance", amount + " ZEC"), el("bdi", "address", invoice.address),
+      field("Memo", invoice.memo, true), p("Invoice expires at " + expiry(invoice), "small")], "Close", card);
     renderQr(link, actions.encoder).then(svg => figure.append(svg)).catch(() => {
       figure.replaceWith(notice("QR code unavailable. Use the wallet link on your phone."));
     });
   }
-  return div("stack",
+  card.append(
     div("split", tag("UNDERPAID", "warning", "solid"), label("From SEEN")),
     el("h1", "", "Amount still due"),
     p(`Received ${received} of ${total(invoice)}. Check for pending sends first. Do not pay the full amount again.`),
@@ -102,7 +105,8 @@ function underpaid(invoice: Invoice & { state: "UNDERPAID" }, actions: Actions) 
     p("Switch your wallet to testnet. Test coins only. No funds move in this preview.", "small"),
     div("mobile", payControl(link)),
     div("desktop row", payControl(button(title, () => actions.review("browser"))), button("View QR code", scan, "link")),
-    el("output", "feedback"), checkButton("Check status", actions.check));
+    div("feedback"), checkButton("Check status", actions.check));
+  return card;
 }
 
 function exception(invoice: Invoice, actions: Actions, cutoff: boolean) {
