@@ -3,8 +3,8 @@
 An x402 facilitator: a merchant on BNB Chain takes a shielded ZEC payment and is paid in a mock token.
 Zcash testnet and BSC testnet only.
 
-**Status: foundations, testnet only. Nothing here is audited.** The rules, the pins and the checks are here. The service, the contract and the
-pay page are not written yet.
+**Status: foundations, testnet only. Not audited by a third party.** The rules, the pins, the checks and the settlement
+contract are here. The service and the pay page are not written yet.
 
 - [`spec/v1.md`](spec/v1.md): the rules, who enforces each one, and the parameters.
 - [`docs/adr/0001-scope.md`](docs/adr/0001-scope.md): scope, rejected options and trade-offs (Proposed).
@@ -20,6 +20,22 @@ pay page are not written yet.
 | `deploy/` | the hosted testnet demo |
 | `evidence/` | recorded payments and settlements |
 | `docs/adr/` | decision records |
+
+## On BSC testnet
+
+`Settlement`: `0x4E4fB71156Fbe863531fc77B44da4071dC87a283`, paying in
+tUSDT (mock), `0xDD1e1664dC44E4B09F085fF0932fa17836b18cF5`.
+
+| Address | Role |
+|---|---|
+| `0xAabbd0b3e1a37CBfcd9784658b287dBb63De2EfB` | deployer: no role after the deployment |
+| `0xc8e39Fd3c72586463Ee5dC2e57373f62f0bb2248` | owner: merchants, daily cap, pause, ownership transfer |
+| `0x2f97FA52C224F503AFE3870aD5B5Df59A6a1B925` | settler: calls `settle`, nothing else |
+
+The token has no value and these are throwaway testnet keys. The contract source is not verified on BscScan yet.
+
+What each key can do: [`contracts/README.md`](contracts/README.md). How it was funded:
+[`evidence/`](evidence/2026-12-22-bsc-testnet-funding.md).
 
 ## Checks
 
