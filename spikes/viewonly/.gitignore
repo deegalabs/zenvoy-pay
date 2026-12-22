@@ -1,0 +1,4 @@
+*.ufvk
+*.uivk
+seed.hex
+*.sqlite*
