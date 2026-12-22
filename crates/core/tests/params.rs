@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::process::Command;
+
 use pay_core::params::TESTNET;
 
 const PARAMS: &str = "crates/core/src/params.rs";
@@ -55,26 +57,27 @@ fn the_deployed_addresses_are_written_only_in_params_and_the_records() {
     let settlement = TESTNET.settlement;
     let (contract, token) = (text(settlement.contract), text(settlement.token));
 
-    let kinds = [
-        "html", "js", "json", "md", "rs", "sh", "sol", "toml", "ts", "tsx", "yml",
-    ];
-    let wanted = |name: &str| {
-        let kind = name.rsplit_once('.').map_or("", |(_, kind)| kind);
-        kinds.contains(&kind)
-    };
-    // Dependencies and build output of Foundry.
-    let skipped = ["contracts/lib/", "contracts/out/", "contracts/cache/"];
+    // What git tracks, so build output and local notes do not count.
+    let tracked = Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(common::root())
+        .output()
+        .unwrap();
+    assert!(tracked.status.success());
     let mut named = Vec::new();
-    for path in common::files(&common::root(), &wanted) {
-        let path = common::rel(&path);
-        if skipped.iter().any(|dir| path.starts_with(dir)) {
+    for path in String::from_utf8(tracked.stdout)
+        .unwrap()
+        .split_terminator('\0')
+    {
+        // A submodule is a directory, and a file can be deleted and not staged yet.
+        let Ok(bytes) = std::fs::read(common::root().join(path)) else {
             continue;
-        }
-        let file = common::read(&path).to_lowercase();
+        };
+        let file = String::from_utf8_lossy(&bytes).to_lowercase();
         let found = [&contract, &token].map(|address| file.contains(address.as_str()));
         if found != [false, false] {
             assert_eq!(found, [true, true], "{path} names only one of the two");
-            named.push(path);
+            named.push(path.to_owned());
         }
     }
     let mut expected = [&[PARAMS], &ADDRESS_RECORDS[..]].concat();

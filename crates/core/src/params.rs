@@ -2,7 +2,8 @@
 //!
 //! Testnets only: another network is a code change here and a new decision record. The rest of the
 //! workspace reads [`TESTNET`]; `crates/core/tests/params.rs` fails when the settlement chain id is
-//! written anywhere else, or when a main network is named.
+//! written anywhere else, when an address is written outside the records it lists, or when a main
+//! network is named.
 
 /// Every network-dependent value. Non-exhaustive, so another crate cannot build one from
 /// parts.
