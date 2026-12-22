@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Deploy} from "../script/Deploy.s.sol";
 import {RegisterMerchant} from "../script/RegisterMerchant.s.sol";
+import {TestnetOnly} from "../script/TestnetOnly.sol";
 import {MockStablecoin} from "../src/MockStablecoin.sol";
 import {Settlement} from "../src/Settlement.sol";
 
@@ -59,7 +60,7 @@ contract ScriptsTest is Test {
         uint256[6] memory ids = [uint256(1), 56, 96, 98, 204, 5611];
         for (uint256 i = 0; i < ids.length; i++) {
             vm.chainId(ids[i]);
-            vm.expectRevert(abi.encodeWithSelector(Deploy.UnsupportedChain.selector, ids[i]));
+            vm.expectRevert(abi.encodeWithSelector(TestnetOnly.UnsupportedChain.selector, ids[i]));
             script.deploy(_config(owner, settler));
         }
     }
@@ -68,6 +69,14 @@ contract ScriptsTest is Test {
         vm.chainId(31337);
         (, Settlement settlement) = script.deploy(_config(owner, settler));
         assertEq(settlement.owner(), owner);
+    }
+
+    function test_register_refusesOtherChains() public {
+        (, Settlement settlement) = script.deploy(_config(tx.origin, settler));
+        RegisterMerchant register = new RegisterMerchant();
+        vm.chainId(56);
+        vm.expectRevert(abi.encodeWithSelector(TestnetOnly.UnsupportedChain.selector, 56));
+        register.register(settlement, makeAddr("merchant"));
     }
 
     /// @dev In a test, the script broadcasts from tx.origin, so tx.origin plays the key that runs it.
