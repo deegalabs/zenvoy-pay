@@ -1,3 +1,5 @@
+import { hasTestnetOrchard } from "./unified-address.ts";
+
 const UNIT = 100_000_000n;
 const MAX_ZATOSHIS = 21_000_000n * UNIT;
 
@@ -31,10 +33,10 @@ export function encodeMemo(memo: Uint8Array | string): string {
   return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-// ZIP 321, single payment. The wallet checks the recipient encoding and checksum.
+// ZIP 321, single payment. The wallet checks the receiver key.
 export function zip321(address: string, zatoshis: bigint | number, memo: Uint8Array | string): string {
-  if (typeof address !== "string" || !/^(?:utest1|ztestsapling1)[a-z0-9]+$/.test(address)) {
-    throw new Error("Expected a Zcash testnet shielded address");
+  if (!hasTestnetOrchard(address)) {
+    throw new Error("Expected a testnet Unified Address with an Orchard receiver");
   }
   return `zcash:${address}?amount=${amountZec(zatoshis)}&memo=${encodeMemo(memo)}`;
 }

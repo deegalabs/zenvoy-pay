@@ -2,7 +2,26 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { amountZec, encodeMemo, parseAmount, zip321 } from "../core/zip321.ts";
 
-const address = "ztestsapling10yy2ex5dcqkclhc7z7yrnjq2z6feyjad56ptwlfgmy77dmaqqrl9gyhprdx59qgmsnyfska2kez";
+// ZIP 316 testnet vectors encoded independently with Python hashlib and
+// receiver bytes from zcash-test-vectors/unified_address.py.
+const address = "utest1s0semzm63sl8yj93kaasfedgah46y82yv0yn475vgjwy02qx934s522yl3zxu8hevvlszypejmd2ldmns7qyl5vn3x3pmv27psfyvl90";
+
+test("the receiver list must contain Orchard, even with a valid testnet prefix and checksum", () => {
+  for (const valid of [address,
+    "utest1dfkshvmgz9pnclw7u5dqlqlxuucfzdjyemql97h52cn34t4phtxv7ne658hnen39wjzdg7erpnxl2dvamvxe0p9ddacq57ffjwnvtq73c2h78x354szr9spy9tn7qn9f7dqgs79c84x",
+    "utest1twtt7pa0ez6zpfppmd3w6wdjnu94uqz4zya5z6rvm55yv3fypvsjhc5ljft76gznagvwq3una4j74j4e87df7k9eg6lj9zd8fjj9m3gzdqvz7q0836kr93gtx8xwef683ylacf385mgunryfa6f4tjsfrz5nwhp3gpv4smztac27vg2q",
+    "utest1dmzzdlzuwxr7zn809m3035l4fke7wmec9qwmhssdsdtjr644qmjuf6lldwnf3fp9056j0afc8v6wcyuuhd4ktyjd3mk6qx5rujc2tw2vje6hdy87mct9mjamz60rdnlhp59nkv4v6w6794t3l0crpv83xhcdswjhdqu2y7m7lpa5ty6nu4ku6xymcw2u4wwslqrc6f8jyk5kjgpzd2m",
+  ]) assert.equal(zip321(valid, 1n, ""), `zcash:${valid}?amount=0.00000001&memo=`);
+
+  for (const invalid of [
+    "ztestsapling10yy2ex5dcqkclhc7z7yrnjq2z6feyjad56ptwlfgmy77dmaqqrl9gyhprdx59qgmsnyfska2kez",
+    "utest1eg8xn8elv57zj668gquxekx0hp9j66mczqunfnct6wptr7qc5hgydzzea89sftc9zqw08akv8a85l2jsyfshdgnquyclkadely0zta30", // Sapling only
+    "utest18807gf6a4du8ndmhgu5pclhr9x646t7yw4ufwwz7904n87c6q4ve97rywjqlsfgduksuugqqrx9tx3wr55p8rv4wdr78clpc82fpy0830d7f3c66gmutgslu46573x5le6e2v6xufzv8rz38n8yvld2r9my4tlj65r57trecqukffk8m", // Orchard before Sapling
+    "utest16agglsr92y7my3srsxtwnprdq4ymm8p658g2z9cxpvwkunt7j0tmku9w9mq7vw3g20laz0gm2hdj909qrdncvjja274u5hjvq5fwv3ma", // Wrong Orchard length
+    "utest1q", "utest1bio1", address + "q".repeat(5000), address.slice(0, -1) + "q",
+    address.toUpperCase(), address.replace("utest1", "u1"), address.replace("utest1", "utest1i"),
+  ]) assert.throws(() => zip321(invalid, 1n, ""), /Orchard/);
+});
 
 // ZIP 321 single-payment amountparam and memoparam examples. The optional
 // message is outside the checkout profile. Amount-only examples use empty bytes.

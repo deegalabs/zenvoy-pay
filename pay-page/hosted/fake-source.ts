@@ -29,7 +29,8 @@ export class FakeInvoiceSource implements InvoiceSource {
       nonce,
       merchant: "api.example.com",
       resource: "Market report",
-      address: "utest1dv657xymyvr36zmnx8m0wtg9mtnqdhx7pqs6q73caxhnmnc2cr7tqkw0cf4et4l9ed6cftt28n2cxrcfxyhph32k3jv6204wzek6gh87y365r2q6awpv6u6vx8m8x9q6av5ve6dqxw2",
+      // Public Orchard test vector re-encoded for testnet.
+      address: "utest1s0semzm63sl8yj93kaasfedgah46y82yv0yn475vgjwy02qx934s522yl3zxu8hevvlszypejmd2ldmns7qyl5vn3x3pmv27psfyvl90",
       memo: invoiceMemo(nonce),
       amountZatoshis: 4_120_000n,
       expiresAt: this.expiresAt,
