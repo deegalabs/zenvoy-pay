@@ -71,4 +71,5 @@ To report a vulnerability: [`SECURITY.md`](SECURITY.md).
 
 ## License
 
-[Apache-2.0](LICENSE), except `contracts/`, which is [MIT](contracts/LICENSE). The libraries in `contracts/lib/` keep their own licenses.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. `contracts/` is
+[MIT](contracts/LICENSE) only, and the libraries in `contracts/lib/` keep their own licenses.
