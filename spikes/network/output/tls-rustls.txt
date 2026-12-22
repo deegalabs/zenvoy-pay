@@ -1,0 +1,29 @@
+# 2026-12-22T06:33:23Z
+$ cargo run --locked 
+testnet.zec.rocks:443 | TLSv1_3 X25519MLKEM768
+testnet.lwd.zfnd.org:443 | TLSv1_3 X25519MLKEM768
+bsc-testnet-rpc.publicnode.com:443 | TLSv1_3 X25519MLKEM768
+bsc-testnet-dataseed.bnbchain.org:443 | FAILED unexpected end of file
+bsc-testnet.bnbchain.org:443 | FAILED unexpected end of file
+bsc-prebsc-dataseed.bnbchain.org:443 | FAILED unexpected end of file
+data-seed-prebsc-1-s1.bnbchain.org:8545 | FAILED unexpected end of file
+data-seed-prebsc-1-s2.bnbchain.org:8545 | FAILED unexpected end of file
+data-seed-prebsc-1-s3.bnbchain.org:8545 | FAILED unexpected end of file
+data-seed-prebsc-2-s1.bnbchain.org:8545 | FAILED unexpected end of file
+data-seed-prebsc-2-s2.bnbchain.org:8545 | FAILED unexpected end of file
+data-seed-prebsc-2-s3.bnbchain.org:8545 | FAILED unexpected end of file
+bsc-rpc-public.chainpulse.cc:443 | TLSv1_3 X25519MLKEM768
+$ cargo run --locked --features tls12
+testnet.zec.rocks:443 | TLSv1_3 X25519MLKEM768
+testnet.lwd.zfnd.org:443 | TLSv1_3 X25519MLKEM768
+bsc-testnet-rpc.publicnode.com:443 | TLSv1_3 X25519MLKEM768
+bsc-testnet-dataseed.bnbchain.org:443 | TLSv1_2 secp256r1
+bsc-testnet.bnbchain.org:443 | TLSv1_2 secp256r1
+bsc-prebsc-dataseed.bnbchain.org:443 | TLSv1_2 secp256r1
+data-seed-prebsc-1-s1.bnbchain.org:8545 | TLSv1_2 secp256r1
+data-seed-prebsc-1-s2.bnbchain.org:8545 | TLSv1_2 secp256r1
+data-seed-prebsc-1-s3.bnbchain.org:8545 | TLSv1_2 secp256r1
+data-seed-prebsc-2-s1.bnbchain.org:8545 | TLSv1_2 secp256r1
+data-seed-prebsc-2-s2.bnbchain.org:8545 | TLSv1_2 secp256r1
+data-seed-prebsc-2-s3.bnbchain.org:8545 | TLSv1_2 secp256r1
+bsc-rpc-public.chainpulse.cc:443 | TLSv1_3 X25519MLKEM768

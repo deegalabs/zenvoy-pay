@@ -1,0 +1,16 @@
+# 2026-12-22T06:34:25Z
+# OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)
+$ curl https://lightwalletd.testnet.cipherscan.app:443
+curl: (60) SSL: no alternative certificate subject name matches target hostname 'lightwalletd.testnet.cipherscan.app'
+More details here: https://curl.se/docs/sslcerts.html
+
+curl failed to verify the legitimacy of the server and therefore could not
+establish a secure connection to it. To learn more about this situation and
+how to fix it, please visit the webpage mentioned above.
+HTTP 000
+$ curl https://lightwalletd.testnet.electriccoin.co:9067
+curl: (6) Could not resolve host: lightwalletd.testnet.electriccoin.co
+HTTP 000
+$ curl https://testnet.lightwalletd.com:9067
+curl: (28) Connection timed out after 20002 milliseconds
+HTTP 000

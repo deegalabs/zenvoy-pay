@@ -1,0 +1,269 @@
+# 2026-12-22T06:32:55Z
+# OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)
+$ openssl s_client -connect testnet.zec.rocks:443 -servername testnet.zec.rocks -verify_hostname testnet.zec.rocks -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Verification: OK
+Verified peername: testnet.zec.rocks
+Verify return code: 0 (ok)
+$ openssl s_client -connect testnet.zec.rocks:443 -servername testnet.zec.rocks -verify_hostname testnet.zec.rocks -verify_return_error -groups X25519:secp256r1
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+Verified peername: testnet.zec.rocks
+Verify return code: 0 (ok)
+$ openssl s_client -connect testnet.zec.rocks:443 -servername testnet.zec.rocks -verify_hostname testnet.zec.rocks -verify_return_error -groups X25519
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+Verified peername: testnet.zec.rocks
+Verify return code: 0 (ok)
+$ openssl s_client -connect testnet.zec.rocks:443 -servername testnet.zec.rocks -verify_hostname testnet.zec.rocks -verify_return_error -tls1_3
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Verification: OK
+Verified peername: testnet.zec.rocks
+Verify return code: 0 (ok)
+$ openssl s_client -connect testnet.lwd.zfnd.org:443 -servername testnet.lwd.zfnd.org -verify_hostname testnet.lwd.zfnd.org -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Verification: OK
+Verified peername: testnet.lwd.zfnd.org
+Verify return code: 0 (ok)
+$ openssl s_client -connect testnet.lwd.zfnd.org:443 -servername testnet.lwd.zfnd.org -verify_hostname testnet.lwd.zfnd.org -verify_return_error -groups X25519:secp256r1
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+Verified peername: testnet.lwd.zfnd.org
+Verify return code: 0 (ok)
+$ openssl s_client -connect testnet.lwd.zfnd.org:443 -servername testnet.lwd.zfnd.org -verify_hostname testnet.lwd.zfnd.org -verify_return_error -groups X25519
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+Verified peername: testnet.lwd.zfnd.org
+Verify return code: 0 (ok)
+$ openssl s_client -connect testnet.lwd.zfnd.org:443 -servername testnet.lwd.zfnd.org -verify_hostname testnet.lwd.zfnd.org -verify_return_error -tls1_3
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Verification: OK
+Verified peername: testnet.lwd.zfnd.org
+Verify return code: 0 (ok)
+$ openssl s_client -connect bsc-testnet-rpc.publicnode.com:443 -servername bsc-testnet-rpc.publicnode.com -verify_hostname bsc-testnet-rpc.publicnode.com -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Verification: OK
+Verified peername: *.publicnode.com
+Verify return code: 0 (ok)
+$ openssl s_client -connect bsc-testnet-rpc.publicnode.com:443 -servername bsc-testnet-rpc.publicnode.com -verify_hostname bsc-testnet-rpc.publicnode.com -verify_return_error -groups X25519:secp256r1
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+Verified peername: *.publicnode.com
+Verify return code: 0 (ok)
+$ openssl s_client -connect bsc-testnet-rpc.publicnode.com:443 -servername bsc-testnet-rpc.publicnode.com -verify_hostname bsc-testnet-rpc.publicnode.com -verify_return_error -groups X25519
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+Verified peername: *.publicnode.com
+Verify return code: 0 (ok)
+$ openssl s_client -connect bsc-testnet-rpc.publicnode.com:443 -servername bsc-testnet-rpc.publicnode.com -verify_hostname bsc-testnet-rpc.publicnode.com -verify_return_error -tls1_3
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Verification: OK
+Verified peername: *.publicnode.com
+Verify return code: 0 (ok)
+$ openssl s_client -connect bsc-testnet-dataseed.bnbchain.org:443 -servername bsc-testnet-dataseed.bnbchain.org -verify_hostname bsc-testnet-dataseed.bnbchain.org -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect bsc-testnet-dataseed.bnbchain.org:443 -servername bsc-testnet-dataseed.bnbchain.org -verify_hostname bsc-testnet-dataseed.bnbchain.org -verify_return_error -groups X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect bsc-testnet-dataseed.bnbchain.org:443 -servername bsc-testnet-dataseed.bnbchain.org -verify_hostname bsc-testnet-dataseed.bnbchain.org -verify_return_error -groups X25519
+New, TLSv1.2, Cipher is AES128-GCM-SHA256
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect bsc-testnet-dataseed.bnbchain.org:443 -servername bsc-testnet-dataseed.bnbchain.org -verify_hostname bsc-testnet-dataseed.bnbchain.org -verify_return_error -tls1_3
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+Verify return code: 0 (ok)
+$ openssl s_client -connect bsc-testnet.bnbchain.org:443 -servername bsc-testnet.bnbchain.org -verify_hostname bsc-testnet.bnbchain.org -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect bsc-testnet.bnbchain.org:443 -servername bsc-testnet.bnbchain.org -verify_hostname bsc-testnet.bnbchain.org -verify_return_error -groups X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect bsc-testnet.bnbchain.org:443 -servername bsc-testnet.bnbchain.org -verify_hostname bsc-testnet.bnbchain.org -verify_return_error -groups X25519
+New, TLSv1.2, Cipher is AES128-GCM-SHA256
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect bsc-testnet.bnbchain.org:443 -servername bsc-testnet.bnbchain.org -verify_hostname bsc-testnet.bnbchain.org -verify_return_error -tls1_3
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+Verify return code: 0 (ok)
+$ openssl s_client -connect bsc-prebsc-dataseed.bnbchain.org:443 -servername bsc-prebsc-dataseed.bnbchain.org -verify_hostname bsc-prebsc-dataseed.bnbchain.org -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect bsc-prebsc-dataseed.bnbchain.org:443 -servername bsc-prebsc-dataseed.bnbchain.org -verify_hostname bsc-prebsc-dataseed.bnbchain.org -verify_return_error -groups X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect bsc-prebsc-dataseed.bnbchain.org:443 -servername bsc-prebsc-dataseed.bnbchain.org -verify_hostname bsc-prebsc-dataseed.bnbchain.org -verify_return_error -groups X25519
+New, TLSv1.2, Cipher is AES128-GCM-SHA256
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect bsc-prebsc-dataseed.bnbchain.org:443 -servername bsc-prebsc-dataseed.bnbchain.org -verify_hostname bsc-prebsc-dataseed.bnbchain.org -verify_return_error -tls1_3
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+Verify return code: 0 (ok)
+$ openssl s_client -connect data-seed-prebsc-1-s1.bnbchain.org:8545 -servername data-seed-prebsc-1-s1.bnbchain.org -verify_hostname data-seed-prebsc-1-s1.bnbchain.org -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-1-s1.bnbchain.org:8545 -servername data-seed-prebsc-1-s1.bnbchain.org -verify_hostname data-seed-prebsc-1-s1.bnbchain.org -verify_return_error -groups X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-1-s1.bnbchain.org:8545 -servername data-seed-prebsc-1-s1.bnbchain.org -verify_hostname data-seed-prebsc-1-s1.bnbchain.org -verify_return_error -groups X25519
+New, TLSv1.2, Cipher is AES128-GCM-SHA256
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-1-s1.bnbchain.org:8545 -servername data-seed-prebsc-1-s1.bnbchain.org -verify_hostname data-seed-prebsc-1-s1.bnbchain.org -verify_return_error -tls1_3
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+Verify return code: 0 (ok)
+$ openssl s_client -connect data-seed-prebsc-1-s2.bnbchain.org:8545 -servername data-seed-prebsc-1-s2.bnbchain.org -verify_hostname data-seed-prebsc-1-s2.bnbchain.org -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-1-s2.bnbchain.org:8545 -servername data-seed-prebsc-1-s2.bnbchain.org -verify_hostname data-seed-prebsc-1-s2.bnbchain.org -verify_return_error -groups X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-1-s2.bnbchain.org:8545 -servername data-seed-prebsc-1-s2.bnbchain.org -verify_hostname data-seed-prebsc-1-s2.bnbchain.org -verify_return_error -groups X25519
+New, TLSv1.2, Cipher is AES128-GCM-SHA256
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-1-s2.bnbchain.org:8545 -servername data-seed-prebsc-1-s2.bnbchain.org -verify_hostname data-seed-prebsc-1-s2.bnbchain.org -verify_return_error -tls1_3
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+Verify return code: 0 (ok)
+$ openssl s_client -connect data-seed-prebsc-1-s3.bnbchain.org:8545 -servername data-seed-prebsc-1-s3.bnbchain.org -verify_hostname data-seed-prebsc-1-s3.bnbchain.org -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-1-s3.bnbchain.org:8545 -servername data-seed-prebsc-1-s3.bnbchain.org -verify_hostname data-seed-prebsc-1-s3.bnbchain.org -verify_return_error -groups X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-1-s3.bnbchain.org:8545 -servername data-seed-prebsc-1-s3.bnbchain.org -verify_hostname data-seed-prebsc-1-s3.bnbchain.org -verify_return_error -groups X25519
+New, TLSv1.2, Cipher is AES128-GCM-SHA256
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-1-s3.bnbchain.org:8545 -servername data-seed-prebsc-1-s3.bnbchain.org -verify_hostname data-seed-prebsc-1-s3.bnbchain.org -verify_return_error -tls1_3
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+Verify return code: 0 (ok)
+$ openssl s_client -connect data-seed-prebsc-2-s1.bnbchain.org:8545 -servername data-seed-prebsc-2-s1.bnbchain.org -verify_hostname data-seed-prebsc-2-s1.bnbchain.org -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-2-s1.bnbchain.org:8545 -servername data-seed-prebsc-2-s1.bnbchain.org -verify_hostname data-seed-prebsc-2-s1.bnbchain.org -verify_return_error -groups X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-2-s1.bnbchain.org:8545 -servername data-seed-prebsc-2-s1.bnbchain.org -verify_hostname data-seed-prebsc-2-s1.bnbchain.org -verify_return_error -groups X25519
+New, TLSv1.2, Cipher is AES128-GCM-SHA256
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-2-s1.bnbchain.org:8545 -servername data-seed-prebsc-2-s1.bnbchain.org -verify_hostname data-seed-prebsc-2-s1.bnbchain.org -verify_return_error -tls1_3
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+Verify return code: 0 (ok)
+$ openssl s_client -connect data-seed-prebsc-2-s2.bnbchain.org:8545 -servername data-seed-prebsc-2-s2.bnbchain.org -verify_hostname data-seed-prebsc-2-s2.bnbchain.org -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-2-s2.bnbchain.org:8545 -servername data-seed-prebsc-2-s2.bnbchain.org -verify_hostname data-seed-prebsc-2-s2.bnbchain.org -verify_return_error -groups X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-2-s2.bnbchain.org:8545 -servername data-seed-prebsc-2-s2.bnbchain.org -verify_hostname data-seed-prebsc-2-s2.bnbchain.org -verify_return_error -groups X25519
+New, TLSv1.2, Cipher is AES128-GCM-SHA256
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-2-s2.bnbchain.org:8545 -servername data-seed-prebsc-2-s2.bnbchain.org -verify_hostname data-seed-prebsc-2-s2.bnbchain.org -verify_return_error -tls1_3
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+Verify return code: 0 (ok)
+$ openssl s_client -connect data-seed-prebsc-2-s3.bnbchain.org:8545 -servername data-seed-prebsc-2-s3.bnbchain.org -verify_hostname data-seed-prebsc-2-s3.bnbchain.org -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-2-s3.bnbchain.org:8545 -servername data-seed-prebsc-2-s3.bnbchain.org -verify_hostname data-seed-prebsc-2-s3.bnbchain.org -verify_return_error -groups X25519:secp256r1
+New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-2-s3.bnbchain.org:8545 -servername data-seed-prebsc-2-s3.bnbchain.org -verify_hostname data-seed-prebsc-2-s3.bnbchain.org -verify_return_error -groups X25519
+New, TLSv1.2, Cipher is AES128-GCM-SHA256
+Verification: OK
+Verified peername: *.bnbchain.org
+$ openssl s_client -connect data-seed-prebsc-2-s3.bnbchain.org:8545 -servername data-seed-prebsc-2-s3.bnbchain.org -verify_hostname data-seed-prebsc-2-s3.bnbchain.org -verify_return_error -tls1_3
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+Verify return code: 0 (ok)
+$ openssl s_client -connect bsc-rpc-public.chainpulse.cc:443 -servername bsc-rpc-public.chainpulse.cc -verify_hostname bsc-rpc-public.chainpulse.cc -verify_return_error -groups X25519MLKEM768:X25519:secp256r1
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Verification: OK
+Verified peername: *.chainpulse.cc
+Verify return code: 0 (ok)
+$ openssl s_client -connect bsc-rpc-public.chainpulse.cc:443 -servername bsc-rpc-public.chainpulse.cc -verify_hostname bsc-rpc-public.chainpulse.cc -verify_return_error -groups X25519:secp256r1
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+Verified peername: *.chainpulse.cc
+Verify return code: 0 (ok)
+$ openssl s_client -connect bsc-rpc-public.chainpulse.cc:443 -servername bsc-rpc-public.chainpulse.cc -verify_hostname bsc-rpc-public.chainpulse.cc -verify_return_error -groups X25519
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+Verified peername: *.chainpulse.cc
+Verify return code: 0 (ok)
+$ openssl s_client -connect bsc-rpc-public.chainpulse.cc:443 -servername bsc-rpc-public.chainpulse.cc -verify_hostname bsc-rpc-public.chainpulse.cc -verify_return_error -tls1_3
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Verification: OK
+Verified peername: *.chainpulse.cc
+Verify return code: 0 (ok)
