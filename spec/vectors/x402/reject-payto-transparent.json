@@ -1,0 +1,30 @@
+{
+  "source": {
+    "repository": "deegalabs/zenvoy402",
+    "commit": "2ac392797609031090a56335c385b3e3009a5d57",
+    "path": "crates/zenvoy-x402/tests/fixtures/cipherpay/reject-payto-transparent.json"
+  },
+  "kind": "challenge",
+  "expect": {
+    "refused": "payTo is not a Unified Address"
+  },
+  "body": {
+    "x402Version": 2,
+    "error": "PAYMENT-SIGNATURE header is required",
+    "resource": {
+      "url": "https://api.example.com/data",
+      "mimeType": "application/json"
+    },
+    "accepts": [
+      {
+        "scheme": "exact",
+        "network": "zcash:testnet",
+        "asset": "ZEC",
+        "amount": "100000",
+        "payTo": "tm9v3KTsjXK8XWSqiwFjic6Vda6eHY9Mjjq",
+        "maxTimeoutSeconds": 120,
+        "extra": {}
+      }
+    ]
+  }
+}

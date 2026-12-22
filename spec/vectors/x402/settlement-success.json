@@ -1,0 +1,13 @@
+{
+  "source": {
+    "repository": "deegalabs/zenvoy402",
+    "commit": "2ac392797609031090a56335c385b3e3009a5d57",
+    "path": "crates/zenvoy-x402/tests/fixtures/cipherpay/settlement-success.json"
+  },
+  "kind": "settlement",
+  "body": {
+    "success": true,
+    "txid": "7f3a9b2c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f00",
+    "network": "zcash:testnet"
+  }
+}
