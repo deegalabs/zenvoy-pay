@@ -7,6 +7,7 @@ import { walletHelp } from "./recovery.ts";
 export type Route = "mobile" | "browser";
 export type Actions = {
   walletName: string;
+  detected: boolean;
   href: string;
   encoder: Encoder;
   check: () => void;
@@ -103,7 +104,8 @@ function options(invoice: Invoice, actions: Actions) {
       p("Use a shielded ZIP-321 wallet on testnet. Verify the address, amount and memo before confirming in your wallet."),
       div("row small muted", icon("qr"), "Testnet QR · Sample invoice"))),
     el("section", "desktop panel stack browser",
-      div("split", label("Option 02   /   Browser wallet", "accent"), tag("Detected", "check")),
+      div("split", label("Option 02   /   Browser wallet", "accent"),
+        actions.detected ? tag("Detected", "check") : tag("Unavailable", "refused")),
       el("h2", "", "Review in " + walletName), network,
       p(`Opening the wallet sends nothing. Review the full payee, then choose Cancel or Confirm send of ${total(invoice)}.`, "small"),
       div("feedback"),

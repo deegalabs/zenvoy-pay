@@ -13,6 +13,7 @@ export interface CheckoutOptions {
   source: InvoiceSource;
   nonce: string;
   walletName: string;
+  detected: boolean;
   browser: Wallet;
   mobile: Wallet;
   uri: (payment: Payment) => string;
@@ -136,7 +137,7 @@ export class ZenvoyCheckout extends HTMLElement {
     const focused = this.#content.contains(document.activeElement);
     this.#content.querySelector("dialog")?.close("changed");
     const invoice = this.#invoice;
-    const { nonce, walletName, encoder, uri } = this.#options;
+    const { nonce, walletName, detected, encoder, uri } = this.#options;
     let view: HTMLElement;
     if (!invoice || this.#issue) {
       view = recovery(this.#issue ?? "LOADING", walletName, this.#resume);
@@ -144,7 +145,7 @@ export class ZenvoyCheckout extends HTMLElement {
       const now = Date.now();
       const payable = canPay(invoice, now);
       const actions: Actions = {
-        walletName, encoder, check: this.#check,
+        walletName, detected, encoder, check: this.#check,
         href: payable ? uri(preparePayment(invoice, nonce, now)) : "",
         review: route => this.#review(invoice, route),
       };

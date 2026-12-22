@@ -34,7 +34,7 @@ export function demoOptions(params: URLSearchParams): CheckoutOptions {
   }
   return {
     nonce: params.get("nonce") ?? sampleNonce,
-    source, initialIssue, walletName: "NoirWallet",
+    source, initialIssue, walletName: "NoirWallet", detected: wallet !== "missing",
     browser: noirWallet(wallet === "missing" ? undefined : {
       async connect() {},
       async network() { return wallet === "mainnet" ? "mainnet" : "testnet"; },
