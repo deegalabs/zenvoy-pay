@@ -3,16 +3,16 @@
 - **Question** (#102): does `alloy` 2.9.0 use the TLS provider that this service installs, so that it offers
   X25519MLKEM768? Which certificate authorities does it trust?
 - **Status:** answered for `alloy` 2.9.0 with the ADR-0001 features, `reqwest` 0.13.5 and `rustls` 0.23.49.
-- **Measured:** 2026-12-22, against two public BNB testnet endpoints and one local server.
+- **Measured:** 2026-12-22, against two public BNB testnet endpoints and two local servers.
 
 ## Answer
 
 - **Provider: yes.** `alloy` uses the process default provider. With none installed, `reqwest` picks its own
   `aws-lc-rs` provider, which offered the same groups.
 - **Roots: not the ones of ADR-0001.** By default the client trusts the certificate store of the operating
-  system, and `SSL_CERT_FILE` or `SSL_CERT_DIR` replaces it. A caller can fix this with its own `reqwest` client.
+  system, and `SSL_CERT_FILE` or `SSL_CERT_DIR` changes it. A caller can fix this with its own `reqwest` client.
 - **Plain HTTP: accepted.** Fixed roots alone do not stop an `http://` URL or a redirect to one. The client needs
-  three more settings, below.
+  `https_only` and no redirects, and `no_proxy` against proxies from the environment.
 
 ## Provider
 
@@ -57,7 +57,8 @@ Fixed roots only act when there is a TLS handshake. "Strict" adds `https_only(tr
 | `https://` that answers 307 to an `http://` address | **sends the request again, in clear text** | stops at the 307 |
 | `HTTPS_PROXY` or `ALL_PROXY` set | goes through the proxy | direct |
 
-The strict client also works against the public endpoint. With an `https://` URL a proxy sees the host name, not
+The three settings were tested together, not one by one. With the Mozilla roots, the strict client also works
+against the public endpoint. With an `https://` URL a proxy sees the host name, not
 the content. With an `http://` URL it sees and can change everything, and so can the network in between.
 
 ## What follows for the fallback

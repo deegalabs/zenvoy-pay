@@ -54,20 +54,21 @@ The control was detected in every build. In the first three builds, the source l
 - **The low-`s` rule** (`ecdsa` `normalize_s`): a branch, and with `opt-level = "s"` also a memory address, tells
   whether `s` was negated. That says whether the nonce was `k` or `-k`. With the unbiased nonces that RFC 6979
   is meant to give, I read this as no information about the key.
-- **Zero test in negation** (`crypto-bigint` `neg_mod`): written without a branch, compiled into one. With
-  `opt-level = 3` it runs on the two halves of the key when loading, and in each signature on the two halves of
-  the nonce and on a high `s`. It differs only for the value zero.
+- **Zero test in negation** (`crypto-bigint` `neg_mod`): written without a branch, compiled into one. Of these
+  three builds only the first, the service's profile, shows it. There it runs on the two halves of the key when
+  loading, and in each signature on the two halves of the nonce and on a high `s`. It differs only for the value
+  zero.
 
 The last item matters beyond its effect: the compiler did turn branch-free source into a branch in this very
 crate. Another compiler version could do so in a worse place.
 
 **With overflow checks on**, thousands of places are added, nearly all in the field and scalar arithmetic of
 `k256`. In the binary, the conditional branches of `field_5x52.rs`, the file with most reports, all lead to the
-panic of an overflow check, which correct code never reaches; the other files were not read in full. In
-`crypto-bigint` only the zero test is reported. One report names the line of the subtraction, `neg_mod.rs:10`;
-the [disassembly](../../spikes/alloy-fallback/output/neg-disassembly.txt) shows that its only branch tests
-whether all four limbs are zero. The service's release profile does not turn these checks on; development builds
-do.
+panic of an overflow check (checked in the disassembly, which is not in the raw output), which correct code
+never reaches; the other files were not read in full. In `crypto-bigint` only the zero test is reported. One
+report names the line of the subtraction, `neg_mod.rs:10`; the
+[disassembly](../../spikes/alloy-fallback/output/neg-disassembly.txt) shows that its only branch tests whether
+all four limbs are zero. The service's release profile does not turn these checks on; development builds do.
 
 ## What follows
 
@@ -81,9 +82,10 @@ do.
    `.cargo/audit.toml`:
 
    > k256 0.13 uses the listed subtraction on secret scalars; no fix exists for crypto-bigint 0.5. No
-   > secret-dependent branch found inside it in x86_64 release builds with rustc 1.99.1 and the ADR-0001
-   > features (docs/spikes). Measure again when the toolchain, profile, target or k256 features change. Ends
-   > when alloy moves to k256 0.14.
+   > secret-dependent branch found in the subtraction itself in x86_64 release builds with rustc 1.99.1 and
+   > the ADR-0001 features; the compiler adds one next to it that only tests for zero (docs/spikes). Measure
+   > again when the toolchain, profile, target or k256 features change. Ends when alloy moves to k256 0.14
+   > with crypto-bigint 0.7.9 or later.
 
 4. The other exception, RUSTSEC-2024-0436, is about `paste` 1.0.15, which is unmaintained. It is a procedural
    macro used by `syn-solidity`: it runs at build time and is not in the binary.
