@@ -87,3 +87,12 @@ test("ZIP 321 memoparam encodes UTF-8 and arbitrary bytes as unpadded base64url"
   assert.throws(() => zip321(address, 1, new Uint8Array(513)));
   assert.throws(() => encodeMemo("é".repeat(257)));
 });
+
+test("a valid checksum and Orchard receiver cannot substitute for the embedded HRP padding", () => {
+  // Same receiver as above, re-jumbled and checksummed with an incorrect
+  // embedded prefix or a nonzero final padding byte, respectively.
+  for (const invalid of [
+    "utest1fyqq5fr7d6e78tag3qfv69ey3tw6rs7d5qpm8ge3uy2vrjgykhc5jyrkmz6d09kawzdagft7wxwe397zx8f4yaqa4mrkj8apl5j5vh83",
+    "utest1we2n7ax92x2v77gtcxn48cyfxl8lrj0990x0l5k57hum2m2umu2pf3zux8rwcxldpj04408j5nh4d23wlpu6xg9fvj3d8cd0cy4l8yap",
+  ]) assert.throws(() => zip321(invalid, 1n, ""), /Orchard/);
+});

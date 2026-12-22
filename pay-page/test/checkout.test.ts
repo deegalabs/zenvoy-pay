@@ -518,3 +518,29 @@ test("the demo entry alone previews wallet issues", async () => {
   await setImmediate();
   assert.ok(card.querySelector(".qr"));
 });
+
+for (const state of ["CREATED", "UNDERPAID"] as const) {
+  test(state + " closes the review and QR at local expiry without a poll", async t => {
+    const now = Date.UTC(2026, 11, 31, 23, 55);
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+    t.mock.method(globals.window, "setTimeout", setTimeout);
+    t.mock.method(globals.window, "clearTimeout", clearTimeout);
+    const { view } = await mount("state=" + state);
+    const local = new Date(now + 600_000).toLocaleString("en", { dateStyle: "medium", timeStyle: "medium" });
+    const deadline = local + " local [2027-01-01 00:05:00 UTC]";
+    const prefix = state === "CREATED" ? "Expires " : "Use the original memo before ";
+    assert.ok(view.textContent.includes(prefix + deadline));
+    view.clickButton("Open in wallet");
+    const dialog = view.querySelector("dialog");
+    assert.equal(dialog.querySelector(".value").textContent, state === "CREATED" ? "0.0412 ZEC" : "0.0012 ZEC");
+    assert.ok(dialog.textContent.includes("Invoice expires at " + deadline));
+    t.mock.timers.tick(599_999);
+    assert.equal(dialog.open, true);
+    t.mock.timers.tick(1);
+    assert.equal(dialog.open, false);
+    assert.equal(view.querySelector("h1").textContent, "The invoice closed");
+    assert.ok(view.textContent.includes("Payment window ended " + deadline));
+    assert.equal(view.querySelector(".qr"), undefined);
+    assert.equal(view.querySelector(".pay-control"), undefined);
+  });
+}
