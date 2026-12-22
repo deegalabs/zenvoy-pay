@@ -22,7 +22,11 @@
     "a\u0000",
     "a\r",
     "\na",
-    "\uff41"
+    "\uff41",
+    "\u212a",
+    "a@",
+    "a`",
+    "a{"
   ],
   "refused_memos": {
     "nonce": "Zx9_abc-123",
@@ -36,7 +40,11 @@
       "x402:v1:nonce=Zx9_abc-123 ",
       "x402:v1:nonce=Zx9_abc-123\n",
       "x402:v1:nonce=Zx9_abc-123;url=https://example.com",
-      "x402:v1:nonce=Zx9_abc-124"
+      "x402:v1:nonce=Zx9_abc-124",
+      "x402:v1:nonce=zx9_abc-123",
+      "x402:v1:nonce=Zx9_abc-123\u0000x",
+      "\u0000x402:v1:nonce=Zx9_abc-123",
+      "\ufeffx402:v1:nonce=Zx9_abc-123"
     ]
   }
 }
