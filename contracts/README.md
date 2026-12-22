@@ -1,7 +1,7 @@
 # contracts
 
-`Settlement.sol` holds a float of a test token and pays each invoice to a registered merchant at most once. BSC
-testnet only (chain id 97). Not audited by a third party.
+`Settlement.sol` holds a float of a test token and pays each invoice to a registered merchant at most once. Meant for
+BSC testnet only (chain id 97): the scripts refuse other chains, the contract itself does not. Not audited by a third party.
 
 ## Rules the contract enforces
 
@@ -10,7 +10,7 @@ testnet only (chain id 97). Not audited by a third party.
 - `settle` reverts for any caller but the settler, any chain id but the chain's own, an unregistered merchant, a zero
   amount, an amount over what is left of the daily cap, and while paused.
 - Only the owner registers and removes merchants, sets the cap and pauses. The owner and the settler can never be the
-  same address, and the settler can never be registered as a merchant.
+  same address, and the settler can never be registered as a merchant, nor can the token or the contract itself.
 - `settle` is the only function that moves the float. There is no withdrawal and no upgrade.
 
 | Key | Signs | Kept | Bounded by |
@@ -32,13 +32,8 @@ Limits to know:
 
 ## Pins
 
-| Tool | Version | Why |
-|---|---|---|
-| Foundry | v1.11.0 | one binary, tests in Solidity |
-| forge-std | v1.18.0 (`429be6e`) | |
-| OpenZeppelin Contracts | v5.6.1 (`5fd1781`) | v5.7.0 changes `SafeERC20`, and its repository has no audit report for that version (read 2026-12-22) |
-| solc | 0.8.39 | 2 entries in Solidity's known-bugs list, against 12 for 0.8.31; OpenZeppelin's `^0.8.20` excludes 0.9.0 |
-| `evm_version` | cancun | see [the spike note](../docs/spikes/2026-12-22-bsc-testnet-evm-target.md) |
+Versions and reasons: [ADR-0001](../docs/adr/0001-scope.md). `evm_version`: [spike note](../docs/spikes/2026-12-22-bsc-testnet-evm-target.md).
+`.github/ci/install-foundry.sh <directory>` installs the pinned Foundry on Linux x86_64.
 
 ## Build and test
 
@@ -46,7 +41,7 @@ Limits to know:
 git submodule update --init contracts/lib/forge-std contracts/lib/openzeppelin-contracts   # not --recursive
 cd contracts
 forge fmt --check && forge test
-./script/check-build.sh    # two clean builds, identical bytecode
+./script/check-build.sh    # needs jq; two clean builds, compared with script/bytecode.sha256
 ```
 
 ## Deploy and register
@@ -70,3 +65,6 @@ compare it with the address the host has before signing the registration.
 
 Both scripts refuse any chain but BSC testnet and a local one (31337). The deployment is refused, before anything is
 sent, when `SETTLER` equals `OWNER`. What is not sent to the contract as float goes to the owner.
+
+If a run stops halfway, repeat the command with `--resume`; until it completes, the deployer may hold the tokens. The
+owner and the settler each need tBNB for gas: the deployment sends them none.
