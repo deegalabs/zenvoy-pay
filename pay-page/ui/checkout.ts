@@ -38,7 +38,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #deadline?: number;
   #reading?: Promise<void>;
   #content = div("");
-  #live = el("div", "sr-only");
+  #live = el("div", "sr-only announcements");
 
   start(options: CheckoutOptions) {
     window.clearInterval(this.#poll);
@@ -110,7 +110,7 @@ export class ZenvoyCheckout extends HTMLElement {
     await this.#refresh();
     if (revision !== this.#revision) return;
     const time = new Date().toISOString().slice(11, 19);
-    const message = this.#latest ? `Checked at ${time} UTC · ${this.#latest.state}`
+    const message = this.#latest ? `Checked at ${time} UTC. No change.`
       : "Cannot check invoice status.";
     this.#feedback(message);
   };

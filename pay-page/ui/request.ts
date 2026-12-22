@@ -17,8 +17,12 @@ export type Actions = {
   review: (route: Route) => void;
 };
 
-export const expiry = (invoice: Invoice) =>
-  new Date(invoice.expiresAt).toISOString().slice(11, 16) + " UTC";
+export function expiry(invoice: Invoice) {
+  const date = new Date(invoice.expiresAt);
+  const local = date.toLocaleString("en", { dateStyle: "medium", timeStyle: "medium" });
+  const utc = date.toISOString().slice(0, 19).replace("T", " ");
+  return `${local} local [${utc} UTC]`;
+}
 
 export const total = (invoice: Invoice) => amountZec(invoice.amountZatoshis) + " ZEC";
 
@@ -28,7 +32,7 @@ export function merchant(invoice: Invoice) {
 }
 
 export function field(title: string, value: string, code = false) {
-  return div("split small field", el("span", "", title), el(code ? "code" : "b", "", value));
+  return el("dl", "split small field", el("dt", "", title), el("dd", "", el(code ? "code" : "b", "", value)));
 }
 
 function recipient(invoice: Invoice, review = false) {
@@ -119,15 +123,9 @@ export function checkout(invoice: Invoice, actions: Actions) {
         p(invoice.merchant + " · Testnet only", "desktop"),
         div("mobile small muted", invoice.merchant),
         ...(actions.notices ? [p(actions.notices.invoice, "small muted")] : []))),
-      tag("Expires at " + expiry(invoice), "clock", "desktop current")),
+      div("desktop row small accent", icon("clock"), el("span", "", "Expires " + expiry(invoice)))),
     div("layout", quote(invoice), options(invoice, actions)),
-    el("footer", "stack rule",
-      div("desktop split", div("row", el("span", "tile lit", icon("code", 24)),
-        div("", el("b", "", actions.walletName + " handoff"), p("Shielded only · Memo up to 512 bytes", "small muted"))),
-        el("code", "snippet", "zcash.", el("span", "accent", "sendTransaction"), "({to, amount, memo})")),
-      disclosure(invoice),
-      div("split small", div("", el("b", "", "Invoice ready"), p("Review the price and expiry before opening your wallet.")),
-        label("Created · Await payment"))));
+    el("footer", "stack rule", disclosure(invoice)));
 }
 
 export function reviewDialog(invoice: Invoice, name: string, notice: string | undefined, proceed: () => void, cancel: () => void) {

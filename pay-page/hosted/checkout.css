@@ -34,7 +34,7 @@ body {
   padding: 48px min(4.167vw, 60px);
   overflow-wrap: anywhere;
 }
-:where(h1, h2, h3, p, ol, figure) { padding: 0; margin: 0; }
+:where(h1, h2, h3, p, ol, figure, dl, dd) { padding: 0; margin: 0; }
 :where(h1, h2, h3) { line-height: 1.15; letter-spacing: -.035em; text-wrap: balance; }
 h1 { font-size: var(--title); line-height: 1.2; letter-spacing: -.045em; }
 h2 { font-size: var(--section); line-height: 1.33; }
@@ -211,7 +211,7 @@ zenvoy-checkout { display: block; }
 .browser > .row { gap: 20px; }
 .check { padding-inline: 8px; }
 footer.rule { margin-top: 28px; padding-top: 24px; }
-.snippet, .command { background: var(--panel); padding: 18px 24px; border-radius: 12px; }
+.command { background: var(--panel); padding: 18px 24px; border-radius: 12px; }
 
 .status, .recovery { max-width: 36rem; margin: 48px auto 0; }
 .status h1, .recovery h1 { font-size: var(--value); }
@@ -256,7 +256,7 @@ footer.rule { margin-top: 28px; padding-top: 24px; }
   mask: radial-gradient(circle closest-side, transparent 83%, black 84% 98%, transparent 99%);
 }
 .seal::after { inset: 15px; border: 1.5px solid currentColor; background: var(--wash); }
-.evidence .link { align-self: start; }
+.evidence .link { align-self: start; flex-wrap: wrap; max-width: 100%; }
 .evidence .command { padding: 12px 16px; background: var(--ink); }
 
 body:has(dialog[open]) { overflow: hidden; }

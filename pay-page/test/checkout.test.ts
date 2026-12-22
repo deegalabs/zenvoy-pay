@@ -86,9 +86,10 @@ test("polls render each state and announce changes, including settlement evidenc
     poll();
     await setImmediate();
     assert.equal(view.querySelector("h1").textContent, titles[index]);
-    const live = view.querySelector(".sr-only");
+    const live = view.querySelector(".announcements");
     assert.equal(live.attributes.get("aria-live"), "polite");
     assert.equal(live.textContent, titles[index]);
+    assert.doesNotMatch(view.textContent, /CREATED|SEEN|CONFIRMED|SETTLING|SETTLED|EXPIRED|UNDERPAID|FAILED_PAYOUT|Prepare payout|Check amount|Await .* event|sendTransaction|After cutoff/);
     if (state === "CREATED") {
       assert.equal(view.querySelector("a"), undefined);
       assert.match(encoded.at(-1)!, /^zcash:.*\?amount=0\.0412&memo=/);
@@ -101,6 +102,10 @@ test("polls render each state and announce changes, including settlement evidenc
       assert.equal(invoice.state, "SETTLED");
       assert.equal(view.querySelector("a").href, invoice.explorerUrl);
       assert.ok(view.textContent.includes(invoice.invoiceKey));
+      assert.ok(view.querySelector("a").textContent.includes(new URL(invoice.explorerUrl).host));
+      view.clickButton("How to access the report");
+      assert.match(view.querySelector("dialog").textContent, /Return to the merchant page.*already recorded/);
+      view.clickButton("Close");
       assert.ok(view.textContent.includes("verify-evidence --nonce " + sampleNonce));
       assert.ok(view.textContent.includes("Your wallet shows the Zcash payment you made. This shows the payout it caused. The published viewing key does not open payments made here."));
     }
@@ -246,5 +251,20 @@ test("a missing protocol handler or declined wallet returns directly to availabl
     await setImmediate();
     assert.ok(view.querySelector(".pay-control"));
     assert.ok(view.querySelector(".qr"));
+  }
+});
+
+test("deadlines show both calendar dates and support comes from the invoice", async () => {
+  const { view, options } = await mount();
+  const { expiresAt } = (await options.source.get(sampleNonce))!;
+  const date = new Date(expiresAt);
+  const local = date.toLocaleString("en", { dateStyle: "medium", timeStyle: "medium" });
+  const expiry = `${local} local [${date.toISOString().slice(0, 19).replace("T", " ")} UTC]`;
+  assert.ok(view.textContent.includes(expiry));
+  view.clickButton("Pay with NoirWallet");
+  assert.ok(view.querySelector("dialog").textContent.includes(expiry));
+  for (const state of ["EXPIRED", "FAILED_PAYOUT"]) {
+    const { view } = await mount("state=" + state);
+    assert.match(view.textContent, /support@example.com/);
   }
 });
