@@ -89,8 +89,8 @@ contract Settlement is Ownable2Step, Pausable {
     }
 
     function registerMerchant(address merchant) external onlyOwner {
-        // Registering the settler would let a stolen hot key pay itself.
-        if (merchant == address(0) || merchant == settler || merchant == address(this)) {
+        // Registering the settler would let a stolen hot key pay itself. Tokens sent to the token contract are lost.
+        if (merchant == address(0) || merchant == settler || merchant == address(this) || merchant == address(token)) {
             revert InvalidMerchant(merchant);
         }
         registered[merchant] = true;

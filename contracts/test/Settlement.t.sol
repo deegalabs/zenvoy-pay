@@ -3,7 +3,9 @@ pragma solidity 0.8.39;
 
 import {Test, Vm} from "forge-std/Test.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {MockStablecoin} from "../src/MockStablecoin.sol";
 import {Settlement} from "../src/Settlement.sol";
@@ -96,6 +98,13 @@ contract SettlementTest is Test {
         assertEq(token.balanceOf(address(settlement)), FLOAT - 5e18);
     }
 
+    /// @dev Vector computed outside Solidity, like the one below.
+    function test_paymentHash_matchesVector() public view {
+        assertEq(
+            settlement.paymentHash(address(0xA2), 1), 0x81d8f2f10824eb75675811d7826e783f7cf810c7543489a244526c911237bbe6
+        );
+    }
+
     function test_settle_recordsWhatWasPaid() public {
         bytes32 key = settlement.invoiceKey(NONCE_HASH, CHAIN);
         assertEq(settlement.paymentOf(key), bytes32(0));
@@ -155,7 +164,9 @@ contract SettlementTest is Test {
     function test_settle_duplicateStillRevertsOnALaterDay() public {
         _settle(NONCE_HASH, merchant, 5e18);
         vm.warp(block.timestamp + 30 days);
-        vm.expectRevert();
+        vm.expectRevert(
+            abi.encodeWithSelector(Settlement.AlreadySettled.selector, settlement.invoiceKey(NONCE_HASH, CHAIN))
+        );
         _settle(NONCE_HASH, merchant, 5e18);
     }
 
@@ -171,7 +182,9 @@ contract SettlementTest is Test {
         uint256 balance = token.balanceOf(address(settlement));
         vm.prank(address(settlement));
         require(token.transfer(stranger, balance));
-        vm.expectRevert();
+        vm.expectRevert(
+            abi.encodeWithSelector(IERC20Errors.ERC20InsufficientBalance.selector, address(settlement), 0, 5e18)
+        );
         _settle(NONCE_HASH, merchant, 5e18);
         assertFalse(settlement.settled(settlement.invoiceKey(NONCE_HASH, CHAIN)));
         assertEq(settlement.paidOnDay(block.timestamp / 1 days), 1e18);
@@ -186,8 +199,8 @@ contract SettlementTest is Test {
         Settlement s = new Settlement(IERC20(address(new FalseReturningToken())), settler, owner, CAP);
         vm.prank(owner);
         s.registerMerchant(merchant);
+        vm.expectRevert(abi.encodeWithSelector(SafeERC20.SafeERC20FailedOperation.selector, address(s.token())));
         vm.prank(settler);
-        vm.expectRevert();
         s.settle(NONCE_HASH, CHAIN, merchant, 1);
     }
 
@@ -333,8 +346,8 @@ contract SettlementTest is Test {
     }
 
     /// @dev Registering the settler would let a stolen hot key pay itself.
-    function test_register_refusesSettlerZeroAndSelf() public {
-        address[3] memory bad = [settler, address(0), address(settlement)];
+    function test_register_refusesAddressesThatMustNotBePaid() public {
+        address[4] memory bad = [settler, address(0), address(settlement), address(token)];
         for (uint256 i = 0; i < bad.length; i++) {
             vm.prank(owner);
             vm.expectRevert(abi.encodeWithSelector(Settlement.InvalidMerchant.selector, bad[i]));
