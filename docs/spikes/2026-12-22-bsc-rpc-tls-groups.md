@@ -7,7 +7,7 @@ a classical group.
 
 The product has no RPC endpoint configured yet, so this covers the public ones we know of.
 
-## Measured on 2026-12-22, 06:01 to 06:13 UTC
+## Measured on 2026-12-22
 
 | Endpoint | Client offers X25519MLKEM768 first | Client does not offer it | `eth_chainId` |
 |---|---|---|---|
@@ -24,15 +24,17 @@ brings the hybrid group there.
 
 ## How
 
-- OpenSSL 3.5.10, `s_client -groups X25519MLKEM768:X25519:secp256r1`, then `-groups X25519:secp256r1`, certificate and host
-  name checked.
-- The first column repeated with rustls 0.23.49 on `aws-lc-rs`, the version in `Cargo.lock`: same version and group on
-  every endpoint.
-- `eth_chainId` over HTTPS.
+Commands, probe code and raw output: [`spikes/network`](../../spikes/network/README.md).
+
+- `tls.sh`: OpenSSL 3.5.10, `s_client -groups X25519MLKEM768:X25519:secp256r1`, then `-groups X25519:secp256r1`,
+  certificate and host name checked.
+- `rustls-probe`: the first column repeated with rustls 0.23.49 on `aws-lc-rs`, the version in `Cargo.lock`:
+  same version and group on every endpoint.
+- `eth_chainId` over HTTPS with `curl`.
 
 ## What follows
 
-- The client needs TLS 1.2 while a `bnbchain.org` endpoint is in use: a rustls probe built without the `tls12` feature
+- The client needs TLS 1.2 while a `bnbchain.org` endpoint is in use: `rustls-probe` built without the `tls12` feature
   could not connect to any of the nine. The line in `Cargo.toml` is not a switch for it, because `tonic` turns the same
   feature on through `tokio-rustls`.
 - The README may say that the RPC connection uses the hybrid group only if the endpoint in use selects it, by name and

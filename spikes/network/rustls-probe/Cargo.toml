@@ -1,0 +1,21 @@
+[package]
+name = "rustls-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Throwaway M1 spike: the TLS version and group a server selects with the product's rustls. Not production code."
+license = "MIT OR Apache-2.0"
+
+# Standalone: never a member of the product workspace, never imported by it.
+[workspace]
+
+[features]
+tls12 = ["rustls/tls12"]
+
+[dependencies]
+# The versions in the product's Cargo.lock.
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
+webpki-roots = "=1.0.12"
+
+[lints.rust]
+unsafe_code = "forbid"

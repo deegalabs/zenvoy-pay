@@ -1,0 +1,222 @@
+# 2026-12-22T06:33:31Z
+# OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)
+# docker.io/library/caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+## tls internal {  }
+$ openssl s_client -connect caddy.test:443 -groups X25519MLKEM768:X25519
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups *X25519:*X25519MLKEM768
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups *X25519:X25519MLKEM768
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 2
+$ openssl s_client -connect caddy.test:443 -groups X25519MLKEM768
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups X25519:secp256r1
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups X25519
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups secp256r1
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups secp384r1
+28ABA5E4B17D0000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups secp521r1
+28ABD045EA750000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups X448
+283B6DBDFA7D0000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -tls1_2
+New, TLSv1.2, Cipher is ECDHE-ECDSA-AES128-GCM-SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -quic -alpn h3 -groups X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -quic -alpn h3 -groups *X25519MLKEM768:X25519
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -quic -alpn h3 -groups X25519
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+## tls internal { curves x25519mlkem768 x25519 secp256r1 }
+$ openssl s_client -connect caddy.test:443 -groups X25519MLKEM768:X25519
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups *X25519:*X25519MLKEM768
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups *X25519:X25519MLKEM768
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 2
+$ openssl s_client -connect caddy.test:443 -groups X25519MLKEM768
+Negotiated TLS1.3 group: X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups X25519:secp256r1
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups X25519
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups secp256r1
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: ECDH, prime256v1, 256 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups secp384r1
+286B510E44740000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups secp521r1
+28EB311FD4750000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups X448
+283B2A8444750000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -tls1_2
+New, TLSv1.2, Cipher is ECDHE-ECDSA-AES128-GCM-SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -quic -alpn h3 -groups X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -quic -alpn h3 -groups *X25519MLKEM768:X25519
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -quic -alpn h3 -groups X25519
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+## tls internal { curves x25519 }
+$ openssl s_client -connect caddy.test:443 -groups X25519MLKEM768:X25519
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 2
+$ openssl s_client -connect caddy.test:443 -groups *X25519:*X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups *X25519:X25519MLKEM768
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups X25519MLKEM768
+28AB5E44367D0000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups X25519:secp256r1
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups X25519
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups secp256r1
+28EB9E26EA7E0000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups secp384r1
+285B1CFCEF7F0000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups secp521r1
+28CBCF2164720000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -groups X448
+28FBD93D237E0000:error:0A000410:SSL routines:ssl3_read_bytes:ssl/tls alert handshake failure:ssl/record/rec_layer_s3.c:918:SSL alert number 40
+Negotiated TLS1.3 group: <NULL>
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -tls1_2
+New, TLSv1.2, Cipher is ECDHE-ECDSA-AES128-GCM-SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -quic -alpn h3 -groups X25519MLKEM768
+New, (NONE), Cipher is (NONE)
+Verification: OK
+ClientHello sent: 1
+$ openssl s_client -connect caddy.test:443 -quic -alpn h3 -groups *X25519MLKEM768:X25519
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 2
+$ openssl s_client -connect caddy.test:443 -quic -alpn h3 -groups X25519
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Peer Temp Key: X25519, 253 bits
+Verification: OK
+ClientHello sent: 1

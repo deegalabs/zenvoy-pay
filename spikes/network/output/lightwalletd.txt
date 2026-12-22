@@ -1,0 +1,59 @@
+# 2026-12-22T06:32:45Z
+# OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)
+== testnet.zec.rocks:443
+GetLightdInfo {1: 'v0.7.0', 2: 'ECC LightWalletD', 3: 1, 4: 'test', 5: 280000, 6: '42e13092', 7: 4771902, 8: '0d52a21f5c6908c28b9454f968e6fd0057bef00e', 10: '2026-12-16', 11: 'root', 12: 4771903, 13: 'v1.10.1+gf4df2a7e4357', 14: '/Zakura:1.10.1/', 18: 'v0.7.0', 19: 1, 20: 1}
+GetLatestBlock height [4771902]
+GetBlockRange 4771659 4771664 poolTypes [] blocks 6 sha256 85fc8e28ad531826 grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [0] blocks 0 sha256 e3b0c44298fc1c14 grpc-message: invalid pool type requested grpc-status: 3
+GetBlockRange 4771659 4771664 poolTypes [1] blocks 6 sha256 c9de061b943d993d grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [2] blocks 6 sha256 573773605974cf3c grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [3] blocks 6 sha256 9c6c3bdaddc63d85 grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [4] blocks 6 sha256 774f080e235a36c2 grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [5] blocks 6 sha256 1ca29f8de02182c0 grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [1, 2, 3, 4, 5] blocks 6 sha256 21350d160651ba2f grpc-status: 0
+  block 4771659 00000e7dcd4fc9822b77f3f13c09ba7a55ff6a26f6dbaf0561767fb72d6486f8
+  block 4771660 0000285afd46cd1a0708875b7b4e5c35a620c70b2b75521bdb6f5cededcd8c4c
+  block 4771661 00006c275abf65e1b9f57a807f2725f68887e1573c80646203dca36241e0d31a
+  block 4771662 00005dea8de9702442f4bdafabbaa0bfc830cee6d85cffb1fac8366fb9f0706c
+  block 4771663 000019181f72ac64cd96b79efa20a8048a7958ad78f63b49d6ba2d363fd44497
+  block 4771664 00003b79cdfe6f921e8caa8e7119a4708c333f25712ac74dc961a609a2ab0571
+GetTransaction a98cece52a57cf262781b856e03a9cd43f591efc255355cf60c8963281d0b26c height 4771659 bytes 9166 sha256 790a6960146dd130 in its compact block True
+GetTransaction ac10a39ff7b65ff75cff7f847585f95dfbb989513bb69b759b259b8a426534dc height 4771664 bytes 9166 sha256 4171e2b1366f0d1e in its compact block True
+GetTreeState 4771599 sha256 7871ebc0ab1d92a6
+GetTreeState 4771659 sha256 92e4cf1877f0e902
+GetSubtreeRoots sapling 6 sha256 ba0b722a37a6fcc0
+GetSubtreeRoots orchard 3 sha256 7afd74df20e19978
+GetSubtreeRoots ironwood 25 sha256 2c83fcc37ba29ea7
+== testnet.lwd.zfnd.org:443
+GetLightdInfo {1: '0.43.0', 2: 'Zinder', 3: 1, 4: 'test', 5: 280000, 6: '42e13092', 7: 4771903, 8: 'fe3a377e7a67fb5a4191acd5e2a7ea88a406cb06', 12: 4771904, 13: 'v8.0.0+git.55fd7f7', 14: '/Zebra:8.0.0/', 18: 'v0.7.0', 20: 1}
+GetLatestBlock height [4771903]
+GetBlockRange 4771659 4771664 poolTypes [] blocks 6 sha256 578c79296df6003f grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [0] blocks 0 sha256 e3b0c44298fc1c14 grpc-status: 3 grpc-message: invalid%20pool%20type%20requested
+GetBlockRange 4771659 4771664 poolTypes [1] blocks 6 sha256 c9de061b943d993d grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [2] blocks 6 sha256 573773605974cf3c grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [3] blocks 6 sha256 c57189b1940588bc grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [4] blocks 6 sha256 caaf04d6d6923579 grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [5] blocks 6 sha256 1ca29f8de02182c0 grpc-status: 0
+GetBlockRange 4771659 4771664 poolTypes [1, 2, 3, 4, 5] blocks 6 sha256 aeb36626ca2f36bc grpc-status: 0
+  block 4771659 00000e7dcd4fc9822b77f3f13c09ba7a55ff6a26f6dbaf0561767fb72d6486f8
+  block 4771660 0000285afd46cd1a0708875b7b4e5c35a620c70b2b75521bdb6f5cededcd8c4c
+  block 4771661 00006c275abf65e1b9f57a807f2725f68887e1573c80646203dca36241e0d31a
+  block 4771662 00005dea8de9702442f4bdafabbaa0bfc830cee6d85cffb1fac8366fb9f0706c
+  block 4771663 000019181f72ac64cd96b79efa20a8048a7958ad78f63b49d6ba2d363fd44497
+  block 4771664 00003b79cdfe6f921e8caa8e7119a4708c333f25712ac74dc961a609a2ab0571
+GetTransaction a98cece52a57cf262781b856e03a9cd43f591efc255355cf60c8963281d0b26c height 4771659 bytes 9166 sha256 790a6960146dd130 in its compact block True
+GetTransaction ac10a39ff7b65ff75cff7f847585f95dfbb989513bb69b759b259b8a426534dc height 4771664 bytes 9166 sha256 4171e2b1366f0d1e in its compact block True
+GetTreeState 4771599 sha256 7871ebc0ab1d92a6
+GetTreeState 4771659 sha256 92e4cf1877f0e902
+GetSubtreeRoots sapling 6 sha256 ba0b722a37a6fcc0
+GetSubtreeRoots orchard 3 sha256 7afd74df20e19978
+GetSubtreeRoots ironwood 25 sha256 2c83fcc37ba29ea7
+== compact blocks, field by field
+poolTypes [] block fields that differ [] transaction fields that differ [3] (fee is field 3)
+poolTypes [0] refused by both
+poolTypes [1] block fields that differ [] transaction fields that differ [] (fee is field 3)
+poolTypes [2] block fields that differ [] transaction fields that differ [] (fee is field 3)
+poolTypes [3] block fields that differ [] transaction fields that differ [3] (fee is field 3)
+poolTypes [4] block fields that differ [] transaction fields that differ [3] (fee is field 3)
+poolTypes [5] block fields that differ [] transaction fields that differ [] (fee is field 3)
+poolTypes [1, 2, 3, 4, 5] block fields that differ [] transaction fields that differ [3] (fee is field 3)

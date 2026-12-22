@@ -1,0 +1,27 @@
+# 2026-12-22T06:33:17Z
+# OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)
+$ curl https://bsc-testnet-rpc.publicnode.com:443 eth_chainId
+{"jsonrpc":"2.0","result":"0x61","id":1}
+ HTTP 200
+$ curl https://bsc-testnet-dataseed.bnbchain.org:443 eth_chainId
+{"jsonrpc":"2.0","id":1,"result":"0x61"} HTTP 200
+$ curl https://bsc-testnet.bnbchain.org:443 eth_chainId
+{"jsonrpc":"2.0","id":1,"result":"0x61"} HTTP 200
+$ curl https://bsc-prebsc-dataseed.bnbchain.org:443 eth_chainId
+{"jsonrpc":"2.0","id":1,"result":"0x61"}
+ HTTP 200
+$ curl https://data-seed-prebsc-1-s1.bnbchain.org:8545 eth_chainId
+{"jsonrpc":"2.0","id":1,"result":"0x61"} HTTP 200
+$ curl https://data-seed-prebsc-1-s2.bnbchain.org:8545 eth_chainId
+{"jsonrpc":"2.0","id":1,"result":"0x61"} HTTP 200
+$ curl https://data-seed-prebsc-1-s3.bnbchain.org:8545 eth_chainId
+{"jsonrpc":"2.0","id":1,"result":"0x61"} HTTP 200
+$ curl https://data-seed-prebsc-2-s1.bnbchain.org:8545 eth_chainId
+{"jsonrpc":"2.0","id":1,"result":"0x61"} HTTP 200
+$ curl https://data-seed-prebsc-2-s2.bnbchain.org:8545 eth_chainId
+{"jsonrpc":"2.0","id":1,"result":"0x61"} HTTP 200
+$ curl https://data-seed-prebsc-2-s3.bnbchain.org:8545 eth_chainId
+{"jsonrpc":"2.0","id":1,"result":"0x61"} HTTP 200
+$ curl https://bsc-rpc-public.chainpulse.cc:443/testnet eth_chainId
+error code: 521
+ HTTP 521
