@@ -74,7 +74,7 @@ pub enum SettleError {
     OtherDeployment { payout: String, adapter: String },
     #[error("the contract refuses the payout: {0}")]
     Refused(&'static str),
-    #[error("the node asks for a gas price of {0} wei, above the limit of {MAX_GAS_PRICE}")]
+    #[error("the node asks for a gas price of {0} wei, which is not from 1 to {MAX_GAS_PRICE}")]
     GasPrice(u64),
     #[error("signing: {0}")]
     Key(#[from] KeyError),
@@ -171,7 +171,8 @@ impl Settlement for BscSettlement {
         let tried = self.rpc.try_out(settler, self.contract, GAS_LIMIT, &data);
         tried.await.map_err(refusal)?;
         let gas_price = self.rpc.gas_price().await?;
-        if gas_price > MAX_GAS_PRICE {
+        // At price 0 the transaction could wait forever, and hold those after it.
+        if gas_price == 0 || gas_price > MAX_GAS_PRICE {
             return Err(SettleError::GasPrice(gas_price));
         }
         let tx = LegacyTx {

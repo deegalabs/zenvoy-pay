@@ -108,7 +108,8 @@ async fn a_payout_of_another_deployment_is_refused_before_any_request() {
     node.set(|s| s.requests.clear());
     let other_contract = chain.deployment().replace(":0x5", ":0x6");
     let other_chain = chain.deployment().replace("eip155:97", "eip155:31337");
-    for deployment in [other_contract, other_chain, String::new()] {
+    let lower_case = chain.deployment().to_lowercase();
+    for deployment in [other_contract, other_chain, lower_case, String::new()] {
         assert_ne!(deployment, chain.deployment());
         let mut old = payout(&chain);
         old.deployment = deployment;
@@ -133,9 +134,11 @@ async fn a_payout_that_would_revert_or_cost_too_much_is_not_sent() {
     let node_error = |e| matches!(e, Err(SettleError::Rpc(RpcError::Node { .. })));
     assert!(node_error(refused));
 
-    node.set(|s| (s.revert, s.gas_price) = (None, 20_000_000_001));
-    let refused = chain.settle(&payout(&chain)).await;
-    assert_eq!(refused, Err(SettleError::GasPrice(20_000_000_001)));
+    for price in [0, 20_000_000_001] {
+        node.set(|s| (s.revert, s.gas_price) = (None, price));
+        let refused = chain.settle(&payout(&chain)).await;
+        assert_eq!(refused, Err(SettleError::GasPrice(price)));
+    }
     assert_eq!(node.state().sent(), Vec::<String>::new());
 
     node.set(|s| s.gas_price = 20_000_000_000);
@@ -210,4 +213,12 @@ async fn the_contracts_record_tells_who_was_paid_and_how_much() {
         chain.is_settled(&other).await,
         Ok(PayoutState::PaidOtherwise)
     );
+    // The whole word counts, not its start.
+    node.set(|s| s.payment = paid.replace("c7f5", "c7f6"));
+    let state = chain.is_settled(&asked).await;
+    assert_eq!(state, Ok(PayoutState::PaidOtherwise));
+    // The nonce is hashed as it is.
+    for nonce in ["Nonce-1", "nonce-1 "] {
+        assert_ne!(chain.nonce_hash(nonce), asked.nonce_hash);
+    }
 }

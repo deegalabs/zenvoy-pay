@@ -10,11 +10,12 @@ mod node;
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use bsc_settle::{BscSettlement, ConnectError, SettleError};
 use node::{secret, OWNER, SETTLER, SETTLER_KEY};
 use pay_core::params::{LOCAL_CHAIN_ID, TESTNET};
-use pay_core::settlement::{Payout, PayoutOf, PayoutState, Settlement};
+use pay_core::settlement::{Payout, PayoutOf, PayoutState, PayoutTxId, Receipt, Settlement};
 
 const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts");
 /// Account 0 of the published anvil mnemonic.
@@ -93,6 +94,17 @@ fn payout(chain: &BscSettlement, nonce: &str) -> PayoutOf<BscSettlement> {
     }
 }
 
+/// Anvil answers a sent transaction before it is in a block.
+async fn mined(chain: &BscSettlement, tx: PayoutTxId) -> Receipt {
+    for _ in 0..100 {
+        if let Some(receipt) = chain.receipt(tx).await.unwrap() {
+            return receipt;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no receipt after 5 seconds");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Foundry; the settlement job of CI runs it"]
 async fn a_payout_is_signed_by_the_settler_and_paid_once() {
@@ -120,8 +132,7 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     let first = payout(&chain, "nonce-1");
     assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::NotPaid));
     let tx = chain.settle(&first).await.unwrap();
-    let receipt = chain.receipt(tx).await.unwrap().unwrap();
-    assert!(receipt.succeeded);
+    assert!(mined(&chain, tx).await.succeeded);
     assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::PaidAsAsked));
 
     let hash = format!("0x{}", hex::encode(tx));
@@ -168,6 +179,6 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     let (second, third) = (payout(&chain, "nonce-2"), payout(&chain, "nonce-3"));
     let (two, three) = tokio::join!(chain.settle(&second), chain.settle(&third));
     for tx in [two.unwrap(), three.unwrap()] {
-        assert!(chain.receipt(tx).await.unwrap().unwrap().succeeded);
+        assert!(mined(&chain, tx).await.succeeded);
     }
 }

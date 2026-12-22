@@ -63,6 +63,8 @@ pub struct Receipt {
 ///
 /// - Ask `is_settled` before every `settle` of an invoice that may have been sent before: after a
 ///   restart, after an error, after a restored database.
+/// - Call `settle` for one invoice only once at a time. Two calls at once can both return `Ok`: one is
+///   paid, and the other reverts and costs gas.
 /// - Treat no error, and no dropped future, as proof that nothing was sent or nothing was paid.
 /// - After an error of `settle` with `NotPaid`, wait at least one block before sending again. Each
 ///   extra transaction is refused by the contract, but it costs gas.

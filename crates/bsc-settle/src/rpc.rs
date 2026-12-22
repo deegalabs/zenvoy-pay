@@ -429,7 +429,8 @@ mod tests {
             ("no such key: /key-in-path", "(reason not shown)"),
         ] {
             let error = json!({ "code": 3, "message": text, "data": "0x01020304" });
-            let body = json!({ "jsonrpc": "2.0", "id": 1, "error": error });
+            // A result next to the error does not count.
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "error": error, "result": "0x" });
             let (rpc, _) = answering(http("200 OK", &body.to_string()));
             let refused = RpcError::Node {
                 method: "eth_call",
