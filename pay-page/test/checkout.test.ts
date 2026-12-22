@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { after, mock, test } from "node:test";
-import { states, type Invoice } from "../core/invoice-source.ts";
+import { states, type InvoiceSource, type Invoice } from "../core/invoice-source.ts";
 import { demoOptions } from "../hosted/demo.ts";
 import { FakeInvoiceSource, sampleNonce } from "../hosted/fake-source.ts";
 import { noirWallet } from "../wallets/noir.ts";
@@ -69,8 +69,9 @@ Object.assign(globalThis, globals);
 after(() => { for (const key of Object.keys(globals)) Reflect.deleteProperty(globalThis, key); });
 const { ZenvoyCheckout } = await import("../ui/checkout.ts");
 
-async function mount(query = "") {
+async function mount(query = "", source?: InvoiceSource) {
   const options = demoOptions(new URLSearchParams(query));
+  if (source) options.source = source;
   const encoded: string[] = [];
   options.encoder = uri => {
     encoded.push(uri);
@@ -82,15 +83,38 @@ async function mount(query = "") {
   return { view: checkout as unknown as ElementStub, options, encoded };
 }
 
-test("polls render each state and announce changes, including settlement evidence", async () => {
-  const { view, options, encoded } = await mount();
+for (const state of ["SETTLED", "EXPIRED"] as const) {
+  test(state + " survives stale polls, outages and the other terminal state", async () => {
+    const { view, options, encoded } = await mount();
+    options.source = new FakeInvoiceSource(state);
+    poll();
+    await setImmediate();
+    const title = state === "SETTLED" ? "Merchant paid" : "The invoice closed";
+    assert.equal(view.querySelector("h1").textContent, title);
+    if (state === "SETTLED") view.clickButton("View receipt");
+    for (const source of [
+      new FakeInvoiceSource("CREATED"), new FakeInvoiceSource("UNDERPAID"),
+      { async get() { throw new Error("offline"); } },
+      new FakeInvoiceSource(state === "SETTLED" ? "EXPIRED" : "SETTLED"),
+    ]) {
+      options.source = source;
+      poll();
+      await setImmediate();
+      assert.equal(view.querySelector("h1").textContent, title);
+      assert.equal(view.querySelector(".pay-control"), undefined);
+      assert.equal(view.querySelector(".qr"), undefined);
+      assert.equal(encoded.length, 1);
+      if (state === "SETTLED") assert.equal(view.querySelector("dialog").open, true);
+    }
+  });
+}
+
+test("each state renders and announces its heading, including settlement evidence", async () => {
   const titles = ["Pay for the Market report", "Payment detected", "Zcash confirmed", "Paying merchant",
     "Merchant paid", "The invoice closed", "Amount still due", "Merchant payout failed"];
   for (const [index, state] of states.entries()) {
     const source = new FakeInvoiceSource(state);
-    options.source = source;
-    poll();
-    await setImmediate();
+    const { view, encoded } = await mount("", source);
     assert.equal(view.querySelector("h1").textContent, titles[index]);
     const live = view.querySelector(".announcements");
     assert.equal(live.attributes.get("aria-live"), "polite");
@@ -306,10 +330,8 @@ test("deadlines show both calendar dates and support comes from the invoice", as
     const { view, options } = await mount("state=" + state);
     assert.match(view.textContent, /support@example.com/);
     const invoice = (await options.source.get(sampleNonce))!;
-    options.source = { async get() { return { ...invoice, supportContact: undefined }; } };
-    poll();
-    await setImmediate();
-    assert.match(view.textContent, /\[merchant support contact\]/);
+    const fallback = await mount("", { async get() { return { ...invoice, supportContact: undefined }; } });
+    assert.match(fallback.view.textContent, /\[merchant support contact\]/);
   }
 });
 
@@ -385,10 +407,10 @@ test("status exists before the first message and check status preserves a new he
   assert.equal(region.textContent, "");
 });
 
-test("a changed invoice closes review, help and receipt dialogs with a reason and focus", async () => {
+test("a changed invoice closes review and help dialogs with a reason and focus", async () => {
   for (const [state, trigger] of [
     ["CREATED", "Pay with NoirWallet"], ["UNDERPAID", "Open in wallet"],
-    ["SEEN", "Wallet help"], ["SETTLED", "View receipt"],
+    ["SEEN", "Wallet help"],
   ]) {
     const { view, options } = await mount("state=" + state);
     view.clickButton(trigger);

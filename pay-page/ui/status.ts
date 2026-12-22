@@ -105,7 +105,7 @@ function exception(invoice: Invoice, actions: Actions) {
       p("Payment window ended " + expiry(invoice), "small muted"),
       p(`Do not send to this invoice. If you already sent funds, check with merchant support at ${support} before starting over.`),
       p("A new invoice needs a new memo. Late payments may be lost.", "small muted"),
-      checkButton("Check status", actions.check));
+      ...(invoice.state === "EXPIRED" ? [] : [checkButton("Check status", actions.check)]));
   }
   card.append(div("stack rule", merchant(invoice), copyField("Memo", invoice.memo, "memo")),
     disclosure(invoice));

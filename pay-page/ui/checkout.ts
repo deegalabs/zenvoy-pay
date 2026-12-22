@@ -63,6 +63,7 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   #refresh(): Promise<void> {
+    if (this.#invoice?.state === "SETTLED" || this.#invoice?.state === "EXPIRED") return Promise.resolve();
     const options = this.#options;
     this.#reading ??= this.#read().finally(() => {
       if (options === this.#options) this.#reading = undefined;
@@ -101,6 +102,7 @@ export class ZenvoyCheckout extends HTMLElement {
     if (!this.#invoice && invoice && !this.#issue) issue = options.initialIssue;
     // Keep the quote that was actually rendered, even if a source reuses objects.
     this.#invoice = this.#latest;
+    if (invoice?.state === "SETTLED" || invoice?.state === "EXPIRED") window.clearInterval(this.#poll);
     this.#issue = issue;
     this.#render();
   }
