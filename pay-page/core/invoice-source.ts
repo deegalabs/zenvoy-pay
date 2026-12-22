@@ -31,7 +31,9 @@ const stages: Record<State, number> = {
 };
 
 export function regressed(previous: Invoice, next: Invoice): boolean {
-  return stages[next.state] < stages[previous.state] ||
+  return (previous.state === "UNDERPAID" && next.state === "UNDERPAID" &&
+      next.receivedZatoshis < previous.receivedZatoshis) ||
+    stages[next.state] < stages[previous.state] ||
     (next.state === "EXPIRED" && stages[previous.state] >= stages.SEEN);
 }
 

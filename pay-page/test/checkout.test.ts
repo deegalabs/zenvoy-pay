@@ -92,8 +92,9 @@ async function mount(query = "", source?: InvoiceSource) {
 
 for (const state of ["SETTLED", "EXPIRED"] as const) {
   test(state + " survives stale polls, outages and the other terminal state", async () => {
-    const { view, options, encoded } = await mount();
-    options.source = new FakeInvoiceSource(state);
+    const initial = new FakeInvoiceSource();
+    const { view, options, encoded } = await mount("", initial);
+    initial.state = state;
     poll();
     await setImmediate();
     const title = state === "SETTLED" ? "Merchant paid" : "The invoice closed";
@@ -240,7 +241,9 @@ test("an unknown outcome stays blocked through an outage and an unchanged invoic
   await setImmediate();
   assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
   assert.equal(view.querySelector(".pay-control"), undefined);
-  options.source = new FakeInvoiceSource("SEEN");
+  const seen = new FakeInvoiceSource("SEEN");
+  seen.expiresAt = (await options.source.get(sampleNonce))!.expiresAt;
+  options.source = seen;
   poll();
   await setImmediate();
   assert.equal(view.querySelector("h1").textContent, "Payment detected");
@@ -310,7 +313,9 @@ test("returning after a protocol handoff cannot reopen a paid invoice", async ()
   view.clickButton("Open in wallet");
   view.clickButton("Continue to wallet");
   await setImmediate();
-  options.source = new FakeInvoiceSource("SEEN");
+  const seen = new FakeInvoiceSource("SEEN");
+  seen.expiresAt = (await options.source.get(sampleNonce))!.expiresAt;
+  options.source = seen;
   view.clickButton("I did not send. Back to invoice");
   await setImmediate();
   assert.equal(view.querySelector("h1").textContent, "Payment detected");
@@ -402,19 +407,20 @@ test("status exists before the first message and check status preserves a new he
   await setImmediate();
   assert.equal(live.textContent, "Retrieving your invoice");
 
-  const mounted = await mount("state=SEEN");
+  const source = new FakeInvoiceSource("SEEN");
+  const mounted = await mount("", source);
   const region = mounted.view.querySelector(".announcements");
   mounted.view.clickButton("Check status");
   await setImmediate();
   assert.match(region.textContent, /Checked at .* UTC\. No change\./);
-  mounted.options.source = new FakeInvoiceSource("CONFIRMED");
+  source.state = "CONFIRMED";
   mounted.view.clickButton("Check status");
   await setImmediate();
   assert.equal(region, mounted.view.querySelector(".announcements"));
   assert.equal(region.textContent, "Zcash confirmed");
 
   mounted.view.querySelector("button").focus();
-  mounted.options.source = new FakeInvoiceSource("SETTLING");
+  source.state = "SETTLING";
   mounted.view.clickButton("Check status");
   await setImmediate();
   assert.equal(globals.document.activeElement, mounted.view.querySelector("h1"));
@@ -707,4 +713,41 @@ test("an old return action cannot clear a newer unknown result", async () => {
   await setImmediate();
   assert.match(view.textContent, /Unknown outcome/);
   assert.equal(view.querySelector(".qr"), undefined);
+});
+
+test("partial payment credit cannot shrink after an increase and a polling gap", async () => {
+  const sample = (await new FakeInvoiceSource("UNDERPAID").get(sampleNonce))!;
+  let receivedZatoshis = 10n;
+  const source = { async get() { return { ...sample, state: "UNDERPAID" as const, receivedZatoshis }; } };
+  const { view, options } = await mount("", source);
+  receivedZatoshis = 20n;
+  poll();
+  await setImmediate();
+  assert.ok(view.querySelector(".qr"));
+  options.source = { async get() { return null; } };
+  poll();
+  await setImmediate();
+  options.source = source;
+  receivedZatoshis = 19n;
+  poll();
+  await setImmediate();
+  assert.match(view.textContent, /status moved backwards/i);
+  assert.equal(view.querySelector(".qr"), undefined);
+});
+
+test("a changed deadline stops payment and cannot undo a local cutoff", async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  t.mock.method(globals.window, "setTimeout", setTimeout);
+  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  for (const expired of [false, true]) {
+    const source = new FakeInvoiceSource();
+    const { view } = await mount("", source);
+    if (expired) t.mock.timers.tick(600_000);
+    source.expiresAt += 600_000;
+    poll();
+    await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, expired ? "The invoice closed" : "This invoice changed");
+    assert.equal(view.querySelector(".qr"), undefined);
+  }
 });

@@ -28,7 +28,7 @@ function snapshot(invoice: Invoice | null) {
 
 // Compare the original terms, independently of outages and balance updates.
 function changedQuote(first: Invoice, next: Invoice) {
-  return first.address !== next.address || first.amountZatoshis !== next.amountZatoshis ||
+  return first.expiresAt !== next.expiresAt || first.address !== next.address || first.amountZatoshis !== next.amountZatoshis ||
     first.network !== next.network || first.merchant !== next.merchant ||
     first.resource !== next.resource || first.supportContact !== next.supportContact ||
     first.payout.chain !== next.payout?.chain || first.payout.network !== next.payout.network ||
@@ -130,7 +130,7 @@ export class ZenvoyCheckout extends HTMLElement {
       if (nonce) {
         invoiceMemo(nonce);
         invoice = structuredClone(await readWithTimeout(source, nonce));
-        if (!this.isConnected || options !== this.#options) return;
+        if (this.#stopped || !this.isConnected || options !== this.#options) return;
         // Only a valid first read may establish the terms. On later reads
         // even a malformed replacement must stop the checkout.
         if (invoice && !this.#quote) validateInvoice(invoice, nonce);
@@ -146,7 +146,7 @@ export class ZenvoyCheckout extends HTMLElement {
       issue = error instanceof MemoTooLong ? "INVALID_MEMO"
         : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
     }
-    if (!this.isConnected || options !== this.#options) return;
+    if (this.#stopped || !this.isConnected || options !== this.#options) return;
     if (invoice && this.#progress && regressed(this.#progress, invoice)) {
       invoice = null;
       issue = "REGRESSED";
@@ -233,8 +233,12 @@ export class ZenvoyCheckout extends HTMLElement {
         href: payable ? uri(preparePayment(invoice, nonce, now)) : "",
         review: route => this.#review(invoice, route),
       };
+      if (!payable && (invoice.state === "CREATED" || invoice.state === "UNDERPAID")) {
+        this.#invoice = { ...invoice, state: "EXPIRED" };
+        window.clearInterval(this.#poll);
+      }
       view = invoice.state === "CREATED" && payable ? checkout(invoice, actions)
-        : statusView(invoice, actions, !payable && (invoice.state === "CREATED" || invoice.state === "UNDERPAID"));
+        : statusView(this.#invoice!, actions);
       if (payable) {
         this.#deadline = window.setTimeout(() => this.#render(),
           Math.min(2_147_483_647, Math.max(0, invoice.expiresAt - Date.now())));

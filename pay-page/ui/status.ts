@@ -115,13 +115,13 @@ function exception(invoice: Invoice, actions: Actions) {
   return card;
 }
 
-export function statusView(invoice: Invoice, actions: Actions, cutoff: boolean) {
+export function statusView(invoice: Invoice, actions: Actions) {
   switch (invoice.state) {
     case "SETTLED": return settled(invoice, actions);
     case "SEEN":
     case "CONFIRMED":
     case "SETTLING": return progress(invoice, actions);
-    case "UNDERPAID": return cutoff ? exception(invoice, actions) : underpaid(invoice, actions);
+    case "UNDERPAID": return underpaid(invoice, actions);
     default: return exception(invoice, actions);
   }
 }
