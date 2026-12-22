@@ -1,0 +1,12 @@
+{
+  "source": {
+    "repository": "deegalabs/zenvoy402",
+    "commit": "2ac392797609031090a56335c385b3e3009a5d57",
+    "path": "crates/zenvoy-x402/tests/fixtures/cipherpay/settlement-failure.json"
+  },
+  "kind": "settlement",
+  "body": {
+    "success": false,
+    "errorReason": "payment not found"
+  }
+}

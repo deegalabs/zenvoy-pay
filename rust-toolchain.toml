@@ -1,0 +1,5 @@
+[toolchain]
+# Exact pin for reproducible builds across machines and CI. Bump deliberately in
+# its own commit. The minimum supported version stays `rust-version = "1.91"` in Cargo.toml.
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]

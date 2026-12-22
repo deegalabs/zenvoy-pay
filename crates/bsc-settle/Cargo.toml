@@ -1,0 +1,14 @@
+[package]
+name = "bsc-settle"
+description = "Settlement adapter for BSC testnet. The only crate where EVM code may live."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pay-core.workspace = true
+
+[lints]
+workspace = true

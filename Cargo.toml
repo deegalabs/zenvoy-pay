@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/deegalabs/zenvoy-pay"
+publish = false
+
+[workspace.dependencies]
+# Zcash stack: exact pins, equal to Zenvoy402's (compared weekly by .github/workflows/weekly.yml).
+# Bump them in both repositories, together. The `tor` feature Zenvoy402 enables is left out: this
+# service does not use Tor.
+zcash_client_backend = { version = "=0.26.0", features = ["lightwalletd-tonic", "lightwalletd-tonic-tls-webpki-roots", "orchard", "sync"] }
+zcash_client_sqlite = { version = "=0.24.0", features = ["orchard"] }
+zcash_keys = { version = "=0.18.1", features = ["orchard", "sapling"] }
+orchard = "=0.17.0"
+
+# Runtime / plumbing
+axum = "0.8"
+# aws_lc_rs + prefer-post-quantum: the process provider offers X25519MLKEM768 first (pay-core `tls`).
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
+rusqlite = "0.37" # must match zcash_client_sqlite
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Request digests and MACs
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2.6"
+zeroize = "1"
+rustix = { version = "1", features = ["fs", "process"] }
+
+# Errors, CLI, logging. clap's `env` feature stays off: no argument may come from the environment.
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+tracing = "0.1"
+
+# Dev
+tempfile = "3"
+toml = "0.9"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+
+pay-core = { path = "crates/core" }
+
+# EVM crates are not listed here on purpose: they may appear only in crates/bsc-settle/Cargo.toml
+# (crates/core/tests/evm_boundary.rs).
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+debug = false

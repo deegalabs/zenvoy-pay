@@ -1,0 +1,54 @@
+name: Weekly
+
+# What changes without a pull request here: Zenvoy402's pins, and the advisory database.
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: here
+          persist-credentials: false
+      # Without the read token the job must fail, not pass unchecked.
+      - name: The read token is set
+        env:
+          TOKEN: ${{ secrets.ZENVOY402_READ_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::set the secret ZENVOY402_READ_TOKEN (read-only, contents of zenvoy402)"
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: deegalabs/zenvoy402
+          token: ${{ secrets.ZENVOY402_READ_TOKEN }}
+          path: zenvoy402
+          persist-credentials: false
+          sparse-checkout: |
+            /Cargo.toml
+            /rust-toolchain.toml
+          sparse-checkout-cone-mode: false
+      - name: Compare
+        run: here/.github/ci/compare-pins.py here zenvoy402
+
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check
+        run: |
+          .github/ci/install-cargo-tools.sh "$RUNNER_TEMP/bin"
+          "$RUNNER_TEMP/bin/cargo-deny" --all-features check advisories
+          "$RUNNER_TEMP/bin/cargo-audit" audit

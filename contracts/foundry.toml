@@ -1,0 +1,15 @@
+# solc and OpenZeppelin versions: docs/adr/0001-scope.md.
+[profile.default]
+src = "src"
+test = "test"
+libs = ["lib"]
+solc_version = "0.8.39"
+# Explicit, so a compiler default never moves ahead of the chain.
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+auto_detect_remappings = false
+remappings = [
+  "forge-std/=lib/forge-std/src/",
+  "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+]
