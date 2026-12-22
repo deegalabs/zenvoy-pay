@@ -47,6 +47,10 @@ fn the_keys_are_those_of_the_shared_vectors() {
     for vector in vectors {
         let hash = nonce_hash(text(vector, "nonce"));
         assert_eq!(hash, word(vector, "nonce_hash"));
+        let chain = ChainId::new(vector["chain_id"].as_u64().unwrap()).unwrap();
+        let contract = text(vector, "merchant").parse().unwrap();
+        let fake = FakeSettlement::new(chain, contract, 0);
+        assert_eq!(fake.nonce_hash(text(vector, "nonce")), hash);
         check_keys(vector);
     }
     // A payout made on BSC testnet: its nonce was not kept.

@@ -47,6 +47,26 @@ async fn the_owners_key_is_refused_and_the_settlers_key_starts() {
     assert!(matches!(refused, ConnectError::SettlerIsOwner(_)));
 }
 
+/// `tests/keys.rs` checks the functions; this checks that the adapter hands their answers on.
+#[tokio::test]
+async fn the_adapter_gives_the_keys_of_the_shared_vectors() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    let file: serde_json::Value =
+        serde_json::from_str(include_str!("../../../spec/vectors/keys.json")).unwrap();
+    let text = |hash: [u8; 32]| format!("0x{}", hex::encode(hash));
+    let mut checked = 0;
+    for vector in file["vectors"].as_array().unwrap() {
+        if vector["chain_id"] == 97 {
+            let hash = chain.nonce_hash(vector["nonce"].as_str().unwrap());
+            assert_eq!(text(hash), vector["nonce_hash"]);
+            assert_eq!(text(chain.invoice_key(&hash)), vector["invoice_key"]);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 3);
+}
+
 #[tokio::test]
 async fn a_key_that_is_not_the_contracts_settler_is_refused_with_both_addresses() {
     let node = Node::start();
