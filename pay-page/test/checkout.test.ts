@@ -95,6 +95,12 @@ test("polls render each state and announce changes, including settlement evidenc
     const live = view.querySelector(".announcements");
     assert.equal(live.attributes.get("aria-live"), "polite");
     assert.equal(live.textContent, titles[index]);
+    // Captions and badges are uppercased by the stylesheet.
+    for (const selector of [".label", ".tag"]) {
+      for (const node of view.querySelectorAll(selector)) {
+        assert.ok(!states.some(code => code === node.textContent.toUpperCase()), node.textContent);
+      }
+    }
     assert.doesNotMatch(view.textContent, /CREATED|SEEN|CONFIRMED|SETTLING|SETTLED|EXPIRED|UNDERPAID|FAILED_PAYOUT|Prepare payout|Check amount|Await .* event|sendTransaction|After cutoff/);
     if (state === "CREATED") {
       assert.equal(view.querySelector("a"), undefined);
@@ -297,8 +303,13 @@ test("deadlines show both calendar dates and support comes from the invoice", as
   view.clickButton("Pay with NoirWallet");
   assert.ok(view.querySelector("dialog").textContent.includes(expiry));
   for (const state of ["EXPIRED", "FAILED_PAYOUT"]) {
-    const { view } = await mount("state=" + state);
+    const { view, options } = await mount("state=" + state);
     assert.match(view.textContent, /support@example.com/);
+    const invoice = (await options.source.get(sampleNonce))!;
+    options.source = { async get() { return { ...invoice, supportContact: undefined }; } };
+    poll();
+    await setImmediate();
+    assert.match(view.textContent, /\[merchant support contact\]/);
   }
 });
 
