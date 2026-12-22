@@ -33,7 +33,7 @@ Nothing on chain.
 | RUSTSEC-2026-0387 applies to the `alloy` signer. In the x86_64 release builds tested (`rustc` 1.99.1), no branch inside the listed subtraction depended on a secret; the note records a branch next to it that does, and a decision that is still open | [`ct.txt`](../spikes/alloy-fallback/output/ct.txt), [`neg-disassembly.txt`](../spikes/alloy-fallback/output/neg-disassembly.txt) ([note](../docs/spikes/2026-12-22-alloy-signer-timing-advisory.md)) | `alloy-ct` | 2026-12-22 |
 | BSC testnet mines legacy (type 0) transactions | the nine transactions of M2 ([note](../docs/spikes/2026-12-22-bsc-testnet-legacy-transactions.md)) | `receipt` | 2026-12-22 |
 | BSC testnet runs `PUSH0` and the `cancun` opcodes `MCOPY`, `TSTORE` and `TLOAD`, and refuses an undefined opcode | simulated calls, nothing sent ([note](../docs/spikes/2026-12-22-bsc-testnet-evm-target.md)) | `opcodes` | 2026-12-22 |
-| A person can pay from NoirWallet or from a ZIP-321 QR code, with the memo | no proof yet: a Zcash testnet payment made that way, and its note | | |
+| Not shown yet: a person pays from NoirWallet or from a ZIP-321 QR code, with the memo | no proof yet | a Zcash testnet payment made that way, and its note | |
 
 ## M2: contract and payout
 
