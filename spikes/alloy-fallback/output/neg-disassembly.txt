@@ -1,0 +1,46 @@
+0000000000030b50 <<k256::arithmetic::scalar::Scalar as core::ops::arith::Neg>::neg>:
+   30b50:	push   %rbx
+   30b51:	mov    (%rsi),%rdx
+   30b54:	mov    0x8(%rsi),%rcx
+   30b58:	mov    0x10(%rsi),%r8
+   30b5c:	xor    %r10d,%r10d
+   30b5f:	movabs $0xbfd25e8cd0364141,%r9
+   30b69:	sub    %rdx,%r9
+   30b6c:	sbb    %r10,%r10
+   30b6f:	mov    %r10,%rax
+   30b72:	sub    %rcx,%rax
+   30b75:	sbb    $0x0,%r10
+   30b79:	movabs $0xbaaedce6af48a03b,%r11
+   30b83:	add    %rax,%r11
+   30b86:	adc    $0x0,%r10
+   30b8a:	sar    $0x3f,%r10
+   30b8e:	mov    %r10,%rbx
+   30b91:	sub    %r8,%rbx
+   30b94:	sbb    $0x0,%r10
+   30b98:	mov    %rdi,%rax
+   30b9b:	add    $0xfffffffffffffffe,%rbx
+   30b9f:	adc    $0x0,%r10
+   30ba3:	mov    0x18(%rsi),%rsi
+   30ba7:	sar    $0x3f,%r10
+   30bab:	mov    %rsi,%rdi
+   30bae:	not    %rdi
+   30bb1:	add    %r10,%rdi
+   30bb4:	or     %rdx,%rcx
+   30bb7:	or     %r8,%rcx
+   30bba:	or     %rsi,%rcx
+   30bbd:	mov    %r9,(%rax)
+   30bc0:	mov    %r11,0x8(%rax)
+   30bc4:	mov    %rbx,0x10(%rax)
+   30bc8:	mov    %rdi,0x18(%rax)
+   30bcc:	je     30bd0 <<k256::arithmetic::scalar::Scalar as core::ops::arith::Neg>::neg+0x80>
+   30bce:	pop    %rbx
+   30bcf:	ret
+   30bd0:	xorps  %xmm0,%xmm0
+   30bd3:	movups %xmm0,0x10(%rax)
+   30bd7:	movups %xmm0,(%rax)
+   30bda:	pop    %rbx
+   30bdb:	ret
+   30bdc:	int3
+   30bdd:	int3
+   30bde:	int3
+   30bdf:	int3

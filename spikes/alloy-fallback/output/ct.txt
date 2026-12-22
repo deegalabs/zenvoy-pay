@@ -1,0 +1,142 @@
+# 2026-12-22T07:16:38Z
+# rustc 1.99.1 (58cf8f9c3 2026-10-13)
+# host: x86_64-unknown-linux-gnu
+# LLVM version: 23.1.1
+# valgrind-3.22.0
+# alloy-signer-local v2.9.0 
+# crypto-bigint v0.5.5 generic-array,rand_core,zeroize
+# ecdsa v0.16.9 alloc,arithmetic,der,digest,hazmat,rfc6979,signing,spki,std,verifying
+# elliptic-curve v0.13.8 alloc,arithmetic,digest,ff,group,hazmat,sec1,std
+# k256 v0.13.4 alloc,arithmetic,digest,ecdsa,ecdsa-core,sha2,sha256,std
+# rfc6979 v0.4.0 
+# count, kind, call stack from the innermost source line
+## opt-level 3, control: ERROR SUMMARY: 1206 errors from 6 contexts
+2 branch | ::invert_vartime scalar.rs:440 < ct::main ct.rs:74
+2 branch | ::invert_vartime scalar.rs:468 < ct::main ct.rs:74
+1 branch | ::invert_vartime scalar.rs:442 < ct::main ct.rs:74
+1 branch | ::invert_vartime scalar.rs:455 < ct::main ct.rs:74
+## opt-level 3, load: ERROR SUMMARY: 5 errors from 5 contexts
+1 branch | from src/lib.rs:663 < from_bytes src/secret_key.rs:146 < ::from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45 < from_bytes src/private_key.rs:38 < ct::main ct.rs:61
+1 branch | from_bytes src/secret_key.rs:148 < ::from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45 < from_bytes src/private_key.rs:38 < ct::main ct.rs:61
+1 branch | UnknownInlinedFun src/limb/cmp.rs:38 < UnknownInlinedFun src/uint/cmp.rs:42 < UnknownInlinedFun src/uint/neg_mod.rs:9 < UnknownInlinedFun scalar.rs:97 < UnknownInlinedFun scalar.rs:533 < {closure#0} mul.rs:323 < {closure#0} library/core/src/iter/traits/iterator.rs:884 < {closure#0} library/core/src/iter/adapters/enumerate.rs:140 < fold library/core/src/slice/iter/macros.rs:274 < fold library/core/src/iter/adapters/enumerate.rs:146 < for_each library/core/src/iter/traits/iterator.rs:887 < k256::arithmetic::mul::lincomb mul.rs:317 < lincomb_ext mul.rs:291 < mul mul.rs:414 < ::mul mul.rs:437 < from_secret_scalar src/public_key.rs:115 < from src/signing.rs:418 < into library/core/src/convert/mod.rs:781 < from src/signing.rs:446 < from src/signing.rs:435
+1 branch | UnknownInlinedFun src/limb/cmp.rs:38 < UnknownInlinedFun src/uint/cmp.rs:42 < UnknownInlinedFun src/uint/neg_mod.rs:9 < UnknownInlinedFun scalar.rs:97 < UnknownInlinedFun scalar.rs:533 < {closure#0} mul.rs:324 < {closure#0} library/core/src/iter/traits/iterator.rs:884 < {closure#0} library/core/src/iter/adapters/enumerate.rs:140 < fold library/core/src/slice/iter/macros.rs:274 < fold library/core/src/iter/adapters/enumerate.rs:146 < for_each library/core/src/iter/traits/iterator.rs:887 < k256::arithmetic::mul::lincomb mul.rs:317 < lincomb_ext mul.rs:291 < mul mul.rs:414 < ::mul mul.rs:437 < from_secret_scalar src/public_key.rs:115 < from src/signing.rs:418 < into library/core/src/convert/mod.rs:781 < from src/signing.rs:446 < from src/signing.rs:435
+1 branch | from_u8 src/point.rs:492 < tag src/point.rs:193 < len src/point.rs:151 < as_bytes src/point.rs:156 < public_key_to_address src/utils.rs:18 < secret_key_to_address src/utils.rs:10 < from_signing_key src/private_key.rs:28 < call_once library/core/src/ops/function.rs:250 < map library/core/src/result.rs:837 < from_field_bytes src/private_key.rs:45 < from_bytes src/private_key.rs:38 < ct::main ct.rs:61
+## opt-level 3, loadhex: ERROR SUMMARY: 7 errors from 7 contexts
+1 branch | strip_prefix lib.rs:725 < const_hex::decode_to_slice_inner lib.rs:693 < decode_to_array_inner src/lib.rs:598 < decode_to_array src/lib.rs:603 < ::from_str private_key.rs:238 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | decode_checked_unaligned_chunks generic.rs:643 < const_hex::arch::x86::decode_check x86.rs:189 < decode_checked x86.rs:164 < decode_checked lib.rs:708 < const_hex::decode_to_slice_inner lib.rs:698 < decode_to_array_inner src/lib.rs:598 < decode_to_array src/lib.rs:603 < ::from_str private_key.rs:238 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | from src/lib.rs:663 < from_bytes src/secret_key.rs:146 < from_slice src/secret_key.rs:163 < from_slice src/signing.rs:100 < from_slice private_key.rs:53 < ::from_str private_key.rs:239 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | from_bytes src/secret_key.rs:148 < from_slice src/secret_key.rs:163 < from_slice src/signing.rs:100 < from_slice private_key.rs:53 < ::from_str private_key.rs:239 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | UnknownInlinedFun src/limb/cmp.rs:38 < UnknownInlinedFun src/uint/cmp.rs:42 < UnknownInlinedFun src/uint/neg_mod.rs:9 < UnknownInlinedFun scalar.rs:97 < UnknownInlinedFun scalar.rs:533 < {closure#0} mul.rs:323 < {closure#0} library/core/src/iter/traits/iterator.rs:884 < {closure#0} library/core/src/iter/adapters/enumerate.rs:140 < fold library/core/src/slice/iter/macros.rs:274 < fold library/core/src/iter/adapters/enumerate.rs:146 < for_each library/core/src/iter/traits/iterator.rs:887 < k256::arithmetic::mul::lincomb mul.rs:317 < lincomb_ext mul.rs:291 < mul mul.rs:414 < ::mul mul.rs:437 < from_secret_scalar src/public_key.rs:115 < from src/signing.rs:418 < into library/core/src/convert/mod.rs:781 < from src/signing.rs:446 < from src/signing.rs:435
+1 branch | UnknownInlinedFun src/limb/cmp.rs:38 < UnknownInlinedFun src/uint/cmp.rs:42 < UnknownInlinedFun src/uint/neg_mod.rs:9 < UnknownInlinedFun scalar.rs:97 < UnknownInlinedFun scalar.rs:533 < {closure#0} mul.rs:324 < {closure#0} library/core/src/iter/traits/iterator.rs:884 < {closure#0} library/core/src/iter/adapters/enumerate.rs:140 < fold library/core/src/slice/iter/macros.rs:274 < fold library/core/src/iter/adapters/enumerate.rs:146 < for_each library/core/src/iter/traits/iterator.rs:887 < k256::arithmetic::mul::lincomb mul.rs:317 < lincomb_ext mul.rs:291 < mul mul.rs:414 < ::mul mul.rs:437 < from_secret_scalar src/public_key.rs:115 < from src/signing.rs:418 < into library/core/src/convert/mod.rs:781 < from src/signing.rs:446 < from src/signing.rs:435
+1 branch | from_u8 src/point.rs:492 < tag src/point.rs:193 < len src/point.rs:151 < as_bytes src/point.rs:156 < public_key_to_address src/utils.rs:18 < secret_key_to_address src/utils.rs:10 < from_signing_key private_key.rs:28 < call_once library/core/src/ops/function.rs:250 < map library/core/src/result.rs:837 < from_slice private_key.rs:53 < ::from_str private_key.rs:239 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+## opt-level 3, sign: ERROR SUMMARY: 1082 errors from 18 contexts
+2 branch | from_scalars src/lib.rs:254 < sign_prehashed src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | generate_k src/lib.rs:82 < try_sign_prehashed_rfc6979 src/hazmat.rs:103 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < try_sign_prehashed_rfc6979 src/hazmat.rs:109 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | sign_prehashed src/hazmat.rs:235 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | from src/lib.rs:663 < sign_prehashed src/hazmat.rs:242 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | UnknownInlinedFun src/limb/cmp.rs:38 < UnknownInlinedFun src/uint/cmp.rs:42 < UnknownInlinedFun src/uint/neg_mod.rs:9 < UnknownInlinedFun scalar.rs:97 < UnknownInlinedFun scalar.rs:533 < {closure#0} mul.rs:323 < {closure#0} library/core/src/iter/traits/iterator.rs:884 < {closure#0} library/core/src/iter/adapters/enumerate.rs:140 < fold library/core/src/slice/iter/macros.rs:274 < fold library/core/src/iter/adapters/enumerate.rs:146 < for_each library/core/src/iter/traits/iterator.rs:887 < k256::arithmetic::mul::lincomb mul.rs:317 < lincomb_ext mul.rs:291 < mul mul.rs:414 < mul mul.rs:437 < ::mul_by_generator mul.rs:389 < sign_prehashed src/hazmat.rs:245 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184
+1 branch | UnknownInlinedFun src/limb/cmp.rs:38 < UnknownInlinedFun src/uint/cmp.rs:42 < UnknownInlinedFun src/uint/neg_mod.rs:9 < UnknownInlinedFun scalar.rs:97 < UnknownInlinedFun scalar.rs:533 < {closure#0} mul.rs:324 < {closure#0} library/core/src/iter/traits/iterator.rs:884 < {closure#0} library/core/src/iter/adapters/enumerate.rs:140 < fold library/core/src/slice/iter/macros.rs:274 < fold library/core/src/iter/adapters/enumerate.rs:146 < for_each library/core/src/iter/traits/iterator.rs:887 < k256::arithmetic::mul::lincomb mul.rs:317 < lincomb_ext mul.rs:291 < mul mul.rs:414 < mul mul.rs:437 < ::mul_by_generator mul.rs:389 < sign_prehashed src/hazmat.rs:245 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184
+1 branch | from src/lib.rs:663 < from_slice src/scalar/primitive.rs:87 < from_scalars src/lib.rs:251 < sign_prehashed src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | from src/lib.rs:663 < from_slice src/scalar/primitive.rs:87 < from_scalars src/lib.rs:252 < sign_prehashed src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < s src/lib.rs:306 < try_sign_prehashed src/ecdsa.rs:193 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < s src/lib.rs:306 < normalize_s src/lib.rs:319 < try_sign_prehashed src/ecdsa.rs:194 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | normalize_s src/lib.rs:321 < try_sign_prehashed src/ecdsa.rs:194 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < r src/lib.rs:301 < ::from_signature_and_parity sig.rs:286 < into library/core/src/convert/mod.rs:781 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < s src/lib.rs:306 < ::from_signature_and_parity sig.rs:287 < into library/core/src/convert/mod.rs:781 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap library/core/src/result.rs:1230 < ct::main ct.rs:53
+1 branch | ct_is_nonzero src/limb/cmp.rs:38 < ct_is_nonzero src/uint/cmp.rs:42 < neg_mod src/uint/neg_mod.rs:9 < negate scalar.rs:97 < ::neg scalar.rs:533 < neg src/scalar/nonzero.rs:209 < normalize_s src/lib.rs:323 < try_sign_prehashed src/ecdsa.rs:194 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < from src/scalar/nonzero.rs:147 < from src/scalar/nonzero.rs:138 < normalize_s src/lib.rs:323 < try_sign_prehashed src/ecdsa.rs:194 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+## opt-level 3, fat LTO, one codegen unit, control: ERROR SUMMARY: 1206 errors from 5 contexts
+2 branch | UnknownInlinedFun src/arithmetic/scalar.rs:468 < ct::main ct.rs:74
+1 branch | UnknownInlinedFun src/arithmetic/scalar.rs:440 < ct::main ct.rs:74
+1 branch | UnknownInlinedFun src/arithmetic/scalar.rs:442 < ct::main ct.rs:74
+1 branch | UnknownInlinedFun src/arithmetic/scalar.rs:455 < ct::main ct.rs:74
+## opt-level 3, fat LTO, one codegen unit, load: ERROR SUMMARY: 3 errors from 3 contexts
+1 branch | from src/lib.rs:663 < from_bytes src/secret_key.rs:146 < ::from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45 < from_bytes src/private_key.rs:38 < ct::main ct.rs:61
+1 branch | from_bytes src/secret_key.rs:148 < ::from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45 < from_bytes src/private_key.rs:38 < ct::main ct.rs:61
+1 branch | from_u8 src/point.rs:492 < tag src/point.rs:193 < len src/point.rs:151 < as_bytes src/point.rs:156 < public_key_to_address src/utils.rs:18 < secret_key_to_address src/utils.rs:10 < from_signing_key src/private_key.rs:28 < call_once library/core/src/ops/function.rs:250 < map library/core/src/result.rs:837 < from_field_bytes src/private_key.rs:45 < from_bytes src/private_key.rs:38 < ct::main ct.rs:61
+## opt-level 3, fat LTO, one codegen unit, loadhex: ERROR SUMMARY: 6 errors from 6 contexts
+1 branch | UnknownInlinedFun src/lib.rs:725 < UnknownInlinedFun src/lib.rs:693 < UnknownInlinedFun src/lib.rs:598 < UnknownInlinedFun src/lib.rs:603 < UnknownInlinedFun src/private_key.rs:238 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | decode_checked_unaligned_chunks generic.rs:643 < const_hex::arch::x86::decode_check x86.rs:189 < UnknownInlinedFun src/arch/x86.rs:164 < UnknownInlinedFun src/lib.rs:708 < UnknownInlinedFun src/lib.rs:698 < UnknownInlinedFun src/lib.rs:598 < UnknownInlinedFun src/lib.rs:603 < UnknownInlinedFun src/private_key.rs:238 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | UnknownInlinedFun src/lib.rs:708 < UnknownInlinedFun src/lib.rs:698 < UnknownInlinedFun src/lib.rs:598 < UnknownInlinedFun src/lib.rs:603 < UnknownInlinedFun src/private_key.rs:238 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | UnknownInlinedFun src/lib.rs:663 < UnknownInlinedFun src/secret_key.rs:146 < UnknownInlinedFun src/secret_key.rs:163 < UnknownInlinedFun src/signing.rs:100 < UnknownInlinedFun src/private_key.rs:53 < UnknownInlinedFun src/private_key.rs:239 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | UnknownInlinedFun src/secret_key.rs:148 < UnknownInlinedFun src/secret_key.rs:163 < UnknownInlinedFun src/signing.rs:100 < UnknownInlinedFun src/private_key.rs:53 < UnknownInlinedFun src/private_key.rs:239 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | UnknownInlinedFun src/point.rs:492 < UnknownInlinedFun src/point.rs:193 < UnknownInlinedFun src/point.rs:151 < UnknownInlinedFun src/point.rs:156 < UnknownInlinedFun src/utils.rs:18 < UnknownInlinedFun src/utils.rs:10 < UnknownInlinedFun src/private_key.rs:28 < UnknownInlinedFun library/core/src/ops/function.rs:250 < UnknownInlinedFun library/core/src/result.rs:837 < UnknownInlinedFun src/private_key.rs:53 < UnknownInlinedFun src/private_key.rs:239 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+## opt-level 3, fat LTO, one codegen unit, sign: ERROR SUMMARY: 890 errors from 15 contexts
+2 branch | from_scalars src/lib.rs:254 < sign_prehashed src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | generate_k src/lib.rs:82 < try_sign_prehashed_rfc6979 src/hazmat.rs:103 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < try_sign_prehashed_rfc6979 src/hazmat.rs:109 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | sign_prehashed src/hazmat.rs:235 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | from src/lib.rs:663 < sign_prehashed src/hazmat.rs:242 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | from src/lib.rs:663 < from_slice src/scalar/primitive.rs:87 < from_scalars src/lib.rs:251 < sign_prehashed src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | from src/lib.rs:663 < from_slice src/scalar/primitive.rs:87 < from_scalars src/lib.rs:252 < sign_prehashed src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < s src/lib.rs:306 < try_sign_prehashed src/ecdsa.rs:193 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < s src/lib.rs:306 < normalize_s src/lib.rs:319 < try_sign_prehashed src/ecdsa.rs:194 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | normalize_s src/lib.rs:321 < try_sign_prehashed src/ecdsa.rs:194 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | UnknownInlinedFun src/lib.rs:701 < UnknownInlinedFun src/lib.rs:301 < UnknownInlinedFun src/signature/sig.rs:286 < UnknownInlinedFun src/signature/sig.rs:80 < into library/core/src/convert/mod.rs:781 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | UnknownInlinedFun src/lib.rs:701 < UnknownInlinedFun src/lib.rs:306 < UnknownInlinedFun src/signature/sig.rs:287 < UnknownInlinedFun src/signature/sig.rs:80 < into library/core/src/convert/mod.rs:781 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | not src/ct_choice.rs:50 < ct_eq src/uint/cmp.rs:62 < ct_eq src/uint/cmp.rs:126 < is_zero src/traits.rs:87 < is_zero src/scalar/primitive.rs:105 < from_scalars src/lib.rs:254 < sign_prehashed src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < from src/scalar/nonzero.rs:147 < from src/scalar/nonzero.rs:138 < normalize_s src/lib.rs:323 < try_sign_prehashed src/ecdsa.rs:194 < try_sign_prehashed_rfc6979 src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+## opt-level s, control: ERROR SUMMARY: 1114 errors from 6 contexts
+2 branch | ::invert_vartime scalar.rs:440 < ct::main ct.rs:74
+2 branch | ::invert_vartime scalar.rs:455 < ct::main ct.rs:74
+1 branch | ::invert_vartime scalar.rs:442 < ct::main ct.rs:74
+1 branch | ::invert_vartime scalar.rs:468 < ct::main ct.rs:74
+## opt-level s, load: ERROR SUMMARY: 4 errors from 4 contexts
+1 branch | ::from src/lib.rs:663 < ::from_bytes src/secret_key.rs:146 < from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45 < ::from_bytes src/private_key.rs:38 < ct::main ct.rs:61
+1 branch | ::from_bytes src/secret_key.rs:148 < from_bytes src/signing.rs:93 < from_field_bytes src/private_key.rs:45 < ::from_bytes src/private_key.rs:38 < ct::main ct.rs:61
+1 branch | from_u8 src/point.rs:492 < ::tag src/point.rs:193 < len src/point.rs:151 < ::as_bytes src/point.rs:156 < public_key_to_address src/utils.rs:18 < secret_key_to_address src/utils.rs:10 < from_signing_key src/private_key.rs:28 < call_once library/core/src/ops/function.rs:250 < map library/core/src/result.rs:837 < from_field_bytes src/private_key.rs:45 < ::from_bytes src/private_key.rs:38 < ct::main ct.rs:61
+1 use | message_len src/point.rs:521 < len src/point.rs:151 < ::as_bytes src/point.rs:156 < public_key_to_address src/utils.rs:18 < secret_key_to_address src/utils.rs:10 < from_signing_key src/private_key.rs:28 < call_once library/core/src/ops/function.rs:250 < map library/core/src/result.rs:837 < from_field_bytes src/private_key.rs:45 < ::from_bytes src/private_key.rs:38 < ct::main ct.rs:61
+## opt-level s, loadhex: ERROR SUMMARY: 6 errors from 6 contexts
+1 branch | strip_prefix lib.rs:725 < const_hex::decode_to_slice_inner lib.rs:693 < const_hex::decode_to_array::decode src/lib.rs:598 < decode_to_array src/lib.rs:603 < ::from_str private_key.rs:238 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | decode_checked_unaligned_chunks generic.rs:643 < const_hex::arch::x86::decode_check x86.rs:189 < decode_checked x86.rs:164 < decode_checked lib.rs:708 < const_hex::decode_to_slice_inner lib.rs:698 < const_hex::decode_to_array::decode src/lib.rs:598 < decode_to_array src/lib.rs:603 < ::from_str private_key.rs:238 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | ::from src/lib.rs:663 < ::from_bytes src/secret_key.rs:146 < ::from_slice src/secret_key.rs:163 < ::from_slice src/signing.rs:100 < from_slice private_key.rs:53 < ::from_str private_key.rs:239 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | ::from_bytes src/secret_key.rs:148 < ::from_slice src/secret_key.rs:163 < ::from_slice src/signing.rs:100 < from_slice private_key.rs:53 < ::from_str private_key.rs:239 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 branch | from_u8 src/point.rs:492 < ::tag src/point.rs:193 < len src/point.rs:151 < ::as_bytes src/point.rs:156 < public_key_to_address src/utils.rs:18 < secret_key_to_address src/utils.rs:10 < from_signing_key private_key.rs:28 < call_once library/core/src/ops/function.rs:250 < map library/core/src/result.rs:837 < from_slice private_key.rs:53 < ::from_str private_key.rs:239 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+1 use | message_len src/point.rs:521 < len src/point.rs:151 < ::as_bytes src/point.rs:156 < public_key_to_address src/utils.rs:18 < secret_key_to_address src/utils.rs:10 < from_signing_key private_key.rs:28 < call_once library/core/src/ops/function.rs:250 < map library/core/src/result.rs:837 < from_slice private_key.rs:53 < ::from_str private_key.rs:239 < parse library/core/src/str/mod.rs:2783 < ct::main ct.rs:68
+## opt-level s, sign: ERROR SUMMARY: 989 errors from 16 contexts
+2 branch |  src/lib.rs:254 < ecdsa::hazmat::sign_prehashed:: src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 <  src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | generate_k src/lib.rs:82 <  src/hazmat.rs:103 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 <  src/hazmat.rs:109 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | ecdsa::hazmat::sign_prehashed:: src/hazmat.rs:235 < try_sign_prehashed src/ecdsa.rs:192 <  src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | UnknownInlinedFun src/lib.rs:663 < ecdsa::hazmat::sign_prehashed:: src/hazmat.rs:242 < try_sign_prehashed src/ecdsa.rs:192 <  src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | from src/lib.rs:663 < ::from_slice src/scalar/primitive.rs:87 <  src/lib.rs:251 < ecdsa::hazmat::sign_prehashed:: src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 <  src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | from src/lib.rs:663 < ::from_slice src/scalar/primitive.rs:87 <  src/lib.rs:252 < ecdsa::hazmat::sign_prehashed:: src/hazmat.rs:256 < try_sign_prehashed src/ecdsa.rs:192 <  src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < ::s src/lib.rs:306 < try_sign_prehashed src/ecdsa.rs:193 <  src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < ::s src/lib.rs:306 < normalize_s src/lib.rs:319 < try_sign_prehashed src/ecdsa.rs:194 <  src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | normalize_s src/lib.rs:321 < try_sign_prehashed src/ecdsa.rs:194 <  src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 use | unwrap_or library/core/src/option.rs:0 < try_sign_prehashed src/ecdsa.rs:194 <  src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < ::r src/lib.rs:301 < ::from_signature_and_parity sig.rs:286 < ::from sig.rs:80 < into library/core/src/convert/mod.rs:781 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < ::s src/lib.rs:306 < ::from_signature_and_parity sig.rs:287 < ::from sig.rs:80 < into library/core/src/convert/mod.rs:781 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+1 branch | unwrap library/core/src/result.rs:1230 < ct::main ct.rs:53
+1 branch | unwrap src/lib.rs:701 < from src/scalar/nonzero.rs:147 < from src/scalar/nonzero.rs:138 < normalize_s src/lib.rs:323 < try_sign_prehashed src/ecdsa.rs:194 <  src/hazmat.rs:111 < sign_prehash_recoverable src/recovery.rs:184 < sign_prehash src/recovery.rs:225 < sign_hash_sync src/lib.rs:122 < ct::main ct.rs:53
+## opt-level 3, overflow checks on (by file), control: ERROR SUMMARY: 1206 errors from 7 contexts
+7 branch | scalar.rs
+## opt-level 3, overflow checks on (by file), load: ERROR SUMMARY: 42665 errors from 5215 contexts
+5193 branch | field_5x52.rs
+10 branch | mul.rs
+5 branch | wide64.rs
+3 branch | src/lib.rs
+2 branch | src/limb/cmp.rs
+1 branch | src/secret_key.rs
+1 branch | src/point.rs
+## opt-level 3, overflow checks on (by file), loadhex: ERROR SUMMARY: 42667 errors from 5217 contexts
+5193 branch | field_5x52.rs
+10 branch | mul.rs
+5 branch | wide64.rs
+3 branch | src/lib.rs
+2 branch | src/limb/cmp.rs
+1 branch | lib.rs
+1 branch | generic.rs
+1 branch | src/secret_key.rs
+1 branch | src/point.rs
+## opt-level 3, overflow checks on (by file), sign: ERROR SUMMARY: 2752634 errors from 5470 contexts
+5198 branch | field_5x52.rs
+242 branch | wide64.rs
+15 branch | src/lib.rs
+10 branch | mul.rs
+2 branch | src/limb/cmp.rs
+1 branch | src/hazmat.rs
+1 branch | library/core/src/result.rs
+1 branch | src/uint/neg_mod.rs
