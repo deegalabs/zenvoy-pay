@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.39;
+
+import {Test, Vm} from "forge-std/Test.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {MockStablecoin} from "../src/MockStablecoin.sol";
+import {Settlement} from "../src/Settlement.sol";
+
+/// @dev Returns false instead of reverting, as some deployed tokens do.
+contract FalseReturningToken {
+    function transfer(address, uint256) external pure returns (bool) {
+        return false;
+    }
+}
+
+contract SettlementTest is Test {
+    uint256 internal constant CHAIN = 97;
+    uint256 internal constant CAP = 100e18;
+    uint256 internal constant FLOAT = 1_000e18;
+    bytes32 internal constant NONCE_HASH = keccak256("nonce-a");
+
+    address internal owner = makeAddr("owner");
+    address internal settler = makeAddr("settler");
+    address internal merchant = makeAddr("merchant");
+    address internal merchant2 = makeAddr("merchant2");
+    address internal stranger = makeAddr("stranger");
+
+    MockStablecoin internal token;
+    Settlement internal settlement;
+
+    function setUp() public {
+        vm.chainId(CHAIN);
+        vm.warp(1_800_000_000);
+        token = new MockStablecoin(FLOAT);
+        settlement = new Settlement(token, settler, owner, CAP);
+        require(token.transfer(address(settlement), FLOAT));
+        vm.startPrank(owner);
+        settlement.registerMerchant(merchant);
+        settlement.registerMerchant(merchant2);
+        vm.stopPrank();
+    }
+
+    function _settle(bytes32 nonceHash, address to, uint256 amount) internal {
+        vm.prank(settler);
+        settlement.settle(nonceHash, CHAIN, to, amount);
+    }
+
+    // --- payment ---
+
+    function test_settle_paysMerchantAndMarksInvoice() public {
+        bytes32 key = settlement.invoiceKey(NONCE_HASH, CHAIN);
+        assertFalse(settlement.settled(key));
+        _settle(NONCE_HASH, merchant, 5e18);
+        assertTrue(settlement.settled(key));
+        assertEq(token.balanceOf(merchant), 5e18);
+        assertEq(token.balanceOf(address(settlement)), FLOAT - 5e18);
+    }
+
+    /// @dev Vector computed outside Solidity, with `cast keccak` and `cast abi-encode`.
+    function test_invoiceKey_matchesVector() public view {
+        bytes32 nonceHash = keccak256(bytes("zenvoy-test-nonce-0001"));
+        assertEq(nonceHash, 0xc21e6e5c72ecfe01cbaf78341025a9790ab096473b81c692c70eb668de0605b0);
+        assertEq(
+            settlement.invoiceKey(nonceHash, 97), 0xe70c04f79e0e57cc01480870e63c6f87335422b64c7c0138822dce1ddb2f82cc
+        );
+    }
+
+    /// @dev The whole log is compared, so an added field fails here.
+    function test_settle_emitsExactlyKeyMerchantAmount() public {
+        vm.recordLogs();
+        _settle(NONCE_HASH, merchant, 5e18);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 2, "Settled and Transfer only");
+        Vm.Log memory log = logs[0];
+        assertEq(log.emitter, address(settlement));
+        assertEq(log.topics.length, 3);
+        assertEq(log.topics[0], keccak256("Settled(bytes32,address,uint256)"));
+        assertEq(log.topics[1], keccak256(abi.encode(NONCE_HASH, CHAIN)));
+        assertEq(log.topics[2], bytes32(uint256(uint160(merchant))));
+        assertEq(log.data, abi.encode(uint256(5e18)));
+    }
+
+    function test_settle_sameMerchantAndAmountForTwoInvoices() public {
+        _settle(NONCE_HASH, merchant, 5e18);
+        _settle(keccak256("nonce-b"), merchant, 5e18);
+        assertEq(token.balanceOf(merchant), 10e18);
+    }
+
+    // --- at most once ---
+
+    function test_settle_duplicateReverts() public {
+        _settle(NONCE_HASH, merchant, 5e18);
+        bytes memory err =
+            abi.encodeWithSelector(Settlement.AlreadySettled.selector, settlement.invoiceKey(NONCE_HASH, CHAIN));
+        vm.expectRevert(err);
+        _settle(NONCE_HASH, merchant, 5e18);
+        vm.expectRevert(err);
+        _settle(NONCE_HASH, merchant2, 5e18);
+        vm.expectRevert(err);
+        _settle(NONCE_HASH, merchant, 1e18);
+        assertEq(token.balanceOf(merchant), 5e18);
+        assertEq(token.balanceOf(merchant2), 0);
+    }
+
+    function test_settle_duplicateStillRevertsOnALaterDay() public {
+        _settle(NONCE_HASH, merchant, 5e18);
+        vm.warp(block.timestamp + 30 days);
+        vm.expectRevert();
+        _settle(NONCE_HASH, merchant, 5e18);
+    }
+
+    function test_settle_wrongChainReverts() public {
+        vm.prank(settler);
+        vm.expectRevert(abi.encodeWithSelector(Settlement.WrongChain.selector, 56));
+        settlement.settle(NONCE_HASH, 56, merchant, 5e18);
+    }
+
+    /// @dev A failed transfer must leave the invoice unpaid and retryable, not marked settled.
+    function test_settle_failedTransferLeavesInvoiceUnsettled() public {
+        _settle(keccak256("nonce-b"), merchant, 1e18);
+        uint256 balance = token.balanceOf(address(settlement));
+        vm.prank(address(settlement));
+        require(token.transfer(stranger, balance));
+        vm.expectRevert();
+        _settle(NONCE_HASH, merchant, 5e18);
+        assertFalse(settlement.settled(settlement.invoiceKey(NONCE_HASH, CHAIN)));
+        assertEq(settlement.paidOnDay(block.timestamp / 1 days), 1e18);
+
+        vm.prank(stranger);
+        require(token.transfer(address(settlement), balance));
+        _settle(NONCE_HASH, merchant, 5e18);
+        assertEq(token.balanceOf(merchant), 6e18);
+    }
+
+    function test_settle_tokenReturningFalseReverts() public {
+        Settlement s = new Settlement(IERC20(address(new FalseReturningToken())), settler, owner, CAP);
+        vm.prank(owner);
+        s.registerMerchant(merchant);
+        vm.prank(settler);
+        vm.expectRevert();
+        s.settle(NONCE_HASH, CHAIN, merchant, 1);
+    }
+
+    // --- who and whom ---
+
+    function test_settle_onlySettler() public {
+        address[3] memory callers = [owner, merchant, stranger];
+        for (uint256 i = 0; i < callers.length; i++) {
+            vm.prank(callers[i]);
+            vm.expectRevert(abi.encodeWithSelector(Settlement.NotSettler.selector, callers[i]));
+            settlement.settle(NONCE_HASH, CHAIN, merchant, 5e18);
+        }
+    }
+
+    function test_settle_unregisteredMerchantReverts() public {
+        vm.expectRevert(abi.encodeWithSelector(Settlement.UnknownMerchant.selector, stranger));
+        _settle(NONCE_HASH, stranger, 5e18);
+    }
+
+    function test_settle_removedMerchantReverts() public {
+        vm.prank(owner);
+        settlement.removeMerchant(merchant);
+        vm.expectRevert(abi.encodeWithSelector(Settlement.UnknownMerchant.selector, merchant));
+        _settle(NONCE_HASH, merchant, 5e18);
+    }
+
+    function test_settle_zeroAmountReverts() public {
+        vm.expectRevert(Settlement.ZeroAmount.selector);
+        _settle(NONCE_HASH, merchant, 0);
+    }
+
+    // --- cap ---
+
+    function test_cap_exactPassesOverRevertsAndNextDayResets() public {
+        // 1_800_000_000 is 08:00 UTC: go to the last second of that day.
+        vm.warp((vm.getBlockTimestamp() / 1 days + 1) * 1 days - 1);
+        _settle(NONCE_HASH, merchant, 60e18);
+        vm.expectRevert(abi.encodeWithSelector(Settlement.DailyCapExceeded.selector, 40e18 + 1, 40e18));
+        _settle(keccak256("nonce-b"), merchant, 40e18 + 1);
+        // The cap is one for the contract, not one per merchant.
+        _settle(keccak256("nonce-b"), merchant2, 40e18);
+        vm.expectRevert(abi.encodeWithSelector(Settlement.DailyCapExceeded.selector, 1, 0));
+        _settle(keccak256("nonce-c"), merchant, 1);
+
+        vm.warp(block.timestamp + 1);
+        _settle(keccak256("nonce-c"), merchant, CAP);
+        assertEq(token.balanceOf(merchant), 160e18);
+    }
+
+    /// @dev Lowering the cap below what was already paid today must refuse cleanly, not underflow.
+    function test_cap_loweredBelowPaidTodayReverts() public {
+        _settle(NONCE_HASH, merchant, 60e18);
+        vm.prank(owner);
+        settlement.setDailyCap(10e18);
+        vm.expectRevert(abi.encodeWithSelector(Settlement.DailyCapExceeded.selector, 1, 0));
+        _settle(keccak256("nonce-b"), merchant, 1);
+    }
+
+    function test_cap_hugeAmountReverts() public {
+        _settle(NONCE_HASH, merchant, 1);
+        vm.expectRevert(abi.encodeWithSelector(Settlement.DailyCapExceeded.selector, type(uint256).max, CAP - 1));
+        _settle(keccak256("nonce-b"), merchant, type(uint256).max);
+    }
+
+    /// @dev Whatever the amounts, one day never pays more than the cap.
+    function testFuzz_cap_neverExceededInOneDay(uint256[8] memory amounts) public {
+        for (uint256 i = 0; i < amounts.length; i++) {
+            uint256 amount = bound(amounts[i], 1, CAP);
+            vm.prank(settler);
+            try settlement.settle(bytes32(i), CHAIN, merchant, amount) {} catch {}
+        }
+        assertLe(token.balanceOf(merchant), CAP);
+        assertEq(token.balanceOf(merchant), settlement.paidOnDay(block.timestamp / 1 days));
+    }
+
+    // --- pause ---
+
+    function test_pause_blocksSettleUntilUnpaused() public {
+        vm.prank(owner);
+        settlement.pause();
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        _settle(NONCE_HASH, merchant, 5e18);
+        vm.prank(owner);
+        settlement.unpause();
+        _settle(NONCE_HASH, merchant, 5e18);
+        assertEq(token.balanceOf(merchant), 5e18);
+    }
+
+    // --- owner functions ---
+
+    function test_ownerFunctions_revertForEveryoneElse() public {
+        bytes[] memory calls = new bytes[](7);
+        calls[0] = abi.encodeCall(Settlement.registerMerchant, (stranger));
+        calls[1] = abi.encodeCall(Settlement.removeMerchant, (merchant));
+        calls[2] = abi.encodeCall(Settlement.setDailyCap, (type(uint256).max));
+        calls[3] = abi.encodeCall(Settlement.pause, ());
+        calls[4] = abi.encodeCall(Settlement.unpause, ());
+        calls[5] = abi.encodeCall(Ownable.transferOwnership, (stranger));
+        calls[6] = abi.encodeCall(Ownable.renounceOwnership, ());
+        address[3] memory callers = [settler, merchant, stranger];
+        for (uint256 i = 0; i < callers.length; i++) {
+            for (uint256 j = 0; j < calls.length; j++) {
+                vm.prank(callers[i]);
+                (bool ok, bytes memory ret) = address(settlement).call(calls[j]);
+                assertFalse(ok);
+                assertEq(ret, abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, callers[i]));
+            }
+        }
+    }
+
+    function test_ownerFunctions_workForOwner() public {
+        vm.startPrank(owner);
+        settlement.registerMerchant(stranger);
+        assertTrue(settlement.registered(stranger));
+        settlement.removeMerchant(stranger);
+        assertFalse(settlement.registered(stranger));
+        settlement.setDailyCap(7);
+        assertEq(settlement.dailyCap(), 7);
+    }
+
+    /// @dev Registering the settler would let a stolen hot key pay itself.
+    function test_register_refusesSettlerZeroAndSelf() public {
+        address[3] memory bad = [settler, address(0), address(settlement)];
+        for (uint256 i = 0; i < bad.length; i++) {
+            vm.prank(owner);
+            vm.expectRevert(abi.encodeWithSelector(Settlement.InvalidMerchant.selector, bad[i]));
+            settlement.registerMerchant(bad[i]);
+        }
+    }
+
+    // --- settler and owner stay different keys ---
+
+    function test_constructor_refusesSettlerEqualToOwner() public {
+        vm.expectRevert(Settlement.SettlerIsOwner.selector);
+        new Settlement(token, owner, owner, CAP);
+    }
+
+    function test_constructor_refusesZeroSettlerAndToken() public {
+        vm.expectRevert(Settlement.ZeroAddress.selector);
+        new Settlement(token, address(0), owner, CAP);
+        vm.expectRevert(Settlement.ZeroAddress.selector);
+        new Settlement(IERC20(address(0)), settler, owner, CAP);
+    }
+
+    function test_transferOwnership_refusesSettler() public {
+        vm.prank(owner);
+        vm.expectRevert(Settlement.SettlerIsOwner.selector);
+        settlement.transferOwnership(settler);
+    }
+
+    function test_transferOwnership_takesTwoSteps() public {
+        vm.prank(owner);
+        settlement.transferOwnership(stranger);
+        assertEq(settlement.owner(), owner);
+        vm.prank(stranger);
+        settlement.acceptOwnership();
+        assertEq(settlement.owner(), stranger);
+    }
+
+    /// @dev Without an owner nobody could pause.
+    function test_renounceOwnership_refused() public {
+        vm.prank(owner);
+        vm.expectRevert(Settlement.OwnerRequired.selector);
+        settlement.renounceOwnership();
+        assertEq(settlement.owner(), owner);
+    }
+}
