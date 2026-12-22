@@ -31,8 +31,6 @@ const paths = {
   check: "m4 12 5 5L20 6",
   settled: "M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20M7.5 12l3 3 6-6",
   refresh: "M3 5v6h6m12 8v-6h-6M3 11a9 9 0 0 1 16-5m2 7a9 9 0 0 1-16 5",
-  code: "m7 7-5 5 5 5M17 7l5 5-5 5M14 4l-4 16",
-  qr: "M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h2v3h4v3m-7-1v1m7-7v1",
   right: "M4 12h16m-7-7 7 7-7 7",
   external: "M6 18 18 6M7 6h11v11",
   pending: "M21 12a9 9 0 1 1-9-9m4 1 .5.2M20 7l.3.5",

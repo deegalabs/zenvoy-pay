@@ -85,3 +85,8 @@ test("the demo is labelled and production builds without payment or demo code", 
   assert.match(result.outputFiles[0].text, /Payments unavailable/);
   assert.doesNotMatch(result.outputFiles[0].text, /FakeInvoiceSource|demoOptions|zcash:|NoirWallet/);
 });
+
+test("the hosted masthead has no board-specific desktop label", () => {
+  const page = readFileSync(join(root, "hosted/index.html"), "utf8");
+  assert.doesNotMatch(page, /\bDesktop\b/);
+});
