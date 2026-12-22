@@ -44,3 +44,17 @@ test("the hosted page uses local scripts and styles under a restrictive CSP", ()
     }
   }
 });
+
+test("Node 24 and registry integrity are pinned for clean installs", () => {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  assert.equal(pkg.engines?.node, ">=24");
+  const { packages } = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
+  for (const name of [...Object.keys(pkg.dependencies), ...Object.keys(pkg.devDependencies)]) {
+    assert.ok(packages["node_modules/" + name], name);
+  }
+  for (const [path, entry] of Object.entries(packages)) {
+    if (!path) continue; // Local project
+    assert.equal(new URL(entry.resolved).origin, "https://registry.npmjs.org", path);
+    assert.match(entry.integrity, /^sha512-[A-Za-z0-9+/]{86}==$/, path);
+  }
+});

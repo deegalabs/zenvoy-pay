@@ -6,12 +6,10 @@ The bundled site is a **demo**. It uses a test vector address, fake wallet respo
 
 ## Run locally
 
-From `pay-page/` with Node 24, run `node --test` for the dependency-free checks. Only the production QR test skips if its package is absent. `npm run test:qr` requires the encoder and fails if it is missing.
-
-This checkout has no lockfile yet. On a networked machine, first run `npm install --package-lock-only --ignore-scripts`, review the resolved versions and integrity hashes, and commit the lockfile. With that file in place, run the following commands and open [the local demo](http://127.0.0.1:8080/).
+Use Node 24 or newer. From `pay-page/`, install the locked packages, run the checks and open [the local demo](http://127.0.0.1:8080/).
 
 ```sh
-npm ci --ignore-scripts
+npm ci
 npm test
 npm run test:qr
 npm run check
