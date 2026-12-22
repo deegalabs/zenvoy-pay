@@ -17,7 +17,7 @@ testnet only (chain id 97). Not audited by a third party.
 |---|---|---|---|
 | settler | `settle` | facilitator host | registered merchants, daily cap, float, pause |
 | owner | merchants, cap, pause, ownership transfer | off the facilitator host | nothing on chain |
-| deployer | the deployment | anywhere | keeps no role and no tokens |
+| deployer | the deployment | anywhere | keeps no role and no tokens, if it is neither of the other two addresses |
 
 Limits to know:
 

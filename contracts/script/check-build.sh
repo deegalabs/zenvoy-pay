@@ -4,9 +4,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-want="1.11.0"
-got="$(forge --version | sed -n 's/^forge Version: \([0-9.]*\).*/\1/p')"
-[ "$got" = "$want" ] || { echo "Foundry $want is pinned, found '$got'" >&2; exit 1; }
+# Foundry lets FOUNDRY_* and DAPP_* variables override foundry.toml, evm_version included.
+for var in $(compgen -e | grep -E '^(FOUNDRY|DAPP)_' || true); do unset "$var"; done
+
+want="a85487150c92bfc121bd8e574288c60373253c0c" # v1.11.0
+got="$(forge --version | sed -n 's/^Commit SHA: //p')"
+[ "$got" = "$want" ] || { echo "Foundry v1.11.0 ($want) is pinned, found '$got'" >&2; exit 1; }
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT

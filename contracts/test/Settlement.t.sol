@@ -15,6 +15,25 @@ contract FalseReturningToken {
     }
 }
 
+/// @dev Token and settler at once, the only way a token callback gets past the settler check.
+contract ReentrantSettlerToken {
+    uint256 public transfers;
+    bool public reentered;
+
+    function settle(Settlement settlement, bytes32 nonceHash, address merchant, uint256 amount) external {
+        settlement.settle(nonceHash, block.chainid, merchant, amount);
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        if (++transfers == 1) {
+            try this.settle(Settlement(msg.sender), keccak256("nonce-a"), to, amount) {
+                reentered = true;
+            } catch {}
+        }
+        return true;
+    }
+}
+
 contract SettlementTest is Test {
     uint256 internal constant CHAIN = 97;
     uint256 internal constant CAP = 100e18;
@@ -48,6 +67,25 @@ contract SettlementTest is Test {
     }
 
     // --- payment ---
+
+    function test_settle_stateIsWrittenBeforeTheTransfer() public {
+        ReentrantSettlerToken reentrant = new ReentrantSettlerToken();
+        Settlement s = new Settlement(IERC20(address(reentrant)), address(reentrant), owner, CAP);
+        vm.prank(owner);
+        s.registerMerchant(merchant);
+        reentrant.settle(s, NONCE_HASH, merchant, 5e18);
+        assertFalse(reentrant.reentered(), "paid the same invoice again inside the transfer");
+        assertEq(reentrant.transfers(), 1);
+    }
+
+    function test_settle_checksTheChainItRunsOn() public {
+        vm.chainId(31337);
+        vm.prank(settler);
+        vm.expectRevert(abi.encodeWithSelector(Settlement.WrongChain.selector, CHAIN));
+        settlement.settle(NONCE_HASH, CHAIN, merchant, 1);
+        vm.prank(settler);
+        settlement.settle(NONCE_HASH, 31337, merchant, 1);
+    }
 
     function test_settle_paysMerchantAndMarksInvoice() public {
         bytes32 key = settlement.invoiceKey(NONCE_HASH, CHAIN);
@@ -248,6 +286,30 @@ contract SettlementTest is Test {
                 assertEq(ret, abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, callers[i]));
             }
         }
+    }
+
+    function test_ownerFunctions_emitEvents() public {
+        vm.startPrank(owner);
+        vm.expectEmit(address(settlement));
+        emit Settlement.MerchantRegistered(stranger);
+        settlement.registerMerchant(stranger);
+        vm.expectEmit(address(settlement));
+        emit Settlement.MerchantRemoved(stranger);
+        settlement.removeMerchant(stranger);
+        vm.expectEmit(address(settlement));
+        emit Settlement.DailyCapSet(7);
+        settlement.setDailyCap(7);
+    }
+
+    function test_cap_holdsFromFirstToLastSecondOfTheDay() public {
+        uint256 dayStart = (vm.getBlockTimestamp() / 1 days + 1) * 1 days;
+        vm.warp(dayStart);
+        _settle(NONCE_HASH, merchant, CAP);
+        vm.warp(dayStart + 1 days - 1);
+        vm.expectRevert(abi.encodeWithSelector(Settlement.DailyCapExceeded.selector, 1, 0));
+        _settle(keccak256("nonce-b"), merchant, 1);
+        vm.warp(dayStart + 1 days);
+        _settle(keccak256("nonce-b"), merchant, CAP);
     }
 
     function test_ownerFunctions_workForOwner() public {
