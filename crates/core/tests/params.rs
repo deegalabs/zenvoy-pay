@@ -57,6 +57,30 @@ fn the_literal_search_reads_suffixes_and_every_base() {
     }
 }
 
+/// Whether lower-case `src` takes the name `main` out of a network type, as in
+/// `use NetworkType::{Main, Test}`.
+fn imports_main(src: &str) -> bool {
+    ["networktype::{", "network::{"].iter().any(|start| {
+        src.split(start).skip(1).any(|rest| {
+            let group = rest.split('}').next().unwrap();
+            group.split(',').any(|name| {
+                let name = name.trim();
+                name == "main" || name.starts_with("main as ")
+            })
+        })
+    })
+}
+
+#[test]
+fn the_import_search_reads_groups() {
+    for yes in ["networktype::{main}", "network::{\n test,\n main as m }"] {
+        assert!(imports_main(yes), "{yes}");
+    }
+    for no in ["networktype::{test}", "crate::network::{main_loop, tip}"] {
+        assert!(!imports_main(no), "{no}");
+    }
+}
+
 #[test]
 fn nothing_selects_a_main_network() {
     for (path, src) in common::product_sources() {
@@ -65,13 +89,12 @@ fn nothing_selects_a_main_network() {
             "mainnet",
             "main_network",
             "networktype::main",
-            "networktype::{",
             "network::main",
-            "network::{",
             "zcash:main",
         ] {
             assert!(!lower.contains(pattern), "{path} names {pattern}");
         }
+        assert!(!imports_main(&lower), "{path} imports a main network");
         let server = lower.contains("zec.rocks");
         assert!(!server || path == PARAMS, "{path} names a lightwalletd");
     }

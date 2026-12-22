@@ -13,15 +13,29 @@ mod common;
 const ADAPTERS: &[&str] = &["crates/bsc-settle/Cargo.toml"];
 
 /// Crate names, compared after `_` is read as `-`.
-const EVM_CRATES: &[&str] = &["k256", "primitive-types", "ruint", "tiny-keccak", "web3"];
+const EVM_CRATES: &[&str] = &[
+    "evm",
+    "k256",
+    "primitive-types",
+    "ruint",
+    "tiny-keccak",
+    "web3",
+];
 
 /// Families with many crates each.
 const EVM_PREFIXES: &[&str] = &[
     "alloy",
     "bnb-",
     "coins-",
-    "eth",
-    "evm",
+    "eth-",
+    "ethabi",
+    "ethaddr",
+    "ethbloom",
+    "ether-",
+    "ethereum",
+    "ethers",
+    "ethnum",
+    "evm-",
     "foundry",
     "hdwallet",
     "keccak",
@@ -48,6 +62,16 @@ fn evm_dependencies(manifest: &str) -> Vec<String> {
     names
 }
 
+/// Packages of the repository, adapters aside, that a lock file shows depending on an EVM crate.
+fn evm_in_lock(lock: &str) -> Vec<String> {
+    let mut packages = common::local_packages(lock);
+    packages.retain(|(name, depends)| {
+        !ADAPTERS.contains(&format!("crates/{name}/Cargo.toml").as_str())
+            && depends.iter().any(|d| is_evm(d))
+    });
+    packages.into_iter().map(|(name, _)| name).collect()
+}
+
 #[test]
 fn chain_crates_appear_only_in_the_adapters() {
     let manifests = common::files(&common::root(), &|n| n == "Cargo.toml");
@@ -63,14 +87,9 @@ fn chain_crates_appear_only_in_the_adapters() {
         }
     }
     // The same rule on the resolved names, which no rename or `[patch]` hides.
-    let locked = common::local_packages();
-    assert!(locked.iter().any(|(name, _)| name == "facilitator"));
-    for (name, mut depends) in locked {
-        if !ADAPTERS.contains(&format!("crates/{name}/Cargo.toml").as_str()) {
-            depends.retain(|d| is_evm(d));
-            assert!(depends.is_empty(), "{name}: EVM crates {depends:?}");
-        }
-    }
+    let lock = common::read("Cargo.lock");
+    assert!(lock.contains("name = \"facilitator\""));
+    assert_eq!(evm_in_lock(&lock), Vec::<String>::new());
 }
 
 #[test]
@@ -87,4 +106,17 @@ fn the_check_sees_every_way_to_declare_a_dependency() {
         assert_eq!(evm_dependencies(manifest).len(), 1, "{manifest}");
     }
     assert!(evm_dependencies("[dependencies]\nsha2 = \"0.10\"").is_empty());
+
+    for name in ["ethbloom", "evm", "evm-core", "ether_converter", "sha3-asm"] {
+        assert!(is_evm(name), "{name}");
+    }
+    for name in ["etherparse", "ethtool", "evmap", "sha2", "tonic"] {
+        assert!(!is_evm(name), "{name}");
+    }
+
+    let package = |name: &str| {
+        format!("[[package]]\nname = \"{name}\"\ndependencies = [\"sha2\", \"sha3 0.10.8\"]\n")
+    };
+    let lock = package("merchant") + &package("bsc-settle");
+    assert_eq!(evm_in_lock(&lock), ["merchant"]);
 }

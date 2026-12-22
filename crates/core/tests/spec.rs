@@ -16,22 +16,26 @@ const RULES: &[&str] = &[
     "F3", "F4", "F5",
 ];
 
-/// Names of the tests in a Rust source that run. Comments do not count, nor does a test that is
-/// ignored or compiled only under a condition.
+/// Names of the tests in a Rust source that run. Comments and ignored tests do not count.
 fn rust_tests(src: &str) -> Vec<String> {
     let (mut names, mut attributes, mut comment) = (Vec::new(), String::new(), false);
     for line in src.lines().map(str::trim) {
+        // An attribute may take several lines.
+        let open = attributes.matches('[').count() > attributes.matches(']').count();
         comment |= line.starts_with("/*");
         if comment {
             comment = !line.contains("*/");
-        } else if line.starts_with("#[") {
+        } else if open || line.starts_with("#[") {
             attributes.push_str(line);
         } else if !line.is_empty() && !line.starts_with("//") {
-            let test = attributes.contains("#[test]") || attributes.contains("#[tokio::test");
-            let off = ["ignore", "cfg"].iter().any(|a| attributes.contains(a));
-            let function = line.trim_start_matches("pub ").trim_start_matches("async ");
-            if let (Some(name), true, false) = (function.strip_prefix("fn "), test, off) {
-                names.push(name.split('(').next().unwrap().to_owned());
+            let has = |a: &str| attributes.contains(a);
+            let test = has("#[test]") || has("#[tokio::test");
+            let off = has("#[ignore") || has("#[cfg(any())") || has("#[cfg_attr(") && has("ignore");
+            if let (Some((before, rest)), true, false) = (line.split_once("fn "), test, off) {
+                let qualifiers = ["pub", "pub(crate)", "pub(super)", "async"];
+                if before.split_whitespace().all(|w| qualifiers.contains(&w)) {
+                    names.push(rest.split('(').next().unwrap().to_owned());
+                }
             }
             attributes.clear();
         }
@@ -119,6 +123,7 @@ fn check(spec: &str, tests: &BTreeSet<String>) -> Result<(), String> {
         .split_once("## 2. Parameters")
         .ok_or("no parameters")?
         .1;
+    let parameters = parameters.split("\n## ").next().unwrap_or_default();
     for section in parameters.split("\n### ").skip(1) {
         let mut lines = section.lines();
         let held = |l: &str| {
@@ -184,9 +189,15 @@ fn every_rule_has_one_owner_and_a_test_that_exists_or_is_planned() {
 
 #[test]
 fn only_a_test_that_runs_counts() {
-    let runs =
-        "#[test]\nfn a() {}\n/// Text.\n#[tokio::test]\nasync fn b() {}\n#[test]\npub fn c() {}";
-    assert_eq!(rust_tests(runs), ["a", "b", "c"]);
+    for src in [
+        "#[test]\nfn a() {}",
+        "/// Text.\n#[tokio::test]\nasync fn a() {}",
+        "#[tokio::test(\n    start_paused = true\n)]\nasync fn a() {}",
+        "#[test]\n#[should_panic(expected = \"ignore cfg\")]\nfn a() {}",
+        "#[cfg(unix)]\n#[test]\npub(crate) fn a() {}",
+    ] {
+        assert_eq!(rust_tests(src), ["a"], "{src}");
+    }
     for src in [
         "fn a() {}",
         "// #[test]\nfn a() {}",

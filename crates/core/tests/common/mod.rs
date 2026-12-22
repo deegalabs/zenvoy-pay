@@ -60,11 +60,15 @@ pub fn dependencies(manifest: &str) -> Vec<(String, Value)> {
     out
 }
 
-/// The packages of `Cargo.lock` that are not from a registry, with the names they depend on
+/// Contents of a file of the repository.
+pub fn read(name: &str) -> String {
+    std::fs::read_to_string(root().join(name)).unwrap()
+}
+
+/// The packages of a `Cargo.lock` that are not from a registry, with the names they depend on
 /// directly. Unlike the manifests, it shows real names whatever renames or replaces a crate.
-pub fn local_packages() -> Vec<(String, Vec<String>)> {
-    let text = std::fs::read_to_string(root().join("Cargo.lock")).unwrap();
-    let lock: Table = text.parse().unwrap();
+pub fn local_packages(lock: &str) -> Vec<(String, Vec<String>)> {
+    let lock: Table = lock.parse().unwrap();
     let packages = lock["package"].as_array().unwrap().iter();
     packages
         .filter(|p| p.get("source").is_none())
@@ -80,7 +84,8 @@ pub fn local_packages() -> Vec<(String, Vec<String>)> {
 
 /// The Rust code that ships: every source under `crates/`, without `crates/*/tests`, unit
 /// test modules and comment lines. A test module must be written as `#[cfg(test)]\nmod tests {`
-/// and end with a closing brace in the first column; code after it is kept.
+/// and end with a closing brace in the first column; code after it is kept. Other attributes may
+/// stand between those two lines. Unit tests in a file of their own count as shipped code.
 pub fn product_sources() -> Vec<(String, String)> {
     let sources: Vec<_> = files(&root().join("crates"), &|n| n.ends_with(".rs"))
         .into_iter()
@@ -96,12 +101,20 @@ pub fn product_sources() -> Vec<(String, String)> {
     sources
 }
 
-fn product_part(src: &str) -> String {
-    let kept = match src.split_once("#[cfg(test)]\nmod tests {") {
-        Some((before, rest)) => {
+pub fn product_part(src: &str) -> String {
+    let marker = "#[cfg(test)]\n";
+    let module = src.match_indices(marker).find_map(|(at, _)| {
+        let mut rest = &src[at + marker.len()..];
+        while rest.starts_with("#[") {
+            rest = rest.split_once('\n')?.1;
+        }
+        Some((at, rest.strip_prefix("mod tests {")?))
+    });
+    let kept = match module {
+        Some((at, rest)) => {
             let end = if rest.starts_with('}') { "}" } else { "\n}\n" };
             let after = rest.split_once(end).map_or("", |(_, a)| a);
-            format!("{before}{after}")
+            format!("{}{after}", &src[..at])
         }
         None => src.to_owned(),
     };

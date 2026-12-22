@@ -26,6 +26,8 @@ jobs:
           persist-credentials: false
       - name: Banned phrases, pins and vectors
         run: .github/ci/check-repo.sh
+      - name: The checks refuse what they should
+        run: .github/ci/test-check-repo.py
 
   test:
     runs-on: ubuntu-latest

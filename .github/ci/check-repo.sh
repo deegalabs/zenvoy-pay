@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks on tracked files that need only git and python3:
+# Checks on tracked files that need only git and Python 3.11 or later:
 # - no phrase of banned-terms.txt in any other tracked file;
 # - every action of every workflow is pinned by full commit SHA;
 # - nothing in the repository can replace a Zcash pin;
@@ -20,11 +20,11 @@ if grep -vE '^[^:]+:[0-9]+: +(- )?uses: [A-Za-z0-9_./-]+@[0-9a-f]{40} # v[0-9]+\
   echo "action not pinned as 'uses: owner/name@<40 hex> # vX.Y.Z'"
   fail=1
 fi
-# An escape can spell a key that the search above does not see.
+# An escape in a quoted key can spell a word that the search above does not see.
 status=0
-git grep -n -F '\' -- '.github/*.yml' '.github/*.yaml' || status=$?
+git grep -n -E '(^|[{,?-])[[:space:]]*"[^"]*\\' -- '.github/*.yml' '.github/*.yaml' || status=$?
 case $status in
-  0) echo "no backslash in a workflow; put the script in .github/ci"; fail=1 ;;
+  0) echo "no backslash in a quoted key"; fail=1 ;;
   1) ;;
   *) echo "git grep failed"; exit "$status" ;;
 esac

@@ -75,30 +75,95 @@ fn only_the_tls_module_installs_or_builds_a_provider() {
     }
 }
 
+/// The way `src` reads an environment variable, if it does. Program arguments, and what cargo sets
+/// at build time, are not the environment.
+fn environment_read(src: &str) -> Option<&'static str> {
+    let fixed = [
+        "env::var",
+        "env::*",
+        "env::set_var",
+        "::env as ",
+        "{env as ",
+        ", env as ",
+        "var_os(",
+        "option_env!",
+        "dotenv",
+        "default_env(",
+        "config::Environment",
+        "/environ\"",
+    ];
+    if let Some(found) = fixed.into_iter().find(|p| src.contains(p)) {
+        return Some(found);
+    }
+    let group = |rest: &str| rest.split('}').next().unwrap().contains("var");
+    if src.split("env::{").skip(1).any(group) {
+        return Some("env::{var}");
+    }
+    let of_cargo = |rest: &str| rest.starts_with("\"CARGO_") || rest.starts_with("\"OUT_DIR\"");
+    let compiled_in = src.split("env!(").skip(1).any(|rest| !of_cargo(rest));
+    compiled_in.then_some("env!(")
+}
+
+/// Whether a manifest turns on a feature called `env`. For any crate, because a member may take
+/// clap under another name.
+fn env_feature(manifest: &str) -> bool {
+    let of_dependency = common::dependencies(manifest).iter().any(|(_, spec)| {
+        let features = spec.get("features").and_then(|f| f.as_array());
+        features.is_some_and(|f| f.iter().any(|x| x.as_str() == Some("env")))
+    });
+    let table: toml::Table = manifest.parse().unwrap();
+    let features = table.get("features").map(ToString::to_string);
+    of_dependency || features.is_some_and(|f| f.contains("/env\""))
+}
+
 /// Secrets enter as files (`pay_core::secrets`), so no shipped code reads the environment.
 #[test]
 fn no_code_reads_the_environment() {
     for (path, src) in common::product_sources() {
-        for pattern in [
-            "std::env", "env::", "{env", " env,", "var_os", "dotenv", "env!", "/environ",
-        ] {
-            assert!(!src.contains(pattern), "{path} uses {pattern}");
-        }
+        assert_eq!(environment_read(&src), None, "{path}");
     }
     for manifest in common::files(&common::root(), &|n| n == "Cargo.toml") {
         let text = std::fs::read_to_string(&manifest).unwrap();
         let name = common::rel(&manifest);
-        // Any crate, because a member may take clap under another name.
-        for (_, spec) in common::dependencies(&text) {
-            let features = spec.get("features").and_then(|f| f.as_array());
-            let env = features.is_some_and(|f| f.iter().any(|x| x.as_str() == Some("env")));
-            assert!(!env, "{name}: an `env` feature is on");
-        }
-        let table: toml::Table = text.parse().unwrap();
-        let features = table.get("features").map(ToString::to_string);
-        let env = features.is_some_and(|f| f.contains("/env\""));
-        assert!(!env, "{name}: [features] turns an `env` feature on");
+        assert!(!env_feature(&text), "{name}: an `env` feature is on");
     }
+}
+
+#[test]
+fn the_environment_search_leaves_other_code_alone() {
+    for yes in [
+        "std::env::var(\"K\")",
+        "use std::env::{self, var};",
+        "use std::env as e;",
+        "use std::{fs, env as e};",
+        "env!(\"KEY\")",
+        "EnvFilter::from_default_env()",
+        "\"/proc/self/environ\"",
+    ] {
+        assert!(environment_read(yes).is_some(), "{yes}");
+    }
+    for no in [
+        "std::env::args()",
+        "use std::{env, fs};",
+        "use std::env::{args, consts};",
+        "env!(\"CARGO_PKG_VERSION\")",
+        "env!(\"OUT_DIR\")",
+        "use crate::wire::{envelope, Header};",
+        "format!(\"{envelope}\")",
+        "route(\"/environment\")",
+    ] {
+        assert_eq!(environment_read(no), None, "{no}");
+    }
+    for yes in [
+        "[dependencies]\ncli = { workspace = true, features = [\"env\"] }",
+        "[features]\nx = [\"clap/env\"]",
+        "[features]\nx = [\"clap?/env\"]",
+    ] {
+        assert!(env_feature(yes), "{yes}");
+    }
+    assert!(!env_feature(
+        "[features]\nx = [\"tracing-subscriber/env-filter\"]"
+    ));
 }
 
 /// A crate without this table would escape `unsafe_code`, `unwrap_used` and the other lints.
@@ -115,12 +180,25 @@ fn every_crate_takes_the_workspace_lints() {
     }
 }
 
+/// Whether `src` allows a lint that `[workspace.lints.clippy]` denies, or their whole group.
+fn turns_a_lint_off(src: &str) -> bool {
+    let manifest: toml::Table = common::read("Cargo.toml").parse().unwrap();
+    let denied = manifest["workspace"]["lints"]["clippy"].as_table().unwrap();
+    ["allow(", "expect(", "warn("].iter().any(|attribute| {
+        src.split(attribute).skip(1).any(|rest| {
+            let named = rest.split(')').next().unwrap().split(',').map(str::trim);
+            named
+                .filter_map(|l| l.strip_prefix("clippy::"))
+                .any(|l| l == "restriction" || denied.contains_key(l))
+        })
+    })
+}
+
 /// The lints themselves: the table is whole, every local package is one the test above reads, and
-/// no shipped code turns a clippy lint off.
+/// no shipped code turns one of them off.
 #[test]
 fn the_workspace_lints_cannot_be_left_out() {
-    let text = std::fs::read_to_string(common::root().join("Cargo.toml")).unwrap();
-    let workspace = &text.parse::<toml::Table>().unwrap()["workspace"];
+    let workspace = &common::read("Cargo.toml").parse::<toml::Table>().unwrap()["workspace"];
     let expected: toml::Table = r#"
         rust = { unsafe_code = "forbid" }
         [clippy]
@@ -148,20 +226,36 @@ fn the_workspace_lints_cannot_be_left_out() {
             manifest["package"]["name"].as_str().unwrap().to_owned()
         })
         .collect();
-    let mut locked: Vec<_> = common::local_packages().into_iter().map(|p| p.0).collect();
+    let mut locked: Vec<_> = common::local_packages(&common::read("Cargo.lock"))
+        .into_iter()
+        .map(|p| p.0)
+        .collect();
     read.sort();
     locked.sort();
     assert_eq!(locked, read, "a local package lies outside crates/");
 
     for (path, src) in common::product_sources() {
-        for attribute in ["allow", "expect", "warn"] {
-            let off = src
-                .split(&format!("{attribute}("))
-                .skip(1)
-                .any(|rest| rest.split(')').next().unwrap().contains("clippy::"));
-            assert!(!off, "{path}: {attribute}(clippy::...)");
-        }
+        assert!(!turns_a_lint_off(&src), "{path} turns a workspace lint off");
     }
+
+    for yes in [
+        "#![allow(clippy::unwrap_used)]",
+        "#[allow(dead_code,\n clippy::panic)]",
+        "#[expect(clippy::todo)]",
+        "#[allow(clippy::restriction)]",
+    ] {
+        assert!(turns_a_lint_off(yes), "{yes}");
+    }
+    for no in [
+        "#[allow(clippy::too_many_arguments)]",
+        "#[expect(clippy::result_large_err)]",
+        "#![allow(clippy::all)]",
+    ] {
+        assert!(!turns_a_lint_off(no), "{no}");
+    }
+
+    let module = "#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod tests {\n    a\n}\nfn b() {}";
+    assert_eq!(common::product_part(module), "fn b() {}");
 }
 
 /// `cargo deny` and `cargo audit` read the advisory exceptions from two files.

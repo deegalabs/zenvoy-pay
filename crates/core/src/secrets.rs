@@ -173,8 +173,11 @@ mod tests {
             std::os::unix::fs::chown(&own, Some(1), None).unwrap();
             (own, 1)
         } else {
-            (PathBuf::from("/etc/passwd"), 0)
+            let path = PathBuf::from("/etc/passwd");
+            let owner = fs::metadata(&path).unwrap().uid();
+            (path, owner)
         };
+        assert_ne!(owner, rustix::process::geteuid().as_raw());
         assert!(matches!(load(&path), Err(SecretError::Owner(uid)) if uid == owner));
     }
 
