@@ -32,6 +32,7 @@ contract ScriptsTest is Test {
         assertEq(token.balanceOf(address(settlement)), 1_000e18);
         assertEq(token.balanceOf(owner), 4_000e18, "the rest goes to the owner, none to the deployer");
         assertEq(token.totalSupply(), 5_000e18, "nobody else holds any");
+        assertEq(token.decimals(), 18);
         assertEq(token.name(), "tUSDT (mock)");
         assertEq(token.symbol(), "tUSDT (mock)");
     }
@@ -56,13 +57,23 @@ contract ScriptsTest is Test {
         assertEq(token.balanceOf(owner), 2);
     }
 
-    function test_deploy_refusesOtherChains() public {
+    /// forge-config: default.fuzz.runs = 1000
+    function testFuzz_deploy_refusesOtherChains(uint64 id) public {
+        vm.assume(id != 97 && id != 31337);
+        _expectRefused(id);
+    }
+
+    function test_deploy_refusesKnownChains() public {
         uint256[6] memory ids = [uint256(1), 56, 96, 98, 204, 5611];
         for (uint256 i = 0; i < ids.length; i++) {
-            vm.chainId(ids[i]);
-            vm.expectRevert(abi.encodeWithSelector(TestnetOnly.UnsupportedChain.selector, ids[i]));
-            script.deploy(_config(owner, settler));
+            _expectRefused(ids[i]);
         }
+    }
+
+    function _expectRefused(uint256 id) private {
+        vm.chainId(id);
+        vm.expectRevert(abi.encodeWithSelector(TestnetOnly.UnsupportedChain.selector, id));
+        script.deploy(_config(owner, settler));
     }
 
     function test_deploy_allowsTheLocalChain() public {

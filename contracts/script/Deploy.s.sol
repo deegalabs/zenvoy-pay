@@ -35,12 +35,17 @@ contract Deploy is TestnetOnly {
     /// refusal there means nothing is broadcast.
     function deploy(Config memory c) public testnetOnly returns (MockStablecoin token, Settlement settlement) {
         vm.startBroadcast();
+        (, address deployer,) = vm.readCallers();
+        // Printed before the deployment, so a refusal shows the two inputs.
+        console.log("deployer (no role)              ", deployer);
+        console.log("OWNER (merchants, cap, pause)   ", c.owner);
+        console.log("SETTLER (hot key, settle only)  ", c.settler);
         token = new MockStablecoin(c.supply);
         settlement = new Settlement(token, c.settler, c.owner, c.dailyCap);
         require(token.transfer(address(settlement), c.float));
         require(token.transfer(c.owner, c.supply - c.float));
         vm.stopBroadcast();
-        console.log("token", address(token));
-        console.log("settlement", address(settlement));
+        console.log("token, tUSDT (mock)             ", address(token));
+        console.log("settlement contract             ", address(settlement));
     }
 }
