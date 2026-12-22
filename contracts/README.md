@@ -44,6 +44,9 @@ forge fmt --check && forge test
 ./script/check-build.sh    # needs jq; two clean builds, compared with script/bytecode.sha256
 ```
 
+`forge test` also compares the compiled interface with [`spec/abi/Settlement.json`](../spec/abi/Settlement.json).
+To regenerate it: [`spec/abi/README.md`](../spec/abi/README.md).
+
 ## Deploy and register
 
 Keys stay in encrypted keystores outside the repository; never pass a private key on the command line. Amounts have 18
