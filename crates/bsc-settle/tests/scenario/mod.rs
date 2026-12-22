@@ -130,16 +130,21 @@ pub async fn run<C: Contract>(contract: &C) {
     contract.next_day();
     run.paid(&second).await;
 
-    // Four units of the cap and four of the float are left.
+    // A payout that was let through can still be refused in its block, for each reason alone.
+    contract.add_float(5);
+    // Four units of the cap and nine of the float are left.
     let third = run.payout("third", MERCHANT, 2);
     run.only_the_first(&third, &third).await;
-    let (two, too) = (
-        run.payout("fourth", MERCHANT, 2),
-        run.payout("fifth", MERCHANT, 1),
-    );
-    run.only_the_first(&two, &too).await;
-    assert_eq!(run.state(&too).await, PayoutState::NotPaid);
+    let fourth = run.payout("fourth", MERCHANT, 2);
+    let over_cap = run.payout("over the cap", MERCHANT, 1);
+    run.only_the_first(&fourth, &over_cap).await;
+    run.refused(&over_cap, "DailyCapExceeded").await;
     contract.next_day();
+    // The whole cap of ten and five of the float are left.
+    let fifth = run.payout("fifth", MERCHANT, 5);
+    let too = run.payout("over the float", MERCHANT, 1);
+    run.only_the_first(&fifth, &too).await;
+    assert_eq!(run.state(&too).await, PayoutState::NotPaid);
     let left = contract.adapter().settle(&too).await;
     assert_eq!(left, Err(SettleError::FloatTooLow(contract.address())));
 

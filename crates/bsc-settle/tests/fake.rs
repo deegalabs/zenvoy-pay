@@ -6,8 +6,9 @@
 mod scenario;
 
 use bsc_settle::fake::FakeSettlement;
-use bsc_settle::{Address, ChainId};
+use bsc_settle::{Address, ChainId, SettleError, TokenAmount};
 use pay_core::params::LOCAL_CHAIN_ID;
+use pay_core::settlement::{Payout, PayoutOf, PayoutState, Settlement};
 
 const CONTRACT: &str = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 
@@ -59,9 +60,54 @@ impl scenario::Contract for FakeSettlement {
     }
 }
 
+fn fake() -> FakeSettlement {
+    let chain = ChainId::new(LOCAL_CHAIN_ID).unwrap();
+    FakeSettlement::new(chain, CONTRACT.parse().unwrap(), scenario::DAILY_CAP)
+}
+
+/// The fake ready to pay `scenario::MERCHANT`, and a payout of 5 it has not made.
+fn ready() -> (FakeSettlement, PayoutOf<FakeSettlement>) {
+    let fake = fake();
+    let payee = scenario::MERCHANT.parse().unwrap();
+    fake.register(payee);
+    fake.add_float(50);
+    let payout = Payout {
+        deployment: fake.deployment().to_owned(),
+        nonce_hash: fake.nonce_hash("nonce"),
+        payee,
+        amount: TokenAmount::new(5).unwrap(),
+    };
+    (fake, payout)
+}
+
 #[tokio::test]
 async fn the_fake_refuses_what_the_contract_refuses() {
-    let chain = ChainId::new(LOCAL_CHAIN_ID).unwrap();
-    let contract = CONTRACT.parse().unwrap();
-    scenario::run(&FakeSettlement::new(chain, contract, scenario::DAILY_CAP)).await;
+    scenario::run(&fake()).await;
+}
+
+/// Not in the shared steps: there the owner's own transaction would wait for the same block.
+#[tokio::test]
+async fn a_pause_or_a_removal_stops_a_payout_that_waits() {
+    let stops: [fn(&FakeSettlement, Address); 2] = [|fake, _| fake.pause(), FakeSettlement::remove];
+    for stop in stops {
+        let (fake, payout) = ready();
+        fake.hold();
+        let tx = fake.settle(&payout).await.unwrap();
+        stop(&fake, payout.payee);
+        fake.mine();
+        assert!(!fake.receipt(tx).await.unwrap().unwrap().succeeded);
+        assert_eq!(fake.is_settled(&payout).await, Ok(PayoutState::NotPaid));
+    }
+}
+
+#[tokio::test]
+async fn a_direct_payout_is_refused_like_any_other() {
+    let (fake, payout) = ready();
+    let pay = || fake.pay_directly(payout.nonce_hash, payout.payee, payout.amount);
+    fake.pause();
+    assert_eq!(pay(), Err(SettleError::Refused("EnforcedPause")));
+    fake.unpause();
+    assert_eq!(pay(), Ok(()));
+    assert_eq!(pay(), Err(SettleError::Refused("AlreadySettled")));
+    assert_eq!(fake.is_settled(&payout).await, Ok(PayoutState::PaidAsAsked));
 }

@@ -90,12 +90,12 @@ async fn the_fake_refuses_another_deployment_before_any_call() {
         100,
     );
     let old = payout(&old, "nonce", MERCHANT, "5");
-    let refused = Err(SettleError::OtherDeployment {
+    let refused = SettleError::OtherDeployment {
         payout: old.deployment.clone(),
         adapter: chain.deployment().to_owned(),
-    });
-    assert_eq!(chain.settle(&old).await, refused);
-    assert_eq!(chain.is_settled(&old).await.map(|_| [0; 32]), refused);
+    };
+    assert_eq!(chain.settle(&old).await, Err(refused.clone()));
+    assert_eq!(chain.is_settled(&old).await, Err(refused));
     assert_eq!(chain.calls(), []);
 
     let own = payout(&chain, "nonce", MERCHANT, "5");

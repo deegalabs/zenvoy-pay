@@ -37,7 +37,8 @@ token on BSC testnet. It was started for the BNB Privacy Hackathon, so the scope
 - The adapter hashes the nonce and derives the contract's invoice key, so no hash function of one chain
   appears outside it. Other crates ask the trait for the key.
 - The in-memory contract for tests is in the adapter crate, behind the feature `fake`, and uses the adapter's own
-  functions. The same steps run against it and against the real contract.
+  functions. The same steps run against it and against the real contract; the second run needs Foundry, so a
+  plain `cargo test` skips it.
 - Wallets follow the same rule in the pay page: NoirWallet and ZIP-321 are adapters behind one interface
   in `pay-page/wallets`.
 
