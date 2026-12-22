@@ -1,10 +1,9 @@
 import { due, type Invoice } from "../core/invoice-source.ts";
 import { amountZec } from "../core/zip321.ts";
 import { button, div, el, icon, label, notice, openDialog, p, tag } from "./elements.ts";
-import { renderQr } from "./qr.ts";
 import { walletHelp } from "./recovery.ts";
 import {
-  checkButton, disclosure, expiry, field, merchant, mobileButton, payControl, total, type Actions,
+  checkButton, copyField, disclosure, expiry, field, merchant, recipient, total, walletOptions, type Actions,
 } from "./request.ts";
 
 const explanation = "Your wallet shows the Zcash payment you made. This shows the payout it caused. The published viewing key does not open payments made here.";
@@ -19,7 +18,7 @@ function settled(invoice: Invoice & { state: "SETTLED" }, { notices, container }
     openDialog(invoice.resource, [
       p(invoice.merchant + " · Merchant paid"),
       field("Shielded Zcash", total(invoice)), field(payout.chain + " testnet", payout.amount),
-      field("Memo", invoice.memo, true),
+      copyField("Memo", invoice.memo, "memo"),
       p("Keep the original invoice to check delivery with the merchant.", "small"),
       ...(notices ? [p(notices.receipt, "small muted")] : []),
     ], "Close receipt", container);
@@ -33,7 +32,7 @@ function settled(invoice: Invoice & { state: "SETTLED" }, { notices, container }
     div("stack center success", div("seal", icon("check", 40)), el("h1", "", "Merchant paid"),
       p("Check access with the merchant.", "small")),
     div("receipt stack", merchant(invoice), div("tear"),
-      field("Memo", invoice.memo, true), field("Paid on Zcash", total(invoice)),
+      copyField("Memo", invoice.memo, "memo"), field("Paid on Zcash", total(invoice)),
       field("Settled on " + payout.chain, payout.amount), div("row", icon("settled"), label("Settled"))),
     p("Payout is complete. Keep your receipt with both records."),
     p(`The receipt shows both amounts. The merchant and payout amount are public on ${payout.chain}.`, "small muted"),
@@ -63,7 +62,7 @@ function progress(invoice: Invoice, actions: Actions) {
     div("row", tag(`Step ${active + 1} of ${steps.length}`, settling ? "settling" : confirmed ? "confirmed" : "clock", "current")),
     el("h1", "", title), p(summary),
     p(`${total(invoice)} for the ${invoice.resource.toLowerCase()} at ${invoice.merchant}. Do not pay again.`),
-    field("Memo", invoice.memo, true),
+    copyField("Memo", invoice.memo, "memo"),
     el("ol", "steps", ...steps.map(([name, body], index) => {
       const step = el("li", "step",
         el("span", "step-icon", icon(index < active ? "check" : index === active ? "pending" : "circle")),
@@ -83,32 +82,17 @@ function underpaid(invoice: Invoice & { state: "UNDERPAID" }, actions: Actions) 
   const [whole, fraction = ""] = amountZec(invoice.receivedZatoshis).split(".");
   const digits = fraction.padEnd(precision, "0");
   const received = digits ? whole + "." + digits : whole;
-  const title = `Review ${amount} ZEC balance`;
-  const link = mobileButton(title, actions);
-  const card = div("stack");
-  function scan() {
-    const figure = el("figure", "qr");
-    openDialog("Scan with your phone", [p("Check for pending sends first. Do not pay the full amount again."),
-      p("Switch your wallet to testnet. Keep the memo unchanged.", "small"),
-      figure, field("Balance", amount + " ZEC"), el("bdi", "address", invoice.address),
-      field("Memo", invoice.memo, true), p("Invoice expires at " + expiry(invoice), "small")], "Close", card);
-    renderQr(actions.href, actions.encoder).then(svg => figure.append(svg)).catch(() => {
-      figure.replaceWith(notice("QR code unavailable. Use the wallet link on your phone."));
-    });
-  }
-  card.append(
+  return div("status stack balance",
     el("h1", "", "Amount still due"),
-    p(`Received ${received} of ${total(invoice)}. Check for pending sends first. Do not pay the full amount again.`),
-    p(`Use the original memo before ${expiry(invoice)}. We will check for the remaining payment.`, "small muted"),
-    p("Switch your wallet to testnet. Test coins only.", "small"),
+    div("value", amount + " ZEC"),
+    p(`Received ${received} of ${total(invoice)}. Check for pending payments first. Do not pay the full amount again.`),
+    p(`Use the original memo before ${expiry(invoice)}.`, "small muted"),
     ...(actions.notices ? [p(actions.notices.invoice, "small muted")] : []),
-    div("mobile", payControl(link)),
-    div("desktop row", payControl(button(title, () => actions.review("browser"))), button("View QR code", scan, "link")),
-    div("feedback"), checkButton("Check status", actions.check));
-  return card;
+    div("receipt stack", merchant(invoice), recipient(invoice)),
+    walletOptions(actions), disclosure(invoice));
 }
 
-function exception(invoice: Invoice, actions: Actions, cutoff: boolean) {
+function exception(invoice: Invoice, actions: Actions) {
   const support = invoice.supportContact ?? "[merchant support contact]";
   const card = div("status stack panel");
   if (invoice.state === "FAILED_PAYOUT") {
@@ -116,8 +100,6 @@ function exception(invoice: Invoice, actions: Actions, cutoff: boolean) {
       p("We received your Zcash payment. Do not send more."),
       p(`Keep your invoice and contact merchant support at ${support}.`),
       checkButton("Check status", actions.check));
-  } else if (invoice.state === "UNDERPAID" && !cutoff) {
-    card.append(underpaid(invoice, actions));
   } else {
     card.append(el("h1", "", "The invoice closed"),
       p("Payment window ended " + expiry(invoice), "small muted"),
@@ -125,7 +107,7 @@ function exception(invoice: Invoice, actions: Actions, cutoff: boolean) {
       p("A new invoice needs a new memo. Late payments may be lost.", "small muted"),
       checkButton("Check status", actions.check));
   }
-  card.append(div("stack rule", merchant(invoice), field("Memo", invoice.memo, true)),
+  card.append(div("stack rule", merchant(invoice), copyField("Memo", invoice.memo, "memo")),
     disclosure(invoice));
   return card;
 }
@@ -136,6 +118,7 @@ export function statusView(invoice: Invoice, actions: Actions, cutoff: boolean) 
     case "SEEN":
     case "CONFIRMED":
     case "SETTLING": return progress(invoice, actions);
-    default: return exception(invoice, actions, cutoff);
+    case "UNDERPAID": return cutoff ? exception(invoice, actions) : underpaid(invoice, actions);
+    default: return exception(invoice, actions);
   }
 }

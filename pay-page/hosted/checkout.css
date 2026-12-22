@@ -42,8 +42,8 @@ h3 { font-size: 1.25rem; letter-spacing: -.02em; }
 p { color: var(--copy); text-wrap: pretty; }
 p b { color: var(--fg); }
 svg { display: block; flex: none; }
-code, .label, .tag, .address { font-family: var(--mono); font-weight: 400; }
-code, .small, .address { font-size: var(--small); line-height: 1.5rem; }
+code, .label, .tag, .copy-value { font-family: var(--mono); font-weight: 400; }
+code, .small, .copy-value { font-size: var(--small); line-height: 1.5rem; }
 .label, .tag, .feedback {
   font-size: var(--caption);
   line-height: 1.25rem;
@@ -186,16 +186,23 @@ zenvoy-checkout { display: block; }
 }
 .payamount { font-size: 3rem; font-weight: 700; line-height: 1.1; letter-spacing: -.055em; }
 .payamount small { font-size: .52em; letter-spacing: -.025em; color: var(--accent); font-weight: 600; }
-.address, .command, .field code { user-select: all; }
-.address { color: var(--copy); }
+.copy-value, .command, .field code { user-select: all; }
+.copy-value { display: block; color: var(--copy); overflow-wrap: anywhere; }
+.copy-field dt { gap: 0 12px; }
+.copy-field .link { font-size: var(--small); }
+.copy-result { color: var(--accent); }
+.copy-result:not(:empty) { margin-bottom: 6px; }
+.options .feedback:empty { display: none; }
+.options .copy-field { border-top: 1px solid var(--line); padding-top: 8px; }
 .field { gap: 4px 12px; }
 .field :last-child { max-width: 100%; }
 .value { line-height: 1.25; font-size: var(--value); font-weight: 700; letter-spacing: -.035em; }
 
 .options { gap: 24px; }
 .options h2, dialog h2 { font-size: var(--value); line-height: 1.125; }
-.scan { gap: 34px; padding: 32px; }
-.scan .stack { min-width: min(100%, 14rem); }
+.scan { gap: 32px; flex-wrap: wrap; }
+.scan .stack { flex: 1 1 16rem; }
+.scan .qr { margin-inline: auto; }
 .qr {
   width: min(230px, 100%);
   flex: none;
@@ -276,21 +283,19 @@ dialog::backdrop { background: color-mix(in srgb, var(--ink) 82%, transparent); 
 dialog .tag { align-self: flex-start; }
 dialog .split { gap: 8px; }
 dialog h2 { scroll-margin-top: 5rem; }
-dialog .address { background: var(--ink); padding: 12px 16px; border-radius: 8px; }
+dialog bdi.copy-value { background: var(--ink); padding: 12px 16px; border-radius: 8px; }
 dialog .controls { margin-top: 4px; }
 dialog .pay-control .btn { flex: auto; }
 dialog .pay-control .tag { align-self: center; }
-dialog .qr { align-self: center; }
 
 @media (max-width: 72rem) {
   .layout { gap: 24px; }
   .quote { --gutter: 24px; }
-  .scan { padding: 24px; gap: 24px; }
+  .scan { gap: 24px; }
   .options h2 { font-size: 1.75rem; }
 }
 @media (min-width: 48rem) and (max-width: 61rem) {
   .layout { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
-  .scan { flex-direction: column; }
   .browser > .row { gap: 8px; }
   .quote { --gutter: 20px; }
   .payamount { font-size: 2.5rem; }
@@ -315,15 +320,13 @@ dialog .qr { align-self: center; }
   .pay-label { justify-content: space-between; }
   .recipient { gap: 6px; }
   .recipient b { font-size: var(--small); }
-  .address { font-size: var(--caption); line-height: 1.25rem; }
+  .copy-value { font-size: var(--caption); line-height: 1.25rem; }
   .options { gap: 12px; }
-  .mobile-payment { gap: 14px; }
-  .mobile-payment .feedback:empty { display: none; }
-  .mobile-payment svg { color: var(--accent); }
-  .mobile-payment .pay-control svg { color: currentColor; }
+  .scan { flex-direction: column-reverse; gap: 18px; }
+  .scan .stack { flex: auto; width: 100%; }
   .btn { width: 100%; min-height: 54px; }
   .pay-control { gap: 8px; }
-  .pay-control .btn { flex: 1 1 10rem; }
+  .pay-control .btn { flex: 1 1 9rem; }
   .check { padding: 0; }
   .status, .recovery { margin: 0 auto; }
   .panel { padding: 20px; }
@@ -336,7 +339,7 @@ dialog .qr { align-self: center; }
   dialog { padding: 16px; max-height: calc(100dvh - 24px); }
   dialog h2 { font-size: var(--section); }
   dialog .stack { gap: 12px; }
-  dialog .address { padding: 8px; font-size: .875rem; line-height: 1.25rem; }
+  dialog bdi.copy-value { padding: 8px; font-size: .875rem; line-height: 1.25rem; }
   dialog .pay-control { flex-direction: column-reverse; align-items: stretch; }
   dialog .pay-control .btn { flex: auto; }
 }

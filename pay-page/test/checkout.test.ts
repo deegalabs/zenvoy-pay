@@ -194,7 +194,7 @@ test("only the demo wiring supplies preview notices, including in dialogs and re
     await setImmediate();
     assert.doesNotMatch(view.textContent, preview);
     if (state === "CREATED") view.clickButton("Pay with NoirWallet");
-    if (state === "UNDERPAID") view.clickButton("Review 0.0012 ZEC balance");
+    if (state === "UNDERPAID") view.clickButton("Open in wallet");
     if (state === "SETTLED") view.clickButton("View receipt");
     assert.doesNotMatch(view.textContent, preview);
   }
@@ -205,7 +205,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
     const { view, options, encoded } = await mount("state=" + state);
     const opened: string[] = [];
     options.mobile = zip321Wallet(uri => { opened.push(uri); });
-    view.clickButton(state === "CREATED" ? "Open in wallet" : "Review 0.0012 ZEC balance");
+    view.clickButton("Open in wallet");
     const review = view.querySelector("dialog");
     assert.match(review.textContent, /Nothing is sent until you confirm in your wallet/);
     assert.doesNotMatch(view.textContent, /confirm send|confirm payment|this sends/i);
@@ -224,7 +224,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
     view.clickButton("I did not send. Back to invoice");
     await setImmediate();
     assert.ok(view.querySelector(".pay-control"));
-    if (state === "CREATED") assert.equal(opened[0], encoded[0]);
+    assert.equal(opened[0], encoded[0]);
   });
 }
 
@@ -267,4 +267,46 @@ test("deadlines show both calendar dates and support comes from the invoice", as
     const { view } = await mount("state=" + state);
     assert.match(view.textContent, /support@example.com/);
   }
+});
+
+test("each QR, keyboard copy action and wallet receives the same complete request", async () => {
+  const copied: string[] = [];
+  Object.defineProperty(navigator, "clipboard", { configurable: true,
+    value: { async writeText(text: string) { copied.push(text); } } });
+  try {
+    for (const state of ["CREATED", "UNDERPAID"]) {
+      const { view, encoded, options } = await mount("state=" + state);
+      const invoice = (await options.source.get(sampleNonce))!;
+      const amount = state === "CREATED" ? "0.0412" : "0.0012";
+      const uri = `zcash:${invoice.address}?amount=${amount}&memo=${Buffer.from(invoice.memo).toString("base64url")}`;
+      const fields = view.querySelectorAll(".copy-value");
+      assert.deepEqual(fields.map(el => el.textContent), [invoice.address, invoice.memo, uri]);
+      assert.ok(fields.every(el => el.dir === "ltr"));
+      for (const kind of ["address", "memo", "payment link"]) view.clickButton("Copy " + kind);
+      await setImmediate();
+      assert.deepEqual(copied.splice(0), [invoice.address, invoice.memo, uri]);
+      assert.deepEqual(encoded, [uri]);
+      for (const result of view.querySelectorAll(".copy-result")) {
+        assert.equal(result.attributes.get("role"), "status");
+        assert.match(result.textContent, /copied/);
+      }
+      const open = mock.fn();
+      options.mobile = zip321Wallet(open);
+      view.clickButton("Open in wallet");
+      view.clickButton("Continue to wallet");
+      await setImmediate();
+      assert.deepEqual(open.mock.calls[0].arguments, [uri]);
+    }
+  } finally {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+});
+
+test("an unavailable browser wallet leaves the QR and protocol routes enabled", async () => {
+  const { view } = await mount("wallet=missing");
+  assert.match(view.textContent, /NoirWallet not found/);
+  assert.doesNotMatch(view.textContent, /Pay with NoirWallet/);
+  assert.ok(view.querySelector(".qr"));
+  view.clickButton("Open in wallet");
+  assert.ok(view.querySelector("dialog"));
 });

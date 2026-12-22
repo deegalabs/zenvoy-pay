@@ -35,12 +35,41 @@ export function field(title: string, value: string, code = false) {
   return el("dl", "split small field", el("dt", "", title), el("dd", "", el(code ? "code" : "b", "", value)));
 }
 
-function recipient(invoice: Invoice, review = false) {
-  const address = el("bdi", "address", invoice.address);
-  address.dir = "ltr";
+export function copyField(title: string, value: string, kind: "address" | "memo" | "payment link") {
+  const text = el(kind === "address" ? "bdi" : "code", "copy-value", value);
+  text.dir = "ltr";
+  text.tabIndex = -1;
+  const feedback = div("copy-result small");
+  feedback.setAttribute("role", "status");
+  const copy = button("Copy " + kind, async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      feedback.textContent = title + " copied.";
+    } catch {
+      // Local HTTP and some browsers deny clipboard access. Leave the exact
+      // text selected for the platform copy shortcut, including inside dialogs.
+      if (!text.isConnected) return;
+      text.focus();
+      const selection = window.getSelection();
+      if (selection) {
+        const range = document.createRange();
+        range.selectNodeContents(text);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        feedback.textContent = "Text selected. Press Ctrl+C or Command+C to copy.";
+      } else {
+        feedback.textContent = "Clipboard unavailable. Select and copy the text below.";
+      }
+    }
+  }, "link small");
+  return el("dl", "copy-field", el("dt", "split small", el("b", "", title), copy),
+    el("dd", "", feedback, text));
+}
+
+export function recipient(invoice: Invoice, review = false) {
   return div("stack compact recipient",
-    el("b", "", review ? "Payee · Facilitator for " + invoice.merchant : "Facilitator address · Testnet"),
-    address, field(review ? "Invoice memo" : "Memo", invoice.memo, true));
+    copyField(review ? "Facilitator for " + invoice.merchant : "Address from invoice", invoice.address, "address"),
+    copyField("Memo", invoice.memo, "memo"));
 }
 
 export function disclosure(invoice: Invoice) {
@@ -71,48 +100,36 @@ export function checkButton(text: string, check: () => void) {
   return control;
 }
 
-export function payControl(control: HTMLElement) {
+function payControl(control: HTMLElement) {
   control.setAttribute("aria-haspopup", "dialog");
   return div("row pay-control", control, tag("Testnet", "network"));
 }
 
-export function mobileButton(title: string, actions: Actions) {
-  return button(title, () => actions.review("mobile"), "btn primary");
-}
-
-function options(invoice: Invoice, actions: Actions) {
-  const { walletName, check, review } = actions;
-  const open = mobileButton("Open in wallet", actions);
+export function walletOptions(actions: Actions) {
+  const { walletName, detected, check, review, href, encoder } = actions;
   const figure = el("figure", "qr");
-  renderQr(actions.href, actions.encoder).then(svg => figure.append(svg)).catch(() => {
-    figure.replaceWith(notice("QR code unavailable. Use the wallet link on your phone."));
+  renderQr(href, encoder).then(svg => figure.append(svg)).catch(() => {
+    figure.replaceWith(notice("QR code unavailable. Copy the payment link or open your wallet."));
   });
   const help = button("Wallet help", () => walletHelp(walletName, actions.container), "link");
   help.append(icon("right"));
-  const network = el("p", "", `Switch ${walletName} to `, el("b", "", "testnet"),
-    " in its settings. This page cannot change the network for you.");
   return div("stack options",
-    div("mobile stack mobile-payment",
-      div("row small", icon("clock"), el("b", "", "Expires at " + expiry(invoice))),
-      p("Keep the memo. Sent funds cannot be recalled. Late payments may be lost.", "small"),
-      p("Switch your wallet to testnet. Test coins only.", "small"),
-      payControl(open),
-      div("feedback center"),
-      p("ZIP-321 fills in the details. Confirm or cancel in your wallet.", "small muted center")),
-    el("section", "desktop panel row scan", figure, div("stack",
-      label("Option 01   /   Mobile wallet", "accent"),
-      el("h2", "", "Scan with your phone"),
-      p("Use a shielded ZIP-321 wallet on testnet. Verify the address, amount and memo before confirming in your wallet."),
-      div("row small muted", icon("qr"), "Testnet QR"))),
-    el("section", "desktop panel stack browser",
+    el("section", "panel stack",
+      div("row scan", figure, div("stack",
+        label("Option 01   /   ZIP-321", "accent"),
+        el("h2", "", "Open or scan"),
+        p("Switch your wallet to testnet. Check the address, amount and memo before confirming in your wallet."),
+        payControl(button("Open in wallet", () => review("mobile"), "btn primary")))),
+      copyField("ZIP-321 payment link", href, "payment link")),
+    el("section", "panel stack browser",
       div("split", label("Option 02   /   Browser wallet", "accent"),
-        actions.detected ? tag("Detected", "check") : tag("Unavailable", "refused")),
-      el("h2", "", "Review in " + walletName), network,
-      p("Review the address, amount and memo. Confirm or cancel in your wallet.", "small"),
-      div("feedback"),
-      div("row", payControl(button("Pay with " + walletName, () => review("browser"), "btn primary")), help)),
-    div("split check", "Already sent your payment?", checkButton("Check invoice status", check)),
-    div("mobile center", button("Wallet help", () => walletHelp(walletName, actions.container), "link")));
+        detected ? tag("Detected", "check") : tag("Unavailable", "refused")),
+      el("h2", "", detected ? "Review in " + walletName : walletName + " not found"),
+      detected ? p(`Switch ${walletName} to testnet in its settings. Confirm or cancel in your wallet.`)
+        : p("Scan the QR code or open the payment link with a testnet wallet."),
+      div("row", ...(detected ? [payControl(button("Pay with " + walletName, () => review("browser"), "btn primary"))] : []), help)),
+    div("feedback"),
+    div("split check", "Already sent your payment?", checkButton("Check status", check)));
 }
 
 export function checkout(invoice: Invoice, actions: Actions) {
@@ -123,8 +140,10 @@ export function checkout(invoice: Invoice, actions: Actions) {
         p(invoice.merchant + " · Testnet only", "desktop"),
         div("mobile small muted", invoice.merchant),
         ...(actions.notices ? [p(actions.notices.invoice, "small muted")] : []))),
-      div("desktop row small accent", icon("clock"), el("span", "", "Expires " + expiry(invoice)))),
-    div("layout", quote(invoice), options(invoice, actions)),
+      div("row small accent", icon("clock"), el("span", "", "Expires " + expiry(invoice)))),
+    div("layout", quote(invoice), div("stack",
+      p("Keep the memo. Sent funds cannot be recalled. Late payments may be lost.", "mobile small"),
+      walletOptions(actions))),
     el("footer", "stack rule", disclosure(invoice)));
 }
 
