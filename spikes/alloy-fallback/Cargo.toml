@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 description = "Throwaway M1 spikes on the alloy fallback of ADR-0001: its TLS provider and its signing path. Not production code."
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 
 # Standalone: never a member of the product workspace, never imported by it.
 [workspace]
