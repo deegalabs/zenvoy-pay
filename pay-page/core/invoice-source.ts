@@ -9,6 +9,7 @@ type Quote = {
   nonce: string;
   merchant: string;
   resource: string;
+  supportContact?: string;
   amountZatoshis: bigint;
   address: string;
   memo: string;
@@ -42,14 +43,25 @@ export function invoiceMemo(nonce: string): string {
   return `x402:v1:nonce=${nonce}`;
 }
 
-export function validateInvoice(invoice: Invoice, requestedNonce: string): void {
+function displayText(value: unknown): boolean {
+  return typeof value === "string" && value.length <= 128 && !!value.trim() &&
+    !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
+}
+
+// Keep a payable deadline within one browser timer interval.
+const maxDelay = 2_147_483_647;
+
+export function validateInvoice(invoice: Invoice, requestedNonce: string, now = Date.now()): void {
   const expected = invoiceMemo(requestedNonce);
   if (new TextEncoder().encode(invoice.memo).length > 512) throw new MemoTooLong();
   if (invoice.nonce !== requestedNonce || invoice.memo !== expected ||
       !states.includes(invoice.state) || !Number.isFinite(new Date(invoice.expiresAt).valueOf()) ||
-      typeof invoice.expiresAt !== "number" || typeof invoice.amountZatoshis !== "bigint" ||
+      typeof invoice.expiresAt !== "number" || invoice.expiresAt - now > maxDelay ||
+      typeof invoice.amountZatoshis !== "bigint" ||
+      (invoice.supportContact !== undefined && !displayText(invoice.supportContact)) ||
       ![invoice.merchant, invoice.resource, invoice.payout?.chain, invoice.payout?.amount,
-        invoice.payout?.assetLabel].every(value => typeof value === "string" && value.trim())) {
+        invoice.payout?.assetLabel].every(displayText) ||
+      /mainnet/i.test(invoice.payout.chain)) {
     throw new InvalidInvoice();
   }
   try {
@@ -60,7 +72,7 @@ export function validateInvoice(invoice: Invoice, requestedNonce: string): void 
     }
     if (invoice.state === "SETTLED") {
       const url = new URL(invoice.explorerUrl);
-      if (url.protocol !== "https:" || url.username || url.password || !invoice.invoiceKey.trim()) {
+      if (url.protocol !== "https:" || url.username || url.password || !displayText(invoice.invoiceKey)) {
         throw new InvalidInvoice();
       }
     }

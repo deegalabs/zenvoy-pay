@@ -94,3 +94,13 @@ test("settlement requires an HTTPS explorer link and key, HTTP source is unwired
   assert.throws(() => validateInvoice({ ...invoice, invoiceKey: "" }, sampleNonce));
   await assert.rejects(new HttpInvoiceSource().get(sampleNonce), { message: "not wired yet" });
 });
+
+test("invoice display fields reject spoofed labels, unbounded text and implausible deadlines", () => {
+  for (const change of [
+    { merchant: "Merchant\u202e" }, { resource: "x".repeat(129) }, { supportContact: "a\nb" },
+    { payout: { ...sample.payout, chain: "Wrong Mainnet" } },
+    { payout: { ...sample.payout, amount: "1\0" } },
+    { payout: { ...sample.payout, assetLabel: "asset\u2069" } },
+    { expiresAt: Date.UTC(9999, 11, 31) },
+  ]) assert.throws(() => validateInvoice({ ...sample, ...change }, sampleNonce), InvalidInvoice);
+});

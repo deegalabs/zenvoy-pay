@@ -28,6 +28,7 @@ export class FakeInvoiceSource implements InvoiceSource {
     const quote = {
       nonce,
       merchant: "api.example.com",
+      supportContact: "support@example.com",
       resource: "Market report",
       // Public Orchard test vector re-encoded for testnet.
       address: "utest1s0semzm63sl8yj93kaasfedgah46y82yv0yn475vgjwy02qx934s522yl3zxu8hevvlszypejmd2ldmns7qyl5vn3x3pmv27psfyvl90",
