@@ -113,3 +113,11 @@ test("both hosted entry scripts are included in the deploy build", () => {
     assert.ok(args.includes(required), required);
   }
 });
+
+test("deployment installs the lock without dependency lifecycle scripts", () => {
+  const config = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8"));
+  assert.equal(config.installCommand, "npm ci");
+  const npmrc = readFileSync(join(root, ".npmrc"), "utf8");
+  assert.match(npmrc, /^ignore-scripts=true$/m);
+  assert.match(npmrc, /^save-exact=true$/m);
+});
