@@ -1,0 +1,50 @@
+{
+  "accepted": [
+    { "nonce": "Zx9_abc-123", "memo": "x402:v1:nonce=Zx9_abc-123" },
+    { "nonce": "a", "memo": "x402:v1:nonce=a" },
+    { "nonce": "-_", "memo": "x402:v1:nonce=-_" },
+    { "nonce": "AAECAwQFBgcICQoLDA0ODw", "memo": "x402:v1:nonce=AAECAwQFBgcICQoLDA0ODw" },
+    { "nonce": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", "memo": "x402:v1:nonce=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" }
+  ],
+  "refused_nonces": [
+    "",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "has space",
+    "a+b",
+    "a/b",
+    "a=",
+    "a.b",
+    "a%20",
+    "\u00e9",
+    "a\n",
+    "a[",
+    "a:b",
+    "a\u0000",
+    "a\r",
+    "\na",
+    "\uff41",
+    "\u212a",
+    "a@",
+    "a`",
+    "a{"
+  ],
+  "refused_memos": {
+    "nonce": "Zx9_abc-123",
+    "memos": [
+      "Zx9_abc-123",
+      "x402:v2:nonce=Zx9_abc-123",
+      "X402:v1:nonce=Zx9_abc-123",
+      "x402:v1:nonce:Zx9_abc-123",
+      "x402:v1:nonce=",
+      " x402:v1:nonce=Zx9_abc-123",
+      "x402:v1:nonce=Zx9_abc-123 ",
+      "x402:v1:nonce=Zx9_abc-123\n",
+      "x402:v1:nonce=Zx9_abc-123;url=https://example.com",
+      "x402:v1:nonce=Zx9_abc-124",
+      "x402:v1:nonce=zx9_abc-123",
+      "x402:v1:nonce=Zx9_abc-123\u0000x",
+      "\u0000x402:v1:nonce=Zx9_abc-123",
+      "\ufeffx402:v1:nonce=Zx9_abc-123"
+    ]
+  }
+}

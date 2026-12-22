@@ -39,6 +39,7 @@ REFUSED = [
      'name = "orchard"\nversion = "0.17.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"',
      'name = "orchard"\nversion = "0.17.0"\nsource = "registry+https://example.com/index"'),
     ("a changed vector", VECTOR, None, "\n"),
+    ("a changed vendored text", "spec/x402-zcash-client.md", "MUST NOT contain the URL", "MAY contain the URL"),
     ("a changed hash", PROOF, "`0x62c548cb", "`0x62c548cc"),
     ("a hash cut short", PROOF, "930b0f75f6`", "930b0f75f`"),
     ("a hash whose row links another file", PROOF,
