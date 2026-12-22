@@ -58,6 +58,9 @@ git submodule update --init && (cd contracts && forge fmt --check && forge test)
 cargo test -p bsc-settle --test anvil --locked -- --ignored
 ```
 
+A release is built with `cargo build --release -p facilitator --locked`. Tests do not build with `--release`: they
+use an in-memory contract that a release must not contain.
+
 A weekly workflow is written but does not work yet: GitHub Actions is not starting jobs here, and the token it
 needs to read Zenvoy402, which is not public yet, is not set. It checks the dependencies for new advisories, and
 compares the Zcash pins and the Rust toolchain with those of Zenvoy402.

@@ -78,6 +78,28 @@ async fn a_key_that_is_not_the_contracts_settler_is_refused_with_both_addresses(
 }
 
 #[tokio::test]
+async fn a_contract_that_pays_in_another_token_is_refused_with_both_addresses() {
+    let node = Node::start();
+    node.set(|s| s.token = "11".repeat(20));
+    let refused = connect(&node).await.unwrap_err();
+    assert!(matches!(refused, ConnectError::WrongToken { .. }));
+    let text = refused.to_string().to_lowercase();
+    assert!(text.contains(&format!("token is 0x{}", hex::encode(node::TOKEN))));
+    assert!(text.contains(&format!("pays in 0x{}", "11".repeat(20))));
+
+    for at in [0, 10, 19] {
+        let mut close = node::TOKEN;
+        close[at] ^= 1;
+        node.set(|s| s.token = hex::encode(close));
+        let refused = connect(&node).await.unwrap_err();
+        assert!(matches!(refused, ConnectError::WrongToken { .. }));
+    }
+    node.set(|s| s.token = String::new());
+    let refused = connect(&node).await.unwrap_err();
+    assert!(matches!(refused, ConnectError::NotTheContract(_)));
+}
+
+#[tokio::test]
 async fn a_node_on_another_chain_is_refused_with_both_ids() {
     let node = Node::start();
     for id in [LOCAL_CHAIN_ID, 56] {
@@ -112,8 +134,8 @@ async fn an_account_without_code_is_not_a_contract_and_no_data_is_not_unpaid() {
 async fn a_contract_that_reverts_when_asked_who_runs_it_is_not_the_settlement_contract() {
     let node = Node::start();
     let contract = DEPLOYMENT.rsplit(':').next().unwrap().parse().unwrap();
-    // `owner()`, then `settler()`: another contract can have an owner.
-    for read in ["0x8da5cb5b", "0xab221a76"] {
+    // `owner()`, `settler()`, then `token()`: another contract can have an owner.
+    for read in ["0x8da5cb5b", "0xab221a76", "0xfc0c546a"] {
         node.set(|s| s.refuse_read = Some((read, "execution reverted")));
         let refused = connect(&node).await.unwrap_err();
         assert_eq!(refused, ConnectError::NotTheContract(contract));
@@ -133,11 +155,17 @@ async fn wrong_parameters_are_refused_before_any_request() {
     other_chain.chain_id = 56;
     let mut no_contract = params();
     no_contract.contract = None;
+    let mut no_token = params();
     let key = secret(SETTLER_KEY);
     let refused = BscSettlement::connect(&other_chain, &node.url(), &key).await;
     assert!(matches!(refused, Err(ConnectError::ChainNotAllowed(_))));
     let refused = BscSettlement::connect(&no_contract, &node.url(), &key).await;
     assert_eq!(refused.unwrap_err(), ConnectError::NoContract);
+    for token in [None, Some([0; 20])] {
+        no_token.token = token;
+        let refused = BscSettlement::connect(&no_token, &node.url(), &key).await;
+        assert_eq!(refused.unwrap_err(), ConnectError::NoToken);
+    }
     let refused = BscSettlement::connect(&params(), &node.url(), &secret("canary")).await;
     let refused = refused.unwrap_err();
     assert!(matches!(refused, ConnectError::Key(_)));

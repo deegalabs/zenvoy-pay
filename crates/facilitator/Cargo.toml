@@ -16,6 +16,8 @@ tokio = { workspace = true, features = ["rt", "net", "time"] }
 
 [dev-dependencies]
 bsc-settle = { workspace = true, features = ["fake"] }
+hex.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 

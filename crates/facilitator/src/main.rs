@@ -18,7 +18,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Checks the files, the BSC node and the settler key, then exits. Prints no secret.
+    /// Checks the files, the BSC node, the settler key, the contract and its token, then exits. Prints no secret.
     Check {
         /// File with the settler key, mode 0600.
         #[arg(long, value_name = "PATH")]
