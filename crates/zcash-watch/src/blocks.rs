@@ -57,10 +57,11 @@ pub trait BlockFeed: ChainSource {
         height: u32,
     ) -> impl Future<Output = Result<TreeState, SourceError>> + Send;
 
-    /// The heights and the hashes of the [`MAX_REWIND`] blocks below `height`.
-    fn hashes_below(
+    /// The heights and the hashes of the blocks of these heights, lowest first. It is bounded as
+    /// [`BlockFeed::blocks`] is.
+    fn hashes(
         &self,
-        height: u32,
+        heights: RangeInclusive<u32>,
     ) -> impl Future<Output = Result<Vec<(u32, [u8; HASH_BYTES])>, SourceError>> + Send;
 }
 

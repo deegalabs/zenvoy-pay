@@ -5,16 +5,18 @@
 
 mod support;
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::time::Duration;
 
 use pay_core::datadir::DataDir;
 use support::{
     birthday, block_hash, blocks, data_dir, key, memo, scan, transaction, Asked, Blocks, Feed,
-    Pool, TestTransaction, Transfer, HEIGHT,
+    Hashes, Pool, TestTransaction, Transfer, HEIGHT,
 };
 use zcash_watch::{
-    next_size, sync_step, AccountKeys, BlockFeed, Detected, Flaw, Progress, SourceError, SyncCause,
-    SyncError, Wallet, WalletError, WalletScan, MAX_BLOCKS, MAX_REWIND,
+    next_size, sync_step, AccountKeys, Detected, Flaw, Progress, SourceError, SyncCause, SyncError,
+    Wallet, WalletError, WalletScan, MAX_BLOCKS, MAX_REWIND,
 };
 
 type Transactions<'a> = &'a [&'a TestTransaction];
@@ -226,6 +228,15 @@ async fn a_tip_that_goes_down_is_reported_and_takes_nothing_back() {
     assert_eq!(feed.asked(), [Asked::Tip]);
 }
 
+/// The questions for hashes a feed was asked.
+fn searched(feed: &Feed) -> Vec<RangeInclusive<u32>> {
+    let ranges = feed.asked().into_iter().filter_map(|asked| match asked {
+        Asked::Hashes(range) => Some(range),
+        _ => None,
+    });
+    ranges.collect()
+}
+
 /// A wallet is taken back once, to the last block it has in common with the server, and goes on
 /// from there in the same step.
 #[tokio::test]
@@ -234,7 +245,7 @@ async fn replaced_blocks_are_taken_back_and_scanned_again() {
     for depth in [1, 98, 99] {
         let (_tmp, _dir, mut wallet) = wallet();
         scan(&mut wallet, &chain);
-        let (other, [first, last]) = replaced(&chain, depth);
+        let (other, [first, second]) = replaced(&chain, depth);
         let feed = Feed::of(&other);
         let (mut wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
         let common = chain.last() - depth;
@@ -245,16 +256,15 @@ async fn replaced_blocks_are_taken_back_and_scanned_again() {
             at_tip: end == other.last(),
         };
         assert_eq!(done.unwrap(), whole, "{depth}");
-        assert_eq!(
-            feed.asked(),
-            [
-                Asked::Tip,
-                Asked::State(chain.last()),
-                Asked::HashesBelow(chain.last()),
-                Asked::State(common),
-                Asked::Blocks(common + 1..=end),
-            ]
-        );
+        // From the top down, and not further than the block both have.
+        let last = chain.last();
+        let mut asked = vec![Asked::Tip, Asked::State(last)];
+        let ranges = [(25, 1), (50, 26), (75, 51), (99, 76)];
+        let near = ranges.iter().filter(|(_, high)| *high <= depth);
+        asked.extend(near.map(|(low, high)| Asked::Hashes(last - low..=last - high)));
+        asked.push(Asked::State(common));
+        asked.push(Asked::Blocks(common + 1..=end));
+        assert_eq!(feed.asked()[..asked.len()], asked);
         if end < other.last() {
             (wallet, _) = step(wallet, &feed, MAX_BLOCKS).await;
         }
@@ -264,7 +274,7 @@ async fn replaced_blocks_are_taken_back_and_scanned_again() {
         let expected = [
             detected(&kept, HEIGHT),
             detected(&first, common + 1),
-            detected(&last, other.last()),
+            detected(&second, other.last()),
         ];
         assert_eq!(found, expected, "{depth}");
         assert!(!found.iter().any(|f| f.txid == lost.txid));
@@ -287,7 +297,85 @@ async fn a_reorganisation_deeper_than_the_bound_leaves_the_wallet_as_it_was() {
             "{refused:?}"
         );
         assert_eq!(says(&wallet), before);
+        // All 99 were compared.
+        let heights: u32 = searched(&feed).into_iter().map(|r| r.count() as u32).sum();
+        assert_eq!(heights, MAX_REWIND);
     }
+}
+
+/// An answer that is late or too large is asked again for fewer heights, down to one.
+#[tokio::test]
+async fn the_search_asks_for_fewer_hashes_after_a_late_or_a_large_answer() {
+    let (chain, _) = long_chain(120);
+    let (other, _) = replaced(&chain, 40);
+    for error in [SourceError::TooMuch, SourceError::Deadline] {
+        for most in [12, 1] {
+            let (_tmp, _dir, mut wallet) = wallet();
+            scan(&mut wallet, &chain);
+            let mut feed = Feed::of(&other);
+            feed.most_hashes = Some((most, error.clone()));
+            let (_, done) = step(wallet, &feed, MAX_BLOCKS).await;
+            let done = done.unwrap();
+            assert_eq!(done.rewound_to, Some(chain.last() - 40), "{error} {most}");
+        }
+        // One hash is the smallest question.
+        let (_tmp, _dir, mut wallet) = wallet();
+        scan(&mut wallet, &chain);
+        let before = says(&wallet);
+        let mut feed = Feed::of(&other);
+        feed.most_hashes = Some((0, error.clone()));
+        let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+        let refused = done.unwrap_err();
+        assert!(
+            matches!(&refused.cause, SyncCause::Source(cause) if *cause == error),
+            "{refused:?}"
+        );
+        assert!(!refused.wants_fewer());
+        assert_eq!(says(&wallet), before);
+        let sizes: Vec<usize> = searched(&feed).into_iter().map(Iterator::count).collect();
+        assert_eq!(sizes, [25, 12, 6, 3, 1]);
+    }
+}
+
+/// Hashes that are missing say nothing about the chain of the server: the answer is refused, and
+/// the wallet can go on with the next one.
+#[tokio::test]
+async fn an_answer_without_every_hash_that_was_asked_is_refused() {
+    let (chain, _) = long_chain(120);
+    let (other, _) = replaced(&chain, 40);
+    let last = chain.last();
+    let of = |heights: RangeInclusive<u32>, branch| -> Hashes {
+        heights.map(|at| (at, block_hash(branch, at))).collect()
+    };
+    let mut twice = of(last - 25..=last - 2, 0);
+    twice.push(twice[23]);
+    let mut turned = of(last - 25..=last - 1, 0);
+    turned.reverse();
+    let (_tmp, _dir, mut wallet) = wallet();
+    scan(&mut wallet, &chain);
+    let before = says(&wallet);
+    for (what, hashes) in [
+        ("none", Vec::new()),
+        ("the lowest is missing", of(last - 24..=last - 1, 0)),
+        ("the highest is missing", of(last - 25..=last - 2, 1)),
+        ("one is there twice", twice),
+        ("the highest first", turned),
+        ("one more", of(last - 25..=last, 0)),
+        ("out of the range", of(last - 101..=last - 100, 0)),
+    ] {
+        let mut feed = Feed::of(&other);
+        feed.hashes = Some(Ok(hashes));
+        let done;
+        (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+        let refused = done.unwrap_err();
+        assert!(
+            matches!(refused.cause, SyncCause::Source(SourceError::Answer(_))),
+            "{what}: {refused:?}"
+        );
+        assert_eq!(says(&wallet), before, "{what}");
+    }
+    let (_, done) = step(wallet, &Feed::of(&other), MAX_BLOCKS).await;
+    assert_eq!(done.unwrap().rewound_to, Some(last - 40));
 }
 
 /// No scanned block is left to go back to when the first one was replaced.
@@ -328,29 +416,6 @@ async fn a_whole_step_of_replaced_blocks_is_taken_back() {
     assert_eq!(wallet.base().unwrap(), held.last() + MAX_BLOCKS);
 }
 
-/// Hashes of heights that were not asked are not looked at.
-#[tokio::test]
-async fn a_common_block_out_of_the_bound_is_not_gone_back_to() {
-    let (chain, _) = long_chain(120);
-    let (_tmp, _dir, mut wallet) = wallet();
-    scan(&mut wallet, &chain);
-    let before = says(&wallet);
-    let mut feed = Feed::of(&replaced(&chain, 110).0);
-    let low = chain.last() - MAX_REWIND - 1;
-    feed.hashes = Some(Ok(vec![
-        (low, block_hash(0, low)),
-        (chain.last(), block_hash(0, chain.last())),
-        (chain.last() + 1, block_hash(0, chain.last() + 1)),
-    ]));
-    let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
-    let refused = done.unwrap_err();
-    assert!(
-        matches!(refused.cause, SyncCause::DeepReorg { .. }),
-        "{refused:?}"
-    );
-    assert_eq!(says(&wallet), before);
-}
-
 /// A payment in a replaced block that is mined again elsewhere is listed at its new height.
 #[tokio::test]
 async fn a_payment_that_moves_is_detected_at_its_new_height() {
@@ -366,25 +431,28 @@ async fn a_payment_that_moves_is_detected_at_its_new_height() {
     assert_eq!(at(&wallet), [detected(&moved, HEIGHT + 1)]);
 }
 
-/// The process ends after the search and before the wallet is taken back: nothing was stored, and
-/// the first step after the restart does both.
+/// The step ends while it waits for the hashes: nothing was stored, and the first step after the
+/// file is opened again takes the wallet back.
 #[tokio::test]
-async fn a_stop_before_the_wallet_is_taken_back_is_made_up_after_a_restart() {
+async fn a_step_stopped_in_the_search_is_made_up_after_a_restart() {
     let (_tmp, dir, mut wallet) = wallet();
     let (chain, _) = long_chain(5);
     scan(&mut wallet, &chain);
     let before = says(&wallet);
-    let feed = Feed::of(&replaced(&chain, 2).0);
-    let state = feed.tree_state(chain.last()).await.unwrap();
-    assert!(matches!(
-        wallet.prior(&state),
-        Err(WalletError::HashDifference(_))
-    ));
-    feed.hashes_below(chain.last()).await.unwrap();
-    drop(wallet);
+    let mut feed = Feed::of(&replaced(&chain, 2).0);
+    feed.silent = true;
+    tokio::select! {
+        ended = sync_step(wallet, &feed, MAX_BLOCKS) => panic!("{ended:?}"),
+        () = async {
+            while searched(&feed).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
 
     let wallet = Wallet::open(&dir).unwrap();
     assert_eq!(says(&wallet), before);
+    feed.silent = false;
     let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
     assert_eq!(done.unwrap().rewound_to, Some(chain.last() - 2));
     assert_eq!(wallet.base().unwrap(), chain.last() + 1);
@@ -427,7 +495,9 @@ async fn a_step_takes_the_wallet_back_once() {
     let low = HEIGHT + 2;
     // The hash of a block the wallet holds, and a state of another chain there.
     feed.chain = feed.chain.fork(2, low, &[&[], &[], &[], &[]]);
-    feed.hashes = Some(Ok(vec![(low, block_hash(0, low))]));
+    let mut hashes: Hashes = (low - 23..=low).map(|at| (at, block_hash(0, at))).collect();
+    hashes.push((low + 1, block_hash(2, low + 1)));
+    feed.hashes = Some(Ok(hashes));
     let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
     let refused = done.unwrap_err();
     assert_eq!(refused.rewound_to, Some(low));
@@ -436,11 +506,7 @@ async fn a_step_takes_the_wallet_back_once() {
         "{refused:?}"
     );
     assert_eq!(wallet.base().unwrap(), low);
-    let searches = feed.asked();
-    let searches = searches
-        .iter()
-        .filter(|a| matches!(a, Asked::HashesBelow(_)));
-    assert_eq!(searches.count(), 1);
+    assert_eq!(searched(&feed).len(), 1);
 }
 
 /// The hashes are those of the wallet's chain and the note trees are not.
@@ -463,7 +529,7 @@ async fn other_note_trees_with_the_right_hash_take_nothing_back() {
         "{refused:?}"
     );
     assert_eq!(says(&wallet), before);
-    assert!(!feed.asked().contains(&Asked::HashesBelow(HEIGHT + 2)));
+    assert_eq!(searched(&feed), []);
 }
 
 /// A block whose content the wallet library refuses, with hashes that follow the wallet.

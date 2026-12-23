@@ -2,9 +2,14 @@
 
 use std::ops::RangeInclusive;
 
-use crate::blocks::{check, BlockError, BlockFeed, Flaw, Prior, MAX_BLOCKS, MAX_REWIND};
+use crate::blocks::{
+    check, BlockError, BlockFeed, Flaw, Prior, HASH_BYTES, MAX_BLOCKS, MAX_REWIND,
+};
 use crate::source::SourceError;
 use crate::wallet::{Wallet, WalletError};
+
+/// The most hashes of one question of the search for a block the wallet and the server both have.
+const SEARCH_BLOCKS: u32 = 25;
 
 /// What a step did. It names heights and nothing of a transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +64,8 @@ pub enum SyncCause {
 
 impl SyncError {
     /// Whether the answer with the blocks was over a limit or late, so that a step with a smaller
-    /// size can go further.
+    /// size can go further. The questions of the search for a common block do not depend on the size
+    /// of the step, and get smaller on their own.
     pub fn wants_fewer(&self) -> bool {
         match &self.cause {
             SyncCause::Blocks(error) => {
@@ -160,22 +166,33 @@ impl Step {
 
     /// Takes the wallet back to the highest block below `base` that the server has too, and returns
     /// the height reached. The wallet changes only when there is one.
+    ///
+    /// The hashes are asked from the top down. After an answer that was over a limit or late, the
+    /// questions are for half as many, down to one.
     async fn take_back<F: BlockFeed>(&mut self, feed: &F, base: u32) -> Result<u32, SyncCause> {
-        let hashes = feed.hashes_below(base).await.map_err(SyncCause::Source)?;
-        self.with(move |wallet| {
-            let mut common = None;
-            for (height, hash) in hashes {
-                let near = (base.saturating_sub(MAX_REWIND)..base).contains(&height);
-                if near && common < Some(height) && wallet.hash_at(height)? == Some(hash) {
-                    common = Some(height);
+        let lowest = base.saturating_sub(MAX_REWIND).max(1);
+        let mut below = base;
+        let mut size = SEARCH_BLOCKS;
+        while below > lowest {
+            let asked = below.saturating_sub(size).max(lowest)..=below.saturating_sub(1);
+            let hashes = match feed.hashes(asked.clone()).await {
+                Err(SourceError::TooMuch | SourceError::Deadline) if size > 1 => {
+                    size /= 2;
+                    continue;
                 }
+                answer => answer.map_err(SyncCause::Source)?,
+            };
+            // A missing hash is no sign of another chain.
+            if !hashes.iter().map(|(height, _)| *height).eq(asked.clone()) {
+                return Err(SyncCause::Source(SourceError::Answer("block hashes")));
             }
-            match common {
-                Some(to) => Ok(wallet.rewind(to)?),
-                None => Err(SyncCause::DeepReorg { scanned: base }),
+            below = *asked.start();
+            let common = self.with(move |wallet| highest_common(wallet, &hashes));
+            if let Some(common) = common.await? {
+                return self.with(move |wallet| wallet.rewind(common)).await;
             }
-        })
-        .await
+        }
+        Err(SyncCause::DeepReorg { scanned: base })
     }
 
     /// Runs `work` on a thread that may block.
@@ -196,6 +213,19 @@ impl Step {
         self.wallet = Some(wallet);
         done.map_err(Into::into)
     }
+}
+
+/// The highest of these heights, given lowest first, at which the wallet has the same hash.
+fn highest_common(
+    wallet: &Wallet,
+    hashes: &[(u32, [u8; HASH_BYTES])],
+) -> Result<Option<u32>, WalletError> {
+    for (height, hash) in hashes.iter().rev() {
+        if wallet.hash_at(*height)? == Some(*hash) {
+            return Ok(Some(*height));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

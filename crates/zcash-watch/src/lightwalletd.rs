@@ -20,7 +20,7 @@ use zcash_client_backend::proto::service::{
     GetMempoolTxRequest, TreeState, TxFilter,
 };
 
-use crate::blocks::{chain_state, formed, BlockFeed, HASH_BYTES, MAX_BYTES, MAX_REWIND};
+use crate::blocks::{chain_state, formed, BlockFeed, HASH_BYTES, MAX_BYTES};
 use crate::source::{found, tip_height, ChainSource, Found, SourceError, TXID_BYTES};
 
 /// The most transactions read from one mempool answer. A server that sends more is not followed
@@ -226,14 +226,13 @@ impl BlockFeed for Lightwalletd {
         self.within(self.ask_state(height)).await
     }
 
-    async fn hashes_below(&self, height: u32) -> Result<Vec<(u32, [u8; HASH_BYTES])>, SourceError> {
-        let below = height.saturating_sub(MAX_REWIND).max(1)..=height.saturating_sub(1);
-        if below.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.within(self.ask_blocks(below.clone(), |block| {
+    async fn hashes(
+        &self,
+        heights: RangeInclusive<u32>,
+    ) -> Result<Vec<(u32, [u8; HASH_BYTES])>, SourceError> {
+        self.within(self.ask_blocks(heights.clone(), |block| {
             let at = u32::try_from(block.height).ok();
-            let at = at.filter(|at| below.contains(at));
+            let at = at.filter(|at| heights.contains(at));
             let hash = <[u8; HASH_BYTES]>::try_from(block.hash.as_slice()).ok();
             at.zip(hash).ok_or(SourceError::Answer("block hash"))
         }))
@@ -396,7 +395,7 @@ mod tests {
         assert_eq!(blocks.unwrap_err(), late);
         let state = server.tree_state(4_200_000).await;
         assert_eq!(state.unwrap_err(), late);
-        let hashes = server.hashes_below(4_200_000).await;
+        let hashes = server.hashes(4_199_975..=4_199_999).await;
         assert_eq!(hashes.unwrap_err(), late);
     }
 
@@ -1158,47 +1157,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_hashes_below_a_height_are_those_of_99_blocks() {
-        let blocks: Vec<CompactBlock> = (1..=99).map(|at| block(4_199_900 + at)).collect();
+    async fn the_hashes_are_those_of_the_heights_asked() {
+        let blocks: Vec<CompactBlock> = (0..25).map(|at| block(4_199_975 + at)).collect();
         let script = Script::from([("GetBlockRange", chain_of(&blocks))]);
         let (server, asked) = answering(script, SOON).await;
-        let hashes = server.hashes_below(4_200_000).await.unwrap();
-        assert_eq!(range_asked(&asked), (4_199_901, 4_199_999));
+        let hashes = server.hashes(4_199_975..=4_199_999).await.unwrap();
+        assert_eq!(range_asked(&asked), (4_199_975, 4_199_999));
         let expected = blocks.iter().map(|b| {
             let height = u32::try_from(b.height).unwrap();
             (height, hash_of(b.height))
         });
         assert_eq!(hashes, expected.collect::<Vec<_>>());
-
-        // The first block of the chain is the lowest one asked, and nothing is below it.
-        let script = Script::from([("GetBlockRange", chain_of(&[block(1)]))]);
-        let (server, asked) = answering(script, SOON).await;
-        assert_eq!(server.hashes_below(0).await, Ok(Vec::new()));
-        assert_eq!(server.hashes_below(1).await, Ok(Vec::new()));
-        assert_eq!(asked.lock().unwrap().len(), 0);
-        assert_eq!(server.hashes_below(2).await, Ok(vec![(1, hash_of(1))]));
-        assert_eq!(range_asked(&asked), (1, 1));
     }
 
     #[tokio::test]
     async fn hashes_that_were_not_asked_or_are_no_hashes_are_refused() {
-        let mut short = block(4_199_950);
+        let mut short = block(4_199_980);
         short.hash.truncate(31);
         for (what, given) in [
             ("a hash of 31 bytes", short),
-            ("the height itself", block(4_200_000)),
-            ("a height below", block(4_199_900)),
-            ("more than 32 bits", block((1 << 32) + 4_199_950)),
+            ("a height above", block(4_200_000)),
+            ("a height below", block(4_199_974)),
+            ("more than 32 bits", block((1 << 32) + 4_199_980)),
         ] {
             let (server, _) = answering(unended(&[given]), SOON / 5).await;
             assert_eq!(
-                soon(server.hashes_below(4_200_000)).await,
+                soon(server.hashes(4_199_975..=4_199_999)).await,
                 Err(SourceError::Answer("block hash")),
                 "{what}"
             );
         }
-        let (server, _) = answering(unended(&vec![block(4_199_950); 100]), SOON / 5).await;
-        let hashes = soon(server.hashes_below(4_200_000)).await;
+        let (server, _) = answering(unended(&vec![block(4_199_980); 26]), SOON / 5).await;
+        let hashes = soon(server.hashes(4_199_975..=4_199_999)).await;
         assert_eq!(hashes, Err(SourceError::TooMuch));
     }
 

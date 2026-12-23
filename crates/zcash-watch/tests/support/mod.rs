@@ -30,7 +30,7 @@ use zcash_protocol::consensus::{BlockHeight, BranchId, TEST_NETWORK};
 use zcash_protocol::value::ZatBalance;
 use zcash_watch::{
     check, BlockFeed, ChainSource, CheckedBlocks, Found, SourceError, ViewingKey, Wallet,
-    MAX_BYTES, MAX_REWIND, MEMO_BYTES, RECEIVER_BYTES,
+    MAX_BYTES, MEMO_BYTES, RECEIVER_BYTES,
 };
 
 /// A height at which the testnet has the pool payments are made in.
@@ -406,11 +406,11 @@ pub enum Asked {
     Tip,
     State(u32),
     Blocks(RangeInclusive<u32>),
-    HashesBelow(u32),
+    Hashes(RangeInclusive<u32>),
 }
 
 /// Heights, each with the hash of its block.
-type Hashes = Vec<(u32, [u8; 32])>;
+pub type Hashes = Vec<(u32, [u8; 32])>;
 
 /// A server that gives `chain`, but for the answers a test sets.
 pub struct Feed {
@@ -422,6 +422,10 @@ pub struct Feed {
     pub blocks: Option<Result<Vec<CompactBlock>, SourceError>>,
     /// The answer to every question for hashes.
     pub hashes: Option<Result<Hashes, SourceError>>,
+    /// The most hashes of one answer, and the error of a question for more.
+    pub most_hashes: Option<(usize, SourceError)>,
+    /// Whether a question for hashes is never answered.
+    pub silent: bool,
     /// The most bytes of one answer.
     pub most_bytes: usize,
     /// How many questions are answered before the server is gone.
@@ -437,6 +441,8 @@ impl Feed {
             state: None,
             blocks: None,
             hashes: None,
+            most_hashes: None,
+            silent: false,
             most_bytes: MAX_BYTES,
             answers: usize::MAX,
             asked: Mutex::new(Vec::new()),
@@ -496,17 +502,27 @@ impl BlockFeed for Feed {
         Ok(state.unwrap_or_else(|| self.chain.state_at(height)))
     }
 
-    async fn hashes_below(&self, height: u32) -> Result<Vec<(u32, [u8; 32])>, SourceError> {
-        self.ask(Asked::HashesBelow(height))?;
+    async fn hashes(&self, heights: RangeInclusive<u32>) -> Result<Hashes, SourceError> {
+        self.ask(Asked::Hashes(heights.clone()))?;
+        if self.silent {
+            std::future::pending::<()>().await;
+        }
         if let Some(hashes) = &self.hashes {
             return hashes.clone();
         }
-        let below = self.chain.0.iter().map(|b| {
+        if let Some((most, error)) = &self.most_hashes {
+            if heights.clone().count() > *most {
+                return Err(error.clone());
+            }
+        }
+        let held = self.chain.0.iter().map(|b| {
             let hash = b.hash.clone().try_into().unwrap();
             (u32::try_from(b.height).unwrap(), hash)
         });
-        Ok(below
-            .filter(|(at, _)| (height.saturating_sub(MAX_REWIND)..height).contains(at))
-            .collect())
+        // The blocks before the first of the chain are there too, on every server.
+        let first = u32::try_from(self.chain.0[0].height).unwrap();
+        let before = (*heights.start()..first).map(|at| (at, block_hash(0, at)));
+        let all = before.chain(held);
+        Ok(all.filter(|(at, _)| heights.contains(at)).collect())
     }
 }
