@@ -68,6 +68,8 @@ fn the_wallet_file_is_made_for_its_owner_alone() {
     }
     drop(wallet);
     assert_eq!(mode(&tmp.path().join(WALLET_FILE)), 0o600);
+    // No write-ahead log: a closed wallet is one file.
+    assert_eq!(names(tmp.path()), [WALLET_FILE]);
 }
 
 #[test]
@@ -120,6 +122,9 @@ fn a_file_that_is_not_the_wallet_of_this_service_is_refused() {
     assert!(Wallet::open(&dir).is_ok());
 }
 
+/// The wallet library keeps the rollback journal of the database library, so the wallet leaves
+/// no log. A log without a wallet is not of this wallet, and is refused like the log of any
+/// database of the data directory.
 #[test]
 fn a_log_without_its_wallet_is_refused() {
     for log in ["-wal", "-shm"] {

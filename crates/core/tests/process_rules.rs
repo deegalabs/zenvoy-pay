@@ -126,6 +126,13 @@ const TLS_NAMES: &[&str] = &[
     "keylog",
     "native_tls",
     "kx_groups",
+    "ca_certificate",
+    "trust_anchor",
+    "with_native_roots",
+    "with_enabled_roots",
+    "Identity",
+    "assume_http2",
+    "rustls_client_config",
 ];
 
 fn tls_names_in(src: &str) -> Vec<&'static str> {
@@ -175,7 +182,7 @@ const NETWORK_USES: &[(&str, &[&str])] = &[
     (
         LIGHTWALLETD,
         &[
-            "use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};",
+            "use tonic::transport::{Channel, ClientTlsConfig, Endpoint};",
             "use tonic::Code;",
             "compact_tx_streamer_client::CompactTxStreamerClient,",
             "client: CompactTxStreamerClient<Channel>,",
@@ -534,6 +541,94 @@ fn the_http_client_has_the_reviewed_settings() {
         ("mod node;", "mod "),
     ] {
         assert_eq!(changed_in_client(&format!("{src}\n{added}")), [found]);
+    }
+}
+
+/// How often the source of the lightwalletd client has each text that decides whom it trusts, which
+/// address it takes and who can build it.
+const WATCH_TEXTS: &[(&str, usize)] = &[
+    (
+        "    fn trust() -> ClientTlsConfig {\n        ClientTlsConfig::new().with_webpki_roots()\n    }\n",
+        1,
+    ),
+    ("Self::build(url, deadline, Self::trust())\n", 1),
+    (
+        "let host = url.strip_prefix(\"https://\").unwrap_or_default();\n        if host.is_empty() || host.contains(['@', ' ', '?', '#']) {\n            return Err(SourceError::Url);",
+        1,
+    ),
+    ("pay_core::tls::check_installed()?;\n        let host", 1),
+    (
+        "Endpoint::from_shared(url.to_owned())\n            .map_err(|_| SourceError::Url)?\n            .tls_config(tls)\n            .map_err(|_| SourceError::Url)?;\n",
+        1,
+    ),
+    ("ClientTlsConfig", 4),
+    ("::build(", 1),
+    ("::trust(", 1),
+    ("fn build(", 1),
+    ("Endpoint::", 1),
+    ("Channel::", 0),
+    ("tls_config", 1),
+    ("Lightwalletd {", 4),
+    ("Self {", 1),
+    ("Default", 0),
+    ("::default", 3),
+    (".client", 5),
+    ("tokio::time::timeout(self.deadline, ", 1),
+    ("mod ", 0),
+];
+
+/// The texts that `src` has more or less often than the reviewed lightwalletd client.
+fn changed_in_watch(src: &str) -> Vec<&'static str> {
+    let changed = |(text, times): &&(&str, usize)| src.matches(text).count() != *times;
+    let texts = WATCH_TEXTS.iter().filter(changed);
+    texts.map(|(text, _)| *text).collect()
+}
+
+#[test]
+fn the_lightwalletd_client_has_the_reviewed_settings() {
+    let sources = common::product_sources();
+    let (_, src) = sources
+        .iter()
+        .find(|(path, _)| path == LIGHTWALLETD)
+        .unwrap();
+    let changed = changed_in_watch(src);
+    assert!(
+        changed.is_empty(),
+        "{LIGHTWALLETD} changed at: {changed:#?}"
+    );
+
+    let [trust, new, address, provider, endpoint, ..] = WATCH_TEXTS else {
+        unreachable!()
+    };
+    for (from, to, found) in [
+        (".with_webpki_roots()", "", trust.0),
+        ("Self::trust())\n", "Self::trust()).map(f)\n", new.0),
+        ("'@', ", "", address.0),
+        ("check_installed()?;", "check_installed();", provider.0),
+        (
+            ".tls_config(tls)\n",
+            ".tls_config(tls)\n.origin(o)\n",
+            endpoint.0,
+        ),
+    ] {
+        assert!(src.contains(from), "{from}");
+        assert_eq!(changed_in_watch(&src.replacen(from, to, 1)), [found]);
+    }
+    for (added, found) in [
+        ("fn other(tls: ClientTlsConfig)", "ClientTlsConfig"),
+        ("Self::build(url, LONG, t)", "::build("),
+        ("Self::trust()", "::trust("),
+        ("Endpoint::from_static(URL)", "Endpoint::"),
+        ("Channel::from_static(URL)", "Channel::"),
+        ("endpoint.tls_config_with(t)", "tls_config"),
+        ("Lightwalletd { ..b }", "Lightwalletd {"),
+        ("Self { ..b }", "Self {"),
+        ("#[derive(Default)]", "Default"),
+        ("<_>::default()", "::default"),
+        ("self.client = b", ".client"),
+        ("mod node;", "mod "),
+    ] {
+        assert_eq!(changed_in_watch(&format!("{src}\n{added}")), [found]);
     }
 }
 

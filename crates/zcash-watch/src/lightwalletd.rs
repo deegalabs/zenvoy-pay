@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::Code;
 use zcash_client_backend::data_api::AccountBirthday;
 use zcash_client_backend::proto::service::{
@@ -57,23 +57,20 @@ impl Lightwalletd {
     /// connecting to its answer. Nothing is sent before the first question. Call it inside the
     /// runtime that will ask the questions.
     pub fn new(url: &str, deadline: Duration) -> Result<Self, SourceError> {
-        Self::build(url, deadline, None)
+        Self::build(url, deadline, Self::trust())
     }
 
-    fn build(
-        url: &str,
-        deadline: Duration,
-        also_trusted: Option<Certificate>,
-    ) -> Result<Self, SourceError> {
+    /// Whom the client trusts: the certificate authorities compiled into this program.
+    fn trust() -> ClientTlsConfig {
+        ClientTlsConfig::new().with_webpki_roots()
+    }
+
+    fn build(url: &str, deadline: Duration, tls: ClientTlsConfig) -> Result<Self, SourceError> {
         // The TLS library panics when it builds a client in a process without a provider.
         pay_core::tls::check_installed()?;
         let host = url.strip_prefix("https://").unwrap_or_default();
         if host.is_empty() || host.contains(['@', ' ', '?', '#']) {
             return Err(SourceError::Url);
-        }
-        let mut tls = ClientTlsConfig::new().with_webpki_roots();
-        if let Some(certificate) = also_trusted {
-            tls = tls.ca_certificate(certificate);
         }
         let endpoint = Endpoint::from_shared(url.to_owned())
             .map_err(|_| SourceError::Url)?
@@ -377,8 +374,11 @@ mod tests {
                 tls.negotiated_key_exchange_group()
                     .map(|group| group.name())
             });
-            let also = trusted.then(|| Certificate::from_pem(key.cert.pem()));
-            let server = Lightwalletd::build(&url, SOON, also).unwrap();
+            let mut tls = Lightwalletd::trust();
+            if trusted {
+                tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(key.cert.pem()));
+            }
+            let server = Lightwalletd::build(&url, SOON, tls).unwrap();
             assert_eq!(server.tip().await, Err(SourceError::Unavailable));
             let group = thread.join().unwrap();
             if trusted {

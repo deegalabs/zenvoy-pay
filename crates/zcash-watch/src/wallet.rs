@@ -28,7 +28,9 @@ use crate::source::TXID_BYTES;
 /// The name of the wallet database in the data directory.
 pub const FILE: &str = "wallet.sqlite";
 
-/// What the database library may leave beside the file.
+/// What the database library may leave beside the file. The wallet library sets no journal mode,
+/// so a stopped write leaves a rollback journal: it holds pages as they were before the write, and
+/// one without its wallet is nothing to keep.
 const BESIDE: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
 /// Marks the file as the wallet database of this service (`PRAGMA application_id`). The wallet
@@ -104,6 +106,12 @@ pub trait WalletScan {
 
     /// The transactions found above the height `cursor`, lowest height first. The wallet keeps
     /// every transaction it ever found, so the caller keeps the cursor.
+    ///
+    /// This is a list of what is true now, not a stream. A reorganisation of the chain can place a
+    /// transaction at a height that was scanned before, and a sync rewinds and scans again inside
+    /// one call, so [`WalletScan::fully_scanned`] does not show it. A caller that must miss nothing
+    /// asks from a cursor below every height a reorganisation can still change, and handles each
+    /// transaction id once however often it is listed.
     fn detected_since(&self, cursor: u32) -> Result<Vec<Detected>, WalletError>;
 }
 
