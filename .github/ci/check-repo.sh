@@ -43,8 +43,10 @@ if ! (cd spec && sha256sum --check --strict --quiet x402-zcash-client.sha256); t
 fi
 
 for file in README.md CONTRIBUTING.md SECURITY.md LICENSE-MIT LICENSE-APACHE \
-  .github/pull_request_template.md .gitattributes .gitignore; do
-  if ! git ls-files --error-unmatch -- "$file" >/dev/null 2>&1 || ! [ -s "$file" ]; then
+  .github/pull_request_template.md .gitattributes .gitignore .claude/settings.json; do
+  # Tracked under exactly this name, a regular file, and holding more than white space.
+  if [ "$(git ls-files -- "$file")" != "$file" ] || [ -L "$file" ] || ! [ -f "$file" ] ||
+    ! grep -q '[^[:space:]]' "$file"; then
     echo "$file: missing or empty"
     fail=1
   fi

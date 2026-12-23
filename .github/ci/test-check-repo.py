@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests check-repo.sh: changes a copy of the repository and checks what is refused."""
 
+import re
 import shutil
 import subprocess
 import sys
@@ -49,9 +50,9 @@ REFUSED = [
     ("a changed address in the commands", PROOF, "\nMERCHANT=0x393E", "\nMERCHANT=0x393F"),
     ("a link to no file", PROOF, "(2026-12-22-bsc-testnet-funding.md)", "(2026-12-23-bsc-testnet-funding.md)"),
 ]
-# Files whose absence or emptiness is refused.
+# Files that must be tracked and hold text. The same list, in the same order, as in check-repo.sh.
 REQUIRED = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE-MIT", "LICENSE-APACHE",
-            ".github/pull_request_template.md", ".gitattributes", ".gitignore"]
+            ".github/pull_request_template.md", ".gitattributes", ".gitignore", ".claude/settings.json"]
 ACCEPTED = [
     ("a heading before a paragraph", "README.md", None, f"\n## Post-{Q}\n\nWallet notes.\n"),
     ("a pin of the workspace", MEMBER, None, "\n[dependencies]\norchard.workspace = true\n"),
@@ -94,14 +95,28 @@ def main() -> None:
             if not path.is_file():
                 sys.exit(f"{name} is not in the repository")
             before = path.read_bytes()
-            for what in ("missing", "empty"):
-                path.unlink() if what == "missing" else path.write_bytes(b"")
+            exclude = repo / ".git/info/exclude"
+            for what in ("missing", "empty", "blank", "not tracked"):
+                if what == "missing":
+                    path.unlink()
+                elif what == "empty":
+                    path.write_bytes(b"")
+                elif what == "blank":
+                    path.write_bytes(b" \n\t\n")
+                else:
+                    exclude.write_text(f"/{name}\n")
+                    subprocess.run(["git", "-C", repo, "rm", "-q", "-f", "--cached", "--", name], check=True)
                 result = run(repo)
+                exclude.write_text("")
                 if result.returncode != 1 or f"{name}: missing or empty" not in result.stdout:
                     wrong.append(f"{name} {what}")
                     print(f"{name} {what}: exit {result.returncode}\n{result.stdout}{result.stderr}")
                 path.write_bytes(before)
-    total = len(cases) + 2 * len(REQUIRED)
+    script = (root / ".github/ci/check-repo.sh").read_text().replace("\\\n", " ")
+    in_script = re.search(r"for file in (.*?); do", script).group(1).split()
+    if in_script != REQUIRED:
+        sys.exit(f"check-repo.sh requires {in_script}, the test expects {REQUIRED}")
+    total = len(cases) + 4 * len(REQUIRED)
     if wrong:
         sys.exit(f"{len(wrong)} of {total} cases failed")
     print(f"{total} cases pass")
