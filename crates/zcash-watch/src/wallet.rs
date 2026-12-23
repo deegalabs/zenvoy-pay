@@ -104,8 +104,16 @@ pub enum WalletError {
     ChainState(u32),
     #[error("block {0} has another hash than the wallet stored")]
     HashDifference(u32),
+    /// The blocks the wallet scanned made other note trees than the server has under the same block
+    /// hash. The wallet does not go on, and is not taken back: a new wallet file, with the accounts
+    /// imported again, does.
     #[error("a note tree after block {0} is not the one the wallet holds")]
     NoteTree(u32),
+    /// The first scan goes on from trees of the sizes the account with the lowest birthday was
+    /// imported with. When the birthday itself was wrong, the way out is that of
+    /// [`WalletError::NoteTree`].
+    #[error("the note trees after block {0} do not have the sizes the account was imported with")]
+    FirstState(u32),
     #[error("the blocks do not follow block {0}, the last one the wallet scanned")]
     NotNext(u32),
     /// The wallet lists a transaction of this block at a lower height already.
@@ -209,6 +217,9 @@ impl Wallet {
 
     /// Adds the account `account` with its viewing key, to be scanned from `birthday` on. The
     /// account can only be read: the wallet never holds a key that spends.
+    ///
+    /// The sizes of the note trees before `birthday` are kept with the account, for
+    /// [`Wallet::prior`].
     pub fn import(
         &mut self,
         account: u32,
@@ -231,7 +242,7 @@ impl Wallet {
                 key.inner(),
                 birthday,
                 AccountPurpose::ViewOnly,
-                None,
+                Some(&tree_sizes(birthday.prior_chain_state())),
             )
             .map_err(|_| WalletError::Library("import"))?;
         Ok(())
@@ -301,9 +312,10 @@ impl Wallet {
     /// The state the next scan goes on from ([`Wallet::base`]), made of the answer of a server. It
     /// has to be the state the wallet holds there: the hash of the block, and the three note trees.
     ///
-    /// Before the first scan the wallet library shows neither a hash nor a tree, so the state is
-    /// the word of the server, as the birthday of the account was. The first block has to follow
-    /// it ([`check`](crate::check)): by its previous hash and by the sizes of the trees.
+    /// Before the first scan the wallet library shows neither a hash nor a tree. The sizes of the
+    /// trees then have to be the ones the account with the lowest birthday was imported with. What
+    /// else the state holds, its hash included, is the word of the server, as the birthday was; the
+    /// first block has to follow it ([`check`](crate::check)).
     pub fn prior(&mut self, raw: &TreeState) -> Result<Prior, WalletError> {
         let base = self.base()?;
         let state = chain_state(raw, base).map_err(|_| WalletError::ChainState(base))?;
@@ -311,10 +323,32 @@ impl Wallet {
         if stored.is_some_and(|hash| hash != state.block_hash().0) {
             return Err(WalletError::HashDifference(base));
         }
+        if self.fully_scanned()?.is_none() && !self.starts_from(&state)? {
+            return Err(WalletError::FirstState(base));
+        }
         if !self.holds_trees_of(&state)? {
             return Err(WalletError::NoteTree(base));
         }
         Ok(Prior::new(state))
+    }
+
+    /// Whether every account whose birthday is the block after this state was imported with note
+    /// trees of these sizes.
+    fn starts_from(&self, state: &ChainState) -> Result<bool, WalletError> {
+        let first = state.block_height() + 1;
+        let sizes = tree_sizes(state);
+        let unread = |_: SqliteClientError| WalletError::Library("birthday of an account");
+        for id in self.library.get_account_ids().map_err(unread)? {
+            if self.library.get_account_birthday(id).map_err(unread)? != first {
+                continue;
+            }
+            let account = self.library.get_account(id).map_err(unread)?;
+            let account = account.ok_or(WalletError::Library("account"))?;
+            if account.source().key_source() != Some(sizes.as_str()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the note trees of this state are the ones the wallet holds at its height. A tree
@@ -464,6 +498,18 @@ impl WalletScan for Wallet {
         detected.sort_by_key(|found| (found.height, found.txid));
         Ok(detected)
     }
+}
+
+/// The sizes of the three note trees as they are kept with an account, in the field the wallet
+/// library leaves to the application (`key_source`). The library has a column for two of the three
+/// and shows neither.
+fn tree_sizes(state: &ChainState) -> String {
+    format!(
+        "birthday trees: sapling {}, orchard {}, ironwood {}",
+        state.final_sapling_tree().tree_size(),
+        state.final_orchard_tree().tree_size(),
+        state.final_ironwood_tree().tree_size(),
+    )
 }
 
 /// Refuses a wallet file, or a file the library left beside it, that anyone but its owner may read.

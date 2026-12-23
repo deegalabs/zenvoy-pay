@@ -162,8 +162,8 @@ fn a_state_with_one_other_note_tree_is_refused() {
     assert!(wallet.prior(&right).is_ok());
 }
 
-/// Before the first scan the wallet library shows neither the hash nor the trees of the birthday,
-/// so another state is told by the blocks that have to follow it.
+/// Before the first scan the wallet library shows no hash of the block before the birthday, so
+/// another hash is told by the block that has to follow it.
 #[test]
 fn the_first_block_has_to_follow_the_state_the_first_scan_goes_on_from() {
     let chain = blocks(HEIGHT, &[&[&pay(1)], &[&pay(1)]]);
@@ -173,18 +173,70 @@ fn the_first_block_has_to_follow_the_state_the_first_scan_goes_on_from() {
     wallet.import(0, &key(1), &start).unwrap();
     let mut other_hash = chain.state_at(HEIGHT);
     other_hash.hash = blocks(HEIGHT, &[]).state_at(HEIGHT + 1).hash;
-    let mut other_trees = chain.state_at(HEIGHT);
-    other_trees.ironwood_tree = String::new();
-    for (state, flaw) in [(other_hash, Flaw::Link), (other_trees, Flaw::TreeSize)] {
-        let prior = wallet.prior(&state).unwrap();
-        let first = vec![chain.0[1].clone()];
-        let refusal = check(HEIGHT + 1..=HEIGHT + 1, &prior, first).unwrap_err();
-        assert_eq!(refusal.flaw, flaw);
-    }
+    let prior = wallet.prior(&other_hash).unwrap();
+    let first = vec![chain.0[1].clone()];
+    let refusal = check(HEIGHT + 1..=HEIGHT + 1, &prior, first).unwrap_err();
+    assert_eq!(refusal.flaw, Flaw::Link);
     scan(&mut wallet, &chain);
     assert_eq!(wallet.fully_scanned().unwrap(), Some(HEIGHT + 1));
     let found = wallet.detected_since(0).unwrap();
     assert_eq!(found.len(), 1);
+}
+
+/// The first scan goes on from trees of the sizes the account was imported with, in this process
+/// and after the file was opened again.
+#[test]
+fn a_first_state_with_other_tree_sizes_than_the_birthday_is_refused() {
+    let chain = blocks(HEIGHT, &[&[&pay(1)], &[&pay(1)]]);
+    let right = chain.state_at(HEIGHT);
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    wallet
+        .import(0, &key(1), &born(&chain, HEIGHT + 1))
+        .unwrap();
+    for _ in 0..2 {
+        let mut wrong = [right.clone(), right.clone(), right.clone()];
+        wrong[0].sapling_tree = right.ironwood_tree.clone();
+        wrong[1].orchard_tree = right.ironwood_tree.clone();
+        wrong[2].ironwood_tree = String::new();
+        for state in wrong {
+            let refused = wallet.prior(&state);
+            assert!(
+                matches!(refused, Err(WalletError::FirstState(at)) if at == HEIGHT),
+                "{refused:?}"
+            );
+        }
+        wallet.prior(&right).unwrap();
+        drop(wallet);
+        wallet = Wallet::open(&dir).unwrap();
+    }
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(HEIGHT + 1));
+}
+
+/// With several accounts the first state is the one of the lowest birthday, whichever was imported
+/// first.
+#[test]
+fn the_first_state_is_compared_with_the_lowest_birthday() {
+    let chain = blocks(HEIGHT, &[&[&pay(1)], &[&pay(1)], &[&pay(1)]]);
+    for heights in [[HEIGHT + 1, HEIGHT + 2], [HEIGHT + 2, HEIGHT + 1]] {
+        let (_tmp, dir) = data_dir();
+        let mut wallet = Wallet::open(&dir).unwrap();
+        for (account, seed, height) in [(0, 1, heights[0]), (1, 2, heights[1])] {
+            wallet
+                .import(account, &key(seed), &born(&chain, height))
+                .unwrap();
+        }
+        let mut of_the_later = chain.state_at(HEIGHT);
+        of_the_later.ironwood_tree = chain.state_at(HEIGHT + 1).ironwood_tree;
+        let refused = wallet.prior(&of_the_later);
+        assert!(
+            matches!(refused, Err(WalletError::FirstState(at)) if at == HEIGHT),
+            "{refused:?}"
+        );
+        scan(&mut wallet, &chain);
+        assert_eq!(wallet.base().unwrap(), chain.last());
+    }
 }
 
 /// Checked blocks belong to the place they were checked for.
