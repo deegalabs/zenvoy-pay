@@ -96,27 +96,32 @@ def main() -> None:
                 sys.exit(f"{name} is not in the repository")
             before = path.read_bytes()
             exclude = repo / ".git/info/exclude"
-            for what in ("missing", "empty", "blank", "not tracked"):
+            for what in ("missing", "empty", "blank", "a link", "not tracked"):
                 if what == "missing":
                     path.unlink()
+                elif what == "a link":
+                    path.unlink()
+                    path.symlink_to(repo / "Cargo.toml")
                 elif what == "empty":
                     path.write_bytes(b"")
                 elif what == "blank":
                     path.write_bytes(b" \n\t\n")
                 else:
+                    exclude.parent.mkdir(exist_ok=True)
                     exclude.write_text(f"/{name}\n")
                     subprocess.run(["git", "-C", repo, "rm", "-q", "-f", "--cached", "--", name], check=True)
                 result = run(repo)
-                exclude.write_text("")
+                exclude.unlink(missing_ok=True)
                 if result.returncode != 1 or f"{name}: missing or empty" not in result.stdout:
                     wrong.append(f"{name} {what}")
                     print(f"{name} {what}: exit {result.returncode}\n{result.stdout}{result.stderr}")
+                path.unlink(missing_ok=True)
                 path.write_bytes(before)
     script = (root / ".github/ci/check-repo.sh").read_text().replace("\\\n", " ")
     in_script = re.search(r"for file in (.*?); do", script).group(1).split()
     if in_script != REQUIRED:
         sys.exit(f"check-repo.sh requires {in_script}, the test expects {REQUIRED}")
-    total = len(cases) + 4 * len(REQUIRED)
+    total = len(cases) + 5 * len(REQUIRED)
     if wrong:
         sys.exit(f"{len(wrong)} of {total} cases failed")
     print(f"{total} cases pass")
