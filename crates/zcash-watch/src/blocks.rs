@@ -142,6 +142,12 @@ impl CheckedBlocks {
         &self.prior
     }
 
+    /// The id of each transaction, with the height of its block.
+    pub(crate) fn transactions(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        let blocks = self.heights().zip(&self.blocks);
+        blocks.flat_map(|(height, block)| block.vtx.iter().map(move |t| (height, &t.txid[..])))
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.blocks.len()
     }

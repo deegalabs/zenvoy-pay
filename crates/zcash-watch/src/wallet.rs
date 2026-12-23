@@ -27,6 +27,7 @@ use zcash_client_backend::scanning::ScanError;
 use zcash_client_sqlite::error::SqliteClientError;
 use zcash_client_sqlite::{util::SystemClock, wallet::init::init_wallet_db, AccountUuid, WalletDb};
 use zcash_protocol::consensus::{BlockHeight, TestNetwork, TEST_NETWORK};
+use zcash_protocol::TxId;
 
 use crate::blocks::{chain_state, AtHand, CheckedBlocks, Prior, HASH_BYTES, MAX_REWIND};
 use crate::keys::ViewingKey;
@@ -107,6 +108,9 @@ pub enum WalletError {
     NoteTree(u32),
     #[error("the blocks do not follow block {0}, the last one the wallet scanned")]
     NotNext(u32),
+    /// The wallet lists a transaction of this block at a lower height already.
+    #[error("block {0} repeats a transaction the wallet has at a lower height")]
+    Repeated(u32),
     #[error("the wallet cannot be taken back to block {0}")]
     Rewind(u32),
 }
@@ -343,12 +347,17 @@ impl Wallet {
     /// A block whose hash is not the one the wallet stored is [`WalletError::HashDifference`]. That
     /// is found here only when an account was imported below blocks that were scanned before, and
     /// those were replaced since; the wallet does not scan past them, and a new wallet file does.
+    ///
+    /// A block with a transaction the wallet has at the last block scanned or below is refused: a
+    /// transaction is on a chain once, and the library would move it to the later height. This
+    /// takes one query by transaction id for each transaction of the blocks.
     pub fn scan(&mut self, blocks: &CheckedBlocks) -> Result<(), WalletError> {
         let prior = blocks.prior();
         let base = self.base()?;
         if u32::from(prior.block_height()) != base {
             return Err(WalletError::NotNext(base));
         }
+        self.refuse_repeated(blocks, base)?;
         scan_cached_blocks(
             &TEST_NETWORK,
             &AtHand(blocks),
@@ -364,6 +373,26 @@ impl Wallet {
             ) => WalletError::HashDifference(u32::from(at_height)),
             _ => WalletError::Library("scan"),
         })?;
+        Ok(())
+    }
+
+    fn refuse_repeated(&self, blocks: &CheckedBlocks, base: u32) -> Result<(), WalletError> {
+        let unread = |_: SqliteClientError| WalletError::Library("height of a transaction");
+        if self.library.chain_height().map_err(unread)?.is_none() {
+            // Nothing was scanned, so no transaction has a height, and the library looks up none.
+            return Ok(());
+        }
+        for (height, id) in blocks.transactions() {
+            let id = <[u8; TXID_BYTES]>::try_from(id)
+                .map_err(|_| WalletError::Library("transaction id"))?;
+            let mined = self.library.get_tx_height(TxId::from_bytes(id));
+            if mined
+                .map_err(unread)?
+                .is_some_and(|at| u32::from(at) <= base)
+            {
+                return Err(WalletError::Repeated(height));
+            }
+        }
         Ok(())
     }
 

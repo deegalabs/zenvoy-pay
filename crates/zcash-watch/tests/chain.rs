@@ -196,6 +196,37 @@ fn a_rewind_to_a_block_the_wallet_did_not_scan_is_refused() {
     assert_eq!(wallet.rewind(HEIGHT + 1).unwrap(), HEIGHT + 1);
 }
 
+/// A transaction is on a chain once: one the wallet lists already is not taken from a later block,
+/// however far above it is.
+#[test]
+fn a_block_that_repeats_a_listed_transaction_is_refused() {
+    let (paid, stranger) = (pay(1), pay(9));
+    let each = [&stranger];
+    let to_first = [&paid];
+    let mut contents: Vec<&[&TestTransaction]> = vec![&each; 260];
+    contents[1] = &to_first;
+    let chain = blocks(HEIGHT, &contents).apart();
+    for above in [250, 120, 1] {
+        let (_tmp, _dir, mut wallet) = wallet();
+        let mut held = chain.clone();
+        held.0.truncate(usize::try_from(above).unwrap() + 1);
+        scan(&mut wallet, &held);
+        let base = wallet.base().unwrap();
+        let repeated = held.fork(1, base + 1, &[&[], &[&paid], &[]]);
+        let blocks = next(&mut wallet, &repeated, 3);
+        let refused = wallet.scan(&blocks);
+        assert!(
+            matches!(refused, Err(WalletError::Repeated(at)) if at == base + 2),
+            "{above}: {refused:?}"
+        );
+        assert_eq!(wallet.base().unwrap(), base);
+        scan(&mut wallet, &chain);
+        assert_eq!(wallet.base().unwrap(), chain.last());
+        let found = wallet.detected_since(0).unwrap();
+        assert_eq!(found, [detected(&paid, HEIGHT + 1)]);
+    }
+}
+
 /// The bound is the same whether the blocks changed a note tree or not.
 #[test]
 fn a_rewind_reaches_99_blocks() {
