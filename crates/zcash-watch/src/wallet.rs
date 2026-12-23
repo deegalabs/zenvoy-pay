@@ -42,7 +42,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The first part of the name every account is imported under; the number of the account follows.
 const ACCOUNT_NAME: &str = "account-";
 
-pub(crate) type Library = WalletDb<Connection, TestNetwork, SystemClock, UnwrapErr<SysRng>>;
+type Library = WalletDb<Connection, TestNetwork, SystemClock, UnwrapErr<SysRng>>;
 
 /// One wallet is opened at a time: the first connection of a new file creates it. The lock holds
 /// one entry for each open wallet of this process: the address of its data directory. While a
@@ -104,14 +104,18 @@ pub trait WalletScan {
     /// The height up to which every block was scanned, `None` before the first.
     fn fully_scanned(&self) -> Result<Option<u32>, WalletError>;
 
-    /// The transactions found above the height `cursor`, lowest height first. The wallet keeps
-    /// every transaction it ever found, so the caller keeps the cursor.
+    /// The transactions found above the height `cursor`, lowest height first. The caller keeps the
+    /// cursor.
     ///
     /// This is a list of what is true now, not a stream. A reorganisation of the chain can place a
-    /// transaction at a height that was scanned before, or move one that was listed to another
-    /// height, and [`WalletScan::fully_scanned`] need not show it. A caller that must miss nothing
-    /// asks from a cursor below every height a reorganisation can still change, handles each pair
-    /// of transaction id and height once, and reads a transaction again when its height changed.
+    /// transaction at a height that was scanned before, move one that was listed to another height,
+    /// or take a listed one out of the chain, and [`WalletScan::fully_scanned`] need not show it. A
+    /// caller that must miss nothing asks from a cursor below every height a reorganisation can
+    /// still change, keeps for each transaction id the height it last handled, and reads the
+    /// transaction again whenever the listed height differs from it.
+    ///
+    /// Importing an account can empty this list and lower [`WalletScan::fully_scanned`] until the
+    /// blocks are scanned again; the caller then starts from a cursor below the new birthday.
     fn detected_since(&self, cursor: u32) -> Result<Vec<Detected>, WalletError>;
 }
 
@@ -235,7 +239,14 @@ impl Wallet {
     }
 
     /// Scans blocks that are at hand: at most `limit` of `blocks`, from the height after `prior`.
-    /// The caller answers for the blocks: the wallet takes what it is given.
+    /// The caller answers for the blocks: the wallet takes what it is given, and nothing here takes
+    /// back what an earlier scan stored.
+    ///
+    /// # Panics
+    ///
+    /// The wallet library can end this call with a panic when a block is not well formed, for
+    /// example a height above 32 bits or an id that is not 32 bytes. A caller with blocks of a
+    /// server checks each one first.
     pub fn scan<B>(
         &mut self,
         blocks: &B,

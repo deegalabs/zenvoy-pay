@@ -68,8 +68,10 @@ fn the_wallet_file_is_made_for_its_owner_alone() {
     }
     drop(wallet);
     assert_eq!(mode(&tmp.path().join(WALLET_FILE)), 0o600);
-    // No write-ahead log: a closed wallet is one file.
+    // A closed wallet is one file, and its header says it keeps no write-ahead log.
     assert_eq!(names(tmp.path()), [WALLET_FILE]);
+    let head = std::fs::read(tmp.path().join(WALLET_FILE)).unwrap();
+    assert_eq!(head[18..20], [1, 1]);
 }
 
 #[test]

@@ -4,7 +4,8 @@
 //! authorities. Every question ends at the deadline of the client, in one place (`within`).
 //!
 //! It does not bring a wallet to the tip: the blocks of a sync are answers of the server too, and
-//! the step that takes them checks each one before the wallet sees it.
+//! the step that will take them, which is not written yet, has to check each one before the wallet
+//! sees it.
 
 use std::future::Future;
 use std::time::Duration;
@@ -66,6 +67,11 @@ impl Lightwalletd {
             .map_err(|_| SourceError::Url)?
             .tls_config(tls)
             .map_err(|_| SourceError::Url)?;
+        // A port that is written is a port number: the library takes any other as no port.
+        let named = endpoint.uri().authority().ok_or(SourceError::Url)?;
+        if named.as_str() != named.host() && named.port_u16().is_none() {
+            return Err(SourceError::Url);
+        }
         Ok(Self {
             client: CompactTxStreamerClient::new(endpoint.connect_lazy()),
             deadline,
@@ -171,8 +177,22 @@ fn mempool_id(txid: &[u8], held: usize) -> Result<[u8; TXID_BYTES], SourceError>
 /// The birthday a state of the chain gives, when it is the state that was asked: of the test
 /// network, at the end of the block `asked`. A state of another height would start the scan of an
 /// account somewhere else than its owner chose.
+///
+/// Each tree is read before the library takes the state, which expects the trees of a chain: one
+/// with a right leaf or a parent has its left leaf. What the trees and the hash hold is the word of
+/// this server; nothing here compares it with anything.
 fn birthday_at(state: TreeState, asked: u32) -> Result<AccountBirthday, SourceError> {
     if state.network != TEST_NETWORK_NAME || state.height != u64::from(asked) {
+        return Err(SourceError::Answer("tree state"));
+    }
+    let whole = state.sapling_tree().is_ok_and(|tree| {
+        tree.left().is_some() || (tree.right().is_none() && tree.parents().is_empty())
+    }) && state.orchard_tree().is_ok_and(|tree| {
+        tree.left().is_some() || (tree.right().is_none() && tree.parents().is_empty())
+    }) && state.ironwood_tree().is_ok_and(|tree| {
+        tree.left().is_some() || (tree.right().is_none() && tree.parents().is_empty())
+    });
+    if !whole {
         return Err(SourceError::Answer("tree state"));
     }
     AccountBirthday::from_treestate(state, None).map_err(|_| SourceError::Answer("tree state"))
@@ -780,6 +800,34 @@ mod tests {
         }
     }
 
+    /// A tree is written as its left leaf, its right leaf and its parents. One with a right leaf or a
+    /// parent and no left leaf is no tree of a chain.
+    #[tokio::test]
+    async fn a_tree_without_its_left_leaf_is_refused() {
+        let leaf = "00".repeat(32);
+        let forms = [
+            format!("0001{leaf}00"),
+            format!("000001{}", format_args!("01{leaf}")),
+        ];
+        for form in forms {
+            for pool in 0..3 {
+                let mut state = tree_state(4_199_999);
+                match pool {
+                    0 => state.sapling_tree = form.clone(),
+                    1 => state.orchard_tree = form.clone(),
+                    _ => state.ironwood_tree = form.clone(),
+                }
+                let script = Script::from([("GetTreeState", one(state))]);
+                let (server, _) = answering(script, SOON).await;
+                assert_eq!(
+                    server.birthday(4_200_000).await.unwrap_err(),
+                    SourceError::Answer("tree state"),
+                    "{form} in pool {pool}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_birthday_is_the_state_before_the_height_asked() {
         let script = Script::from([("GetTreeState", one(tree_state(4_199_999)))]);
@@ -792,7 +840,13 @@ mod tests {
         assert_eq!((block.height, block.hash), (4_199_999, Vec::new()));
 
         for (what, state) in [
-            ("no hash", TreeState::default()),
+            (
+                "no hash",
+                TreeState {
+                    hash: String::new(),
+                    ..tree_state(4_199_999)
+                },
+            ),
             (
                 "a hash of 31 bytes",
                 TreeState {

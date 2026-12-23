@@ -1,6 +1,6 @@
-//! What a hostile host or server can put in front of this crate: a wallet file with unusual modes, links, a wallet
-//! file swapped or cut short, a second process, blocks and transaction bytes a hostile server could
-//! send. Nothing here reaches a network.
+//! What a hostile host or server can put in front of this crate: a wallet file with unusual modes,
+//! links, a wallet file swapped or cut short, a second process, blocks and transaction bytes a
+//! hostile server could send. Nothing here reaches a network.
 
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used)]
@@ -154,7 +154,8 @@ fn a_wallet_file_with_a_special_bit_is_refused() {
         let path = tmp.path().join(WALLET_FILE);
         chmod(&path, bits);
         if mode(&path) != bits {
-            continue; // the system dropped the bit
+            println!("skipped {bits:o}: the system dropped the bit");
+            continue;
         }
         let refused = Wallet::open(&dir);
         assert!(
@@ -270,6 +271,7 @@ fn what_is_not_a_plain_file_of_the_directory_is_refused_before_it_is_opened() {
                         .arg(&path)
                         .status();
                     if !made.is_ok_and(|status| status.success()) {
+                        println!("skipped {name}: no mkfifo");
                         continue;
                     }
                 }
@@ -524,7 +526,7 @@ fn a_question_waits_for_a_connection_that_holds_the_file_for_a_moment() {
         told.recv().unwrap();
         let started = std::time::Instant::now();
         if write {
-            // It ends, with the account imported or with an error.
+            // Only that it ends is checked here; what the wallet holds afterwards is checked below.
             let _ = wallet.import(1, &key(2), &birthday(HEIGHT));
         } else {
             assert!(wallet.viewing_key(0).unwrap().is_some());
@@ -542,10 +544,10 @@ fn a_question_waits_for_a_connection_that_holds_the_file_for_a_moment() {
 // ---------------------------------------------------------------------------------------------
 // Blocks a hostile server could send to the scan
 
-/// Each block is wrong in one way. The scan refuses it or reads what it can; it never panics, and
-/// the wallet scans the true chain afterwards.
+/// Each block is wrong in one way. The scan refuses it, reads what it can, or ends in a panic of
+/// the wallet library; the wallet scans the true chain afterwards in each case.
 #[test]
-fn blocks_that_are_wrong_in_one_way_do_not_break_the_wallet() {
+fn a_block_that_is_wrong_in_one_way_leaves_a_wallet_that_scans_the_true_chain() {
     let paid = transaction(Pool::Paid, &[to(1, 0, 1_000, "test")]);
     type Change = fn(&mut support::Blocks);
     let changes: [(&str, Change); 14] = [
@@ -613,7 +615,9 @@ fn blocks_that_are_wrong_in_one_way_do_not_break_the_wallet() {
     // test goes on afterwards; a caller that does not catch it loses its task.
     assert_eq!(
         stopped,
-        ["transaction id of 31 bytes", "block hash of 31 bytes"]
+        ["transaction id of 31 bytes", "block hash of 31 bytes"],
+        "zcash_client_backend 0.26.0 panics for these; if it returns an error now, shorten this \
+         list and the `# Panics` text of `Wallet::scan`"
     );
 }
 
@@ -626,9 +630,10 @@ fn scan_caught(wallet: &mut Wallet, chain: &support::Blocks) -> Option<bool> {
         .map(|scanned| scanned.is_ok())
 }
 
-/// Heights a server could give a block: the scan answers, it does not panic.
+/// Heights a server could give a block: nothing is listed at a height the block does not have. A
+/// height above 32 bits ends the scan in a panic of the wallet library.
 #[test]
-fn blocks_at_heights_that_do_not_fit_are_refused() {
+fn a_block_at_a_height_that_does_not_fit_is_not_listed() {
     let paid = transaction(Pool::Paid, &[to(1, 0, 1_000, "test")]);
     for height in [
         0,
@@ -645,7 +650,12 @@ fn blocks_at_heights_that_do_not_fit_are_refused() {
         chain.0[0].height = height;
         let scanned = scan_caught(&mut wallet, &chain);
         // A height of more than 32 bits is a panic of the wallet library.
-        assert_eq!(scanned.is_none(), height > u64::from(u32::MAX), "{height}");
+        assert_eq!(
+            scanned.is_none(),
+            height > u64::from(u32::MAX),
+            "{height}: zcash_client_backend 0.26.0 panics above 32 bits only; if this changed, \
+             change the `# Panics` text of `Wallet::scan`"
+        );
         assert_eq!(wallet.detected_since(HEIGHT).unwrap(), [], "{height}");
         let known = wallet.detected_since(0).unwrap();
         assert!(
@@ -849,9 +859,9 @@ fn an_output_the_account_sent_to_itself_is_counted_once() {
     assert_eq!(payment.elsewhere, 0);
 }
 
-/// Every beginning of a transaction is refused as no transaction.
+/// A transaction cut short is refused as no transaction.
 #[test]
-fn every_beginning_of_a_transaction_is_refused() {
+fn a_transaction_cut_short_is_refused() {
     let paid = transaction(Pool::Paid, &[to(1, 0, 100, "a")]);
     let key = key(1);
     // Each length at the head, where the counts and lengths are, then every 13th and the last.
@@ -953,6 +963,12 @@ async fn an_address_written_in_an_unusual_way_is_refused_or_has_no_credentials()
         "unix:///run/lightwalletd.sock",
         "https://lightwalletd.example\\@other.example",
         "https://lightwalletd.example\u{0}",
+        "https://127.0.0.1:99999",
+        "https://127.0.0.1:65536",
+        "https://127.0.0.1:port",
+        "https://127.0.0.1:-1",
+        "https://127.0.0.1:",
+        "https://[::1]:",
     ] {
         let made = Lightwalletd::new(bad, deadline);
         if made.err() != Some(SourceError::Url) {
@@ -1000,7 +1016,7 @@ fn a_payment_mined_by_a_reorganisation_is_listed_from_a_cursor_below_it_only() {
     assert_eq!(wallet.detected_since(0).unwrap().len(), 1);
     drop(wallet);
 
-    // What a sync does inside one call when the server's chain has changed.
+    // A rewind of the wallet, which this crate has no call for yet: done with the library.
     let mut library = WalletDb::for_path(
         tmp.path().join(WALLET_FILE),
         TEST_NETWORK,

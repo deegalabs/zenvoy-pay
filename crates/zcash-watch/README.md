@@ -26,14 +26,18 @@ The wallet database holds the viewing keys in clear text. A viewing key shows ev
 
 ## Restart
 
-The wallet keeps what it scanned. After a restart, `Wallet::open` opens the same file and the next scan goes on
-from the stored height. The wallet keeps every transaction it ever found, so the caller keeps its own cursor for
-`detected_since`.
+The wallet keeps what it scanned. After a restart, `Wallet::open` opens the same file and `fully_scanned`
+gives the stored height; the caller gives `Wallet::scan` the state of the chain at that height to go on from
+it. The caller keeps its own cursor for `detected_since`.
 
 `detected_since` lists what is true now. A reorganisation of the chain can place a transaction at a height that
-was scanned before, or move one that was listed to another height. A caller that must miss nothing asks from a
-cursor below every height a reorganisation can still change, handles each pair of transaction id and height
-once, and reads a transaction again when its height changed.
+was scanned before, move one that was listed to another height, or take a listed one out of the chain. A caller
+that must miss nothing asks from a cursor below every height a reorganisation can still change, keeps for each
+transaction id the height it last handled, and reads the transaction again whenever the listed height differs
+from it.
+
+Importing an account can empty this list and lower `fully_scanned` until the blocks are scanned again; the
+caller then starts from a cursor below the new birthday.
 
 ## The birthday of an account
 
@@ -41,20 +45,25 @@ An account is imported once, with the height it is scanned from. Payments mined 
 found. Choose the height of a block before the first address of the account was given to anyone: a lower
 height only costs scan time, a higher one loses payments. `Lightwalletd::birthday` asks the server for the
 state of the chain at the end of the block before that height, and takes only a state of the test network at
-that block. An account that is in the wallet cannot be
-imported again, and neither can its key under another number.
+that block whose trees can be read. What the state holds is the word of that server: nothing here compares it
+with anything, and a state with empty trees is taken. An account that is in the wallet cannot be imported again, and neither can its key under another
+number.
 
 ## Scanning again
 
 There is no call that scans a wallet again. To scan from the start, stop the process, move `wallet.sqlite` and
-the file a stopped write can leave beside it (`wallet.sqlite-journal`) out of the data directory together, then open the
-wallet, import each account with its birthday and scan. Keep the old files until the new wallet has reached the
+the file a stopped write can leave beside it (`wallet.sqlite-journal`) out of the data directory together, then
+open the wallet, import each account with its birthday and scan. Keep the old files until the new wallet has reached the
 tip.
 
 ## Limits
 
 - Nothing here downloads blocks: `Wallet::scan` takes blocks its caller has at hand, and the caller answers for
   them. The step that asks a server for blocks and checks each one is not written yet.
+- Nothing here takes back what a scan stored: the wallet has no call that rewinds it after a reorganisation. The
+  step that downloads blocks has to add it.
+- `Wallet::scan` can end in a panic of the wallet library on a block that is not well formed. The same step has to
+  check each block first.
 - Nothing here compares two servers.
 - `detected_since` returns every transaction above the cursor in one list.
 - The scan is tested with blocks made in the tests; the client is tested against local servers only. Test
