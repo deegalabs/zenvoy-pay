@@ -233,8 +233,8 @@ impl Wallet {
         Ok(())
     }
 
-    /// The height the account `account` is scanned from, `None` when the wallet has no such account.
-    /// A payment mined below it is never found.
+    /// The height the account `account` is scanned from, `None` when the wallet has no such
+    /// account. A payment mined below it is never found.
     pub fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError> {
         let Some((id, _)) = self.find(account)? else {
             return Ok(None);
@@ -297,9 +297,9 @@ impl Wallet {
     /// The state the next scan goes on from ([`Wallet::base`]), made of the answer of a server. It
     /// has to be the state the wallet holds there: the hash of the block, and the three note trees.
     ///
-    /// Before the first scan the wallet library shows neither a hash nor a tree, so the state is the
-    /// word of the server, as the birthday of the account was. The first block has to follow it
-    /// ([`check`](crate::check)): by its previous hash and by the sizes of the trees.
+    /// Before the first scan the wallet library shows neither a hash nor a tree, so the state is
+    /// the word of the server, as the birthday of the account was. The first block has to follow
+    /// it ([`check`](crate::check)): by its previous hash and by the sizes of the trees.
     pub fn prior(&mut self, raw: &TreeState) -> Result<Prior, WalletError> {
         let base = self.base()?;
         let state = chain_state(raw, base).map_err(|_| WalletError::ChainState(base))?;
@@ -370,9 +370,9 @@ impl Wallet {
     /// Takes back every block above `to`, a block the wallet scanned, and returns the height
     /// reached. What was found in those blocks is not listed any more until it is found again.
     ///
-    /// A height more than [`MAX_REWIND`] blocks below the highest one scanned is refused: the wallet
-    /// library goes back further only when no note tree changed in between. A refusal leaves the
-    /// wallet as it was.
+    /// A height more than [`MAX_REWIND`] blocks below the highest one scanned is refused: the
+    /// wallet library can go back further than it is asked from there. A refusal leaves the wallet
+    /// as it was.
     pub fn rewind(&mut self, to: u32) -> Result<u32, WalletError> {
         let highest = self
             .library

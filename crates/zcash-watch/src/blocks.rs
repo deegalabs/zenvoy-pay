@@ -23,8 +23,8 @@ pub const MAX_BLOCKS: u32 = 100;
 /// The most bytes of the blocks of one step, as they are encoded on the wire: 32 MiB.
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 
-/// The most blocks a wallet is taken back. The wallet library keeps what it needs for a rewind for
-/// the last 100 blocks, the last one included.
+/// The most blocks a wallet is taken back. The wallet library keeps what it needs to stop at a
+/// given height for about 100 blocks; asked for a lower one, it can go back further than that.
 pub const MAX_REWIND: u32 = 99;
 
 /// The length of a block hash.

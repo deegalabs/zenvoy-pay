@@ -19,12 +19,17 @@ pub struct Progress {
 
 /// Why a step ended early.
 #[derive(Debug, thiserror::Error)]
-#[error("{cause}{}", .rewound_to.map(|to| format!("; the wallet was taken back to block {to}")).unwrap_or_default())]
+#[error("{cause}{}", taken_back(*.rewound_to))]
 pub struct SyncError {
     /// The height the wallet was taken back to in this step, before it ended.
     pub rewound_to: Option<u32>,
     #[source]
     pub cause: SyncCause,
+}
+
+fn taken_back(to: Option<u32>) -> String {
+    to.map(|to| format!("; the wallet was taken back to block {to}"))
+        .unwrap_or_default()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -75,12 +80,12 @@ pub fn next_size(size: u32, done: &Result<Progress, SyncError>) -> u32 {
     }
 }
 
-/// Asks `feed` for the blocks after the last one `wallet` scanned, at most `size` of them (from 1 to
-/// [`MAX_BLOCKS`]), checks them and scans them.
+/// Asks `feed` for the blocks after the last one `wallet` scanned, at most `size` of them (from 1
+/// to [`MAX_BLOCKS`]), checks them and scans them.
 ///
-/// When the block the wallet goes on from was replaced, the wallet is taken back first, once, to the
-/// highest block it has in common with the server, at most [`MAX_REWIND`] below. No other error takes
-/// it back.
+/// When the block the wallet goes on from was replaced, the wallet is taken back first, once, to
+/// the highest block it has in common with the server, at most [`MAX_REWIND`] below. No other error
+/// takes it back.
 ///
 /// The wallet is used on a thread that may block, and is handed back with the answer. It is not
 /// handed back when that thread ended in a panic; a caller that drops the future before its end has

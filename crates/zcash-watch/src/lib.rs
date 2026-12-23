@@ -6,11 +6,13 @@
 //!   [`Lightwalletd`] is the one client that implements it over the network;
 //! - a [`WalletScan`] is the wallet database of this host, which says how far it has scanned and
 //!   which transactions pay one of its accounts. It gives a transaction id and a height and nothing
-//!   else: what a transaction pays is read from its bytes by [`read_payment`], with the viewing key of
-//!   one account.
+//!   else: what a transaction pays is read from its bytes by [`read_payment`], with the viewing key
+//!   of one account.
 //!
 //! Both facts of a wallet (the scanned height, a detected transaction) come from the blocks it was
-//! given to scan. Nothing here downloads those blocks yet, and nothing compares two servers.
+//! given to scan. [`sync_step`] asks a server for them ([`BlockFeed`]), checks them ([`check`]) and
+//! scans them. That shows that they are consistent, not that they are the main chain: nothing here
+//! compares two servers.
 //!
 //! No spending key or seed is read, held or derived here. The wallet database holds the viewing
 //! keys in clear text, so its file is created for its owner alone and refused when anyone else can
