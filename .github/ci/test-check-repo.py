@@ -49,6 +49,9 @@ REFUSED = [
     ("a changed address in the commands", PROOF, "\nMERCHANT=0x393E", "\nMERCHANT=0x393F"),
     ("a link to no file", PROOF, "(2026-12-22-bsc-testnet-funding.md)", "(2026-12-23-bsc-testnet-funding.md)"),
 ]
+# Files whose absence or emptiness is refused.
+REQUIRED = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE-MIT", "LICENSE-APACHE",
+            ".github/pull_request_template.md", ".gitattributes", ".gitignore"]
 ACCEPTED = [
     ("a heading before a paragraph", "README.md", None, f"\n## Post-{Q}\n\nWallet notes.\n"),
     ("a pin of the workspace", MEMBER, None, "\n[dependencies]\norchard.workspace = true\n"),
@@ -86,9 +89,22 @@ def main() -> None:
                 wrong.append(what)
                 print(f"{what}: exit {result.returncode}, expected {expected}\n{result.stdout}{result.stderr}")
             path.write_text(before)
+        for name in REQUIRED:
+            path = repo / name
+            if not path.is_file():
+                sys.exit(f"{name} is not in the repository")
+            before = path.read_bytes()
+            for what in ("missing", "empty"):
+                path.unlink() if what == "missing" else path.write_bytes(b"")
+                result = run(repo)
+                if result.returncode != 1 or f"{name}: missing or empty" not in result.stdout:
+                    wrong.append(f"{name} {what}")
+                    print(f"{name} {what}: exit {result.returncode}\n{result.stdout}{result.stderr}")
+                path.write_bytes(before)
+    total = len(cases) + 2 * len(REQUIRED)
     if wrong:
-        sys.exit(f"{len(wrong)} of {len(cases)} cases failed")
-    print(f"{len(cases)} cases pass")
+        sys.exit(f"{len(wrong)} of {total} cases failed")
+    print(f"{total} cases pass")
 
 
 if __name__ == "__main__":

@@ -4,7 +4,8 @@
 # - every action of every workflow is pinned by full commit SHA;
 # - nothing in the repository can replace a Zcash pin;
 # - the vendored vectors and the vendored spec text are the files that were vendored;
-# - every hash and address in a table of evidence/PROOF.md is in a file that its row links.
+# - every hash and address in a table of evidence/PROOF.md is in a file that its row links;
+# - the project files that a reader looks for are tracked and not empty.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -40,5 +41,13 @@ if ! (cd spec && sha256sum --check --strict --quiet x402-zcash-client.sha256); t
   echo "spec/x402-zcash-client.md is not the text that was vendored"
   fail=1
 fi
+
+for file in README.md CONTRIBUTING.md SECURITY.md LICENSE-MIT LICENSE-APACHE \
+  .github/pull_request_template.md .gitattributes .gitignore; do
+  if ! git ls-files --error-unmatch -- "$file" >/dev/null 2>&1 || ! [ -s "$file" ]; then
+    echo "$file: missing or empty"
+    fail=1
+  fi
+done
 
 exit "$fail"
