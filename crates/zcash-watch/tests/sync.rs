@@ -148,8 +148,9 @@ async fn a_size_out_of_range_is_brought_into_it() {
     }
 }
 
+/// Only the state is asked there: it says whether the last block is still the one of the server.
 #[tokio::test]
-async fn nothing_is_asked_or_scanned_at_the_tip() {
+async fn nothing_is_scanned_at_the_tip() {
     let (_tmp, _dir, mut wallet) = wallet();
     let chain = blocks(HEIGHT, &[&[], &[]]);
     scan(&mut wallet, &chain);
@@ -161,7 +162,49 @@ async fn nothing_is_asked_or_scanned_at_the_tip() {
         at_tip: true,
     };
     assert_eq!(done.unwrap(), nothing);
-    assert_eq!(feed.asked(), [Asked::Tip]);
+    assert_eq!(feed.asked(), [Asked::Tip, Asked::State(HEIGHT + 1)]);
+}
+
+/// The server has other blocks up to the same height. The step does not end at the tip before it
+/// has them.
+#[tokio::test]
+async fn blocks_replaced_at_the_same_height_are_taken_back_and_scanned_again() {
+    let (chain, [kept, _]) = long_chain(20);
+    for depth in [1, 7] {
+        let (_tmp, _dir, mut wallet) = wallet();
+        scan(&mut wallet, &chain);
+        let mut other = replaced(&chain, depth).0;
+        other.0.pop();
+        assert_eq!(other.last(), chain.last());
+        let (wallet, done) = step(wallet, &Feed::of(&other), MAX_BLOCKS).await;
+        let common = chain.last() - depth;
+        let whole = Progress {
+            scanned: Some(common + 1..=other.last()),
+            rewound_to: Some(common),
+            at_tip: true,
+        };
+        assert_eq!(done.unwrap(), whole, "{depth}");
+        let (base, hash, found) = says(&wallet);
+        assert_eq!(hash, Some(block_hash(1, base)));
+        assert_eq!(found[0], detected(&kept, HEIGHT));
+        assert_eq!(found.len(), 2);
+    }
+}
+
+/// Without the state there is nothing to compare, so the step does not say it is at the tip.
+#[tokio::test]
+async fn a_tip_that_was_not_compared_is_not_reported() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let chain = blocks(HEIGHT, &[&[], &[]]);
+    scan(&mut wallet, &chain);
+    let mut feed = Feed::of(&chain);
+    feed.answers = 1;
+    let (_, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(refused.cause, SyncCause::Source(SourceError::Unavailable)),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]

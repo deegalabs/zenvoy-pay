@@ -13,7 +13,10 @@ pub struct Progress {
     pub scanned: Option<RangeInclusive<u32>>,
     /// The height the wallet was taken back to before the scan, when blocks it held were replaced.
     pub rewound_to: Option<u32>,
-    /// Whether the wallet holds every block up to the tip the server gave.
+    /// Whether the last block the wallet scanned is the tip the server gave: the same height, and,
+    /// compared in this step, the state of the chain the server gives there or the blocks it sent.
+    /// It is the word of that one server. Where nothing was scanned yet there is no block to
+    /// compare, only the sizes of the note trees.
     pub at_tip: bool,
 }
 
@@ -83,6 +86,9 @@ pub fn next_size(size: u32, done: &Result<Progress, SyncError>) -> u32 {
 /// Asks `feed` for the blocks after the last one `wallet` scanned, at most `size` of them (from 1
 /// to [`MAX_BLOCKS`]), checks them and scans them.
 ///
+/// At the tip there is no block to ask for, and the state there is compared all the same: a block
+/// replaced at the same height is found like any other.
+///
 /// When the block the wallet goes on from was replaced, the wallet is taken back first, once, to
 /// the highest block it has in common with the server, at most [`MAX_REWIND`] below. No other error
 /// takes it back.
@@ -120,17 +126,17 @@ impl Step {
         if tip < base {
             return Err(SyncCause::TipBelow { tip, scanned: base });
         }
-        if tip == base {
-            return Ok(self.progress(None, tip));
-        }
         let prior = match self.prior(feed, base).await {
-            Err(SyncCause::Wallet(WalletError::HashDifference(at))) if at == base => {
+            Err(SyncCause::Wallet(WalletError::HashDifference(_))) => {
                 base = self.take_back(feed, base).await?;
                 self.rewound_to = Some(base);
                 self.prior(feed, base).await?
             }
             prior => prior?,
         };
+        if tip == base {
+            return Ok(self.progress(None, tip));
+        }
         let asked = base.saturating_add(1)..=tip.min(base.saturating_add(size));
         let raw = feed.blocks(asked.clone()).await;
         let checked = check(asked, &prior, raw.map_err(SyncCause::Blocks)?)?;
