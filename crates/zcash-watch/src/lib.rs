@@ -21,6 +21,7 @@ mod keys;
 mod lightwalletd;
 mod payment;
 mod source;
+mod sync;
 mod wallet;
 
 pub use blocks::{
@@ -31,4 +32,5 @@ pub use keys::{load as load_viewing_key, Address, KeyError, ViewingKey, RECEIVER
 pub use lightwalletd::Lightwalletd;
 pub use payment::{read_payment, Output, Payment, PaymentError, MEMO_BYTES};
 pub use source::{found, tip_height, ChainSource, Found, Place, SourceError, TXID_BYTES};
+pub use sync::{next_size, sync_step, Progress, SyncCause, SyncError};
 pub use wallet::{AccountKeys, Detected, Wallet, WalletError, WalletScan, FILE as WALLET_FILE};

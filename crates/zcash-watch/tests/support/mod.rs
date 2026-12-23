@@ -4,9 +4,10 @@
 #![allow(dead_code)]
 
 use std::convert::Infallible;
+use std::ops::RangeInclusive;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use orchard::builder::{Builder, BundleType};
 use orchard::bundle::{Authorized, BundleVersion};
@@ -15,6 +16,7 @@ use orchard::tree::MerkleHashOrchard;
 use orchard::value::NoteValue;
 use orchard::{Anchor, Proof};
 use pay_core::datadir::DataDir;
+use prost::Message;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use zcash_client_backend::data_api::chain::{error::Error as ChainError, BlockSource, ChainState};
 use zcash_client_backend::data_api::AccountBirthday;
@@ -26,7 +28,10 @@ use zcash_primitives::merkle_tree::write_commitment_tree;
 use zcash_primitives::transaction::{Authorized as TxAuthorized, TransactionData};
 use zcash_protocol::consensus::{BlockHeight, BranchId, TEST_NETWORK};
 use zcash_protocol::value::ZatBalance;
-use zcash_watch::{check, CheckedBlocks, ViewingKey, Wallet, MEMO_BYTES, RECEIVER_BYTES};
+use zcash_watch::{
+    check, BlockFeed, ChainSource, CheckedBlocks, Found, SourceError, ViewingKey, Wallet,
+    MAX_BYTES, MAX_REWIND, MEMO_BYTES, RECEIVER_BYTES,
+};
 
 /// A height at which the testnet has the pool payments are made in.
 pub const HEIGHT: u32 = 4_200_000;
@@ -392,5 +397,116 @@ pub fn scan(wallet: &mut Wallet, chain: &Blocks) {
     while wallet.base().unwrap() < chain.last() {
         let blocks = next(wallet, chain, 100);
         wallet.scan(&blocks).unwrap();
+    }
+}
+
+/// What a feed was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    Tip,
+    State(u32),
+    Blocks(RangeInclusive<u32>),
+    HashesBelow(u32),
+}
+
+/// Heights, each with the hash of its block.
+type Hashes = Vec<(u32, [u8; 32])>;
+
+/// A server that gives `chain`, but for the answers a test sets.
+pub struct Feed {
+    pub chain: Blocks,
+    pub tip: u32,
+    /// The answer to every question for a state.
+    pub state: Option<TreeState>,
+    /// The answer to every question for blocks.
+    pub blocks: Option<Result<Vec<CompactBlock>, SourceError>>,
+    /// The answer to every question for hashes.
+    pub hashes: Option<Result<Hashes, SourceError>>,
+    /// The most bytes of one answer.
+    pub most_bytes: usize,
+    /// How many questions are answered before the server is gone.
+    pub answers: usize,
+    asked: Mutex<Vec<Asked>>,
+}
+
+impl Feed {
+    pub fn of(chain: &Blocks) -> Self {
+        Self {
+            chain: chain.clone(),
+            tip: chain.last(),
+            state: None,
+            blocks: None,
+            hashes: None,
+            most_bytes: MAX_BYTES,
+            answers: usize::MAX,
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn asked(&self) -> Vec<Asked> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    fn ask(&self, question: Asked) -> Result<(), SourceError> {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(question);
+        if asked.len() > self.answers {
+            return Err(SourceError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+impl ChainSource for Feed {
+    async fn tip(&self) -> Result<u32, SourceError> {
+        self.ask(Asked::Tip)?;
+        Ok(self.tip)
+    }
+
+    async fn transaction(&self, _: &[u8; 32]) -> Result<Option<Found>, SourceError> {
+        Ok(None)
+    }
+
+    async fn mempool(&self) -> Result<Vec<[u8; 32]>, SourceError> {
+        Ok(Vec::new())
+    }
+}
+
+impl BlockFeed for Feed {
+    async fn blocks(&self, heights: RangeInclusive<u32>) -> Result<Vec<CompactBlock>, SourceError> {
+        self.ask(Asked::Blocks(heights.clone()))?;
+        if let Some(blocks) = &self.blocks {
+            return blocks.clone();
+        }
+        let (first, last) = (u64::from(*heights.start()), u64::from(*heights.end()));
+        let given = self.chain.0.iter();
+        let given: Vec<CompactBlock> = given
+            .filter(|b| (first..=last).contains(&b.height))
+            .cloned()
+            .collect();
+        if given.iter().map(Message::encoded_len).sum::<usize>() > self.most_bytes {
+            return Err(SourceError::TooMuch);
+        }
+        Ok(given)
+    }
+
+    async fn tree_state(&self, height: u32) -> Result<TreeState, SourceError> {
+        self.ask(Asked::State(height))?;
+        let state = self.state.clone();
+        Ok(state.unwrap_or_else(|| self.chain.state_at(height)))
+    }
+
+    async fn hashes_below(&self, height: u32) -> Result<Vec<(u32, [u8; 32])>, SourceError> {
+        self.ask(Asked::HashesBelow(height))?;
+        if let Some(hashes) = &self.hashes {
+            return hashes.clone();
+        }
+        let below = self.chain.0.iter().map(|b| {
+            let hash = b.hash.clone().try_into().unwrap();
+            (u32::try_from(b.height).unwrap(), hash)
+        });
+        Ok(below
+            .filter(|(at, _)| (height.saturating_sub(MAX_REWIND)..height).contains(at))
+            .collect())
     }
 }

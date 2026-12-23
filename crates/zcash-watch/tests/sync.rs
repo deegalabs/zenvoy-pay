@@ -1,0 +1,578 @@
+//! The step that brings a wallet to the tip, against a server made in the test.
+
+// clippy.toml allows this in test functions, not in the helpers of an integration test.
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::sync::Arc;
+
+use pay_core::datadir::DataDir;
+use support::{
+    birthday, block_hash, blocks, data_dir, key, memo, scan, transaction, Asked, Blocks, Feed,
+    Pool, TestTransaction, Transfer, HEIGHT,
+};
+use zcash_watch::{
+    next_size, sync_step, AccountKeys, BlockFeed, Detected, Flaw, Progress, SourceError, SyncCause,
+    SyncError, Wallet, WalletError, WalletScan, MAX_BLOCKS, MAX_REWIND,
+};
+
+type Transactions<'a> = &'a [&'a TestTransaction];
+
+fn pay(seed: u8) -> TestTransaction {
+    let to = Transfer {
+        owner: seed,
+        sender: None,
+        receiver: key(seed).address(0).unwrap().receiver,
+        value_zat: 1_000,
+        memo: memo("test"),
+    };
+    transaction(Pool::Paid, &[to])
+}
+
+fn wallet() -> (tempfile::TempDir, Arc<DataDir>, Wallet) {
+    let (tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    wallet.import(0, &key(1), &birthday(HEIGHT)).unwrap();
+    (tmp, dir, wallet)
+}
+
+fn detected(transaction: &TestTransaction, height: u32) -> Detected {
+    Detected {
+        txid: transaction.txid,
+        height,
+    }
+}
+
+/// A step that hands the wallet back.
+async fn step(wallet: Wallet, feed: &Feed, size: u32) -> (Wallet, Result<Progress, SyncError>) {
+    let (wallet, done) = sync_step(wallet, feed, size).await;
+    (wallet.unwrap(), done)
+}
+
+/// What the wallet says of the chain: the last block, its hash and what was found.
+fn says(wallet: &Wallet) -> (u32, Option<[u8; 32]>, Vec<Detected>) {
+    let base = wallet.base().unwrap();
+    let hash = wallet.hash_at(base).unwrap();
+    (base, hash, wallet.detected_since(0).unwrap())
+}
+
+/// Blocks that all change the tree of the pool of payments, with a payment to the account in the
+/// first and in the last.
+fn long_chain(length: usize) -> (Blocks, [TestTransaction; 2]) {
+    let (stranger, first, last) = (pay(9), pay(1), pay(1));
+    let each = [&stranger];
+    let (to_first, to_last) = ([&first], [&last]);
+    let mut contents: Vec<Transactions> = vec![&each; length];
+    contents[0] = &to_first;
+    contents[length - 1] = &to_last;
+    let chain = blocks(HEIGHT, &contents).apart();
+    (chain, [first, last])
+}
+
+/// The chain with its last `depth` blocks replaced and one more on it. The account is paid in the
+/// first and in the last of the new ones.
+fn replaced(chain: &Blocks, depth: u32) -> (Blocks, [TestTransaction; 2]) {
+    let (first, last) = (pay(1), pay(1));
+    let (to_first, to_last) = ([&first], [&last]);
+    let length = usize::try_from(depth).unwrap() + 1;
+    let mut contents: Vec<Transactions> = vec![&[]; length];
+    contents[0] = &to_first;
+    contents[length - 1] = &to_last;
+    let fork = chain.fork(1, chain.last() + 1 - depth, &contents);
+    (fork, [first, last])
+}
+
+#[tokio::test]
+async fn a_new_wallet_is_brought_to_the_tip_in_one_step() {
+    let (_tmp, _dir, wallet) = wallet();
+    let paid = pay(1);
+    let feed = Feed::of(&blocks(HEIGHT, &[&[], &[&paid], &[]]));
+    // The step can be a task of its own.
+    let task = tokio::spawn(async move { sync_step(wallet, &feed, MAX_BLOCKS).await });
+    let (wallet, done) = task.await.unwrap();
+    let whole = Progress {
+        scanned: Some(HEIGHT..=HEIGHT + 2),
+        rewound_to: None,
+        at_tip: true,
+    };
+    assert_eq!(done.unwrap(), whole);
+    let found = wallet.unwrap().detected_since(0).unwrap();
+    assert_eq!(found, [detected(&paid, HEIGHT + 1)]);
+}
+
+#[tokio::test]
+async fn three_steps_end_where_one_pass_ends() {
+    let (chain, _) = long_chain(250);
+    let feed = Feed::of(&chain);
+    let (_tmp, _dir, mut stepped) = wallet();
+    let mut ends = Vec::new();
+    for _ in 0..3 {
+        let done;
+        (stepped, done) = step(stepped, &feed, MAX_BLOCKS).await;
+        let done = done.unwrap();
+        ends.push((done.scanned.unwrap(), done.at_tip));
+    }
+    assert_eq!(
+        ends,
+        [
+            (HEIGHT..=HEIGHT + 99, false),
+            (HEIGHT + 100..=HEIGHT + 199, false),
+            (HEIGHT + 200..=HEIGHT + 249, true),
+        ]
+    );
+    // The other wallet takes the blocks with sizes that end elsewhere.
+    let (_tmp, _dir, mut other) = wallet();
+    for size in [1, 77, 100, 72] {
+        (other, _) = step(other, &feed, size).await;
+    }
+    assert_eq!(says(&stepped), says(&other));
+    assert_eq!(says(&stepped).2.len(), 2);
+    for height in HEIGHT..HEIGHT + 250 {
+        assert_eq!(
+            stepped.hash_at(height).unwrap(),
+            other.hash_at(height).unwrap()
+        );
+    }
+}
+
+/// The size is at least one block and at most [`MAX_BLOCKS`], whatever the caller gives.
+#[tokio::test]
+async fn a_size_out_of_range_is_brought_into_it() {
+    let (chain, _) = long_chain(120);
+    let feed = Feed::of(&chain);
+    for (size, last) in [(0, HEIGHT), (u32::MAX, HEIGHT + MAX_BLOCKS - 1)] {
+        let (_tmp, _dir, wallet) = wallet();
+        let (_, done) = step(wallet, &feed, size).await;
+        assert_eq!(done.unwrap().scanned, Some(HEIGHT..=last));
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_asked_or_scanned_at_the_tip() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let chain = blocks(HEIGHT, &[&[], &[]]);
+    scan(&mut wallet, &chain);
+    let feed = Feed::of(&chain);
+    let (_, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let nothing = Progress {
+        scanned: None,
+        rewound_to: None,
+        at_tip: true,
+    };
+    assert_eq!(done.unwrap(), nothing);
+    assert_eq!(feed.asked(), [Asked::Tip]);
+}
+
+#[tokio::test]
+async fn a_tip_that_goes_down_is_reported_and_takes_nothing_back() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let (chain, _) = long_chain(5);
+    scan(&mut wallet, &chain);
+    let before = says(&wallet);
+    let mut feed = Feed::of(&chain.fork(1, HEIGHT + 2, &[&[]]));
+    feed.tip = HEIGHT + 2;
+    let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(refused.cause, SyncCause::TipBelow { tip, scanned }
+            if tip == HEIGHT + 2 && scanned == HEIGHT + 4),
+        "{refused:?}"
+    );
+    assert_eq!(says(&wallet), before);
+    assert_eq!(feed.asked(), [Asked::Tip]);
+}
+
+/// A wallet is taken back once, to the last block it has in common with the server, and goes on
+/// from there in the same step.
+#[tokio::test]
+async fn replaced_blocks_are_taken_back_and_scanned_again() {
+    let (chain, [kept, lost]) = long_chain(120);
+    for depth in [1, 98, 99] {
+        let (_tmp, _dir, mut wallet) = wallet();
+        scan(&mut wallet, &chain);
+        let (other, [first, last]) = replaced(&chain, depth);
+        let feed = Feed::of(&other);
+        let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+        let common = chain.last() - depth;
+        let whole = Progress {
+            scanned: Some(common + 1..=other.last()),
+            rewound_to: Some(common),
+            at_tip: true,
+        };
+        assert_eq!(done.unwrap(), whole, "{depth}");
+        assert_eq!(
+            feed.asked(),
+            [
+                Asked::Tip,
+                Asked::State(chain.last()),
+                Asked::HashesBelow(chain.last()),
+                Asked::State(common),
+                Asked::Blocks(common + 1..=other.last()),
+            ]
+        );
+        let (base, hash, found) = says(&wallet);
+        assert_eq!(base, other.last());
+        assert_eq!(hash, Some(block_hash(1, base)));
+        let expected = [
+            detected(&kept, HEIGHT),
+            detected(&first, common + 1),
+            detected(&last, other.last()),
+        ];
+        assert_eq!(found, expected, "{depth}");
+        assert!(!found.iter().any(|f| f.txid == lost.txid));
+    }
+}
+
+#[tokio::test]
+async fn a_reorganisation_deeper_than_the_bound_leaves_the_wallet_as_it_was() {
+    let (chain, _) = long_chain(120);
+    for depth in [100, 101] {
+        let (_tmp, _dir, mut wallet) = wallet();
+        scan(&mut wallet, &chain);
+        let before = says(&wallet);
+        let feed = Feed::of(&replaced(&chain, depth).0);
+        let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+        let refused = done.unwrap_err();
+        assert_eq!(refused.rewound_to, None);
+        assert!(
+            matches!(refused.cause, SyncCause::DeepReorg { scanned } if scanned == chain.last()),
+            "{refused:?}"
+        );
+        assert_eq!(says(&wallet), before);
+    }
+}
+
+/// No scanned block is left to go back to when the first one was replaced.
+#[tokio::test]
+async fn a_reorganisation_that_reaches_the_birthday_leaves_the_wallet_as_it_was() {
+    let (chain, _) = long_chain(5);
+    let (_tmp, _dir, mut wallet) = wallet();
+    scan(&mut wallet, &chain);
+    let before = says(&wallet);
+    let feed = Feed::of(&replaced(&chain, 5).0);
+    let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(refused.cause, SyncCause::DeepReorg { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(says(&wallet), before);
+    // One block less can be taken back.
+    let feed = Feed::of(&replaced(&chain, 4).0);
+    let (_, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    assert_eq!(done.unwrap().rewound_to, Some(HEIGHT));
+}
+
+/// Hashes of heights that were not asked are not looked at.
+#[tokio::test]
+async fn a_common_block_out_of_the_bound_is_not_gone_back_to() {
+    let (chain, _) = long_chain(120);
+    let (_tmp, _dir, mut wallet) = wallet();
+    scan(&mut wallet, &chain);
+    let before = says(&wallet);
+    let mut feed = Feed::of(&replaced(&chain, 110).0);
+    let low = chain.last() - MAX_REWIND - 1;
+    feed.hashes = Some(Ok(vec![
+        (low, block_hash(0, low)),
+        (chain.last(), block_hash(0, chain.last())),
+        (chain.last() + 1, block_hash(0, chain.last() + 1)),
+    ]));
+    let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(refused.cause, SyncCause::DeepReorg { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(says(&wallet), before);
+}
+
+/// A payment in a replaced block that is mined again elsewhere is listed at its new height.
+#[tokio::test]
+async fn a_payment_that_moves_is_detected_at_its_new_height() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let moved = pay(1);
+    let chain = blocks(HEIGHT, &[&[], &[], &[&moved]]);
+    scan(&mut wallet, &chain);
+    let at = |wallet: &Wallet| wallet.detected_since(0).unwrap();
+    assert_eq!(at(&wallet), [detected(&moved, HEIGHT + 2)]);
+    let feed = Feed::of(&chain.fork(1, HEIGHT + 1, &[&[&moved], &[], &[]]));
+    let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    assert_eq!(done.unwrap().rewound_to, Some(HEIGHT));
+    assert_eq!(at(&wallet), [detected(&moved, HEIGHT + 1)]);
+}
+
+/// The process ends after the search and before the wallet is taken back: nothing was stored, and
+/// the first step after the restart does both.
+#[tokio::test]
+async fn a_stop_before_the_wallet_is_taken_back_is_made_up_after_a_restart() {
+    let (_tmp, dir, mut wallet) = wallet();
+    let (chain, _) = long_chain(5);
+    scan(&mut wallet, &chain);
+    let before = says(&wallet);
+    let feed = Feed::of(&replaced(&chain, 2).0);
+    let state = feed.tree_state(chain.last()).await.unwrap();
+    assert!(matches!(
+        wallet.prior(&state),
+        Err(WalletError::HashDifference(_))
+    ));
+    feed.hashes_below(chain.last()).await.unwrap();
+    drop(wallet);
+
+    let wallet = Wallet::open(&dir).unwrap();
+    assert_eq!(says(&wallet), before);
+    let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    assert_eq!(done.unwrap().rewound_to, Some(chain.last() - 2));
+    assert_eq!(wallet.base().unwrap(), chain.last() + 1);
+}
+
+/// The server is gone after the wallet was taken back. The error carries the height, and the step
+/// after a restart goes on from it.
+#[tokio::test]
+async fn an_error_after_the_wallet_was_taken_back_says_how_far() {
+    let (chain, _) = long_chain(5);
+    let other = replaced(&chain, 2).0;
+    let common = chain.last() - 2;
+    for answers in [3, 4] {
+        let (_tmp, dir, mut wallet) = wallet();
+        scan(&mut wallet, &chain);
+        let mut feed = Feed::of(&other);
+        feed.answers = answers;
+        let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+        let refused = done.unwrap_err();
+        assert_eq!(refused.rewound_to, Some(common));
+        assert!(refused.to_string().contains(&common.to_string()));
+        assert_eq!(wallet.base().unwrap(), common);
+        drop(wallet);
+
+        let wallet = Wallet::open(&dir).unwrap();
+        let (_, done) = step(wallet, &Feed::of(&other), MAX_BLOCKS).await;
+        let done = done.unwrap();
+        assert_eq!(done.rewound_to, None);
+        assert_eq!(done.scanned, Some(common + 1..=other.last()));
+    }
+}
+
+/// The server answers with another chain each time. A step takes the wallet back once.
+#[tokio::test]
+async fn a_step_takes_the_wallet_back_once() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let (chain, _) = long_chain(5);
+    scan(&mut wallet, &chain);
+    let mut feed = Feed::of(&replaced(&chain, 1).0);
+    let low = HEIGHT + 2;
+    // The hash of a block the wallet holds, and a state of another chain there.
+    feed.chain = feed.chain.fork(2, low, &[&[], &[], &[], &[]]);
+    feed.hashes = Some(Ok(vec![(low, block_hash(0, low))]));
+    let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert_eq!(refused.rewound_to, Some(low));
+    assert!(
+        matches!(refused.cause, SyncCause::Wallet(WalletError::HashDifference(at)) if at == low),
+        "{refused:?}"
+    );
+    assert_eq!(wallet.base().unwrap(), low);
+    let searches = feed.asked();
+    let searches = searches
+        .iter()
+        .filter(|a| matches!(a, Asked::HashesBelow(_)));
+    assert_eq!(searches.count(), 1);
+}
+
+/// The hashes are those of the wallet's chain and the note trees are not.
+#[tokio::test]
+async fn other_note_trees_with_the_right_hash_take_nothing_back() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let (chain, _) = long_chain(5);
+    let mut held = chain.clone();
+    held.0.truncate(3);
+    scan(&mut wallet, &held);
+    let before = says(&wallet);
+    let mut feed = Feed::of(&chain);
+    let mut state = chain.state_at(HEIGHT + 2);
+    state.ironwood_tree = long_chain(3).0.state_at(HEIGHT + 2).ironwood_tree;
+    feed.state = Some(state);
+    let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(refused.cause, SyncCause::Wallet(WalletError::NoteTree(at)) if at == HEIGHT + 2),
+        "{refused:?}"
+    );
+    assert_eq!(says(&wallet), before);
+    assert!(!feed.asked().contains(&Asked::HashesBelow(HEIGHT + 2)));
+}
+
+/// A block whose content the wallet library refuses, with hashes that follow the wallet.
+#[tokio::test]
+async fn a_block_the_library_refuses_takes_nothing_back() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let (chain, _) = long_chain(5);
+    let mut held = chain.clone();
+    held.0.truncate(2);
+    scan(&mut wallet, &held);
+    let before = says(&wallet);
+    let feed = Feed::of(&chain.edited(HEIGHT + 3, |block| {
+        block.vtx[0].ironwood_actions[0].cmx = vec![0xff; 32];
+    }));
+    let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(refused.cause, SyncCause::Wallet(WalletError::Library(_))),
+        "{refused:?}"
+    );
+    assert_eq!(refused.rewound_to, None);
+    // Not even the good block before it is kept.
+    assert_eq!(says(&wallet), before);
+}
+
+#[tokio::test]
+async fn a_state_of_another_height_ends_the_step() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let (chain, _) = long_chain(5);
+    let mut held = chain.clone();
+    held.0.truncate(3);
+    scan(&mut wallet, &held);
+    let before = says(&wallet);
+    let mut feed = Feed::of(&chain);
+    feed.state = Some(chain.state_at(HEIGHT + 1));
+    let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(refused.cause, SyncCause::Wallet(WalletError::ChainState(at)) if at == HEIGHT + 2),
+        "{refused:?}"
+    );
+    assert_eq!(says(&wallet), before);
+}
+
+#[tokio::test]
+async fn an_answer_without_blocks_below_the_tip_is_an_error() {
+    let (_tmp, _dir, wallet) = wallet();
+    let mut feed = Feed::of(&long_chain(5).0);
+    feed.blocks = Some(Ok(Vec::new()));
+    let (_, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(&refused.cause, SyncCause::Refused(error) if error.flaw == Flaw::Empty),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_that_ends_early_is_progress() {
+    let (_tmp, _dir, wallet) = wallet();
+    let (chain, _) = long_chain(5);
+    let mut feed = Feed::of(&chain);
+    feed.blocks = Some(Ok(chain.0[..2].to_vec()));
+    let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let done = done.unwrap();
+    assert_eq!(done.scanned, Some(HEIGHT..=HEIGHT + 1));
+    assert!(!done.at_tip);
+    feed.blocks = None;
+    let (_, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    assert_eq!(done.unwrap().scanned, Some(HEIGHT + 2..=HEIGHT + 4));
+}
+
+/// The caller halves the size after an answer over the limit and doubles it after a scan.
+#[tokio::test]
+async fn a_range_over_the_byte_limit_is_scanned_in_smaller_steps() {
+    let (chain, _) = long_chain(40);
+    let bytes = |blocks: &[_]| -> usize { blocks.iter().map(prost::Message::encoded_len).sum() };
+    let mut feed = Feed::of(&chain);
+    feed.most_bytes = bytes(&chain.0[..12]);
+    let (_tmp, _dir, mut wallet) = wallet();
+    let mut size = MAX_BLOCKS;
+    let mut sizes = Vec::new();
+    while wallet.base().unwrap() < chain.last() {
+        assert!(sizes.len() < 50, "{sizes:?}");
+        let done;
+        (wallet, done) = step(wallet, &feed, size).await;
+        sizes.push(size);
+        size = next_size(size, &done);
+    }
+    assert_eq!(sizes[..5], [100, 50, 25, 12, 24]);
+    assert_eq!(says(&wallet).2.len(), 2);
+}
+
+#[test]
+fn the_next_size_follows_what_the_step_did() {
+    let ended = |cause| {
+        Err(SyncError {
+            rewound_to: None,
+            cause,
+        })
+    };
+    let scanned = |scanned| {
+        Ok(Progress {
+            scanned,
+            rewound_to: None,
+            at_tip: false,
+        })
+    };
+    let too_much = ended(SyncCause::Blocks(SourceError::TooMuch));
+    let late = ended(SyncCause::Blocks(SourceError::Deadline));
+    for fewer in [&too_much, &late] {
+        for (size, next) in [(100, 50), (3, 1), (2, 1), (1, 1), (0, 1), (u32::MAX, 50)] {
+            assert_eq!(next_size(size, fewer), next, "{size}");
+        }
+    }
+    let some = scanned(Some(1..=2));
+    for (size, next) in [
+        (0, 2),
+        (1, 2),
+        (50, 100),
+        (51, 100),
+        (100, 100),
+        (u32::MAX, 100),
+    ] {
+        assert_eq!(next_size(size, &some), next, "{size}");
+    }
+    // What says nothing about the size does not change it.
+    for same in [
+        scanned(None),
+        ended(SyncCause::Source(SourceError::Deadline)),
+        ended(SyncCause::Blocks(SourceError::Unavailable)),
+        ended(SyncCause::Ended),
+    ] {
+        assert_eq!(next_size(25, &same), 25, "{same:?}");
+    }
+}
+
+/// An account is read with its own key and found from its own birthday on.
+#[tokio::test]
+async fn two_accounts_are_scanned_from_the_lower_birthday() {
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    let (to_first, to_second) = (pay(1), pay(2));
+    let chain = blocks(HEIGHT, &[&[&to_first], &[], &[&to_second], &[&pay(9)]]);
+    wallet.import(0, &key(1), &birthday(HEIGHT)).unwrap();
+    let before = chain.state_at(HEIGHT + 1).to_chain_state().unwrap();
+    let later = zcash_client_backend::data_api::AccountBirthday::from_parts(before, None);
+    wallet.import(1, &key(2), &later).unwrap();
+    let (wallet, done) = step(wallet, &Feed::of(&chain), MAX_BLOCKS).await;
+    assert_eq!(done.unwrap().scanned, Some(HEIGHT..=HEIGHT + 3));
+    assert_eq!(wallet.birthday(0).unwrap(), Some(HEIGHT));
+    assert_eq!(wallet.birthday(1).unwrap(), Some(HEIGHT + 2));
+    let expected = [
+        detected(&to_first, HEIGHT),
+        detected(&to_second, HEIGHT + 2),
+    ];
+    assert_eq!(wallet.detected_since(0).unwrap(), expected);
+    for (account, seed) in [(0, 1), (1, 2)] {
+        let held = wallet.viewing_key(account).unwrap().unwrap();
+        assert_eq!(held.address(0).unwrap(), key(seed).address(0).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_wallet_without_an_account_has_nothing_to_scan_for() {
+    let (_tmp, dir) = data_dir();
+    let wallet = Wallet::open(&dir).unwrap();
+    let feed = Feed::of(&blocks(HEIGHT, &[&[]]));
+    let (_, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(refused.cause, SyncCause::Wallet(WalletError::NoAccount)),
+        "{refused:?}"
+    );
+    assert_eq!(feed.asked(), []);
+}
