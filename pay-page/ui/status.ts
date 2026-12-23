@@ -95,7 +95,7 @@ function underpaid(invoice: Invoice & { state: "UNDERPAID" }, actions: Actions) 
     p(`${receivedSoFar(invoice)} Check for pending payments first. Do not pay the full amount again.`),
     p(`Use the original memo before ${expiry(invoice)}.`, "small muted"),
     ...(actions.notices ? [p(actions.notices.invoice, "small muted")] : []),
-    div("receipt stack", merchant(invoice), recipient(invoice)),
+    div("receipt stack", merchant(invoice), recipient(invoice, actions.canRequest)),
     walletOptions(actions), disclosure(invoice));
 }
 

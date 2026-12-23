@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
-import { after, beforeEach, mock, test } from "node:test";
+import { after, beforeEach, mock, test, type TestContext } from "node:test";
 import sharedStates from "../../spec/vectors/states.json" with { type: "json" };
 import { HttpInvoiceSource, states, type InvoiceSource, type Invoice, type State } from "../core/invoice-source.ts";
 import { demoOptions } from "../hosted/demo.ts";
@@ -77,7 +77,7 @@ Object.assign(globalThis, globals);
 after(() => { for (const key of Object.keys(globals)) Reflect.deleteProperty(globalThis, key); });
 const { ZenvoyCheckout } = await import("../ui/checkout.ts");
 
-function fakeTimers(t: { mock: typeof mock }, now = Date.now()) {
+function fakeTimers(t: TestContext, now = Date.now()) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
   // tick() drains newly scheduled timers too. Bound retries at a frozen deadline.
   let immediate = 0;
@@ -477,39 +477,153 @@ test("deadlines show both calendar dates and support comes from the invoice", as
   }
 });
 
-test("each QR, keyboard copy action and wallet receives the same complete request", async () => {
+function recordCopies(t: TestContext, result?: Promise<void>) {
   const copied: string[] = [];
   Object.defineProperty(navigator, "clipboard", { configurable: true,
-    value: { async writeText(text: string) { copied.push(text); } } });
-  try {
-    for (const state of ["CREATED", "UNDERPAID"]) {
-      session.clear();
-      const { view, encoded, options } = await mount("state=" + state);
-      const invoice = (await options.source.get(sampleNonce))!;
-      const amount = state === "CREATED" ? "0.0412" : "0.0012";
-      const uri = `zcash:${invoice.address}?amount=${amount}&memo=${Buffer.from(invoice.memo).toString("base64url")}`;
-      const fields = view.querySelectorAll(".copy-value");
-      assert.deepEqual(fields.map(el => el.textContent), [invoice.address, invoice.memo, uri]);
-      assert.ok(fields.every(el => el.dir === "ltr"));
-      for (const kind of ["address", "memo", "payment link"]) view.clickButton("Copy " + kind);
-      await setImmediate();
-      assert.deepEqual(copied.splice(0), [invoice.address, invoice.memo, uri]);
-      assert.deepEqual(encoded, [uri]);
-      for (const result of view.querySelectorAll(".copy-result")) {
-        assert.equal(result.attributes.get("role"), "status");
-        assert.match(result.textContent, /copied/);
-      }
-      const open = mock.fn();
-      options.mobile = zip321Wallet(open, async () => "testnet");
-      view.clickButton("Open in wallet");
-      view.clickButton("Continue to wallet");
-      await setImmediate();
-      assert.deepEqual(open.mock.calls[0].arguments, [uri]);
+    value: { async writeText(text: string) { copied.push(text); return result; } } });
+  t.after(() => { Reflect.deleteProperty(navigator, "clipboard"); });
+  return copied;
+}
+
+test("each QR, keyboard copy action and wallet receives the same complete request", async t => {
+  const copied = recordCopies(t);
+  for (const state of ["CREATED", "UNDERPAID"]) {
+    session.clear();
+    const { view, encoded, options } = await mount("state=" + state);
+    const invoice = (await options.source.get(sampleNonce))!;
+    const amount = state === "CREATED" ? "0.0412" : "0.0012";
+    const uri = `zcash:${invoice.address}?amount=${amount}&memo=${Buffer.from(invoice.memo).toString("base64url")}`;
+    const fields = view.querySelectorAll(".copy-value");
+    assert.deepEqual(fields.map(el => el.textContent), [invoice.address, invoice.memo, uri]);
+    assert.ok(fields.every(el => el.dir === "ltr"));
+    for (const kind of ["address", "memo", "payment link"]) view.clickButton("Copy " + kind);
+    await setImmediate();
+    assert.deepEqual(copied.splice(0), [invoice.address, invoice.memo, uri]);
+    assert.deepEqual(encoded, [uri]);
+    for (const result of view.querySelectorAll(".copy-result")) {
+      assert.equal(result.attributes.get("role"), "status");
+      assert.match(result.textContent, /copied/);
     }
-  } finally {
-    Reflect.deleteProperty(navigator, "clipboard");
+    const open = mock.fn();
+    options.mobile = zip321Wallet(open, async () => "testnet");
+    view.clickButton("Open in wallet");
+    view.clickButton("Continue to wallet");
+    await setImmediate();
+    assert.deepEqual(open.mock.calls[0].arguments, [uri]);
   }
 });
+
+for (const state of ["CREATED", "UNDERPAID"]) {
+  for (const [kind, review] of [
+    ["payment link", ""], ["address", ""], ["address", "Open in wallet"], ["address", "Pay with NoirWallet"],
+  ]) {
+    async function setup(t: TestContext) {
+      const { view, options, encoded } = await mount("state=" + state);
+      const invoice = (await options.source.get(sampleNonce))!;
+      if (review) view.clickButton(review);
+      const target = review ? view.querySelector("dialog") : view;
+      const field = target.querySelectorAll(".copy-field")
+        .find(f => f.querySelector("button").textContent === "Copy " + kind)!;
+      const value = kind === "address" ? invoice.address : encoded[0];
+      const selected: string[] = [];
+      Object.assign(document, { createRange: () => ({
+        selectNodeContents(node: ElementStub) { selected.push(node.textContent); },
+      }) });
+      Object.assign(window, { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) });
+      t.after(() => {
+        Reflect.deleteProperty(document, "createRange");
+        Reflect.deleteProperty(window, "getSelection");
+      });
+      return { view, target, field, invoice, value, selected };
+    }
+
+    const where = review || "the pay screen";
+    test(`${state} stops copying the ${kind} at the cutoff on ${where}`, async t => {
+      const { view, target, field, invoice, value, selected } = await setup(t);
+      const button = field.querySelector("button");
+      const click = () => button.dispatchEvent(new Event("click"));
+      let now = invoice.expiresAt - 1;
+      t.mock.method(Date, "now", () => now);
+
+      // With no clipboard, the same click selects the exact text for manual copy.
+      click();
+      assert.deepEqual(selected.splice(0), [value]);
+      const copied = recordCopies(t);
+      click();
+      await setImmediate();
+      assert.deepEqual(copied.splice(0), [value]);
+      if (review) {
+        assert.equal(target.open, true);
+        assert.equal(view.querySelector("dialog"), target);
+      }
+
+      now = invoice.expiresAt;
+      target.clickButton("Copy memo");
+      click();
+      assert.deepEqual(copied.splice(0), [invoice.memo]);
+      assert.deepEqual(selected, []);
+      assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+      if (review) assert.equal(target.open, false);
+      assert.equal(view.querySelector("dialog"), undefined);
+      assert.equal(view.querySelector(".qr"), undefined);
+      view.clickButton("Copy memo");
+      await setImmediate();
+      assert.deepEqual(copied.splice(0), [invoice.memo]);
+
+      // Even a retained button must stay blocked after the clock moves back.
+      now--;
+      click();
+      await setImmediate();
+      assert.deepEqual(copied, []);
+      Reflect.deleteProperty(navigator, "clipboard");
+      click();
+      await setImmediate();
+      assert.deepEqual(selected, []);
+      assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+      view.clickButton("Copy memo");
+      assert.deepEqual(selected, [invoice.memo]);
+    });
+
+    for (const when of ["before", "at"]) {
+      test(`${state} clipboard refusal ${when} the cutoff for the ${kind} on ${where}`, async t => {
+        const { view, target, field, invoice, value, selected } = await setup(t);
+        const focus = t.mock.method(field.querySelector(".copy-value"), "focus");
+        const feedback = field.querySelector(".copy-result");
+        const write = Promise.withResolvers<void>();
+        const attempted = recordCopies(t, write.promise);
+        let now = invoice.expiresAt - 2;
+        t.mock.method(Date, "now", () => now);
+        target.clickButton("Copy " + kind);
+        assert.deepEqual(attempted, [value]);
+        now = when === "before" ? invoice.expiresAt - 1 : invoice.expiresAt;
+        write.reject(new Error("Clipboard denied"));
+        await setImmediate();
+        if (when === "before") {
+          assert.deepEqual(selected, [value]);
+          assert.match(feedback.textContent, /Press Ctrl\+C/);
+        } else {
+          assert.deepEqual(selected, []);
+          assert.equal(focus.mock.callCount(), 0);
+          assert.equal(feedback.textContent, "");
+          assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+        }
+      });
+    }
+
+    for (const clipboard of [true, false]) {
+      test(`${state} first late ${kind} click on ${where} ${clipboard ? "with" : "without"} a clipboard`, async t => {
+        const { view, target, invoice, selected } = await setup(t);
+        const copied = recordCopies(t);
+        if (!clipboard) Reflect.deleteProperty(navigator, "clipboard");
+        t.mock.method(Date, "now", () => invoice.expiresAt + 1);
+        target.clickButton("Copy " + kind);
+        assert.deepEqual(copied, []);
+        assert.deepEqual(selected, []);
+        assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+      });
+    }
+  }
+}
 
 test("hosted checkout keeps ZIP-321 available and contacts Noir only after review", async t => {
   const source = new FakeInvoiceSource();

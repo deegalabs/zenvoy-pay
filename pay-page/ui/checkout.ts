@@ -257,6 +257,7 @@ export class ZenvoyCheckout extends HTMLElement {
         walletName, detected, encoder, check: this.#check, notices: this.#options.notices,
         container: this.#content,
         href: payable ? uri(preparePayment(invoice, nonce, now)) : "",
+        canRequest: () => this.#canRequest(invoice),
         review: route => this.#review(invoice, route),
       };
       view = statusView(invoice, actions, payable);
@@ -289,15 +290,23 @@ export class ZenvoyCheckout extends HTMLElement {
     });
   }
 
+  // If this check notices the cutoff before the timer, render the closed window now.
+  // The next read of the same invoice sees no change and skips rendering.
+  #canRequest(invoice: Invoice) {
+    if (this.#busy || this.#issue || this.#invoice !== invoice) return false;
+    if (this.#payable(invoice)) return true;
+    this.#render();
+    return false;
+  }
+
   #review(invoice: Invoice, route: Route) {
-    if (this.#busy || this.#issue || this.#invoice !== invoice) return;
-    // The click can notice the cutoff first. The next read sees no change, so show it now.
-    if (!this.#payable(invoice)) return this.#render();
+    if (!this.#canRequest(invoice)) return;
     if (route === "browser" && !this.#options.detected) {
       this.#render(this.#options.walletName + " unavailable. Scan the QR code or open the payment link.");
       return;
     }
     const dialog = reviewDialog(invoice, route, this.#options.walletName, this.#options.notices?.review,
+      () => this.#canRequest(invoice),
       review => void this.#handoff(invoice, route, review),
       () => {
         if (this.#invoice === invoice) this.#feedback("Cancelled. Wallet request closed.");
