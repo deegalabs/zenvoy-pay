@@ -22,12 +22,12 @@ Everything in the repository is English: code, comments, docs, commit messages, 
 
 ## Releases
 
-There is no release and no tag yet. A release tag is `vX.Y.Z`, signed, on a commit of the release branch, which is `main`. A maintainer creates it.
+There is no release and no tag yet. A release tag is `vX.Y.Z`, signed, on a commit of the release branch. A maintainer creates it.
 
 ## Decisions and follow-ups
 
 - Architectural decisions: a new record in [docs/adr/](docs/adr/). Never silently rewrite an accepted record; amend with a dated note or supersede.
-- The protocol rules belong to [spec/v1.md](spec/v1.md), and the shared values to [spec/vectors/](spec/vectors/). Code and docs link to them and do not restate them.
+- The protocol rules belong to [spec/v1.md](spec/v1.md), and the shared values to [spec/vectors/](spec/vectors/). New code and docs link to them and do not restate them.
 - Anything deferred becomes a GitHub issue. No orphan TODOs.
 - Claims about security, speed or privacy need evidence next to them: a test, a measurement in [docs/spikes/](docs/spikes/), or a transaction in [evidence/PROOF.md](evidence/PROOF.md).
 
