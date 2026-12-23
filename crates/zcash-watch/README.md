@@ -18,7 +18,8 @@ The wallet database holds the viewing keys in clear text. A viewing key shows ev
 
 - The wallet file is created with mode 0600. It, and what the database library leaves beside it, are refused when
   anyone but the owner can read them.
-- A file that is not the wallet of this service is refused, and so is a write-ahead log without its wallet.
+- A file that is not the wallet of this service is refused, and so is a write-ahead log without its wallet. A journal
+  without its wallet (`wallet.sqlite-journal`) is not: a new wallet is made and the journal is removed.
 - A viewing key file holds the key as text, with or without one line feed after it, and nothing else. It has
   mode 0600 and is refused otherwise, like every secret file (see the root `README.md`).
 - Only a key of the test network that reads the pool payments are made in is taken.

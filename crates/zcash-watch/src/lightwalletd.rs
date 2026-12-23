@@ -375,7 +375,20 @@ mod tests {
             let config = config.clone();
             // The handshake, and then the connection is closed: no answer to any question.
             let thread = std::thread::spawn(move || {
-                let mut stream = listener.accept().unwrap().0;
+                // A client that never connects fails the test instead of holding it.
+                listener.set_nonblocking(true).unwrap();
+                let waited = std::time::Instant::now();
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(_) if waited.elapsed() < Duration::from_secs(10) => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => return None,
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut stream = stream;
                 let mut tls = rustls::ServerConnection::new(config).unwrap();
                 while tls.is_handshaking() {
                     if tls.complete_io(&mut stream).is_err() {
@@ -398,5 +411,456 @@ mod tests {
                 assert_eq!(group, None);
             }
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // A server on this machine that answers, so what the client makes of an answer is tested on
+    // the wire and not only in the helpers.
+
+    use prost::Message;
+    use zcash_client_backend::proto::compact_formats::CompactTx;
+    use zcash_client_backend::proto::service::RawTransaction;
+
+    use crate::source::{Place, MAX_TRANSACTION_BYTES};
+
+    /// What the test server says to one method: the messages of the answer and the status that
+    /// ends it. Without a status the answer is never ended.
+    #[derive(Clone)]
+    struct Said {
+        messages: Vec<Vec<u8>>,
+        status: Option<u32>,
+    }
+
+    fn one(message: impl Message) -> Said {
+        Said {
+            messages: vec![message.encode_to_vec()],
+            status: Some(0),
+        }
+    }
+
+    fn ends_with(code: Code) -> Said {
+        Said {
+            messages: Vec::new(),
+            status: Some(code as u32),
+        }
+    }
+
+    /// What the product trusts, and one certificate more.
+    fn also(trusted: tonic::transport::Certificate) -> ClientTlsConfig {
+        Lightwalletd::trust().ca_certificate(trusted)
+    }
+
+    type Script = std::collections::HashMap<&'static str, Said>;
+    type Asked = Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+    fn tip_is(height: u64) -> Said {
+        one(BlockId {
+            height,
+            hash: Vec::new(),
+        })
+    }
+
+    /// A client of a TLS server on this machine that answers each method as `script` says and
+    /// every other method as not implemented, and what the server was asked.
+    async fn answering(script: Script, deadline: Duration) -> (Lightwalletd, Asked) {
+        let (url, trusted, asked) = serving(script).await;
+        let client = Lightwalletd::build(&url, deadline, also(trusted)).unwrap();
+        (client, asked)
+    }
+
+    /// The server alone: its address, its certificate and what it was asked.
+    async fn serving(script: Script) -> (String, tonic::transport::Certificate, Asked) {
+        installed();
+        let key = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .unwrap()
+            .clone();
+        let pkcs8 = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![key.cert.der().clone()], pkcs8.into())
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let asked = Asked::default();
+        let heard = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (acceptor, script, heard) = (acceptor.clone(), script.clone(), heard.clone());
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Ok(mut connection) = h2::server::handshake(tls).await else {
+                        return;
+                    };
+                    while let Some(Ok((request, respond))) = connection.accept().await {
+                        tokio::spawn(answer(request, respond, script.clone(), heard.clone()));
+                    }
+                });
+            }
+        });
+        (
+            url,
+            tonic::transport::Certificate::from_pem(key.cert.pem()),
+            asked,
+        )
+    }
+
+    async fn answer(
+        request: http::Request<h2::RecvStream>,
+        mut respond: h2::server::SendResponse<bytes::Bytes>,
+        script: Script,
+        heard: Asked,
+    ) {
+        let path = request.uri().path().to_owned();
+        let method = path.rsplit('/').next().unwrap_or_default().to_owned();
+        let mut body = request.into_body();
+        let mut question = Vec::new();
+        while let Some(Ok(part)) = body.data().await {
+            let _ = body.flow_control().release_capacity(part.len());
+            question.extend_from_slice(&part);
+        }
+        // Without the five bytes that frame a message.
+        let question = question.get(5..).unwrap_or_default().to_vec();
+        heard.lock().unwrap().push((method.clone(), question));
+        let said = script.get(method.as_str()).cloned();
+        let said = said.unwrap_or_else(|| ends_with(Code::Unimplemented));
+        let head = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let Ok(mut send) = respond.send_response(head, false) else {
+            return;
+        };
+        let mut framed = Vec::new();
+        for message in &said.messages {
+            framed.push(0);
+            framed.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
+            framed.extend_from_slice(message);
+        }
+        let _ = send.send_data(framed.into(), false);
+        match said.status {
+            Some(code) => {
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", code.into());
+                let _ = send.send_trailers(trailers);
+            }
+            None => std::future::pending::<()>().await,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tip_a_server_answers_is_a_height_of_32_bits_above_zero() {
+        let refused = Err(SourceError::Answer("tip height"));
+        for (raw, tip) in [
+            (4_200_000, Ok(4_200_000)),
+            (1, Ok(1)),
+            (u64::from(u32::MAX), Ok(u32::MAX)),
+            (0, refused.clone()),
+            (u64::from(u32::MAX) + 1, refused.clone()),
+            ((1 << 32) + 4_200_000, refused.clone()),
+            (u64::MAX, refused.clone()),
+        ] {
+            let script = Script::from([("GetLatestBlock", tip_is(raw))]);
+            let (server, asked) = answering(script, SOON).await;
+            assert_eq!(server.tip().await, tip, "{raw}");
+            assert_eq!(asked.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_transaction_a_server_answers_is_placed_or_refused() {
+        const TIP: u64 = 4_200_010;
+        let id: [u8; 32] = std::array::from_fn(|at| u8::try_from(at).unwrap() + 1);
+        let refused = |what| Err(SourceError::Answer(what));
+        let at = |place| {
+            Ok(Some(Found {
+                bytes: vec![1, 2, 3],
+                place,
+            }))
+        };
+        for (height, expected) in [
+            (4_200_000, at(Place::Mined(4_200_000))),
+            (TIP, at(Place::Mined(4_200_010))),
+            (1, at(Place::Mined(1))),
+            (0, at(Place::Mempool)),
+            (u64::MAX, at(Place::NotOnChain)),
+            (TIP + 1, refused("mined above the tip")),
+            (u64::from(u32::MAX), refused("mined above the tip")),
+            (u64::from(u32::MAX) + 1, refused("mined height")),
+            ((1 << 32) + 4_200_000, refused("mined height")),
+            (u64::MAX - 1, refused("mined height")),
+        ] {
+            let raw = RawTransaction {
+                data: vec![1, 2, 3],
+                height,
+            };
+            let script = Script::from([
+                ("GetTransaction", one(raw)),
+                ("GetLatestBlock", tip_is(TIP)),
+            ]);
+            let (server, asked) = answering(script, SOON).await;
+            assert_eq!(server.transaction(&id).await, expected, "{height}");
+            // The id goes out as it was given, and the tip is asked after the transaction.
+            let asked = asked.lock().unwrap();
+            let methods: Vec<&str> = asked.iter().map(|(method, _)| method.as_str()).collect();
+            assert_eq!(methods, ["GetTransaction", "GetLatestBlock"]);
+            let filter = TxFilter::decode(&asked[0].1[..]).unwrap();
+            assert_eq!(filter.hash, id);
+            assert_eq!((filter.block, filter.index), (None, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_bytes_a_server_answers_are_bounded() {
+        for (size, expected) in [
+            (0, Some(SourceError::Answer("empty transaction"))),
+            (MAX_TRANSACTION_BYTES, None),
+            (
+                MAX_TRANSACTION_BYTES + 1,
+                Some(SourceError::Answer("transaction size")),
+            ),
+        ] {
+            let raw = RawTransaction {
+                data: vec![7; size],
+                height: 4_200_000,
+            };
+            let script = Script::from([
+                ("GetTransaction", one(raw)),
+                ("GetLatestBlock", tip_is(4_200_000)),
+            ]);
+            let (server, _) = answering(script, SOON).await;
+            let answered = server.transaction(&[1; 32]).await;
+            assert_eq!(answered.as_ref().err(), expected.as_ref(), "{size}");
+            if let Ok(found) = answered {
+                assert_eq!(found.map(|found| found.bytes.len()), Some(size));
+            }
+        }
+        // The bound is the size of the largest block, whatever name the constant has.
+        assert_eq!(MAX_TRANSACTION_BYTES, 2_000_000);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_the_server_does_not_know_is_none_and_a_refusal_is_an_error() {
+        for (code, expected) in [
+            (Code::NotFound, Ok(None)),
+            (Code::DeadlineExceeded, Err(SourceError::Deadline)),
+            (Code::Internal, Err(SourceError::Unavailable)),
+            (Code::Unknown, Err(SourceError::Unavailable)),
+            (Code::Unimplemented, Err(SourceError::Unavailable)),
+        ] {
+            let script = Script::from([
+                ("GetTransaction", ends_with(code)),
+                ("GetLatestBlock", tip_is(4_200_000)),
+            ]);
+            let (server, _) = answering(script, SOON).await;
+            assert_eq!(server.transaction(&[1; 32]).await, expected, "{code:?}");
+        }
+        // A transaction that is there, from a server whose tip cannot be believed.
+        let raw = RawTransaction {
+            data: vec![1],
+            height: 5,
+        };
+        let script = Script::from([("GetTransaction", one(raw)), ("GetLatestBlock", tip_is(0))]);
+        let (server, _) = answering(script, SOON).await;
+        assert_eq!(
+            server.transaction(&[1; 32]).await,
+            Err(SourceError::Answer("tip height"))
+        );
+        // The tip itself refused.
+        let script = Script::from([("GetLatestBlock", ends_with(Code::NotFound))]);
+        let (server, _) = answering(script, SOON).await;
+        assert_eq!(server.tip().await, Err(SourceError::Unavailable));
+    }
+
+    fn mempool_of(ids: &[Vec<u8>]) -> Said {
+        Said {
+            messages: ids
+                .iter()
+                .map(|id| {
+                    CompactTx {
+                        txid: id.clone(),
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
+                })
+                .collect(),
+            status: Some(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mempool_a_server_answers_is_ids_of_32_bytes_up_to_the_bound() {
+        let ids = vec![vec![1; 32], vec![2; 32], vec![3; 32]];
+        let (server, _) = answering(Script::from([("GetMempoolTx", mempool_of(&ids))]), SOON).await;
+        assert_eq!(server.mempool().await, Ok(vec![[1; 32], [2; 32], [3; 32]]));
+
+        let (server, _) = answering(Script::from([("GetMempoolTx", mempool_of(&[]))]), SOON).await;
+        assert_eq!(server.mempool().await, Ok(Vec::new()));
+
+        for size in [0, 31, 33] {
+            let ids = vec![vec![1; 32], vec![2; size]];
+            let (server, _) =
+                answering(Script::from([("GetMempoolTx", mempool_of(&ids))]), SOON).await;
+            assert_eq!(
+                server.mempool().await,
+                Err(SourceError::Answer("transaction id")),
+                "{size}"
+            );
+        }
+
+        // The number itself, so a larger bound is noticed before anything is made of its size.
+        assert_eq!(MAX_MEMPOOL, 100_000);
+        let full = vec![vec![7; 32]; MAX_MEMPOOL];
+        let (server, _) =
+            answering(Script::from([("GetMempoolTx", mempool_of(&full))]), SOON).await;
+        assert_eq!(server.mempool().await.map(|ids| ids.len()), Ok(MAX_MEMPOOL));
+        let more = vec![vec![7; 32]; MAX_MEMPOOL + 1];
+        let (server, _) =
+            answering(Script::from([("GetMempoolTx", mempool_of(&more))]), SOON).await;
+        assert_eq!(
+            server.mempool().await,
+            Err(SourceError::Answer("mempool size"))
+        );
+
+        let mut refused = mempool_of(&[vec![1; 32]]);
+        refused.status = Some(Code::Internal as u32);
+        let (server, _) = answering(Script::from([("GetMempoolTx", refused)]), SOON).await;
+        assert_eq!(server.mempool().await, Err(SourceError::Unavailable));
+    }
+
+    /// A server that begins an answer and never ends it: the deadline covers the answer to its
+    /// last byte, not only the connection.
+    #[tokio::test]
+    async fn an_answer_that_never_ends_is_ended_at_the_deadline() {
+        let open = |mut said: Said| {
+            said.status = None;
+            said
+        };
+        let raw = RawTransaction {
+            data: vec![1],
+            height: 5,
+        };
+        let script = Script::from([
+            ("GetLatestBlock", open(tip_is(4_200_000))),
+            ("GetTransaction", open(one(raw))),
+            ("GetMempoolTx", open(mempool_of(&[vec![1; 32]]))),
+            ("GetTreeState", open(one(TreeState::default()))),
+        ]);
+        let (server, _) = answering(script, DEADLINE).await;
+        // The connection is made before the clock of the test starts.
+        let _ = server.tip().await;
+        let started = Instant::now();
+        assert_eq!(server.tip().await, Err(SourceError::Deadline));
+        assert_eq!(
+            server.transaction(&[1; 32]).await,
+            Err(SourceError::Deadline)
+        );
+        assert_eq!(server.mempool().await, Err(SourceError::Deadline));
+        assert_eq!(
+            server.birthday(4_200_000).await.unwrap_err(),
+            SourceError::Deadline
+        );
+        assert!(started.elapsed() >= DEADLINE * 4);
+        assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
+    }
+
+    fn tree_state(height: u64) -> TreeState {
+        TreeState {
+            network: "test".to_owned(),
+            height,
+            hash: "11".repeat(32),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_birthday_is_the_state_before_the_height_asked() {
+        let script = Script::from([("GetTreeState", one(tree_state(4_199_999)))]);
+        let (server, asked) = answering(script, SOON).await;
+        let birthday = server.birthday(4_200_000).await.unwrap();
+        assert_eq!(u32::from(birthday.height()), 4_200_000);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked[0].0, "GetTreeState");
+        let block = BlockId::decode(&asked[0].1[..]).unwrap();
+        assert_eq!((block.height, block.hash), (4_199_999, Vec::new()));
+
+        for (what, state) in [
+            ("no hash", TreeState::default()),
+            (
+                "a hash of 31 bytes",
+                TreeState {
+                    hash: "11".repeat(31),
+                    ..tree_state(4_199_999)
+                },
+            ),
+            ("a height of more than 32 bits", tree_state(1 << 32)),
+            (
+                "a tree that is no tree",
+                TreeState {
+                    orchard_tree: "zz".to_owned(),
+                    ..tree_state(4_199_999)
+                },
+            ),
+            (
+                "a tree cut short",
+                TreeState {
+                    ironwood_tree: "01".to_owned(),
+                    ..tree_state(4_199_999)
+                },
+            ),
+        ] {
+            let (server, _) = answering(Script::from([("GetTreeState", one(state))]), SOON).await;
+            assert_eq!(
+                server.birthday(4_200_000).await.unwrap_err(),
+                SourceError::Answer("tree state"),
+                "{what}"
+            );
+        }
+
+        let (server, _) = answering(
+            Script::from([("GetTreeState", ends_with(Code::NotFound))]),
+            SOON,
+        )
+        .await;
+        assert_eq!(
+            server.birthday(4_200_000).await.unwrap_err(),
+            SourceError::Unavailable
+        );
+    }
+
+    /// The server is asked for the state at one height and answers with the state at another.
+    #[tokio::test]
+    async fn a_birthday_at_another_height_than_the_one_asked_is_refused() {
+        for answered in [1, 4_199_998, 4_200_000, 4_300_000] {
+            let script = Script::from([("GetTreeState", one(tree_state(answered)))]);
+            let (server, _) = answering(script, SOON).await;
+            let birthday = server.birthday(4_200_000).await;
+            assert!(
+                birthday.is_err(),
+                "asked for the state at 4199999, took the state at {answered}: birthday {:?}",
+                birthday.map(|birthday| u32::from(birthday.height()))
+            );
+        }
+    }
+
+    /// A server whose certificate no authority of the web signed is not talked to by the client
+    /// the product makes, whatever it would answer.
+    #[tokio::test]
+    async fn the_client_of_the_product_does_not_trust_a_certificate_of_this_machine() {
+        let script = Script::from([("GetLatestBlock", tip_is(4_200_000))]);
+        let (url, trusted, asked) = serving(script).await;
+        let trusting = Lightwalletd::build(&url, SOON, also(trusted)).unwrap();
+        assert_eq!(trusting.tip().await, Ok(4_200_000));
+        // The same server, through the way the product builds its client.
+        let product = Lightwalletd::new(&url, SOON).unwrap();
+        assert_eq!(product.tip().await, Err(SourceError::Unavailable));
+        assert_eq!(asked.lock().unwrap().len(), 1);
     }
 }

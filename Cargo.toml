@@ -23,6 +23,13 @@ zcash_primitives = "=0.32.1"
 zcash_protocol = "=0.12.1"
 # The gRPC client under `zcash_client_backend`, named by `zcash-watch` to build the one channel.
 tonic = { version = "=0.14.11", default-features = false, features = ["tls-webpki-roots"] }
+# What `tonic` is built on, named by the tests of `zcash-watch` for a gRPC server on this machine
+# that answers what a test says; the versions `tonic` locks. Tests only.
+bytes = "=1.12.2"
+h2 = "=0.4.21"
+http = "=1.6.0"
+prost = "=0.14.6"
+tokio-rustls = { version = "=0.26.6", default-features = false }
 
 # Runtime / plumbing
 axum = "0.8"

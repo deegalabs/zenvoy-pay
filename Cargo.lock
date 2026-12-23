@@ -3551,8 +3551,12 @@ dependencies = [
 name = "zcash-watch"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "h2",
+ "http",
  "orchard",
  "pay-core",
+ "prost",
  "rand 0.10.5",
  "rcgen",
  "rusqlite",
@@ -3560,6 +3564,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tonic",
  "zcash_address",
  "zcash_client_backend",
