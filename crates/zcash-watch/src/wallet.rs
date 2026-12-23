@@ -119,6 +119,8 @@ pub enum WalletError {
     /// The wallet lists a transaction of this block at a lower height already.
     #[error("block {0} repeats a transaction the wallet has at a lower height")]
     Repeated(u32),
+    /// The block was not scanned, or the library cannot go back to it any more. The way out is that
+    /// of [`WalletError::NoteTree`].
     #[error("the wallet cannot be taken back to block {0}")]
     Rewind(u32),
 }
@@ -354,7 +356,21 @@ impl Wallet {
     /// Whether the note trees of this state are the ones the wallet holds at its height. A tree
     /// the wallet has no root of at that height differs from none.
     fn holds_trees_of(&mut self, state: &ChainState) -> Result<bool, WalletError> {
-        let at = state.block_height();
+        let given = [
+            state.final_sapling_tree().root().to_bytes(),
+            state.final_orchard_tree().root().to_bytes(),
+            state.final_ironwood_tree().root().to_bytes(),
+        ];
+        let held = self.roots_at(state.block_height())?;
+        Ok(held
+            .iter()
+            .zip(given)
+            .all(|(held, given)| held.is_none_or(|root| root == given)))
+    }
+
+    /// The roots of the Sapling, the Orchard and the Ironwood tree at the end of the block `at`,
+    /// `None` for one the wallet library does not have there. It keeps them for about 100 blocks.
+    fn roots_at(&mut self, at: BlockHeight) -> Result<[Option<[u8; 32]>; 3], WalletError> {
         let unread = |_: SqliteClientError| WalletError::Library("note tree");
         let sapling = self
             .library
@@ -369,11 +385,11 @@ impl Wallet {
             .with_ironwood_tree_mut(|tree| Ok(tree.root_at_checkpoint_id(&at)?))
             .map_err(unread)?
             .flatten();
-        Ok(
-            sapling.is_none_or(|root| root == state.final_sapling_tree().root())
-                && orchard.is_none_or(|root| root == state.final_orchard_tree().root())
-                && ironwood.is_none_or(|root| root == state.final_ironwood_tree().root()),
-        )
+        Ok([
+            sapling.map(|root| root.to_bytes()),
+            orchard.map(|root| root.to_bytes()),
+            ironwood.map(|root| root.to_bytes()),
+        ])
     }
 
     /// Scans blocks that follow the last one scanned. They are stored together or not at all.
@@ -431,11 +447,13 @@ impl Wallet {
     }
 
     /// Takes back every block above `to`, a block the wallet scanned, and returns the height
-    /// reached. What was found in those blocks is not listed any more until it is found again.
+    /// reached, which is `to`. What was found in those blocks is not listed any more until it is
+    /// found again.
     ///
-    /// A height more than [`MAX_REWIND`] blocks below the highest one scanned is refused: the
-    /// wallet library can go back further than it is asked from there. A refusal leaves the wallet
-    /// as it was.
+    /// Refused, with the wallet as it was: a height more than [`MAX_REWIND`] blocks below the
+    /// highest one scanned, and one at which the library does not hold all three note trees any
+    /// more. It holds them for about 100 blocks, so what is left after a rewind goes back less far
+    /// than the first one did, until as many blocks are scanned again.
     pub fn rewind(&mut self, to: u32) -> Result<u32, WalletError> {
         let highest = self
             .library
@@ -445,11 +463,16 @@ impl Wallet {
         if self.hash_at(to)?.is_none() || highest.saturating_sub(to) > MAX_REWIND {
             return Err(WalletError::Rewind(to));
         }
-        let reached = self
-            .library
-            .truncate_to_height(BlockHeight::from_u32(to))
-            .map_err(|_| WalletError::Rewind(to))?;
-        Ok(u32::from(reached))
+        let target = BlockHeight::from_u32(to);
+        if self.roots_at(target)?.contains(&None) {
+            return Err(WalletError::Rewind(to));
+        }
+        // The library may stop at a lower height than the one asked. An error here undoes it.
+        self.library
+            .transactionally(|library| match library.truncate_to_height(target) {
+                Ok(reached) if reached == target => Ok(to),
+                _ => Err(WalletError::Rewind(to)),
+            })
     }
 }
 

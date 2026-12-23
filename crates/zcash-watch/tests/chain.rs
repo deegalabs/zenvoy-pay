@@ -355,6 +355,35 @@ fn rewinds_99_blocks(each: &[&TestTransaction]) {
     assert_eq!(wallet.detected_since(0).unwrap(), before);
 }
 
+/// The library keeps what it needs for a rewind for about 100 blocks, and a rewind of 99 uses
+/// nearly all of it. A second one is refused, and the wallet goes on from where it is.
+#[test]
+fn a_second_rewind_below_the_kept_blocks_changes_nothing() {
+    let (paid, stranger) = (pay(1), pay(9));
+    let each = [&stranger];
+    let to_first = [&paid];
+    let mut contents: Vec<&[&TestTransaction]> = vec![&each; 250];
+    contents[0] = &to_first;
+    let chain = blocks(HEIGHT, &contents).apart();
+    let (_tmp, _dir, mut wallet) = wallet();
+    scan(&mut wallet, &chain);
+    let reached = chain.last() - MAX_REWIND;
+    assert_eq!(wallet.rewind(reached).unwrap(), reached);
+    let found = [detected(&paid, HEIGHT)];
+    for to in [reached - MAX_REWIND, reached - 50, reached - 10] {
+        let refused = wallet.rewind(to);
+        assert!(
+            matches!(refused, Err(WalletError::Rewind(at)) if at == to),
+            "{refused:?}"
+        );
+        assert_eq!(wallet.fully_scanned().unwrap(), Some(reached));
+        assert_eq!(wallet.detected_since(0).unwrap(), found);
+    }
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(chain.last()));
+    assert_eq!(wallet.detected_since(0).unwrap(), found);
+}
+
 /// An account imported below blocks that are stored already sends the scan back over them. When
 /// they were replaced meanwhile, the scan names the height and stores nothing.
 #[test]
