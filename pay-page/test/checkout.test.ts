@@ -77,6 +77,17 @@ Object.assign(globalThis, globals);
 after(() => { for (const key of Object.keys(globals)) Reflect.deleteProperty(globalThis, key); });
 const { ZenvoyCheckout } = await import("../ui/checkout.ts");
 
+function fakeTimers(t: { mock: typeof mock }, now = Date.now()) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  // tick() drains newly scheduled timers too. Bound retries at a frozen deadline.
+  let immediate = 0;
+  t.mock.method(globals.window, "setTimeout", (fn: () => void, delay: number) => {
+    if (delay === 0) assert.ok(++immediate <= 10, "checkout keeps scheduling zero-delay timers");
+    return setTimeout(fn, delay);
+  });
+  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+}
+
 async function mount(query = "", source?: InvoiceSource) {
   const options = demoOptions(new URLSearchParams(query));
   if (source) options.source = source;
@@ -261,9 +272,7 @@ test("an unknown outcome stays blocked through an outage and an unchanged invoic
 
 for (const when of ["before", "after"]) {
   test(`a polled EXPIRED preserves wallet uncertainty ${when} the local deadline`, async t => {
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-    t.mock.method(globals.window, "setTimeout", setTimeout);
-    t.mock.method(globals.window, "clearTimeout", clearTimeout);
+    fakeTimers(t);
     for (const [route, heading] of [
       ["open send", "Waiting for payment"], ["missing txid", "Unknown outcome"], ["protocol handler", "Check your wallet"],
     ]) {
@@ -653,9 +662,7 @@ test("the demo entry alone previews wallet issues", async () => {
 for (const state of ["CREATED", "UNDERPAID"] as const) {
   test(state + " closes the review and QR at local expiry without a poll", async t => {
     const now = Date.UTC(2026, 11, 31, 23, 55);
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
-    t.mock.method(globals.window, "setTimeout", setTimeout);
-    t.mock.method(globals.window, "clearTimeout", clearTimeout);
+    fakeTimers(t, now);
     const { view } = await mount("state=" + state);
     const local = new Date(now + 600_000).toLocaleString("en", { dateStyle: "medium", timeStyle: "medium" });
     const deadline = local + " local [2027-01-01 00:05:00 UTC]";
@@ -866,10 +873,7 @@ test("partial payment credit cannot shrink after an increase and a polling gap",
 });
 
 test("a changed deadline stops payment before and after the cutoff", async t => {
-  const now = Date.now();
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
-  t.mock.method(globals.window, "setTimeout", setTimeout);
-  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  fakeTimers(t);
   for (const expired of [false, true]) {
     const source = new FakeInvoiceSource();
     const { view } = await mount("", source);
@@ -1021,9 +1025,7 @@ test("hosted handoff refuses an unmarked provider on Continue to wallet", async 
 });
 
 test("an open Noir send stays pending beyond the connection timeout", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-  t.mock.method(globals.window, "setTimeout", setTimeout);
-  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  fakeTimers(t);
   const source = new FakeInvoiceSource();
   const { view, options, encoded } = await mount("", source);
   const send = Promise.withResolvers<string>();
@@ -1064,9 +1066,7 @@ test("an open Noir send stays pending beyond the connection timeout", async t =>
 });
 
 test("local expiry during a send shows uncertainty even after a late wallet response", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-  t.mock.method(globals.window, "setTimeout", setTimeout);
-  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  fakeTimers(t);
   const { view, options } = await mount();
   const invoice = (await options.source.get(sampleNonce))!;
   const send = Promise.withResolvers<string>();
@@ -1092,9 +1092,7 @@ test("local expiry during a send shows uncertainty even after a late wallet resp
 
 test("expiry during the connection prompt keeps the outcome unknown and the nonce blocked", async t => {
   const now = Date.now();
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
-  t.mock.method(globals.window, "setTimeout", setTimeout);
-  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  fakeTimers(t, now);
   const source = new FakeInvoiceSource();
   source.expiresAt = now + 10_000;
   const { view, options } = await mount("", source);
@@ -1127,9 +1125,7 @@ test("expiry during the connection prompt keeps the outcome unknown and the nonc
 });
 
 test("a stalled connection returns to the invoice and late approval cannot send", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-  t.mock.method(globals.window, "setTimeout", setTimeout);
-  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  fakeTimers(t);
   const { view, options } = await mount();
   const invoice = (await options.source.get(sampleNonce))!;
   const accounts = Promise.withResolvers<unknown>();
@@ -1201,9 +1197,7 @@ test("a reorganisation, a payout retry and a resolved review do not stop the che
 for (const state of ["CREATED", "UNDERPAID"] as const) {
   test(state + " at the cutoff withdraws payment and keeps following the invoice", async t => {
     const now = Date.UTC(2026, 11, 31, 23, 55);
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
-    t.mock.method(globals.window, "setTimeout", setTimeout);
-    t.mock.method(globals.window, "clearTimeout", clearTimeout);
+    fakeTimers(t, now);
     const clear = t.mock.method(globals.window, "clearInterval");
     const source = new FakeInvoiceSource(state);
     const { view } = await mount("", source);
