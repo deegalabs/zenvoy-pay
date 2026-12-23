@@ -205,6 +205,51 @@ test("the final status check keeps the review cancellable and explains a changed
   }
 });
 
+test("removal during the final status read stores no marker and contacts no wallet", async t => {
+  const { view, options } = await mount();
+  const invoice = (await options.source.get(sampleNonce))!;
+  const read = Promise.withResolvers<Invoice>();
+  options.source = { get: () => read.promise };
+  const mark = t.mock.method(globals.window.sessionStorage, "setItem");
+  const connect = t.mock.method(options.browser, "connect");
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  view.remove();
+  (view as unknown as ZenvoyCheckout).disconnectedCallback();
+  read.resolve(invoice);
+  await setImmediate();
+  assert.equal(mark.mock.callCount(), 0);
+  assert.equal(connect.mock.callCount(), 0);
+});
+
+for (const polls of [1, 3]) {
+  test(`UNDERPAID during the account request stops the send after ${polls} poll${polls > 1 ? "s" : ""}`, async () => {
+    const source = new FakeInvoiceSource();
+    const { view, options } = await mount("", source);
+    const accounts = Promise.withResolvers<unknown>();
+    const request = mock.fn(({ method }) =>
+      method === "zcash_requestAccounts" ? accounts.promise : Promise.resolve("unexpected send"));
+    options.browser = noirWallet({ request });
+    view.clickButton("Pay with NoirWallet");
+    view.clickButton("Continue to wallet");
+    await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, "Waiting for payment");
+    assert.equal(session.get("zenvoy:pending:" + sampleNonce), "1");
+    source.state = "UNDERPAID";
+    for (let i = 0; i < polls; i++) {
+      poll();
+      await setImmediate();
+      assert.equal(view.querySelector("h1").textContent, "Waiting for payment");
+    }
+    accounts.resolve({ shielded: sampleAddress });
+    await setImmediate();
+    assert.deepEqual(request.mock.calls.map(call => call.arguments), [[{ method: "zcash_requestAccounts" }]]);
+    assert.equal(session.get("zenvoy:pending:" + sampleNonce), undefined);
+    assert.equal(view.querySelector("h1").textContent, "Amount still due");
+    assert.match(view.textContent, /The invoice changed or expired\. The wallet request stopped\./);
+  });
+}
+
 test("a changed quote during wallet connection cancels the handoff before pay", async () => {
   const { view, options } = await mount();
   const original = (await options.source.get(sampleNonce))!;
