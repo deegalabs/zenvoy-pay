@@ -383,16 +383,36 @@ test("only the demo wiring supplies preview notices, including in dialogs and re
   }
 });
 
+function assertTestnetButton(root: ElementStub, label: string) {
+  const group = root.querySelectorAll(".pay-control")
+    .find(control => control.querySelector("button")?.textContent === label);
+  assert.equal(group?.querySelector(".tag")?.textContent, "Testnet", label);
+}
+
+function assertTestnetReview(review: ElementStub) {
+  assert.equal(review.querySelector(".split")?.querySelector(".tag")?.textContent, "Testnet");
+  assert.match(review.textContent, /Shielded Zcash · Testnet · Test coins/);
+  assertTestnetButton(review, "Continue to wallet");
+}
+
 for (const state of ["CREATED", "UNDERPAID"]) {
   test(`${state} lets the wallet confirm and rechecks before returning after cancellation`, async () => {
     const { view, options, encoded } = await mount("state=" + state);
     const opened: string[] = [];
     options.mobile = zip321Wallet(uri => { opened.push(uri); }, async () => "testnet");
+    assert.match(view.textContent, /Switch your wallet to testnet\./);
+    assert.match(view.querySelector(".browser").textContent, /Switch NoirWallet to testnet in its settings\./);
+    if (state === "CREATED") {
+      assert.match(view.querySelector(".top").textContent, /Testnet only/);
+      assert.match(view.querySelector(".pay-label").textContent, /Shielded Zcash · Testnet/);
+    }
+    assertTestnetButton(view, "Open in wallet");
+    assertTestnetButton(view, "Pay with NoirWallet");
     view.clickButton("Open in wallet");
     const review = view.querySelector("dialog");
+    assertTestnetReview(review);
     assert.match(review.textContent, /Nothing is sent until you confirm in your wallet/);
     assert.doesNotMatch(view.textContent, /confirm send|confirm payment|this sends/i);
-    for (const group of view.querySelectorAll(".pay-control")) assert.match(group.textContent, /Testnet/);
     assert.deepEqual(opened, []);
     view.clickButton("Continue to wallet");
     await setImmediate();
@@ -551,6 +571,7 @@ test("hosted checkout keeps ZIP-321 available and contacts Noir only after revie
 test("an unavailable browser wallet leaves the QR and protocol routes enabled", async () => {
   const { view } = await mount("wallet=missing");
   assert.match(view.textContent, /NoirWallet not found/);
+  assert.match(view.querySelector(".browser").textContent, /Scan the QR code or open the payment link with a testnet wallet\./);
   assert.doesNotMatch(view.textContent, /Pay with NoirWallet/);
   assert.ok(view.querySelector(".qr"));
   view.clickButton("Open in wallet");
@@ -1206,6 +1227,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
     options.browser = noirWallet({ request });
     view.clickButton("Pay with NoirWallet");
     const review = view.querySelector("dialog");
+    assertTestnetReview(review);
     const [to, memo] = review.querySelectorAll(".copy-value").map(el => el.textContent);
     const amount = review.querySelector(".value").textContent.replace(/ ZEC$/, "");
     const funding = review.textContent.match(/Funding source · (Shielded)/);
