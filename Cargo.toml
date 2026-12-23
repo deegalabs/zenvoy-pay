@@ -18,6 +18,11 @@ zcash_client_backend = { version = "=0.26.0", features = ["lightwalletd-tonic", 
 zcash_client_sqlite = { version = "=0.24.0", features = ["orchard"] }
 zcash_keys = { version = "=0.18.1", features = ["orchard", "sapling"] }
 orchard = "=0.17.0"
+# Named by `zcash-watch` for the types the crates above take and return; the versions they lock.
+zcash_primitives = "=0.32.1"
+zcash_protocol = "=0.12.1"
+# The gRPC client under `zcash_client_backend`, named by `zcash-watch` to build the one channel.
+tonic = { version = "=0.14.11", default-features = false, features = ["tls-webpki-roots"] }
 
 # Runtime / plumbing
 axum = "0.8"
@@ -50,6 +55,8 @@ tracing = "0.1"
 tempfile = "3"
 toml = "0.9"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+zip32 = "=0.3.0"
+zcash_address = "=0.15.1"
 
 pay-core = { path = "crates/core" }
 bsc-settle = { path = "crates/bsc-settle" }

@@ -167,10 +167,22 @@ fn the_tls_check_sees_each_way_to_change_a_client() {
 }
 
 const RPC: &str = "crates/bsc-settle/src/rpc.rs";
+const LIGHTWALLETD: &str = "crates/zcash-watch/src/lightwalletd.rs";
 
 /// The only files that may name something that opens a connection, and each use they make of it,
 /// which appears once.
 const NETWORK_USES: &[(&str, &[&str])] = &[
+    (
+        LIGHTWALLETD,
+        &[
+            "use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};",
+            "use tonic::Code;",
+            "compact_tx_streamer_client::CompactTxStreamerClient,",
+            "client: CompactTxStreamerClient<Channel>,",
+            "client: CompactTxStreamerClient::new(endpoint.connect_lazy()),",
+            "fn refused(status: tonic::Status)",
+        ],
+    ),
     (
         RPC,
         &[
@@ -200,7 +212,6 @@ const DEPENDENCIES: &[&str] = &[
     "bsc_settle",
     "clap",
     "hex",
-    "orchard",
     "pay_core",
     "rand",
     "reqwest",
@@ -212,9 +223,12 @@ const DEPENDENCIES: &[&str] = &[
     "sha3",
     "thiserror",
     "tokio",
+    "tonic",
     "zcash_client_backend",
     "zcash_client_sqlite",
     "zcash_keys",
+    "zcash_primitives",
+    "zcash_protocol",
     "zeroize",
 ];
 
@@ -227,6 +241,7 @@ const FEATURES: &[(&str, &[&str])] = &[
         "rustls",
         &["aws_lc_rs", "prefer-post-quantum", "std", "tls12"],
     ),
+    ("tonic", &["tls-webpki-roots"]),
     (
         "zcash_client_backend",
         &[
@@ -326,6 +341,30 @@ fn the_network_check_refuses_a_client_that_is_not_listed() {
     assert_eq!(network_names_in(RPC, &one.repeat(2)), ["reqwest"]);
     assert_eq!(network_names_in(RPC, "reqwest::get(url)"), ["reqwest"]);
     assert_eq!(network_names_in(TLS, one), ["reqwest"]);
+}
+
+/// How a transaction, or what authorizes one, is put together from parts. The tests of the watcher
+/// make transactions this way, without a proof or a signature: valid on no network. Nothing that
+/// ships makes one.
+const TRANSACTION_PARTS: &[&str] = &[
+    "from_parts_v6",
+    "Authorized::from_parts",
+    "Proof::new",
+    "map_authorization",
+];
+
+#[test]
+fn nothing_that_ships_puts_a_transaction_together() {
+    for (path, src) in common::product_sources() {
+        for name in TRANSACTION_PARTS {
+            assert!(!src.contains(name), "{path}: `{name}`");
+        }
+    }
+    // The names are the ones the tests use.
+    let tests = common::read("crates/zcash-watch/tests/support/mod.rs");
+    for name in TRANSACTION_PARTS {
+        assert!(tests.contains(name), "{name}");
+    }
 }
 
 /// The dependencies of a manifest that ship, and their features in the form of `FEATURES`.

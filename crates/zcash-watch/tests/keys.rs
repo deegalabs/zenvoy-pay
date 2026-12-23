@@ -1,0 +1,166 @@
+//! A viewing key is read from a private file in one exact form and is never shown.
+
+// clippy.toml allows this in test functions, not in the helpers of an integration test.
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use orchard::keys::Scope;
+use pay_core::secrets::SecretError;
+use support::{key, key_text, put};
+use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
+use zcash_protocol::consensus::{MAIN_NETWORK, TEST_NETWORK};
+use zcash_watch::{load_viewing_key, KeyError, ViewingKey};
+
+fn file(bytes: &[u8], mode: u32) -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("shop.ufvk");
+    put(&path, bytes, mode);
+    (tmp, path)
+}
+
+#[test]
+fn a_key_file_holds_the_key_with_or_without_one_line_feed() {
+    let text = key_text(1);
+    for written in [text.clone(), format!("{text}\n")] {
+        let (_tmp, path) = file(written.as_bytes(), 0o600);
+        let loaded = load_viewing_key(&path).unwrap();
+        assert_eq!(loaded.address(0).unwrap(), key(1).address(0).unwrap());
+    }
+}
+
+#[test]
+fn a_key_file_that_others_can_read_is_refused() {
+    let text = key_text(1);
+    for mode in [0o640, 0o604, 0o644, 0o660] {
+        let (_tmp, path) = file(text.as_bytes(), mode);
+        assert!(
+            matches!(
+                load_viewing_key(&path),
+                Err(KeyError::File(SecretError::Mode(found))) if found == mode
+            ),
+            "{mode:o}"
+        );
+    }
+    let (_tmp, path) = file(text.as_bytes(), 0o400);
+    assert!(load_viewing_key(&path).is_ok());
+}
+
+/// Nothing but the key: no carriage return, no space, no second line, no other case.
+#[test]
+fn any_byte_beside_the_key_is_refused() {
+    let text = key_text(1);
+    let mut other_case = text.clone().into_bytes();
+    other_case[12] = other_case[12].to_ascii_uppercase();
+    let mut cut = text.clone();
+    cut.pop();
+    let forms: Vec<Vec<u8>> = vec![
+        format!("{text}\r\n").into_bytes(),
+        format!("{text}\n\n").into_bytes(),
+        format!(" {text}").into_bytes(),
+        format!("{text} ").into_bytes(),
+        format!("{text}\t\n").into_bytes(),
+        format!("\n{text}").into_bytes(),
+        format!("{text}\n{text}").into_bytes(),
+        format!("{text}\0").into_bytes(),
+        text.to_uppercase().into_bytes(),
+        other_case,
+        cut.into_bytes(),
+        b"uviewtest1".to_vec(),
+        b"\r\n".to_vec(),
+        b" \n".to_vec(),
+        b"\t".to_vec(),
+        "uviewtest1\u{e9}".as_bytes().to_vec(),
+    ];
+    for form in forms {
+        let (_tmp, path) = file(&form, 0o600);
+        assert!(
+            matches!(load_viewing_key(&path), Err(KeyError::Form)),
+            "{:?}",
+            String::from_utf8_lossy(&form)
+        );
+        assert!(matches!(ViewingKey::from_text(&form), Err(KeyError::Form)));
+    }
+    for empty in [&b""[..], b"\n"] {
+        let (_tmp, path) = file(empty, 0o600);
+        assert!(matches!(
+            load_viewing_key(&path),
+            Err(KeyError::File(SecretError::Empty))
+        ));
+    }
+    assert!(matches!(ViewingKey::from_text(b""), Err(KeyError::Form)));
+}
+
+#[test]
+fn a_key_of_the_main_network_is_refused() {
+    let spending =
+        UnifiedSpendingKey::from_seed(&MAIN_NETWORK, &[1; 32], zip32::AccountId::ZERO).unwrap();
+    let main = spending
+        .to_unified_full_viewing_key()
+        .encode(&MAIN_NETWORK)
+        .unwrap();
+    assert!(matches!(
+        ViewingKey::from_text(main.as_bytes()),
+        Err(KeyError::Form)
+    ));
+}
+
+/// A key that reads the older pools only is a key, and not one of an account that can be paid.
+#[test]
+fn a_key_without_the_pool_payments_are_made_in_is_refused() {
+    use zcash_address::unified::{Encoding, Fvk, Revision, Ufvk, Uitem};
+
+    let full = UnifiedFullViewingKey::decode(&TEST_NETWORK, &key_text(1)).unwrap();
+    let older = Fvk::Sapling(full.sapling().unwrap().to_bytes());
+    let text = Ufvk::try_from_items(Revision::R0, vec![Uitem::Data(older)])
+        .unwrap()
+        .encode(&zcash_protocol::consensus::NetworkType::Test);
+    assert!(matches!(
+        ViewingKey::from_text(text.as_bytes()),
+        Err(KeyError::Pool)
+    ));
+}
+
+/// Neither the key nor an error about a text close to it shows the text.
+#[test]
+fn a_key_and_its_errors_do_not_show_the_key() {
+    let text = key_text(1);
+    let shown = format!("{:?}", key(1));
+    assert_eq!(shown, "ViewingKey(..)");
+
+    let mut damaged = text.clone().into_bytes();
+    let last = damaged.len() - 1;
+    damaged[last] = if damaged[last] == b'q' { b'p' } else { b'q' };
+    let error = ViewingKey::from_text(&damaged).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    for part in [&text[..24], &text[text.len() - 24..], &text[40..64]] {
+        assert!(!shown.contains(part), "{shown}");
+    }
+    let (_tmp, path) = file(format!("{text}\r\n").as_bytes(), 0o600);
+    let error = load_viewing_key(&path).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(!shown.contains(&text[..24]), "{shown}");
+}
+
+/// The address of a position is the one the key's own derivation gives, whether or not the older
+/// shielded pool has an address at that position.
+#[test]
+fn every_position_gives_the_address_of_that_position() {
+    let text = key_text(1);
+    let full = UnifiedFullViewingKey::decode(&TEST_NETWORK, &text).unwrap();
+    let (with, without) = support::positions_with_and_without_an_older_address(1);
+    let key = key(1);
+    let mut receivers = Vec::new();
+    for position in [with, without] {
+        let address = key.address(position).unwrap();
+        let derived = full
+            .orchard()
+            .unwrap()
+            .address_at(position, Scope::External);
+        assert_eq!(address.receiver, derived.to_raw_address_bytes());
+        assert!(address.text.starts_with("utest1"), "{}", address.text);
+        receivers.push(address.receiver);
+    }
+    assert_ne!(receivers[0], receivers[1]);
+    assert_ne!(key.address(0).unwrap(), support::key(2).address(0).unwrap());
+}

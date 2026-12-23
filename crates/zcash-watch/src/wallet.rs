@@ -1,0 +1,349 @@
+//! The wallet database of this host: view-only accounts, how far they are scanned, and which
+//! transactions pay them.
+//!
+//! The file belongs to the wallet library, which keeps the viewing keys in it in clear text. This
+//! module opens it, in one place, under the rules of the invoice database (`pay_core::datadir`) and
+//! one more: nobody but the service user may read it. Nothing here reads or writes the library's
+//! tables with SQL, and no table of this service is put into the file.
+
+use std::fs::OpenOptions;
+use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use pay_core::datadir::{DataDir, DataDirError};
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use rusqlite::{Connection, OpenFlags};
+use zcash_client_backend::data_api::chain::{scan_cached_blocks, BlockSource, ChainState};
+use zcash_client_backend::data_api::{
+    Account, AccountBirthday, AccountPurpose, TransactionDataRequest, WalletRead, WalletWrite,
+};
+use zcash_client_sqlite::{util::SystemClock, wallet::init::init_wallet_db, WalletDb};
+use zcash_protocol::consensus::{TestNetwork, TEST_NETWORK};
+
+use crate::keys::ViewingKey;
+use crate::source::TXID_BYTES;
+
+/// The name of the wallet database in the data directory.
+pub const FILE: &str = "wallet.sqlite";
+
+/// What the database library may leave beside the file.
+const BESIDE: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
+/// Marks the file as the wallet database of this service (`PRAGMA application_id`). The wallet
+/// library does not use the field.
+const APPLICATION_ID: i32 = 0x7a77_6c74;
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The first part of the name every account is imported under; the number of the account follows.
+const ACCOUNT_NAME: &str = "account-";
+
+pub(crate) type Library = WalletDb<Connection, TestNetwork, SystemClock, UnwrapErr<SysRng>>;
+
+/// One wallet is opened at a time: the first connection of a new file creates it. The lock holds
+/// one entry for each open wallet of this process: the address of its data directory. While a
+/// directory has an entry, its wallet file is read through the library only.
+static OPENING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The entry of one open wallet. It keeps the data directory held, so the address stays its own.
+struct Live(Arc<DataDir>);
+
+impl Live {
+    fn of(dir: &Arc<DataDir>) -> usize {
+        Arc::as_ptr(dir) as usize
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let mut live = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = Self::of(&self.0);
+        if let Some(at) = live.iter().position(|entry| *entry == own) {
+            live.swap_remove(at);
+        }
+    }
+}
+
+/// Why the wallet refused. A text from the wallet library is kept out of it: such a text may
+/// quote what it was given.
+#[derive(Debug, thiserror::Error)]
+pub enum WalletError {
+    #[error(transparent)]
+    DataDir(#[from] DataDirError),
+    #[error("the wallet file: {0}")]
+    Io(#[from] io::Error),
+    #[error("the wallet database: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("`{0}` has mode {1:04o}; only its owner may read the wallet database")]
+    Readable(String, u32),
+    #[error("the file is not the wallet database of this service")]
+    NotOurs,
+    #[error("a log of the wallet database is there without its database")]
+    LogAlone,
+    #[error("the wallet library refused: {0}")]
+    Library(&'static str),
+    #[error("account {0} is in the wallet already")]
+    AccountExists(u32),
+    #[error("the viewing key is in the wallet already")]
+    KeyExists,
+}
+
+/// A transaction the wallet found to pay one of its accounts, and the height it was mined at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detected {
+    pub txid: [u8; TXID_BYTES],
+    pub height: u32,
+}
+
+/// What the wallet database says. It names transactions; it never says what they pay.
+pub trait WalletScan {
+    /// The height up to which every block was scanned, `None` before the first.
+    fn fully_scanned(&self) -> Result<Option<u32>, WalletError>;
+
+    /// The transactions found above the height `cursor`, lowest height first. The wallet keeps
+    /// every transaction it ever found, so the caller keeps the cursor.
+    fn detected_since(&self, cursor: u32) -> Result<Vec<Detected>, WalletError>;
+}
+
+/// The open wallet database. It keeps the data directory held.
+pub struct Wallet {
+    // Closed before its entry is removed: fields are dropped in this order.
+    library: Library,
+    _live: Live,
+}
+
+impl std::fmt::Debug for Wallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wallet(..)")
+    }
+}
+
+impl Wallet {
+    /// Opens the wallet database of `dir`, creating it or bringing it to the schema of the wallet
+    /// library in use. No seed is given to the library: a schema change that needed one fails.
+    pub fn open(dir: &Arc<DataDir>) -> Result<Self, WalletError> {
+        let mut live = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        dir.check_files()?;
+        refuse_readable(dir)?;
+        if dir.log_without_database(FILE)? {
+            return Err(WalletError::LogAlone);
+        }
+        if !live.contains(&Live::of(dir)) {
+            // No connection of this process is open on the file, so its bytes may be read.
+            match dir.database_head(FILE) {
+                Ok(None) => create(dir)?,
+                Ok(Some(head)) if head.application_id() == APPLICATION_ID || head.is_blank() => {}
+                Ok(Some(_)) | Err(DataDirError::NotADatabase(_)) => {
+                    return Err(WalletError::NotOurs)
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let conn = open_file(dir)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        if untouched(&conn)? {
+            // Into the file itself, before the library writes its schema: from its first commit on,
+            // the file says whose it is.
+            conn.pragma_update(None, "application_id", APPLICATION_ID)?;
+        }
+        if application_id(&conn)? != APPLICATION_ID {
+            return Err(WalletError::NotOurs);
+        }
+        // The library's statements bind lists through this module; it loads it itself when it
+        // opens the file.
+        rusqlite::vtab::array::load_module(&conn)?;
+        let mut library =
+            WalletDb::from_connection(conn, TEST_NETWORK, SystemClock, UnwrapErr(SysRng));
+        init_wallet_db(&mut library, None).map_err(|_| WalletError::Library("schema"))?;
+        // After the last step that can fail: an entry is removed only by the wallet it is for.
+        live.push(Live::of(dir));
+        Ok(Self {
+            library,
+            _live: Live(Arc::clone(dir)),
+        })
+    }
+
+    /// Adds the account `account` with its viewing key, to be scanned from `birthday` on. The
+    /// account can only be read: the wallet never holds a key that spends.
+    pub fn import(
+        &mut self,
+        account: u32,
+        key: &ViewingKey,
+        birthday: &AccountBirthday,
+    ) -> Result<(), WalletError> {
+        if self.find(account)?.is_some() {
+            return Err(WalletError::AccountExists(account));
+        }
+        let known = self
+            .library
+            .get_account_for_ufvk(key.inner())
+            .map_err(|_| WalletError::Library("account of a key"))?;
+        if known.is_some() {
+            return Err(WalletError::KeyExists);
+        }
+        self.library
+            .import_account_ufvk(
+                &format!("{ACCOUNT_NAME}{account}"),
+                key.inner(),
+                birthday,
+                AccountPurpose::ViewOnly,
+                None,
+            )
+            .map_err(|_| WalletError::Library("import"))?;
+        Ok(())
+    }
+
+    /// The viewing key of the account `account`, `None` when the wallet has no such account. A
+    /// payment is always read with the key of the account its merchant row names.
+    pub fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError> {
+        Ok(self.find(account)?.map(ViewingKey::from_inner))
+    }
+
+    fn find(
+        &self,
+        account: u32,
+    ) -> Result<Option<zcash_keys::keys::UnifiedFullViewingKey>, WalletError> {
+        let name = format!("{ACCOUNT_NAME}{account}");
+        let ids = self
+            .library
+            .get_account_ids()
+            .map_err(|_| WalletError::Library("accounts"))?;
+        for id in ids {
+            let found = self
+                .library
+                .get_account(id)
+                .map_err(|_| WalletError::Library("account"))?;
+            let Some(found) = found else { continue };
+            if found.name() == Some(name.as_str()) {
+                let key = found
+                    .ufvk()
+                    .ok_or(WalletError::Library("key of an account"))?;
+                return Ok(Some(key.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Scans blocks that are at hand: at most `limit` of `blocks`, from the height after `prior`.
+    /// The service scans through [`crate::Lightwalletd::sync`]; this is the same step of the
+    /// library without a server.
+    pub fn scan<B>(
+        &mut self,
+        blocks: &B,
+        prior: &ChainState,
+        limit: usize,
+    ) -> Result<(), WalletError>
+    where
+        B: BlockSource,
+    {
+        scan_cached_blocks(
+            &TEST_NETWORK,
+            blocks,
+            &mut self.library,
+            prior.block_height() + 1,
+            prior,
+            limit,
+        )
+        .map_err(|_| WalletError::Library("scan"))?;
+        Ok(())
+    }
+
+    pub(crate) fn library_mut(&mut self) -> &mut Library {
+        &mut self.library
+    }
+}
+
+impl WalletScan for Wallet {
+    fn fully_scanned(&self) -> Result<Option<u32>, WalletError> {
+        let scanned = self
+            .library
+            .block_fully_scanned()
+            .map_err(|_| WalletError::Library("scanned height"))?;
+        Ok(scanned.map(|block| u32::from(block.block_height())))
+    }
+
+    fn detected_since(&self, cursor: u32) -> Result<Vec<Detected>, WalletError> {
+        let asked = self
+            .library
+            .transaction_data_requests()
+            .map_err(|_| WalletError::Library("detected transactions"))?;
+        let mut detected = Vec::new();
+        for request in asked {
+            // What the wallet asks to be given in full is what it found to pay an account.
+            let TransactionDataRequest::Enhancement(txid) = request else {
+                continue;
+            };
+            let mined = self
+                .library
+                .get_tx_height(txid)
+                .map_err(|_| WalletError::Library("height of a transaction"))?;
+            let Some(height) = mined.map(u32::from) else {
+                continue;
+            };
+            if height > cursor {
+                detected.push(Detected {
+                    txid: *txid.as_ref(),
+                    height,
+                });
+            }
+        }
+        detected.sort_by_key(|found| (found.height, found.txid));
+        Ok(detected)
+    }
+}
+
+/// Refuses a wallet file, or a file the library left beside it, that anyone but its owner may read.
+fn refuse_readable(dir: &DataDir) -> Result<(), WalletError> {
+    for beside in BESIDE {
+        let name = format!("{FILE}{beside}");
+        let meta = match dir.file(&name)?.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let mode = meta.mode() & 0o7777;
+        if mode & 0o077 != 0 {
+            return Err(WalletError::Readable(name, mode));
+        }
+    }
+    Ok(())
+}
+
+/// Makes the empty wallet file for its owner alone, before the library opens it: the library would
+/// make it with the mode the process's umask leaves, and gives the files beside it the same mode.
+fn create(dir: &DataDir) -> Result<(), WalletError> {
+    let made = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.file(FILE)?);
+    match made {
+        Ok(_) => Ok(dir.sync()?),
+        // An empty file is there: its mode was checked.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The one call that opens the wallet file.
+fn open_file(dir: &DataDir) -> Result<Connection, WalletError> {
+    // As for the invoice database: an absolute path, and no part of it a link.
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    Ok(Connection::open_with_flags(dir.file(FILE)?, flags)?)
+}
+
+fn application_id(conn: &Connection) -> Result<i32, WalletError> {
+    Ok(conn.pragma_query_value(None, "application_id", |row| row.get(0))?)
+}
+
+/// Whether the database is as the library makes it: no id, no version, nothing in it.
+fn untouched(conn: &Connection) -> Result<bool, WalletError> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let objects: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+    Ok(application_id(conn)? == 0 && version == 0 && objects == 0)
+}

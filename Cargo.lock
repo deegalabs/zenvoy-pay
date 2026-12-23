@@ -3564,9 +3564,22 @@ name = "zcash-watch"
 version = "0.1.0"
 dependencies = [
  "orchard",
+ "pay-core",
+ "rand 0.10.5",
+ "rcgen",
+ "rusqlite",
+ "rustls",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tonic",
+ "zcash_address",
  "zcash_client_backend",
  "zcash_client_sqlite",
  "zcash_keys",
+ "zcash_primitives",
+ "zcash_protocol",
+ "zip32",
 ]
 
 [[package]]
