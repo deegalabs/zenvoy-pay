@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
-import { after, beforeEach, mock, test } from "node:test";
+import { after, beforeEach, mock, test, type TestContext } from "node:test";
 import sharedStates from "../../spec/vectors/states.json" with { type: "json" };
 import { HttpInvoiceSource, states, type InvoiceSource, type Invoice, type State } from "../core/invoice-source.ts";
 import { demoOptions } from "../hosted/demo.ts";
@@ -76,6 +76,17 @@ const globals = {
 Object.assign(globalThis, globals);
 after(() => { for (const key of Object.keys(globals)) Reflect.deleteProperty(globalThis, key); });
 const { ZenvoyCheckout } = await import("../ui/checkout.ts");
+
+function fakeTimers(t: TestContext, now = Date.now()) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  // tick() drains newly scheduled timers too. Bound retries at a frozen deadline.
+  let immediate = 0;
+  t.mock.method(globals.window, "setTimeout", (fn: () => void, delay: number) => {
+    if (delay === 0) assert.ok(++immediate <= 10, "checkout keeps scheduling zero-delay timers");
+    return setTimeout(fn, delay);
+  });
+  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+}
 
 async function mount(query = "", source?: InvoiceSource) {
   const options = demoOptions(new URLSearchParams(query));
@@ -194,6 +205,51 @@ test("the final status check keeps the review cancellable and explains a changed
   }
 });
 
+test("removal during the final status read stores no marker and contacts no wallet", async t => {
+  const { view, options } = await mount();
+  const invoice = (await options.source.get(sampleNonce))!;
+  const read = Promise.withResolvers<Invoice>();
+  options.source = { get: () => read.promise };
+  const mark = t.mock.method(globals.window.sessionStorage, "setItem");
+  const connect = t.mock.method(options.browser, "connect");
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  view.remove();
+  (view as unknown as ZenvoyCheckout).disconnectedCallback();
+  read.resolve(invoice);
+  await setImmediate();
+  assert.equal(mark.mock.callCount(), 0);
+  assert.equal(connect.mock.callCount(), 0);
+});
+
+for (const polls of [1, 3]) {
+  test(`UNDERPAID during the account request stops the send after ${polls} poll${polls > 1 ? "s" : ""}`, async () => {
+    const source = new FakeInvoiceSource();
+    const { view, options } = await mount("", source);
+    const accounts = Promise.withResolvers<unknown>();
+    const request = mock.fn(({ method }) =>
+      method === "zcash_requestAccounts" ? accounts.promise : Promise.resolve("unexpected send"));
+    options.browser = noirWallet({ request });
+    view.clickButton("Pay with NoirWallet");
+    view.clickButton("Continue to wallet");
+    await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, "Waiting for payment");
+    assert.equal(session.get("zenvoy:pending:" + sampleNonce), "1");
+    source.state = "UNDERPAID";
+    for (let i = 0; i < polls; i++) {
+      poll();
+      await setImmediate();
+      assert.equal(view.querySelector("h1").textContent, "Waiting for payment");
+    }
+    accounts.resolve({ shielded: sampleAddress });
+    await setImmediate();
+    assert.deepEqual(request.mock.calls.map(call => call.arguments), [[{ method: "zcash_requestAccounts" }]]);
+    assert.equal(session.get("zenvoy:pending:" + sampleNonce), undefined);
+    assert.equal(view.querySelector("h1").textContent, "Amount still due");
+    assert.match(view.textContent, /The invoice changed or expired\. The wallet request stopped\./);
+  });
+}
+
 test("a changed quote during wallet connection cancels the handoff before pay", async () => {
   const { view, options } = await mount();
   const original = (await options.source.get(sampleNonce))!;
@@ -261,9 +317,7 @@ test("an unknown outcome stays blocked through an outage and an unchanged invoic
 
 for (const when of ["before", "after"]) {
   test(`a polled EXPIRED preserves wallet uncertainty ${when} the local deadline`, async t => {
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-    t.mock.method(globals.window, "setTimeout", setTimeout);
-    t.mock.method(globals.window, "clearTimeout", clearTimeout);
+    fakeTimers(t);
     for (const [route, heading] of [
       ["open send", "Waiting for payment"], ["missing txid", "Unknown outcome"], ["protocol handler", "Check your wallet"],
     ]) {
@@ -329,16 +383,36 @@ test("only the demo wiring supplies preview notices, including in dialogs and re
   }
 });
 
+function assertTestnetButton(root: ElementStub, label: string) {
+  const group = root.querySelectorAll(".pay-control")
+    .find(control => control.querySelector("button")?.textContent === label);
+  assert.equal(group?.querySelector(".tag")?.textContent, "Testnet", label);
+}
+
+function assertTestnetReview(review: ElementStub) {
+  assert.equal(review.querySelector(".split")?.querySelector(".tag")?.textContent, "Testnet");
+  assert.match(review.textContent, /Shielded Zcash · Testnet · Test coins/);
+  assertTestnetButton(review, "Continue to wallet");
+}
+
 for (const state of ["CREATED", "UNDERPAID"]) {
   test(`${state} lets the wallet confirm and rechecks before returning after cancellation`, async () => {
     const { view, options, encoded } = await mount("state=" + state);
     const opened: string[] = [];
     options.mobile = zip321Wallet(uri => { opened.push(uri); }, async () => "testnet");
+    assert.match(view.textContent, /Switch your wallet to testnet\./);
+    assert.match(view.querySelector(".browser").textContent, /Switch NoirWallet to testnet in its settings\./);
+    if (state === "CREATED") {
+      assert.match(view.querySelector(".top").textContent, /Testnet only/);
+      assert.match(view.querySelector(".pay-label").textContent, /Shielded Zcash · Testnet/);
+    }
+    assertTestnetButton(view, "Open in wallet");
+    assertTestnetButton(view, "Pay with NoirWallet");
     view.clickButton("Open in wallet");
     const review = view.querySelector("dialog");
+    assertTestnetReview(review);
     assert.match(review.textContent, /Nothing is sent until you confirm in your wallet/);
     assert.doesNotMatch(view.textContent, /confirm send|confirm payment|this sends/i);
-    for (const group of view.querySelectorAll(".pay-control")) assert.match(group.textContent, /Testnet/);
     assert.deepEqual(opened, []);
     view.clickButton("Continue to wallet");
     await setImmediate();
@@ -403,39 +477,153 @@ test("deadlines show both calendar dates and support comes from the invoice", as
   }
 });
 
-test("each QR, keyboard copy action and wallet receives the same complete request", async () => {
+function recordCopies(t: TestContext, result?: Promise<void>) {
   const copied: string[] = [];
   Object.defineProperty(navigator, "clipboard", { configurable: true,
-    value: { async writeText(text: string) { copied.push(text); } } });
-  try {
-    for (const state of ["CREATED", "UNDERPAID"]) {
-      session.clear();
-      const { view, encoded, options } = await mount("state=" + state);
-      const invoice = (await options.source.get(sampleNonce))!;
-      const amount = state === "CREATED" ? "0.0412" : "0.0012";
-      const uri = `zcash:${invoice.address}?amount=${amount}&memo=${Buffer.from(invoice.memo).toString("base64url")}`;
-      const fields = view.querySelectorAll(".copy-value");
-      assert.deepEqual(fields.map(el => el.textContent), [invoice.address, invoice.memo, uri]);
-      assert.ok(fields.every(el => el.dir === "ltr"));
-      for (const kind of ["address", "memo", "payment link"]) view.clickButton("Copy " + kind);
-      await setImmediate();
-      assert.deepEqual(copied.splice(0), [invoice.address, invoice.memo, uri]);
-      assert.deepEqual(encoded, [uri]);
-      for (const result of view.querySelectorAll(".copy-result")) {
-        assert.equal(result.attributes.get("role"), "status");
-        assert.match(result.textContent, /copied/);
-      }
-      const open = mock.fn();
-      options.mobile = zip321Wallet(open, async () => "testnet");
-      view.clickButton("Open in wallet");
-      view.clickButton("Continue to wallet");
-      await setImmediate();
-      assert.deepEqual(open.mock.calls[0].arguments, [uri]);
+    value: { async writeText(text: string) { copied.push(text); return result; } } });
+  t.after(() => { Reflect.deleteProperty(navigator, "clipboard"); });
+  return copied;
+}
+
+test("each QR, keyboard copy action and wallet receives the same complete request", async t => {
+  const copied = recordCopies(t);
+  for (const state of ["CREATED", "UNDERPAID"]) {
+    session.clear();
+    const { view, encoded, options } = await mount("state=" + state);
+    const invoice = (await options.source.get(sampleNonce))!;
+    const amount = state === "CREATED" ? "0.0412" : "0.0012";
+    const uri = `zcash:${invoice.address}?amount=${amount}&memo=${Buffer.from(invoice.memo).toString("base64url")}`;
+    const fields = view.querySelectorAll(".copy-value");
+    assert.deepEqual(fields.map(el => el.textContent), [invoice.address, invoice.memo, uri]);
+    assert.ok(fields.every(el => el.dir === "ltr"));
+    for (const kind of ["address", "memo", "payment link"]) view.clickButton("Copy " + kind);
+    await setImmediate();
+    assert.deepEqual(copied.splice(0), [invoice.address, invoice.memo, uri]);
+    assert.deepEqual(encoded, [uri]);
+    for (const result of view.querySelectorAll(".copy-result")) {
+      assert.equal(result.attributes.get("role"), "status");
+      assert.match(result.textContent, /copied/);
     }
-  } finally {
-    Reflect.deleteProperty(navigator, "clipboard");
+    const open = mock.fn();
+    options.mobile = zip321Wallet(open, async () => "testnet");
+    view.clickButton("Open in wallet");
+    view.clickButton("Continue to wallet");
+    await setImmediate();
+    assert.deepEqual(open.mock.calls[0].arguments, [uri]);
   }
 });
+
+for (const state of ["CREATED", "UNDERPAID"]) {
+  for (const [kind, review] of [
+    ["payment link", ""], ["address", ""], ["address", "Open in wallet"], ["address", "Pay with NoirWallet"],
+  ]) {
+    async function setup(t: TestContext) {
+      const { view, options, encoded } = await mount("state=" + state);
+      const invoice = (await options.source.get(sampleNonce))!;
+      if (review) view.clickButton(review);
+      const target = review ? view.querySelector("dialog") : view;
+      const field = target.querySelectorAll(".copy-field")
+        .find(f => f.querySelector("button").textContent === "Copy " + kind)!;
+      const value = kind === "address" ? invoice.address : encoded[0];
+      const selected: string[] = [];
+      Object.assign(document, { createRange: () => ({
+        selectNodeContents(node: ElementStub) { selected.push(node.textContent); },
+      }) });
+      Object.assign(window, { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) });
+      t.after(() => {
+        Reflect.deleteProperty(document, "createRange");
+        Reflect.deleteProperty(window, "getSelection");
+      });
+      return { view, target, field, invoice, value, selected };
+    }
+
+    const where = review || "the pay screen";
+    test(`${state} stops copying the ${kind} at the cutoff on ${where}`, async t => {
+      const { view, target, field, invoice, value, selected } = await setup(t);
+      const button = field.querySelector("button");
+      const click = () => button.dispatchEvent(new Event("click"));
+      let now = invoice.expiresAt - 1;
+      t.mock.method(Date, "now", () => now);
+
+      // With no clipboard, the same click selects the exact text for manual copy.
+      click();
+      assert.deepEqual(selected.splice(0), [value]);
+      const copied = recordCopies(t);
+      click();
+      await setImmediate();
+      assert.deepEqual(copied.splice(0), [value]);
+      if (review) {
+        assert.equal(target.open, true);
+        assert.equal(view.querySelector("dialog"), target);
+      }
+
+      now = invoice.expiresAt;
+      target.clickButton("Copy memo");
+      click();
+      assert.deepEqual(copied.splice(0), [invoice.memo]);
+      assert.deepEqual(selected, []);
+      assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+      if (review) assert.equal(target.open, false);
+      assert.equal(view.querySelector("dialog"), undefined);
+      assert.equal(view.querySelector(".qr"), undefined);
+      view.clickButton("Copy memo");
+      await setImmediate();
+      assert.deepEqual(copied.splice(0), [invoice.memo]);
+
+      // Even a retained button must stay blocked after the clock moves back.
+      now--;
+      click();
+      await setImmediate();
+      assert.deepEqual(copied, []);
+      Reflect.deleteProperty(navigator, "clipboard");
+      click();
+      await setImmediate();
+      assert.deepEqual(selected, []);
+      assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+      view.clickButton("Copy memo");
+      assert.deepEqual(selected, [invoice.memo]);
+    });
+
+    for (const when of ["before", "at"]) {
+      test(`${state} clipboard refusal ${when} the cutoff for the ${kind} on ${where}`, async t => {
+        const { view, target, field, invoice, value, selected } = await setup(t);
+        const focus = t.mock.method(field.querySelector(".copy-value"), "focus");
+        const feedback = field.querySelector(".copy-result");
+        const write = Promise.withResolvers<void>();
+        const attempted = recordCopies(t, write.promise);
+        let now = invoice.expiresAt - 2;
+        t.mock.method(Date, "now", () => now);
+        target.clickButton("Copy " + kind);
+        assert.deepEqual(attempted, [value]);
+        now = when === "before" ? invoice.expiresAt - 1 : invoice.expiresAt;
+        write.reject(new Error("Clipboard denied"));
+        await setImmediate();
+        if (when === "before") {
+          assert.deepEqual(selected, [value]);
+          assert.match(feedback.textContent, /Press Ctrl\+C/);
+        } else {
+          assert.deepEqual(selected, []);
+          assert.equal(focus.mock.callCount(), 0);
+          assert.equal(feedback.textContent, "");
+          assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+        }
+      });
+    }
+
+    for (const clipboard of [true, false]) {
+      test(`${state} first late ${kind} click on ${where} ${clipboard ? "with" : "without"} a clipboard`, async t => {
+        const { view, target, invoice, selected } = await setup(t);
+        const copied = recordCopies(t);
+        if (!clipboard) Reflect.deleteProperty(navigator, "clipboard");
+        t.mock.method(Date, "now", () => invoice.expiresAt + 1);
+        target.clickButton("Copy " + kind);
+        assert.deepEqual(copied, []);
+        assert.deepEqual(selected, []);
+        assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+      });
+    }
+  }
+}
 
 test("hosted checkout keeps ZIP-321 available and contacts Noir only after review", async t => {
   const source = new FakeInvoiceSource();
@@ -497,6 +685,7 @@ test("hosted checkout keeps ZIP-321 available and contacts Noir only after revie
 test("an unavailable browser wallet leaves the QR and protocol routes enabled", async () => {
   const { view } = await mount("wallet=missing");
   assert.match(view.textContent, /NoirWallet not found/);
+  assert.match(view.querySelector(".browser").textContent, /Scan the QR code or open the payment link with a testnet wallet\./);
   assert.doesNotMatch(view.textContent, /Pay with NoirWallet/);
   assert.ok(view.querySelector(".qr"));
   view.clickButton("Open in wallet");
@@ -653,9 +842,7 @@ test("the demo entry alone previews wallet issues", async () => {
 for (const state of ["CREATED", "UNDERPAID"] as const) {
   test(state + " closes the review and QR at local expiry without a poll", async t => {
     const now = Date.UTC(2026, 11, 31, 23, 55);
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
-    t.mock.method(globals.window, "setTimeout", setTimeout);
-    t.mock.method(globals.window, "clearTimeout", clearTimeout);
+    fakeTimers(t, now);
     const { view } = await mount("state=" + state);
     const local = new Date(now + 600_000).toLocaleString("en", { dateStyle: "medium", timeStyle: "medium" });
     const deadline = local + " local [2027-01-01 00:05:00 UTC]";
@@ -866,10 +1053,7 @@ test("partial payment credit cannot shrink after an increase and a polling gap",
 });
 
 test("a changed deadline stops payment before and after the cutoff", async t => {
-  const now = Date.now();
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
-  t.mock.method(globals.window, "setTimeout", setTimeout);
-  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  fakeTimers(t);
   for (const expired of [false, true]) {
     const source = new FakeInvoiceSource();
     const { view } = await mount("", source);
@@ -1021,9 +1205,7 @@ test("hosted handoff refuses an unmarked provider on Continue to wallet", async 
 });
 
 test("an open Noir send stays pending beyond the connection timeout", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-  t.mock.method(globals.window, "setTimeout", setTimeout);
-  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  fakeTimers(t);
   const source = new FakeInvoiceSource();
   const { view, options, encoded } = await mount("", source);
   const send = Promise.withResolvers<string>();
@@ -1064,9 +1246,7 @@ test("an open Noir send stays pending beyond the connection timeout", async t =>
 });
 
 test("local expiry during a send shows uncertainty even after a late wallet response", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-  t.mock.method(globals.window, "setTimeout", setTimeout);
-  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  fakeTimers(t);
   const { view, options } = await mount();
   const invoice = (await options.source.get(sampleNonce))!;
   const send = Promise.withResolvers<string>();
@@ -1092,9 +1272,7 @@ test("local expiry during a send shows uncertainty even after a late wallet resp
 
 test("expiry during the connection prompt keeps the outcome unknown and the nonce blocked", async t => {
   const now = Date.now();
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
-  t.mock.method(globals.window, "setTimeout", setTimeout);
-  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  fakeTimers(t, now);
   const source = new FakeInvoiceSource();
   source.expiresAt = now + 10_000;
   const { view, options } = await mount("", source);
@@ -1127,9 +1305,7 @@ test("expiry during the connection prompt keeps the outcome unknown and the nonc
 });
 
 test("a stalled connection returns to the invoice and late approval cannot send", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
-  t.mock.method(globals.window, "setTimeout", setTimeout);
-  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  fakeTimers(t);
   const { view, options } = await mount();
   const invoice = (await options.source.get(sampleNonce))!;
   const accounts = Promise.withResolvers<unknown>();
@@ -1165,6 +1341,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
     options.browser = noirWallet({ request });
     view.clickButton("Pay with NoirWallet");
     const review = view.querySelector("dialog");
+    assertTestnetReview(review);
     const [to, memo] = review.querySelectorAll(".copy-value").map(el => el.textContent);
     const amount = review.querySelector(".value").textContent.replace(/ ZEC$/, "");
     const funding = review.textContent.match(/Funding source · (Shielded)/);
@@ -1201,9 +1378,7 @@ test("a reorganisation, a payout retry and a resolved review do not stop the che
 for (const state of ["CREATED", "UNDERPAID"] as const) {
   test(state + " at the cutoff withdraws payment and keeps following the invoice", async t => {
     const now = Date.UTC(2026, 11, 31, 23, 55);
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
-    t.mock.method(globals.window, "setTimeout", setTimeout);
-    t.mock.method(globals.window, "clearTimeout", clearTimeout);
+    fakeTimers(t, now);
     const clear = t.mock.method(globals.window, "clearInterval");
     const source = new FakeInvoiceSource(state);
     const { view } = await mount("", source);
