@@ -5,7 +5,7 @@ import { encodeQr } from "../ui/qr.ts";
 import { noirWallet } from "../wallets/noir.ts";
 import { WalletError } from "../wallets/types.ts";
 import { paymentUri, zip321Wallet } from "../wallets/zip321.ts";
-import { FakeInvoiceSource, sampleNonce } from "./fake-source.ts";
+import { FakeInvoiceSource, sampleAddress, sampleNonce } from "./fake-source.ts";
 
 const exceptions = ["DECLINED", "UNKNOWN", "MISSING_WALLET", "WRONG_NETWORK", "NO_HANDLER"] as const;
 
@@ -42,11 +42,6 @@ export function demoOptions(params: URLSearchParams): CheckoutOptions {
   };
 
   // A handoff only advances the fake source. No wallet extension or URI handler is invoked.
-  function simulate() {
-    if (wallet === "declined") throw new WalletError("DECLINED");
-    if (wallet === "unknown") throw new WalletError("UNKNOWN");
-    fake.simulatePayment();
-  }
   return {
     notices: {
       invoice: "Demo · Sample invoice · Do not pay this QR code.",
@@ -56,16 +51,21 @@ export function demoOptions(params: URLSearchParams): CheckoutOptions {
     nonce: sampleNonce,
     source, walletName: "NoirWallet", detected: wallet !== "missing",
     browser: noirWallet(wallet === "missing" ? undefined : {
-      async connect() {},
-      async network() { return wallet === "mainnet" ? "mainnet" : "testnet"; },
-      zcash: { async sendTransaction() {
-        simulate();
-        return { txid: "demo" };
-      } },
+      async request({ method }) {
+        if (method === "zcash_requestAccounts") {
+          if (wallet === "declined") throw new Error("Connection declined");
+          return { transparent: "", shielded: wallet === "mainnet" ? "u1mainnet" : sampleAddress, accounts: [] };
+        }
+        if (wallet === "unknown") throw new Error("Wallet locked");
+        fake.simulatePayment();
+        return "demo";
+      },
     }),
     mobile: zip321Wallet(() => {
       if (wallet === "no-handler") throw new WalletError("NO_HANDLER");
-      simulate();
+      if (wallet === "declined") throw new WalletError("DECLINED");
+      if (wallet === "unknown") throw new WalletError("UNKNOWN");
+      fake.simulatePayment();
     }, async () => "testnet"),
     uri: paymentUri,
     encoder: encodeQr,

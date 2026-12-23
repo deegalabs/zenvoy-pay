@@ -79,7 +79,7 @@ test("Vercel covers every hosted path with the page policy and framing protectio
   assert.equal(headers["Permissions-Policy"], "camera=(), microphone=(), geolocation=(), payment=()");
 });
 
-test("the demo is labelled and production builds without payment or demo code", async () => {
+test("production includes the wallet binding and excludes the labelled demo", async () => {
   const page = readFileSync(join(root, "hosted/demo.html"), "utf8");
   assert.match(page, /<title>.*demo/i);
   assert.match(page, />Demo<\/span>/);
@@ -87,9 +87,27 @@ test("the demo is labelled and production builds without payment or demo code", 
   const production = readFileSync(join(root, "hosted/production.html"), "utf8");
   assert.match(production, /assets\/production\.js/);
   const { build } = await import("esbuild");
-  const result = await build({ entryPoints: [join(root, "hosted/production.ts")], bundle: true, write: false });
+  const { scripts } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  // Build production alone for the import check. Reject any unaccounted deploy flag.
+  const entry = "hosted/production.ts";
+  const format = "esm", target = "es2022";
+  assert.deepEqual(scripts.build.split(/\s+/), [
+    "esbuild", "hosted/main.ts", entry, "--bundle", "--minify-whitespace",
+    `--format=${format}`, `--target=${target}`, "--outdir=hosted/assets",
+  ]);
+  const result = await build({
+    absWorkingDir: root, entryPoints: [entry], bundle: true, minifyWhitespace: true,
+    format, target, write: false, metafile: true,
+  });
+  const bytes = result.outputFiles[0].contents.length;
+  assert.ok(bytes <= 100 * 1024, `Production bundle exceeds 100 KiB (${bytes} bytes)`);
+  // Catch even tree-shaken imports of the demo or its fixtures.
+  for (const input of Object.keys(result.metafile.inputs)) {
+    assert.doesNotMatch(input, /^hosted\/(?:demo|main|fake-source)\.ts$/);
+  }
   assert.match(result.outputFiles[0].text, /Payments unavailable/);
-  assert.doesNotMatch(result.outputFiles[0].text, /FakeInvoiceSource|demoOptions|zcash:|NoirWallet/);
+  assert.match(result.outputFiles[0].text, /zcash_requestAccounts/);
+  assert.doesNotMatch(result.outputFiles[0].text, /FakeInvoiceSource|demoOptions|simulatePayment|report-7J4D-6TW3/);
 });
 
 test("the hosted masthead has no board-specific desktop label", () => {
@@ -104,14 +122,9 @@ test("the deploy root uses the disabled production entry and cannot simulate a r
   assert.match(readFileSync(join(root, "hosted/demo.html"), "utf8"), /<title>Demo/);
 });
 
-test("both hosted entry scripts are included in the deploy build", () => {
-  const { scripts } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+test("deployment uses the checked build script", () => {
   const config = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8"));
   assert.equal(config.buildCommand, "npm run build");
-  const args = scripts.build.split(/\s+/);
-  for (const required of ["hosted/main.ts", "hosted/production.ts", "--outdir=hosted/assets"]) {
-    assert.ok(args.includes(required), required);
-  }
 });
 
 test("deployment installs the lock without dependency lifecycle scripts", () => {

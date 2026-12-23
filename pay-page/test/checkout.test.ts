@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { after, beforeEach, mock, test } from "node:test";
 import sharedStates from "../../spec/vectors/states.json" with { type: "json" };
-import { states, type InvoiceSource, type Invoice, type State } from "../core/invoice-source.ts";
+import { HttpInvoiceSource, states, type InvoiceSource, type Invoice, type State } from "../core/invoice-source.ts";
 import { demoOptions } from "../hosted/demo.ts";
-import { FakeInvoiceSource, sampleNonce } from "../hosted/fake-source.ts";
+import { FakeInvoiceSource, sampleAddress, sampleNonce } from "../hosted/fake-source.ts";
 import { noirWallet } from "../wallets/noir.ts";
 import { paymentUri, zip321Wallet } from "../wallets/zip321.ts";
 
@@ -166,7 +166,8 @@ test("each state renders and announces its heading, including settlement evidenc
   }
 });
 
-test("the final status check keeps the review cancellable and explains a changed amount", async () => {
+test("the final status check keeps the review cancellable and explains a changed amount", async t => {
+  const mark = t.mock.method(globals.window.sessionStorage, "setItem");
   for (const cancel of [true, false]) {
     const { view, options } = await mount();
     const invoice = (await options.source.get(sampleNonce))!;
@@ -180,6 +181,7 @@ test("the final status check keeps the review cancellable and explains a changed
     if (cancel) view.clickButton("Cancel");
     read.resolve(cancel ? invoice : { ...invoice, amountZatoshis: 1n });
     await setImmediate();
+    assert.equal(mark.mock.callCount(), 0);
     assert.equal(connect.mock.callCount(), 0);
     assert.equal(view.querySelector("dialog"), undefined);
     if (cancel) {
@@ -257,6 +259,44 @@ test("an unknown outcome stays blocked through an outage and an unchanged invoic
   assert.equal(view.querySelector("h1").textContent, "Payment detected");
 });
 
+for (const when of ["before", "after"]) {
+  test(`a polled EXPIRED preserves wallet uncertainty ${when} the local deadline`, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    t.mock.method(globals.window, "setTimeout", setTimeout);
+    t.mock.method(globals.window, "clearTimeout", clearTimeout);
+    for (const [route, heading] of [
+      ["open send", "Waiting for payment"], ["missing txid", "Unknown outcome"], ["protocol handler", "Check your wallet"],
+    ]) {
+      session.clear();
+      const source = new FakeInvoiceSource();
+      const { view, options } = await mount("", source);
+      const request = mock.fn(async ({ method }) => {
+        if (method === "zcash_requestAccounts") return { shielded: sampleAddress };
+        if (route === "open send") return new Promise(() => {});
+      });
+      const open = mock.fn();
+      options.browser = noirWallet({ request });
+      options.mobile = zip321Wallet(open, async () => "testnet");
+      view.clickButton(route === "protocol handler" ? "Open in wallet" : "Pay with NoirWallet");
+      view.clickButton("Continue to wallet");
+      await setImmediate();
+      assert.equal(view.querySelector("h1").textContent, heading, route);
+      if (when === "after") t.mock.timers.tick(source.expiresAt - Date.now() + 1);
+      source.state = "EXPIRED";
+      poll();
+      await setImmediate();
+      assert.equal(view.querySelector("h1").textContent, "Unknown outcome", route);
+      assert.match(view.textContent, /Do not send again/);
+      assert.doesNotMatch(view.textContent, /Back to invoice|No payment was sent/i);
+      assert.equal(view.querySelector(".qr"), undefined);
+      assert.equal(view.querySelector(".pay-control"), undefined);
+      assert.equal(session.get("zenvoy:pending:" + sampleNonce), "1");
+      assert.equal(request.mock.callCount(), route === "protocol handler" ? 0 : 2);
+      assert.equal(open.mock.callCount(), route === "protocol handler" ? 1 : 0);
+    }
+  });
+}
+
 test("only the demo wiring supplies preview notices, including in dialogs and receipts", async () => {
   const preview = /Fictional|Sample|No funds move|mock payout|No transaction was broadcast|this preview/i;
   const demo = await mount();
@@ -268,14 +308,13 @@ test("only the demo wiring supplies preview notices, including in dialogs and re
 
   const checkout = new ZenvoyCheckout();
   const view = checkout as unknown as ElementStub;
+  const request = mock.fn(async () => ({ shielded: sampleAddress }));
+  const open = mock.fn();
   for (const state of states) {
     checkout.start({
       nonce: sampleNonce, source: new FakeInvoiceSource(state), walletName: "NoirWallet", detected: true,
-      browser: noirWallet({
-        async connect() {}, async network() { return "testnet"; },
-        zcash: { async sendTransaction() { assert.fail("review must not call the wallet"); } },
-      }),
-      mobile: zip321Wallet(() => assert.fail("review must not open a wallet")),
+      browser: noirWallet({ request }),
+      mobile: zip321Wallet(open, async () => "testnet"),
       uri: paymentUri, encoder: demo.options.encoder,
     });
     await setImmediate();
@@ -283,6 +322,9 @@ test("only the demo wiring supplies preview notices, including in dialogs and re
     if (state === "CREATED") view.clickButton("Pay with NoirWallet");
     if (state === "UNDERPAID") view.clickButton("Open in wallet");
     if (state === "SETTLED") view.clickButton("View receipt");
+    await setImmediate();
+    assert.equal(request.mock.callCount(), 0, "review must not contact NoirWallet");
+    assert.equal(open.mock.callCount(), 0, "review must not open a wallet");
     assert.doesNotMatch(view.textContent, preview);
   }
 });
@@ -393,6 +435,63 @@ test("each QR, keyboard copy action and wallet receives the same complete reques
   } finally {
     Reflect.deleteProperty(navigator, "clipboard");
   }
+});
+
+test("hosted checkout keeps ZIP-321 available and contacts Noir only after review", async t => {
+  const source = new FakeInvoiceSource();
+  const invoice = (await source.get(sampleNonce))!;
+  t.mock.method(HttpInvoiceSource.prototype, "get", source.get.bind(source));
+  const heading = new ElementStub("h1");
+  let checkout: InstanceType<typeof ZenvoyCheckout> | undefined;
+  Object.assign(document, {
+    querySelector: (selector: string) => selector === "#invoice h1" ? heading : checkout,
+  });
+  t.after(() => {
+    Reflect.deleteProperty(document, "querySelector");
+    Reflect.deleteProperty(window, "noirwallet");
+  });
+
+  await import("../hosted/production.ts?disabled");
+  assert.match(heading.textContent, /Payments unavailable/);
+  heading.textContent = "";
+  checkout = Object.assign(new ZenvoyCheckout(), { dataset: {} });
+  await import("../hosted/production.ts?no-nonce");
+  assert.match(heading.textContent, /Payments unavailable/);
+  assert.equal(checkout.querySelector(".qr"), undefined);
+
+  checkout = Object.assign(new ZenvoyCheckout(), { dataset: { nonce: sampleNonce } });
+  await import("../hosted/production.ts?missing");
+  await setImmediate();
+  const fallback = checkout as unknown as ElementStub;
+  assert.match(fallback.textContent, /NoirWallet not found/);
+  assert.doesNotMatch(fallback.textContent, /Pay with NoirWallet/);
+  assert.ok(fallback.querySelector(".qr"));
+  assert.ok(fallback.textContent.includes("zcash:" + invoice.address));
+
+  const assign = mock.fn();
+  Object.assign(window, { location: { assign } });
+  t.after(() => { Reflect.deleteProperty(window, "location"); });
+  const link = fallback.querySelectorAll(".copy-value").find(el => el.textContent.startsWith("zcash:"))!;
+  fallback.clickButton("Open in wallet");
+  fallback.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.deepEqual(assign.mock.calls.map(call => call.arguments), [[link.textContent]]);
+  fallback.clickButton("I did not send. Back to invoice");
+  await setImmediate();
+
+  const request = mock.fn(async ({ method }) =>
+    method === "zcash_requestAccounts" ? { shielded: invoice.address } : "txid");
+  Object.assign(window, { noirwallet: { isNoirWallet: true, zcash: { request } } });
+  checkout = Object.assign(new ZenvoyCheckout(), { dataset: { nonce: sampleNonce } });
+  await import("../hosted/production.ts?detected");
+  await setImmediate();
+  const view = checkout as unknown as ElementStub;
+  view.clickButton("Pay with NoirWallet");
+  assert.equal(request.mock.callCount(), 0);
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.deepEqual(request.mock.calls.map(call => call.arguments[0].method),
+    ["zcash_requestAccounts", "zcash_sendTransaction"]);
 });
 
 test("an unavailable browser wallet leaves the QR and protocol routes enabled", async () => {
@@ -601,9 +700,13 @@ test("a changed invoice cannot replace wallet uncertainty or invite a retry", as
     session.clear();
     const { view, options } = await mount("wallet=unknown");
     const invoice = (await options.source.get(sampleNonce))!;
-    if (wallet !== "unknown") options.browser.pay = async () =>
-      wallet === "opened" ? { noTxid: true } : { txid: "sent" };
-    view.clickButton("Pay with NoirWallet");
+    if (wallet === "opened") options.mobile = zip321Wallet(() => {}, async () => "testnet");
+    if (wallet === "pending") options.browser = noirWallet({
+      async request({ method }) {
+        return method === "zcash_requestAccounts" ? { shielded: invoice.address } : "sent";
+      },
+    });
+    view.clickButton(wallet === "opened" ? "Open in wallet" : "Pay with NoirWallet");
     view.clickButton("Continue to wallet");
     await setImmediate();
     options.source = { async get() { return { ...invoice, supportContact: "other@example.com" }; } };
@@ -669,9 +772,13 @@ test("reloading a nonce during or after a wallet request never presents another 
   for (const result of ["unknown", "opened", "pending"]) {
     session.clear();
     const { view, options } = await mount("wallet=unknown");
-    if (result === "opened") options.browser.pay = async () => ({ noTxid: true });
-    if (result === "pending") options.browser.pay = () => new Promise(() => {});
-    view.clickButton("Pay with NoirWallet");
+    if (result === "opened") options.mobile = zip321Wallet(() => {}, async () => "testnet");
+    if (result === "pending") options.browser = noirWallet({
+      async request({ method }) {
+        return method === "zcash_requestAccounts" ? { shielded: sampleAddress } : new Promise(() => {});
+      },
+    });
+    view.clickButton(result === "opened" ? "Open in wallet" : "Pay with NoirWallet");
     view.clickButton("Continue to wallet");
     await setImmediate();
     const reload = await mount("state=UNDERPAID");
@@ -728,7 +835,7 @@ test("an old return action cannot clear a newer unknown result", async () => {
   const back = view.querySelector("button");
   view.clickButton("Back to invoice");
   await setImmediate();
-  options.browser.pay = async () => { throw Error(); };
+  options.browser = demoOptions(new URLSearchParams("wallet=unknown")).browser;
   view.clickButton("Pay with NoirWallet");
   view.clickButton("Continue to wallet");
   await setImmediate();
@@ -807,6 +914,275 @@ test("every pair of invoice states follows the shared table", async () => {
     }
   }
 });
+
+test("failed and unacknowledged Noir sends keep the nonce blocked with no retry", async () => {
+  for (const send of [() => Promise.reject("locked"), () => undefined]) {
+    session.clear();
+    const { view, options } = await mount();
+    const invoice = (await options.source.get(sampleNonce))!;
+    options.browser = noirWallet({
+      async request({ method }) {
+        return method === "zcash_requestAccounts" ? { shielded: invoice.address } : send();
+      },
+    });
+    view.clickButton("Pay with NoirWallet");
+    view.clickButton("Continue to wallet");
+    await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+    assert.doesNotMatch(view.textContent, /Back to invoice|Pay with NoirWallet/);
+    assert.equal(session.get("zenvoy:pending:" + sampleNonce), "1");
+    assert.equal((await mount()).view.querySelector(".qr"), undefined);
+  }
+});
+
+test("hosted detection survives a broken getter and rechecks late or replaced providers", async t => {
+  const source = new FakeInvoiceSource("UNDERPAID");
+  const invoice = (await source.get(sampleNonce))!;
+  t.mock.method(HttpInvoiceSource.prototype, "get", source.get.bind(source));
+  const checkout = Object.assign(new ZenvoyCheckout(), { dataset: { nonce: sampleNonce } });
+  const view = checkout as unknown as ElementStub;
+  Object.assign(document, { querySelector: () => checkout });
+  let injected: unknown;
+  const request = mock.fn(async ({ method }) =>
+    method === "zcash_requestAccounts" ? { shielded: invoice.address } : "txid");
+  const zcash = { request };
+  Object.defineProperty(window, "noirwallet", { configurable: true, get() {
+    if (!injected) throw Error("provider unavailable");
+    return injected;
+  } });
+  t.after(() => {
+    Reflect.deleteProperty(document, "querySelector");
+    Reflect.deleteProperty(window, "noirwallet");
+  });
+
+  await import("../hosted/production.ts?broken");
+  await setImmediate();
+  assert.ok(view.querySelector(".qr"));
+  assert.ok(view.textContent.includes("zcash:" + invoice.address));
+  for (const marker of [false, "true", 1, undefined]) {
+    injected = { isNoirWallet: marker, zcash };
+    await import("../hosted/production.ts?marker=" + marker);
+    await setImmediate();
+    assert.doesNotMatch(view.textContent, /Pay with NoirWallet/);
+    view.clickButton("Check for NoirWallet");
+    assert.doesNotMatch(view.textContent, /Pay with NoirWallet/);
+    assert.ok(view.querySelector(".qr"));
+    assert.ok(view.textContent.includes("zcash:" + invoice.address));
+    assert.equal(view.querySelector("dialog"), undefined);
+  }
+  injected = { isNoirWallet: true, zcash };
+  view.clickButton("Check for NoirWallet");
+  const review = view.querySelector("dialog");
+  assert.ok(review.open);
+  assert.equal(request.mock.callCount(), 0);
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.equal(request.mock.callCount(), 2);
+  session.clear();
+  request.mock.resetCalls();
+
+  await import("../hosted/production.ts?replace");
+  await setImmediate();
+  injected = { isNoirWallet: "true", zcash };
+  view.clickButton("Pay with NoirWallet");
+  assert.equal(view.querySelector("dialog"), undefined);
+  assert.ok(view.querySelector(".qr"));
+  assert.equal(request.mock.callCount(), 0);
+});
+
+test("hosted handoff refuses an unmarked provider on Continue to wallet", async t => {
+  const source = new FakeInvoiceSource();
+  t.mock.method(HttpInvoiceSource.prototype, "get", source.get.bind(source));
+  const checkout = Object.assign(new ZenvoyCheckout(), { dataset: { nonce: sampleNonce } });
+  const view = checkout as unknown as ElementStub;
+  const request = mock.fn(async ({ method }) =>
+    method === "zcash_requestAccounts" ? { shielded: sampleAddress } : "unexpected send");
+  Object.assign(document, { querySelector: () => checkout });
+  Object.assign(window, { noirwallet: { isNoirWallet: true, zcash: { request } } });
+  t.after(() => {
+    Reflect.deleteProperty(document, "querySelector");
+    Reflect.deleteProperty(window, "noirwallet");
+  });
+
+  await import("../hosted/production.ts?unmarked-at-handoff");
+  await setImmediate();
+  view.clickButton("Pay with NoirWallet");
+  assert.ok(view.querySelector("dialog").open);
+  Object.assign(window, { noirwallet: { zcash: { request } } });
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.equal(request.mock.callCount(), 0);
+  assert.equal(view.querySelector("h1").textContent, "NoirWallet unavailable");
+  assert.equal(session.size, 0);
+  view.clickButton("Back to invoice");
+  await setImmediate();
+  assert.ok(view.querySelector(".qr"));
+  assert.doesNotMatch(view.textContent, /Pay with NoirWallet/);
+});
+
+test("an open Noir send stays pending beyond the connection timeout", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  t.mock.method(globals.window, "setTimeout", setTimeout);
+  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  const source = new FakeInvoiceSource();
+  const { view, options, encoded } = await mount("", source);
+  const send = Promise.withResolvers<string>();
+  const request = mock.fn(async ({ method }) =>
+    method === "zcash_requestAccounts" ? { shielded: sampleAddress } : send.promise);
+  options.browser = noirWallet({ request });
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.equal(request.mock.calls[1].arguments[0].method, "zcash_sendTransaction");
+
+  function stillPending() {
+    assert.doesNotMatch(view.textContent, /No payment was sent|Back to invoice|Pay with NoirWallet|Open in wallet/i);
+    assert.equal(view.querySelector("h1").textContent, "Waiting for payment");
+    assert.equal(view.querySelector(".qr"), undefined);
+    assert.equal(view.querySelector(".pay-control"), undefined);
+    assert.equal(encoded.length, 1);
+    assert.equal(session.get("zenvoy:pending:" + sampleNonce), "1");
+    assert.equal(request.mock.callCount(), 2);
+  }
+  stillPending();
+  const read = t.mock.method(source, "get");
+  t.mock.timers.tick(source.expiresAt - Date.now() - 1);
+  await setImmediate();
+  stillPending();
+  assert.equal(read.mock.callCount(), 0, "the send has not triggered a final refresh");
+  poll();
+  await setImmediate();
+  stillPending();
+  send.resolve("late txid");
+  await setImmediate();
+  stillPending();
+  assert.equal(read.mock.callCount(), 2);
+  t.mock.timers.tick(1);
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.match(view.textContent, /This page cannot confirm your payment\./);
+  assert.equal(session.get("zenvoy:pending:" + sampleNonce), "1");
+});
+
+test("local expiry during a send shows uncertainty even after a late wallet response", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  t.mock.method(globals.window, "setTimeout", setTimeout);
+  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  const { view, options } = await mount();
+  const invoice = (await options.source.get(sampleNonce))!;
+  const send = Promise.withResolvers<string>();
+  const request = mock.fn(async ({ method }) =>
+    method === "zcash_requestAccounts" ? { shielded: invoice.address } : send.promise);
+  options.browser = noirWallet({ request });
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.equal(request.mock.callCount(), 2);
+  t.mock.timers.tick(invoice.expiresAt - Date.now());
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.match(view.textContent, /You can still approve an open request in your wallet after this page's deadline, so reject it there\./);
+  send.resolve("late");
+  await setImmediate();
+  poll();
+  await setImmediate();
+  assert.match(view.textContent, /Do not send again/);
+  assert.equal(view.querySelector(".qr"), undefined);
+  assert.equal(view.querySelector(".pay-control"), undefined);
+  assert.equal(session.get("zenvoy:pending:" + sampleNonce), "1");
+});
+
+test("expiry during the connection prompt keeps the outcome unknown and the nonce blocked", async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  t.mock.method(globals.window, "setTimeout", setTimeout);
+  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  const source = new FakeInvoiceSource();
+  source.expiresAt = now + 10_000;
+  const { view, options } = await mount("", source);
+  const accounts = Promise.withResolvers<unknown>();
+  const request = mock.fn(() => accounts.promise);
+  options.browser = noirWallet({ request });
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Waiting for payment");
+  assert.deepEqual(request.mock.calls.map(call => call.arguments), [[{ method: "zcash_requestAccounts" }]]);
+
+  function blocked() {
+    assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+    assert.equal(session.get("zenvoy:pending:" + sampleNonce), "1");
+    assert.equal(view.querySelector(".qr"), undefined);
+    assert.equal(view.querySelector(".pay-control"), undefined);
+    assert.doesNotMatch(view.textContent, /Back to invoice|No payment was sent/);
+    assert.equal(request.mock.callCount(), 1);
+  }
+  t.mock.timers.tick(10_000);
+  await setImmediate();
+  blocked();
+  t.mock.timers.tick(50_000);
+  await setImmediate();
+  blocked();
+  accounts.resolve({ shielded: sampleAddress });
+  await setImmediate();
+  blocked();
+});
+
+test("a stalled connection returns to the invoice and late approval cannot send", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  t.mock.method(globals.window, "setTimeout", setTimeout);
+  t.mock.method(globals.window, "clearTimeout", clearTimeout);
+  const { view, options } = await mount();
+  const invoice = (await options.source.get(sampleNonce))!;
+  const accounts = Promise.withResolvers<unknown>();
+  const request = mock.fn(() => accounts.promise);
+  options.browser = noirWallet({ request });
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.equal(request.mock.callCount(), 1);
+  t.mock.timers.tick(59_999);
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Waiting for payment");
+  assert.equal(view.querySelector(".qr"), undefined);
+  assert.equal(session.get("zenvoy:pending:" + sampleNonce), "1");
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.match(view.textContent, /connection timed out/i);
+  assert.ok(view.querySelector(".qr"));
+  assert.equal(session.size, 0);
+  accounts.resolve({ shielded: invoice.address });
+  await setImmediate();
+  assert.equal(request.mock.callCount(), 1);
+  view.clickButton("Pay with NoirWallet");
+  assert.ok(view.querySelector("dialog").open);
+});
+
+for (const state of ["CREATED", "UNDERPAID"]) {
+  test(state + " sends exactly the recipient, ZEC amount, memo and funding shown in review", async () => {
+    const { view, options } = await mount("state=" + state);
+    const invoice = (await options.source.get(sampleNonce))!;
+    const request = mock.fn(async ({ method }) =>
+      method === "zcash_requestAccounts" ? { shielded: invoice.address } : "txid");
+    options.browser = noirWallet({ request });
+    view.clickButton("Pay with NoirWallet");
+    const review = view.querySelector("dialog");
+    const [to, memo] = review.querySelectorAll(".copy-value").map(el => el.textContent);
+    const amount = review.querySelector(".value").textContent.replace(/ ZEC$/, "");
+    const funding = review.textContent.match(/Funding source · (Shielded)/);
+    assert.ok(funding);
+    assert.ok(review.textContent.includes("Connecting shares your wallet addresses with this page."));
+    assert.equal(request.mock.callCount(), 0);
+    view.clickButton("Continue to wallet");
+    await setImmediate();
+    const sent = request.mock.calls[1].arguments[0].params[0];
+    assert.deepEqual(Buffer.from(sent.memo, "utf8"), Buffer.from(invoice.memo, "utf8"));
+    assert.deepEqual(request.mock.calls.map(call => call.arguments), [
+      [{ method: "zcash_requestAccounts" }],
+      [{ method: "zcash_sendTransaction", params: [
+        { to, amount, memo, fundingSource: funding[1].toLowerCase() },
+      ] }],
+    ]);
+  });
+}
 
 test("a reorganisation, a payout retry and a resolved review do not stop the checkout", async () => {
   for (const [from, to, title] of [
@@ -944,8 +1320,8 @@ test("a deadline that passes behind another view still withdraws payment", async
     const { expiresAt } = (await source.get(sampleNonce))!;
     if (hidden === "outage") options.source = { async get() { throw new Error("offline"); } };
     else {
-      if (hidden === "opened") options.browser.pay = async () => ({ noTxid: true });
-      view.clickButton("Pay with NoirWallet");
+      if (hidden === "opened") options.mobile = zip321Wallet(() => {}, async () => "testnet");
+      view.clickButton(hidden === "opened" ? "Open in wallet" : "Pay with NoirWallet");
       view.clickButton("Continue to wallet");
       await setImmediate();
     }
@@ -966,25 +1342,36 @@ test("a deadline that passes behind another view still withdraws payment", async
   }
 });
 
-test("a deadline that passes while the wallet connects stops the request", async t => {
-  const { view, options } = await mount();
-  const { expiresAt } = (await options.source.get(sampleNonce))!;
-  const connected = Promise.withResolvers<void>();
-  const connect = options.browser.connect.bind(options.browser);
-  options.browser.connect = async () => { await connected.promise; return connect(); };
-  const pay = t.mock.method(options.browser, "pay");
-  view.clickButton("Pay with NoirWallet");
-  view.clickButton("Continue to wallet");
-  await setImmediate();
-  const clock = t.mock.method(Date, "now", () => expiresAt);
-  poll();
-  await setImmediate();
-  clock.mock.restore();
-  connected.resolve();
-  await setImmediate();
-  assert.equal(pay.mock.callCount(), 0);
-  assert.equal(view.querySelector(".qr"), undefined);
-});
+for (const first of ["poll", "wallet"]) {
+  test(`expiry while connecting stops the send when the ${first} answers first`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { view, options } = await mount();
+    const { expiresAt } = (await options.source.get(sampleNonce))!;
+    const connected = Promise.withResolvers<void>();
+    const connect = options.browser.connect.bind(options.browser);
+    options.browser.connect = async () => { await connected.promise; return connect(); };
+    const pay = t.mock.method(options.browser, "pay");
+    view.clickButton("Pay with NoirWallet");
+    view.clickButton("Continue to wallet");
+    await setImmediate();
+    const marker = "zenvoy:pending:" + sampleNonce;
+    assert.equal(session.get(marker), "1");
+    // The clock has passed the cutoff but the deadline timer has not run.
+    const clock = t.mock.method(Date, "now", () => expiresAt + 1);
+    if (first === "poll") {
+      poll();
+      await setImmediate();
+      assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+      clock.mock.restore();
+    }
+    connected.resolve();
+    await setImmediate();
+    assert.equal(pay.mock.callCount(), 0);
+    assert.equal(view.querySelector(".qr"), undefined);
+    assert.equal(view.querySelector("h1").textContent, first === "poll" ? "Unknown outcome" : "Payment window closed");
+    assert.equal(session.get(marker), first === "poll" ? "1" : undefined);
+  });
+}
 
 test("a new start does not inherit the closed window of the previous invoice", async t => {
   const { view, options } = await mount();

@@ -14,7 +14,7 @@ function recoveryCopy(wallet: string) {
     EMPTY: ["empty", "Empty", "No invoice here",
       "This link has no payment request. Return to the merchant and open the report again.", "check"],
     UNKNOWN: ["offline", "Error", "Unknown outcome",
-      "A wallet response is missing. Check the original invoice and wallet history. Do not send again.", "check"],
+      "This page cannot confirm your payment. You can still approve an open request in your wallet after this page's deadline, so reject it there. Check the original invoice and wallet history. Do not send again.", "check"],
     DECLINED: ["refused", "Refused", "Wallet declined",
       "The wallet declined this request. Check your wallet history before opening the invoice again.", "back"],
     MISSING_WALLET: ["wallet", "Missing wallet", wallet + " unavailable",

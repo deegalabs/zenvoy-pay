@@ -1,6 +1,8 @@
 import { invoiceMemo, type Invoice, type InvoiceSource, type State } from "../core/invoice-source.ts";
 
 export const sampleNonce = "report-7J4D-6TW3";
+// Public Orchard test vector re-encoded for testnet.
+export const sampleAddress = "utest1s0semzm63sl8yj93kaasfedgah46y82yv0yn475vgjwy02qx934s522yl3zxu8hevvlszypejmd2ldmns7qyl5vn3x3pmv27psfyvl90";
 const progress = ["SEEN", "CONFIRMED", "SETTLING", "SETTLED"] as const;
 
 export class FakeInvoiceSource implements InvoiceSource {
@@ -29,8 +31,7 @@ export class FakeInvoiceSource implements InvoiceSource {
       merchant: "api.example.com",
       supportContact: "support@example.com",
       resource: "Market report",
-      // Public Orchard test vector re-encoded for testnet.
-      address: "utest1s0semzm63sl8yj93kaasfedgah46y82yv0yn475vgjwy02qx934s522yl3zxu8hevvlszypejmd2ldmns7qyl5vn3x3pmv27psfyvl90",
+      address: sampleAddress,
       memo: invoiceMemo(nonce),
       amountZatoshis: 4_120_000n,
       expiresAt: this.expiresAt,

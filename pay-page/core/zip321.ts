@@ -1,4 +1,4 @@
-import { hasTestnetOrchard } from "./unified-address.ts";
+import { memoBytes, validateRecipient } from "./validation.ts";
 
 const UNIT = 100_000_000n;
 const MAX_ZATOSHIS = 21_000_000n * UNIT;
@@ -26,17 +26,12 @@ export function parseAmount(decimal: string): bigint {
 }
 
 export function encodeMemo(memo: Uint8Array | string): string {
-  const bytes = typeof memo === "string" ? new TextEncoder().encode(memo) : memo;
-  if (!(bytes instanceof Uint8Array) || bytes.length > 512) {
-    throw new RangeError("Memo must be at most 512 bytes");
-  }
+  const bytes = memoBytes(memo);
   return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
 // ZIP 321, single payment. The wallet checks the receiver key.
 export function zip321(address: string, zatoshis: bigint | number, memo: Uint8Array | string): string {
-  if (!hasTestnetOrchard(address)) {
-    throw new Error("Expected a testnet Unified Address with an Orchard receiver");
-  }
+  validateRecipient(address);
   return `zcash:${address}?amount=${amountZec(zatoshis)}&memo=${encodeMemo(memo)}`;
 }
