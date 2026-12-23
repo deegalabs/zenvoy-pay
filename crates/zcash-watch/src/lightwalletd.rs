@@ -3,22 +3,24 @@
 //! The channel takes the TLS provider of the process (`pay_core::tls`) and the web's certificate
 //! authorities. Every question ends at the deadline of the client, in one place (`within`).
 //!
-//! It does not bring a wallet to the tip: the blocks of a sync are answers of the server too, and
-//! the step that will take them, which is not written yet, has to check each one before the wallet
-//! sees it.
+//! The blocks it gives are bounded in number and in bytes, and each part has the length its type
+//! has. Whether they follow each other and the wallet is checked by [`check`](crate::check).
 
 use std::future::Future;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
+use prost::Message;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::Code;
 use zcash_client_backend::data_api::AccountBirthday;
+use zcash_client_backend::proto::compact_formats::CompactBlock;
 use zcash_client_backend::proto::service::{
-    compact_tx_streamer_client::CompactTxStreamerClient, BlockId, ChainSpec, GetMempoolTxRequest,
-    TreeState, TxFilter,
+    compact_tx_streamer_client::CompactTxStreamerClient, BlockId, BlockRange, ChainSpec,
+    GetMempoolTxRequest, TreeState, TxFilter,
 };
 
-use crate::blocks::chain_state;
+use crate::blocks::{chain_state, formed, BlockFeed, HASH_BYTES, MAX_BYTES, MAX_REWIND};
 use crate::source::{found, tip_height, ChainSource, Found, SourceError, TXID_BYTES};
 
 /// The most transactions read from one mempool answer. A server that sends more is not followed
@@ -105,17 +107,52 @@ impl Lightwalletd {
             let Some(before) = height.checked_sub(1) else {
                 return Err(SourceError::Answer("birthday height"));
             };
-            let mut client = self.client.clone();
-            let state = client
-                .get_tree_state(BlockId {
-                    height: u64::from(before),
-                    hash: Vec::new(),
-                })
-                .await
-                .map_err(refused)?;
-            birthday_at(&state.into_inner(), before)
+            birthday_at(&self.ask_state(before).await?, before)
         })
         .await
+    }
+
+    async fn ask_state(&self, height: u32) -> Result<TreeState, SourceError> {
+        let mut client = self.client.clone();
+        let state = client.get_tree_state(block_id(height)).await;
+        Ok(state.map_err(refused)?.into_inner())
+    }
+
+    /// What `keep` makes of each block of these heights. The answer is not read further once it has
+    /// more blocks than were asked, or once `keep` refuses one.
+    async fn ask_blocks<T>(
+        &self,
+        heights: RangeInclusive<u32>,
+        mut keep: impl FnMut(CompactBlock) -> Result<T, SourceError>,
+    ) -> Result<Vec<T>, SourceError> {
+        let most = heights.clone().count();
+        let mut client = self.client.clone();
+        let range = BlockRange {
+            start: Some(block_id(*heights.start())),
+            end: Some(block_id(*heights.end())),
+            // No pool is named: a server answers with the shielded ones.
+            pool_types: Vec::new(),
+        };
+        let mut stream = client
+            .get_block_range(range)
+            .await
+            .map_err(refused)?
+            .into_inner();
+        let mut kept = Vec::new();
+        while let Some(block) = stream.message().await.map_err(refused)? {
+            if kept.len() >= most {
+                return Err(SourceError::TooMuch);
+            }
+            kept.push(keep(block)?);
+        }
+        Ok(kept)
+    }
+}
+
+fn block_id(height: u32) -> BlockId {
+    BlockId {
+        height: u64::from(height),
+        hash: Vec::new(),
     }
 }
 
@@ -160,6 +197,46 @@ impl ChainSource for Lightwalletd {
             }
             Ok(ids)
         })
+        .await
+    }
+}
+
+impl BlockFeed for Lightwalletd {
+    async fn blocks(&self, heights: RangeInclusive<u32>) -> Result<Vec<CompactBlock>, SourceError> {
+        let mut bytes = 0_usize;
+        self.within(self.ask_blocks(heights, |mut block| {
+            bytes = bytes.saturating_add(block.encoded_len());
+            if bytes > MAX_BYTES {
+                return Err(SourceError::TooMuch);
+            }
+            formed(&block).map_err(|_| SourceError::Answer("block"))?;
+            // Transparent parts were not asked for, and nothing here reads them.
+            for transaction in &mut block.vtx {
+                transaction.vin = Vec::new();
+                transaction.vout = Vec::new();
+                transaction.pq_vin = Vec::new();
+                transaction.pq_vout = Vec::new();
+            }
+            Ok(block)
+        }))
+        .await
+    }
+
+    async fn tree_state(&self, height: u32) -> Result<TreeState, SourceError> {
+        self.within(self.ask_state(height)).await
+    }
+
+    async fn hashes_below(&self, height: u32) -> Result<Vec<(u32, [u8; HASH_BYTES])>, SourceError> {
+        let below = height.saturating_sub(MAX_REWIND).max(1)..=height.saturating_sub(1);
+        if below.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.within(self.ask_blocks(below.clone(), |block| {
+            let at = u32::try_from(block.height).ok();
+            let at = at.filter(|at| below.contains(at));
+            let hash = <[u8; HASH_BYTES]>::try_from(block.hash.as_slice()).ok();
+            at.zip(hash).ok_or(SourceError::Answer("block hash"))
+        }))
         .await
     }
 }
@@ -223,7 +300,13 @@ mod tests {
             let refused = Lightwalletd::new(bad, DEADLINE).unwrap_err();
             assert_eq!(refused, SourceError::Url, "{bad}");
         }
-        assert!(Lightwalletd::new("https://lightwalletd.example:443", DEADLINE).is_ok());
+        for good in [
+            "https://lightwalletd.example:443",
+            "https://lightwalletd.example",
+            "https://[::1]:443",
+        ] {
+            assert!(Lightwalletd::new(good, DEADLINE).is_ok(), "{good}");
+        }
     }
 
     #[test]
@@ -300,10 +383,21 @@ mod tests {
                 server.birthday(4_200_000).await.unwrap_err(),
                 SourceError::Deadline
             );
+            feed_ends_at_the_deadline(&server).await;
         });
         assert!(asked.await.is_ok(), "a question has no deadline");
         assert!(started.elapsed() >= DEADLINE);
         drop(listener);
+    }
+
+    async fn feed_ends_at_the_deadline(server: &Lightwalletd) {
+        let late = SourceError::Deadline;
+        let blocks = server.blocks(4_200_000..=4_200_009).await;
+        assert_eq!(blocks.unwrap_err(), late);
+        let state = server.tree_state(4_200_000).await;
+        assert_eq!(state.unwrap_err(), late);
+        let hashes = server.hashes_below(4_200_000).await;
+        assert_eq!(hashes.unwrap_err(), late);
     }
 
     #[tokio::test]
@@ -354,7 +448,8 @@ mod tests {
     }
 
     /// The tripwire of `pay-core`, on the wire: this client takes the process provider, so a peer
-    /// that knows the hybrid group gets it, and a peer whose certificate nobody signed gets nothing.
+    /// that knows the hybrid group gets it, and a peer whose certificate nobody signed gets
+    /// nothing.
     #[tokio::test]
     async fn the_client_negotiates_the_hybrid_group_and_checks_the_certificate() {
         installed();
@@ -420,8 +515,10 @@ mod tests {
     // A server on this machine that answers, so what the client makes of an answer is tested on
     // the wire and not only in the helpers.
 
-    use prost::Message;
-    use zcash_client_backend::proto::compact_formats::CompactTx;
+    use zcash_client_backend::proto::compact_formats::{
+        ChainMetadata, CompactOrchardAction, CompactSaplingOutput, CompactSaplingSpend, CompactTx,
+        CompactTxIn, TxOut,
+    };
     use zcash_client_backend::proto::service::RawTransaction;
 
     use crate::source::{Place, MAX_TRANSACTION_BYTES};
@@ -755,6 +852,7 @@ mod tests {
             ("GetTransaction", open(one(raw))),
             ("GetMempoolTx", open(mempool_of(&[vec![1; 32]]))),
             ("GetTreeState", open(one(TreeState::default()))),
+            ("GetBlockRange", open(chain_of(&[block(4_199_999)]))),
         ]);
         let (server, _) = answering(script, DEADLINE).await;
         // The connection is made before the clock of the test starts.
@@ -770,7 +868,9 @@ mod tests {
             server.birthday(4_200_000).await.unwrap_err(),
             SourceError::Deadline
         );
-        assert!(started.elapsed() >= DEADLINE * 4);
+        let feed = tokio::time::timeout(SOON, feed_ends_at_the_deadline(&server));
+        assert!(feed.await.is_ok(), "a question has no deadline");
+        assert!(started.elapsed() >= DEADLINE * 7);
         assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
     }
 
@@ -783,8 +883,8 @@ mod tests {
         }
     }
 
-    /// A tree is written as its left leaf, its right leaf and its parents. One with a right leaf or a
-    /// parent and no left leaf is no tree of a chain.
+    /// A tree is written as its left leaf, its right leaf and its parents. One with a right leaf or
+    /// a parent and no left leaf is no tree of a chain.
     #[tokio::test]
     async fn a_tree_without_its_left_leaf_is_refused() {
         let leaf = "00".repeat(32);
@@ -899,5 +999,218 @@ mod tests {
         let product = Lightwalletd::new(&url, SOON).unwrap();
         assert_eq!(product.tip().await, Err(SourceError::Unavailable));
         assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    /// A block with one transaction that has one part of each kind.
+    fn block(height: u64) -> CompactBlock {
+        let action = || CompactOrchardAction {
+            nullifier: vec![1; 32],
+            cmx: vec![2; 32],
+            ephemeral_key: vec![3; 32],
+            ciphertext: vec![4; 52],
+        };
+        let output = CompactSaplingOutput {
+            cmu: vec![5; 32],
+            ephemeral_key: vec![6; 32],
+            ciphertext: vec![7; 52],
+        };
+        CompactBlock {
+            height,
+            hash: hash_of(height).to_vec(),
+            prev_hash: hash_of(height - 1).to_vec(),
+            vtx: vec![CompactTx {
+                index: 1,
+                txid: vec![8; 32],
+                spends: vec![CompactSaplingSpend { nf: vec![9; 32] }],
+                outputs: vec![output],
+                actions: vec![action()],
+                ironwood_actions: vec![action()],
+                ..Default::default()
+            }],
+            chain_metadata: Some(ChainMetadata::default()),
+            ..Default::default()
+        }
+    }
+
+    /// A hash that is another one when it is read backwards.
+    fn hash_of(height: u64) -> [u8; 32] {
+        let mut hash = [0xab; 32];
+        hash[..8].copy_from_slice(&height.to_le_bytes());
+        hash
+    }
+
+    fn chain_of(blocks: &[CompactBlock]) -> Said {
+        Said {
+            messages: blocks.iter().map(Message::encode_to_vec).collect(),
+            status: Some(0),
+        }
+    }
+
+    /// The blocks, and then nothing: what is refused is refused before the answer ends.
+    fn unended(blocks: &[CompactBlock]) -> Script {
+        let mut said = chain_of(blocks);
+        said.status = None;
+        Script::from([("GetBlockRange", said)])
+    }
+
+    /// The answer to a question that has to end by itself.
+    async fn soon<T>(question: impl Future<Output = T>) -> T {
+        tokio::time::timeout(SOON, question).await.unwrap()
+    }
+
+    fn range_asked(asked: &Asked) -> (u64, u64) {
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, "GetBlockRange");
+        let range = BlockRange::decode(&asked[0].1[..]).unwrap();
+        assert_eq!(range.pool_types, Vec::<i32>::new());
+        (range.start.unwrap().height, range.end.unwrap().height)
+    }
+
+    #[tokio::test]
+    async fn the_blocks_a_server_answers_are_read_without_their_transparent_parts() {
+        let plain = [block(4_200_000), block(4_200_001)];
+        let mut given = plain.clone();
+        given[1].vtx[0].vin.push(CompactTxIn {
+            prevout_txid: vec![1; 32],
+            prevout_index: 0,
+        });
+        given[1].vtx[0].vout.push(TxOut {
+            value: 1,
+            script_pub_key: vec![1; 25],
+        });
+        let script = Script::from([("GetBlockRange", chain_of(&given))]);
+        let (server, asked) = answering(script, SOON).await;
+        // An answer that ends early is an answer.
+        let blocks = server.blocks(4_200_000..=4_200_009).await.unwrap();
+        assert_eq!(blocks, plain);
+        assert_eq!(range_asked(&asked), (4_200_000, 4_200_009));
+
+        let mut broken = chain_of(&plain);
+        broken.status = Some(Code::Internal as u32);
+        let script = Script::from([("GetBlockRange", broken)]);
+        let (server, _) = answering(script, SOON).await;
+        let blocks = server.blocks(4_200_000..=4_200_009).await;
+        assert_eq!(blocks.unwrap_err(), SourceError::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn more_blocks_than_were_asked_are_not_read() {
+        let three = [block(4_200_000), block(4_200_001), block(4_200_002)];
+        let (server, _) = answering(unended(&three), SOON / 5).await;
+        let blocks = soon(server.blocks(4_200_000..=4_200_001)).await;
+        assert_eq!(blocks.unwrap_err(), SourceError::TooMuch);
+    }
+
+    /// The bytes are counted as they come, with the parts that are not kept.
+    #[tokio::test]
+    async fn the_bytes_of_the_blocks_are_bounded_while_they_are_read() {
+        /// The largest message the client reads.
+        const MESSAGE: usize = 4 * 1024 * 1024;
+        let sized = |height| {
+            let mut block = block(height);
+            block.vtx[0].vout.push(TxOut {
+                value: 1,
+                script_pub_key: vec![1; MESSAGE - 1_000],
+            });
+            let missing = MESSAGE - block.encoded_len();
+            let script = &mut block.vtx[0].vout[0].script_pub_key;
+            script.resize(script.len() + missing, 1);
+            assert_eq!(block.encoded_len(), MESSAGE);
+            block
+        };
+        assert_eq!(MAX_BYTES, 8 * MESSAGE);
+        let mut blocks: Vec<CompactBlock> = (0..8).map(|at| sized(4_200_000 + at)).collect();
+        let script = Script::from([("GetBlockRange", chain_of(&blocks))]);
+        let (server, _) = answering(script, SOON).await;
+        let full = server.blocks(4_200_000..=4_200_009).await;
+        assert_eq!(full.unwrap().len(), 8);
+
+        blocks.push(block(4_200_008));
+        let (server, _) = answering(unended(&blocks), SOON / 2).await;
+        let more = soon(server.blocks(4_200_000..=4_200_009)).await;
+        assert_eq!(more.unwrap_err(), SourceError::TooMuch);
+    }
+
+    #[tokio::test]
+    async fn a_block_with_a_part_of_another_length_is_refused_while_it_is_read() {
+        type Edit = fn(&mut CompactBlock);
+        let edits: [(&str, Edit); 9] = [
+            ("header", |b| b.header = vec![1]),
+            ("hash", |b| b.hash.truncate(31)),
+            ("previous hash", |b| b.prev_hash.clear()),
+            ("sizes", |b| b.chain_metadata = None),
+            ("id", |b| b.vtx[0].txid.push(1)),
+            ("index", |b| b.vtx[0].index = 1 << 16),
+            ("nullifier", |b| b.vtx[0].spends[0].nf.clear()),
+            ("key", |b| b.vtx[0].outputs[0].ephemeral_key.clear()),
+            ("ciphertext", |b| {
+                b.vtx[0].ironwood_actions[0].ciphertext.push(1);
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut second = block(4_200_001);
+            edit(&mut second);
+            let (server, _) = answering(unended(&[block(4_200_000), second]), SOON / 5).await;
+            let blocks = soon(server.blocks(4_200_000..=4_200_009)).await;
+            assert_eq!(blocks.unwrap_err(), SourceError::Answer("block"), "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_hashes_below_a_height_are_those_of_99_blocks() {
+        let blocks: Vec<CompactBlock> = (1..=99).map(|at| block(4_199_900 + at)).collect();
+        let script = Script::from([("GetBlockRange", chain_of(&blocks))]);
+        let (server, asked) = answering(script, SOON).await;
+        let hashes = server.hashes_below(4_200_000).await.unwrap();
+        assert_eq!(range_asked(&asked), (4_199_901, 4_199_999));
+        let expected = blocks.iter().map(|b| {
+            let height = u32::try_from(b.height).unwrap();
+            (height, hash_of(b.height))
+        });
+        assert_eq!(hashes, expected.collect::<Vec<_>>());
+
+        // The first block of the chain is the lowest one asked, and nothing is below it.
+        let script = Script::from([("GetBlockRange", chain_of(&[block(1)]))]);
+        let (server, asked) = answering(script, SOON).await;
+        assert_eq!(server.hashes_below(0).await, Ok(Vec::new()));
+        assert_eq!(server.hashes_below(1).await, Ok(Vec::new()));
+        assert_eq!(asked.lock().unwrap().len(), 0);
+        assert_eq!(server.hashes_below(2).await, Ok(vec![(1, hash_of(1))]));
+        assert_eq!(range_asked(&asked), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn hashes_that_were_not_asked_or_are_no_hashes_are_refused() {
+        let mut short = block(4_199_950);
+        short.hash.truncate(31);
+        for (what, given) in [
+            ("a hash of 31 bytes", short),
+            ("the height itself", block(4_200_000)),
+            ("a height below", block(4_199_900)),
+            ("more than 32 bits", block((1 << 32) + 4_199_950)),
+        ] {
+            let (server, _) = answering(unended(&[given]), SOON / 5).await;
+            assert_eq!(
+                soon(server.hashes_below(4_200_000)).await,
+                Err(SourceError::Answer("block hash")),
+                "{what}"
+            );
+        }
+        let (server, _) = answering(unended(&vec![block(4_199_950); 100]), SOON / 5).await;
+        let hashes = soon(server.hashes_below(4_200_000)).await;
+        assert_eq!(hashes, Err(SourceError::TooMuch));
+    }
+
+    #[tokio::test]
+    async fn the_state_of_a_height_is_asked_and_given_as_it_is() {
+        let script = Script::from([("GetTreeState", one(tree_state(4_200_000)))]);
+        let (server, asked) = answering(script, SOON).await;
+        let state = server.tree_state(4_200_000).await;
+        assert_eq!(state, Ok(tree_state(4_200_000)));
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        let block = BlockId::decode(&asked[0].1[..]).unwrap();
+        assert_eq!((block.height, block.hash), (4_200_000, Vec::new()));
     }
 }
