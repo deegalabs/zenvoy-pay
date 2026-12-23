@@ -1,0 +1,538 @@
+{
+  "comment": "The MAC of a merchant request, section 2.8 of v1.md: HMAC-SHA256, under the merchant's key, of the canonical string, which is six lines, each followed by one line feed: the label, the method, the target (path with query), the timestamp in milliseconds as decimal text, the request id and the SHA-256 of the body in lower-case hex. The keys here are test values.",
+  "label": "zenvoy-pay-mac-v1",
+  "accepted": [
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "631b97a8bc883c8be2350de4fcd9f48e6c2ec9b7eb2fd5f778ec35267a7e9d7c"
+    },
+    {
+      "key_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "bc377b64368633aa5061f6eadbd6bf4a3fdb408c2b361ce41aed337b7e5179b1"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/verify",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/verify\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "2cf9f49812c1e004c20860983db01d15e841806167d8460a5d716e4b01491be1"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "PUT",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPUT\n/v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "09232679234322adc35b97d894f6d7180d40c9097e4edc61b9fe6d9a0078cb81"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000001",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n1766500000001\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "0ac8887bbbb449f58f0cafa046d61629aae5a836803fe985b47ecad5174397ec"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODx",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODx\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "c305275a7ae0e8d4728208dd3dfaa2cbe73a389f1517d8b31d5b9b5661d10b2b"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d20",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n9abb8541a69478de8417f301c6686f7b1cadac78523bdcbe9d5eb1bc59be0b17\n",
+      "mac_hex": "ea952e06b24883b5f81b33b606af2c05d5df14ad0f5b51aa551ee1c597dd1913"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "GET",
+      "target": "/v1/invoices/AAECAwQFBgcICQoLDA0ODw/state",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "canonical": "zenvoy-pay-mac-v1\nGET\n/v1/invoices/AAECAwQFBgcICQoLDA0ODw/state\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+      "mac_hex": "afac8ccfc7af10069d1f309b3cd704a1a6bea162e7ef77bae9123fc5fe056057"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "GET",
+      "target": "/v1/invoices/AAECAwQFBgcICQoLDA0ODw/state?x=1",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "canonical": "zenvoy-pay-mac-v1\nGET\n/v1/invoices/AAECAwQFBgcICQoLDA0ODw/state?x=1\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+      "mac_hex": "8e2bb2844167a1fac2d9e28f648e11a1fbe01377fffffd38ff66eeb6f5147f7b"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "GET",
+      "target": "",
+      "timestamp_ms": "0",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "canonical": "zenvoy-pay-mac-v1\nGET\n/\n0\nAAECAwQFBgcICQoLDA0ODw\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+      "mac_hex": "328b77d1d2fb410a5934acb5e4837ea2588147a38ad28f1ee7a0ffe4f589a9aa"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "GET",
+      "target": "/",
+      "timestamp_ms": "18446744073709551615",
+      "request_id": "----------------------------------------------------------------",
+      "body_hex": "00ff",
+      "canonical": "zenvoy-pay-mac-v1\nGET\n/\n18446744073709551615\n----------------------------------------------------------------\n06eb7d6a69ee19e5fbdf749018d3d2abfa04bcbd1365db312eb86dc7169389b8\n",
+      "mac_hex": "e6365bdb16a04915529cfdc022162881accc4f5856e509809b7e822cfdb2b54f"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "1d1fa948886e00f09528b39228dda07c1f43774539e1c1a105a3129f7f69af5f"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "30724d9482f72a70e115b6b7dbb879d6ceea0c6a2a7fe67b654a746a7e5412d2"
+    },
+    {
+      "key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "ba83dcf2da880be3d2aca2baa761288eef4856a0b95900e1e7a2719ec6a775b6"
+    },
+    {
+      "key_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "ebfd91ef35f8e277507077b932fbd05997e1ffaac9b25466a4a8455c7fcabcda"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "post",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\npost\n/v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "d3cec20d0f2e0417f98ef20a7a9d4afb0324d2261c4be6b658721c7efabdbb9a"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices/",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices/\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "f3307e28dca333bc6e98484eb28b3fd5edc21cef191c7303ff4253aca3cbda07"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "//v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n//v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "7ae9a05f5bb479c1a00208e1198fb74724f0ac21c01be2a8763d1c4b108cbaff"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices?",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices?\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "866cc49dbb0c39f118d679a463c0715553719ce0f592b91f49f1b09fa0faa9bd"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/%69nvoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/%69nvoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "67f8b8c2d366d427947a2513d7b2fce079c0e6ca007ec4457f0fcccb63f7d355"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices?a=1&b=2",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices?a=1&b=2\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "cf8c71bc91e40c799b0fbd8e76b250e09e3176447b45b012585beb06d5a5f1e8"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices?b=2&a=1",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices?b=2&a=1\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "943c53220a13bba4f4161236b836d7998fe25d9bbc969a2ff7d2b87cab931285"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "_-AZaz09_-AZaz09_-AZaz",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n1766500000000\n_-AZaz09_-AZaz09_-AZaz\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "d043625a32a04b1d45a0925079807a6bf4f7d1aca973c313d8448398dab6d0fd"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "aaaaaaaaaaaaaaaaaaaaaa",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n1766500000000\naaaaaaaaaaaaaaaaaaaaaa\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "48ee6b34949d5892303b5f1bb4cf7385246cdc02997db66fac8ba78a4a33a6f8"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "7",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nPOST\n/v1/invoices\n7\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "2378b4871774ceb62cd975ae4a071f64e34e00d19df0be1f9171447d9cbe433a"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "7b22726571756573745f646967657374223a2234343666646338653534623936393232366366663433613365663032646531303134623038626631383931626439636233313138623431356237373934316334222c22616d6f756e74223a22313030303030227d",
+      "canonical": "zenvoy-pay-mac-v1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n/v1/invoices\n1766500000000\nAAECAwQFBgcICQoLDA0ODw\n435338027d19d7037ceb45d78084ff3fed471ff57214b1202bc2beacfe3a9f5e\n",
+      "mac_hex": "0b0bf30ffbb84e798026b59e307a7c67acea4b56d87f711d8704f4a763302b3d"
+    }
+  ],
+  "refused": [
+    {
+      "key_hex": "",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "key"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "key"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "method"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST\n/v1/verify",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "method"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "method"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices ",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "target"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw ",
+      "body_hex": "",
+      "reason": "request_id"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw.",
+      "body_hex": "",
+      "reason": "request_id"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "target"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices\n1",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "target"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices#x",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "target"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "timestamp"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "01766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "timestamp"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "00",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "timestamp"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "07",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "timestamp"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": " 7",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "timestamp"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "+1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "timestamp"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "-1",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "timestamp"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000 ",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "timestamp"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000.0",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "timestamp"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "18446744073709551616",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "timestamp"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "\u0661",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw",
+      "body_hex": "",
+      "reason": "timestamp"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "",
+      "body_hex": "",
+      "reason": "request_id"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0OD",
+      "body_hex": "",
+      "reason": "request_id"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "-----------------------------------------------------------------",
+      "body_hex": "",
+      "reason": "request_id"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw==",
+      "body_hex": "",
+      "reason": "request_id"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0OD+",
+      "body_hex": "",
+      "reason": "request_id"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0OD/",
+      "body_hex": "",
+      "reason": "request_id"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0ODw\n",
+      "body_hex": "",
+      "reason": "request_id"
+    },
+    {
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "method": "POST",
+      "target": "/v1/invoices",
+      "timestamp_ms": "1766500000000",
+      "request_id": "AAECAwQFBgcICQoLDA0OD\u00e9",
+      "body_hex": "",
+      "reason": "request_id"
+    }
+  ]
+}
