@@ -27,6 +27,15 @@ use crate::source::{found, tip_height, ChainSource, Found, SourceError, TXID_BYT
 /// further: the deadline would end the call anyway, and the list is held in memory.
 const MAX_MEMPOOL: usize = 100_000;
 
+/// The most bytes of one message with a compact block: 1 MiB. A full block of 2 MB is well below
+/// it: a shielded input or output takes less than a fifth of its bytes in compact form. The other
+/// answers keep the limit of the library, since a transaction can have 2 MB.
+const MAX_BLOCK_MESSAGE: usize = 1024 * 1024;
+
+/// The most transactions of one block. A block of 2 MB has room for fewer: the smallest
+/// transaction with an input and an output has 75 bytes.
+const MAX_BLOCK_TRANSACTIONS: usize = 27_000;
+
 /// A lightwalletd server, asked over TLS.
 #[derive(Clone)]
 pub struct Lightwalletd {
@@ -119,14 +128,17 @@ impl Lightwalletd {
     }
 
     /// What `keep` makes of each block of these heights. The answer is not read further once it has
-    /// more blocks than were asked, or once `keep` refuses one.
+    /// more blocks than were asked or more bytes than [`MAX_BYTES`], or once a block is refused. A
+    /// message above [`MAX_BLOCK_MESSAGE`] is not read at all, and ends the answer as
+    /// [`SourceError::Unavailable`]: fewer blocks would not make it smaller.
     async fn ask_blocks<T>(
         &self,
         heights: RangeInclusive<u32>,
         mut keep: impl FnMut(CompactBlock) -> Result<T, SourceError>,
     ) -> Result<Vec<T>, SourceError> {
         let most = heights.clone().count();
-        let mut client = self.client.clone();
+        let client = self.client.clone();
+        let mut client = client.max_decoding_message_size(MAX_BLOCK_MESSAGE);
         let range = BlockRange {
             start: Some(block_id(*heights.start())),
             end: Some(block_id(*heights.end())),
@@ -138,9 +150,17 @@ impl Lightwalletd {
             .await
             .map_err(refused)?
             .into_inner();
+        let mut bytes = 0_usize;
         let mut kept = Vec::new();
         while let Some(block) = stream.message().await.map_err(refused)? {
             if kept.len() >= most {
+                return Err(SourceError::TooMuch);
+            }
+            if block.vtx.len() > MAX_BLOCK_TRANSACTIONS {
+                return Err(SourceError::Answer("transactions of a block"));
+            }
+            bytes = bytes.saturating_add(block.encoded_len());
+            if bytes > MAX_BYTES {
                 return Err(SourceError::TooMuch);
             }
             kept.push(keep(block)?);
@@ -203,12 +223,7 @@ impl ChainSource for Lightwalletd {
 
 impl BlockFeed for Lightwalletd {
     async fn blocks(&self, heights: RangeInclusive<u32>) -> Result<Vec<CompactBlock>, SourceError> {
-        let mut bytes = 0_usize;
         self.within(self.ask_blocks(heights, |mut block| {
-            bytes = bytes.saturating_add(block.encoded_len());
-            if bytes > MAX_BYTES {
-                return Err(SourceError::TooMuch);
-            }
             formed(&block).map_err(|_| SourceError::Answer("block"))?;
             // Transparent parts were not asked for, and nothing here reads them.
             for transaction in &mut block.vtx {
@@ -1101,34 +1116,76 @@ mod tests {
         assert_eq!(blocks.unwrap_err(), SourceError::TooMuch);
     }
 
+    /// The largest message with a block that the client reads.
+    const MESSAGE: usize = 1024 * 1024;
+
+    /// A block of `bytes` bytes.
+    fn sized(height: u64, bytes: usize) -> CompactBlock {
+        let mut block = block(height);
+        block.vtx[0].vout.push(TxOut {
+            value: 1,
+            script_pub_key: vec![1; bytes - 1_000],
+        });
+        let missing = bytes - block.encoded_len();
+        let script = &mut block.vtx[0].vout[0].script_pub_key;
+        script.resize(script.len() + missing, 1);
+        assert_eq!(block.encoded_len(), bytes);
+        block
+    }
+
     /// The bytes are counted as they come, with the parts that are not kept.
     #[tokio::test]
-    async fn the_bytes_of_the_blocks_are_bounded_while_they_are_read() {
-        /// The largest message the client reads.
-        const MESSAGE: usize = 4 * 1024 * 1024;
-        let sized = |height| {
-            let mut block = block(height);
-            block.vtx[0].vout.push(TxOut {
-                value: 1,
-                script_pub_key: vec![1; MESSAGE - 1_000],
-            });
-            let missing = MESSAGE - block.encoded_len();
-            let script = &mut block.vtx[0].vout[0].script_pub_key;
-            script.resize(script.len() + missing, 1);
-            assert_eq!(block.encoded_len(), MESSAGE);
-            block
-        };
-        assert_eq!(MAX_BYTES, 8 * MESSAGE);
-        let mut blocks: Vec<CompactBlock> = (0..8).map(|at| sized(4_200_000 + at)).collect();
-        let script = Script::from([("GetBlockRange", chain_of(&blocks))]);
-        let (server, _) = answering(script, SOON).await;
-        let full = server.blocks(4_200_000..=4_200_009).await;
-        assert_eq!(full.unwrap().len(), 8);
+    async fn the_bytes_of_an_answer_with_blocks_are_bounded_while_it_is_read() {
+        assert_eq!(MAX_BYTES, 32 * MESSAGE);
+        let asked = 4_200_000..=4_200_039;
+        let mut blocks: Vec<CompactBlock> =
+            (0..32).map(|at| sized(4_200_000 + at, MESSAGE)).collect();
+        let script = || Script::from([("GetBlockRange", chain_of(&blocks))]);
+        let (server, _) = answering(script(), SOON).await;
+        assert_eq!(server.blocks(asked.clone()).await.unwrap().len(), 32);
+        assert_eq!(server.hashes(asked.clone()).await.unwrap().len(), 32);
 
-        blocks.push(block(4_200_008));
+        blocks.push(block(4_200_032));
         let (server, _) = answering(unended(&blocks), SOON / 2).await;
-        let more = soon(server.blocks(4_200_000..=4_200_009)).await;
+        let more = soon(server.blocks(asked.clone())).await;
         assert_eq!(more.unwrap_err(), SourceError::TooMuch);
+        let more = soon(server.hashes(asked)).await;
+        assert_eq!(more.unwrap_err(), SourceError::TooMuch);
+    }
+
+    #[tokio::test]
+    async fn a_message_with_more_than_a_block_can_have_is_not_read() {
+        let at = 4_200_000..=4_200_000;
+        for (bytes, read) in [(MESSAGE, true), (MESSAGE + 1, false)] {
+            let script = Script::from([("GetBlockRange", chain_of(&[sized(4_200_000, bytes)]))]);
+            let (server, _) = answering(script, SOON).await;
+            let blocks = server.blocks(at.clone()).await;
+            assert_eq!(blocks.is_ok(), read, "{bytes}: {:?}", blocks.err());
+            let hashes = server.hashes(at.clone()).await;
+            assert_eq!(hashes.is_ok(), read, "{bytes}: {hashes:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_with_more_transactions_than_a_block_can_have_is_refused() {
+        let at = 4_200_000..=4_200_000;
+        for (count, read) in [(27_000, true), (27_001, false)] {
+            let mut full = block(4_200_000);
+            full.vtx = vec![CompactTx::default(); count];
+            for transaction in &mut full.vtx {
+                transaction.txid = vec![7; TXID_BYTES];
+            }
+            let script = Script::from([("GetBlockRange", chain_of(&[full]))]);
+            let (server, _) = answering(script, SOON).await;
+            let hashes = server.hashes(at.clone()).await;
+            let kept = hashes.map(|hashes| hashes.len());
+            let expected = if read {
+                Ok(1)
+            } else {
+                Err(SourceError::Answer("transactions of a block"))
+            };
+            assert_eq!(kept, expected, "{count}");
+        }
     }
 
     #[tokio::test]

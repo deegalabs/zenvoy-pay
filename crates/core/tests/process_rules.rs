@@ -604,7 +604,11 @@ const WATCH_TEXTS: &[(&str, usize)] = &[
     ("status", 6),
     ("origin", 0),
     ("domain_name", 0),
-    ("max_decoding", 0),
+    ("max_decoding", 1),
+    ("let mut client = client.max_decoding_message_size(MAX_BLOCK_MESSAGE);\n", 1),
+    ("const MAX_BLOCK_MESSAGE: usize = 1024 * 1024;\n", 1),
+    ("const MAX_BLOCK_TRANSACTIONS: usize = 27_000;\n", 1),
+    ("if block.vtx.len() > MAX_BLOCK_TRANSACTIONS {\n                return Err(SourceError::Answer(\"transactions of a block\"));", 1),
     ("print", 0),
 ];
 
@@ -710,6 +714,16 @@ fn the_lightwalletd_client_has_the_reviewed_settings() {
         ("self.within(self.ask_blocks(", "(self.ask_blocks("),
         ("if kept.len() >= most {", "if false {"),
         ("if bytes > MAX_BYTES {", "if false {"),
+        (
+            "if block.vtx.len() > MAX_BLOCK_TRANSACTIONS {",
+            "if false {",
+        ),
+        ("(MAX_BLOCK_MESSAGE)", "(usize::MAX)"),
+        (
+            "MAX_BLOCK_MESSAGE: usize = 1024",
+            "MAX_BLOCK_MESSAGE: usize = 4096",
+        ),
+        ("= 27_000;", "= usize::MAX;"),
         (
             "_ => SourceError::Unavailable",
             "_ => SourceError::Answer(leak(status.message()))",
