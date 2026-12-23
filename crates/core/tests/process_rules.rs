@@ -196,12 +196,15 @@ const NETWORK_USES: &[(&str, &[&str])] = &[
 /// if it can open a connection, its name goes into `NETWORK_NAMES` too.
 const DEPENDENCIES: &[&str] = &[
     "anyhow",
+    "base64",
     "bsc_settle",
     "clap",
     "hex",
     "orchard",
     "pay_core",
+    "rand",
     "reqwest",
+    "rusqlite",
     "rustix",
     "rustls",
     "secp256k1",

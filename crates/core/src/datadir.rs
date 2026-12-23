@@ -1,0 +1,499 @@
+//! The directory that holds the database files of this service.
+//!
+//! A SQLite library reads a database file and the `-wal` file beside it as they are, so a file that
+//! another user can write is input from that user. Every database of this workspace is therefore opened
+//! through a [`DataDir`]: a directory of the user of this process, mode 0700, that holds regular files of
+//! that user only. Holding one is also the lock: a second process, or a command run beside the service,
+//! does not get the same directory.
+//!
+//! The path is made absolute and the links in its parents are followed once, when the directory is
+//! opened; the directory itself may not be a link. What this does not see: a parent directory that
+//! another user can rename. Name a path whose parents belong to root or to the service user.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{FlockOperation, OFlags};
+
+/// Why a data directory was refused. It does not name the path: the caller says which one it opened.
+#[derive(Debug, thiserror::Error)]
+pub enum DataDirError {
+    #[error("cannot read the data directory: {0}")]
+    Io(#[from] io::Error),
+    #[error("the data directory is not a directory")]
+    NotADirectory,
+    #[error("the data directory belongs to user {0}, not to the user of this process")]
+    Owner(u32),
+    #[error("the data directory has mode {0:04o}; it must be 0700")]
+    Mode(u32),
+    #[error("the data directory is in use by another process or command")]
+    InUse,
+    #[error("`{0}` in the data directory is not a regular file")]
+    NotAFile(String),
+    #[error("`{0}` in the data directory belongs to user {1}, not to the user of this process")]
+    FileOwner(String, u32),
+    #[error("`{0}` in the data directory has mode {1:04o}; only its owner may write it")]
+    FileMode(String, u32),
+    #[error("`{0}` in the data directory has a second name: a hard link")]
+    Linked(String),
+    #[error("the path of the data directory no longer leads to the directory this process holds")]
+    Moved,
+    #[error("`{0}` is not the name of a file in the data directory")]
+    Name(String),
+}
+
+/// A checked directory, held by this process alone until the value is dropped.
+#[derive(Debug)]
+pub struct DataDir {
+    path: PathBuf,
+    uid: u32,
+    /// The open directory. The lock is on it, so it ends with the process.
+    held: File,
+}
+
+impl DataDir {
+    /// Checks the directory and what is in it, and takes it for this process. It is not created here.
+    pub fn open(path: &Path) -> Result<Self, DataDirError> {
+        Self::open_owned_by(path, rustix::process::geteuid().as_raw())
+    }
+
+    fn open_owned_by(path: &Path, uid: u32) -> Result<Self, DataDirError> {
+        let path = settled(path)?;
+        // NOFOLLOW: a link in place of the directory is refused, whoever made it.
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let held = match OpenOptions::new()
+            .read(true)
+            .custom_flags(flags.bits() as i32)
+            .open(&path)
+        {
+            Ok(held) => held,
+            Err(e) if is_not_a_directory(&e) => return Err(DataDirError::NotADirectory),
+            Err(e) => return Err(e.into()),
+        };
+        // Checked on the open directory, so what was checked is what is locked.
+        let meta = held.metadata()?;
+        if !meta.is_dir() {
+            return Err(DataDirError::NotADirectory);
+        }
+        if meta.uid() != uid {
+            return Err(DataDirError::Owner(meta.uid()));
+        }
+        let mode = meta.mode() & 0o7777;
+        if mode != 0o700 {
+            return Err(DataDirError::Mode(mode));
+        }
+        match rustix::fs::flock(&held, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => return Err(DataDirError::InUse),
+            Err(e) => return Err(io::Error::from(e).into()),
+        }
+        let dir = Self { path, uid, held };
+        dir.check_files()?;
+        Ok(dir)
+    }
+
+    /// Checks again what is in the directory. Call it after files were put there by anything other
+    /// than a database library, a restored backup for one, and before they are opened.
+    pub fn check_files(&self) -> Result<(), DataDirError> {
+        // The files are opened by path, and the lock is on the open directory: they must be the same.
+        let (held, named) = (self.held.metadata()?, std::fs::symlink_metadata(&self.path));
+        let same =
+            |named: std::fs::Metadata| (named.dev(), named.ino()) == (held.dev(), held.ino());
+        if !named.is_ok_and(same) {
+            return Err(DataDirError::Moved);
+        }
+        for entry in std::fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Of the entry itself: a link is refused, wherever it points.
+            let meta = match std::fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                // A database library removes its own journal while this reads the list.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if !meta.is_file() {
+                return Err(DataDirError::NotAFile(name));
+            }
+            // A file with a second name can be written through a directory nobody checked or holds.
+            // A file with no name is one that its owner is removing.
+            if has_second_name(meta.nlink()) {
+                return Err(DataDirError::Linked(name));
+            }
+            if meta.uid() != self.uid {
+                return Err(DataDirError::FileOwner(name, meta.uid()));
+            }
+            let mode = meta.mode() & 0o7777;
+            if mode & 0o7022 != 0 {
+                return Err(DataDirError::FileMode(name, mode));
+            }
+        }
+        Ok(())
+    }
+
+    /// The path of a file of this directory. `name` is one file name, not a path.
+    pub fn file(&self, name: &str) -> Result<PathBuf, DataDirError> {
+        let plain = !name.is_empty()
+            && !name.starts_with('.')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        if !plain {
+            return Err(DataDirError::Name(name.to_owned()));
+        }
+        Ok(self.path.join(name))
+    }
+
+    /// Makes a file that was created, renamed or removed in the directory last through a power cut.
+    pub fn sync(&self) -> io::Result<()> {
+        self.held.sync_all()
+    }
+}
+
+/// The path as it is used from here on: absolute, without `.` and without a `/` at its end, and with
+/// the links of its parents followed. The last part is left as it is, for the open to refuse a link.
+/// An absolute path is also never read as anything other than a path by a database library.
+fn settled(path: &Path) -> io::Result<PathBuf> {
+    let path: PathBuf = std::path::absolute(path)?.components().collect();
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
+        _ => path.canonicalize(),
+    }
+}
+
+fn is_not_a_directory(error: &io::Error) -> bool {
+    let errno = error
+        .raw_os_error()
+        .map(rustix::io::Errno::from_raw_os_error);
+    // LOOP: the last part of the path is a link.
+    matches!(
+        errno,
+        Some(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP)
+    )
+}
+
+/// Whether a file with this many names has one more than its own.
+fn has_second_name(names: u64) -> bool {
+    names > 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_has_a_second_name_from_two_names_on() {
+        assert!(!has_second_name(0));
+        assert!(!has_second_name(1));
+        assert!(has_second_name(2));
+    }
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn dir(mode: u32) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+        dir
+    }
+
+    fn own() -> u32 {
+        rustix::process::geteuid().as_raw()
+    }
+
+    /// A file as a database library makes it under the usual umask, whatever the umask of the test.
+    fn put(path: &Path) {
+        fs::write(path, b"").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn a_private_directory_with_own_files_is_opened() {
+        let tmp = dir(0o700);
+        for name in [
+            "invoices.sqlite",
+            "invoices.sqlite-wal",
+            "invoices.sqlite-shm",
+        ] {
+            put(&tmp.path().join(name));
+        }
+        let opened = DataDir::open(tmp.path()).unwrap();
+        let path = opened.file("invoices.sqlite").unwrap();
+        let real = tmp.path().canonicalize().unwrap();
+        assert_eq!(path, real.join("invoices.sqlite"));
+    }
+
+    #[test]
+    fn a_mode_other_than_0700_is_refused() {
+        for mode in [
+            0o750, 0o705, 0o770, 0o707, 0o755, 0o777, 0o1700, 0o2700, 0o500,
+        ] {
+            let tmp = dir(mode);
+            match DataDir::open(tmp.path()) {
+                Err(DataDirError::Mode(got)) => assert_eq!(got, mode),
+                other => panic!("{mode:o}: {other:?}"),
+            }
+            // So that the directory can be removed.
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_directory_of_another_user_is_refused() {
+        let tmp = dir(0o700);
+        assert!(DataDir::open_owned_by(tmp.path(), own()).is_ok());
+        let other = DataDir::open_owned_by(tmp.path(), own() + 1);
+        assert!(matches!(other, Err(DataDirError::Owner(uid)) if uid == own()));
+    }
+
+    /// `open` itself compares with the user of this process, not with the directory's own owner.
+    #[test]
+    fn open_refuses_a_directory_this_process_does_not_own() {
+        let tmp = dir(0o700);
+        let (path, owner) = if rustix::process::geteuid().is_root() {
+            std::os::unix::fs::chown(tmp.path(), Some(1), None).unwrap();
+            (tmp.path().to_owned(), 1)
+        } else {
+            // A directory of root that every user may open, so that the owner is what refuses.
+            let path = PathBuf::from("/");
+            let owner = fs::metadata(&path).unwrap().uid();
+            (path, owner)
+        };
+        assert_ne!(owner, own());
+        match DataDir::open(&path) {
+            Err(DataDirError::Owner(uid)) => assert_eq!(uid, owner),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_file_or_a_link_in_place_of_the_directory_is_refused() {
+        let tmp = dir(0o700);
+        let file = tmp.path().join("file");
+        fs::write(&file, b"").unwrap();
+        assert!(matches!(
+            DataDir::open(&file),
+            Err(DataDirError::NotADirectory)
+        ));
+        let real = dir(0o700);
+        let link = tmp.path().join("link");
+        symlink(real.path(), &link).unwrap();
+        assert!(matches!(
+            DataDir::open(&link),
+            Err(DataDirError::NotADirectory)
+        ));
+        let missing = tmp.path().join("missing");
+        assert!(matches!(DataDir::open(&missing), Err(DataDirError::Io(_))));
+
+        // The link is refused however its name is written.
+        for written in ["link/", "link/.", "link//", "./link/./"] {
+            let path = format!("{}/{written}", tmp.path().display());
+            assert!(
+                matches!(
+                    DataDir::open(Path::new(&path)),
+                    Err(DataDirError::NotADirectory)
+                ),
+                "{written}"
+            );
+        }
+        // The directory itself is opened under the same spellings.
+        for written in ["", "/", "/.", "/./"] {
+            let path = format!("{}{written}", real.path().display());
+            let opened = DataDir::open(Path::new(&path)).unwrap();
+            let file = opened.file("invoices.sqlite").unwrap();
+            let real = real.path().canonicalize().unwrap();
+            assert_eq!(file, real.join("invoices.sqlite"), "{written}");
+        }
+    }
+
+    /// A link in a parent is followed once, at the open: every later path goes through the real
+    /// directory.
+    #[test]
+    fn a_link_in_a_parent_is_followed_once() {
+        let tmp = dir(0o700);
+        let real = dir(0o700);
+        fs::create_dir(real.path().join("data")).unwrap();
+        fs::set_permissions(real.path().join("data"), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(real.path(), tmp.path().join("parent")).unwrap();
+        let opened = DataDir::open(&tmp.path().join("parent/data")).unwrap();
+        let file = opened.file("invoices.sqlite").unwrap();
+        let real = real.path().canonicalize().unwrap();
+        assert_eq!(file, real.join("data/invoices.sqlite"));
+    }
+
+    /// A relative path is fixed when the directory is opened, and a name that a database library
+    /// would read as an address of another kind is a directory like any other.
+    #[test]
+    fn a_relative_path_is_made_absolute_once() {
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let made = tempfile::Builder::new()
+            .prefix("file:")
+            .tempdir_in(".")
+            .unwrap();
+        fs::set_permissions(made.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let name = made.path().file_name().unwrap().to_owned();
+        assert!(name.to_str().unwrap().starts_with("file:"));
+        let opened = DataDir::open(Path::new(&name)).unwrap();
+        let file = opened.file("invoices.sqlite").unwrap();
+        assert!(file.is_absolute());
+        assert_eq!(file, here.join(&name).join("invoices.sqlite"));
+    }
+
+    #[test]
+    fn a_database_file_that_is_a_link_a_directory_or_a_pipe_is_refused() {
+        for name in [
+            "invoices.sqlite",
+            "invoices.sqlite-wal",
+            "invoices.sqlite-shm",
+        ] {
+            let elsewhere = dir(0o700);
+            let target = elsewhere.path().join("target");
+            fs::write(&target, b"").unwrap();
+
+            let tmp = dir(0o700);
+            symlink(&target, tmp.path().join(name)).unwrap();
+            let refused = DataDir::open(tmp.path());
+            assert!(matches!(refused, Err(DataDirError::NotAFile(n)) if n == name));
+
+            let tmp = dir(0o700);
+            fs::create_dir(tmp.path().join(name)).unwrap();
+            let refused = DataDir::open(tmp.path());
+            assert!(matches!(refused, Err(DataDirError::NotAFile(n)) if n == name));
+
+            let tmp = dir(0o700);
+            let pipe = tmp.path().join(name);
+            let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+            rustix::fs::mknodat(rustix::fs::CWD, &pipe, rustix::fs::FileType::Fifo, mode, 0)
+                .unwrap();
+            let refused = DataDir::open(tmp.path());
+            assert!(matches!(refused, Err(DataDirError::NotAFile(n)) if n == name));
+        }
+    }
+
+    #[test]
+    fn a_database_file_of_another_user_is_refused() {
+        for name in [
+            "invoices.sqlite",
+            "invoices.sqlite-wal",
+            "invoices.sqlite-shm",
+        ] {
+            let tmp = dir(0o700);
+            put(&tmp.path().join(name));
+            // The directory passes for a user who owns it, and its file does not: asked through the
+            // function that takes the user, as for a secret file.
+            let held = DataDir {
+                path: tmp.path().to_owned(),
+                uid: own() + 1,
+                held: File::open(tmp.path()).unwrap(),
+            };
+            let refused = held.check_files();
+            assert!(
+                matches!(refused, Err(DataDirError::FileOwner(n, uid)) if n == name && uid == own())
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_that_others_may_write_is_refused() {
+        for mode in [0o660, 0o606, 0o666, 0o4600, 0o2600] {
+            let tmp = dir(0o700);
+            let path = tmp.path().join("invoices.sqlite-wal");
+            fs::write(&path, b"").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            match DataDir::open(tmp.path()) {
+                Err(DataDirError::FileMode(_, got)) => assert_eq!(got, mode),
+                other => panic!("{mode:o}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn files_put_there_later_are_checked_when_asked() {
+        let tmp = dir(0o700);
+        let opened = DataDir::open(tmp.path()).unwrap();
+        assert!(opened.check_files().is_ok());
+        symlink("/etc/passwd", tmp.path().join("invoices.sqlite")).unwrap();
+        assert!(matches!(
+            opened.check_files(),
+            Err(DataDirError::NotAFile(_))
+        ));
+    }
+
+    /// A database file with a second name, as `cp -al` makes for a quick copy, would be written from
+    /// two directories under two locks.
+    #[test]
+    fn a_file_with_a_second_name_is_refused() {
+        let tmp = dir(0o700);
+        let other = dir(0o700);
+        let file = tmp.path().join("invoices.sqlite");
+        put(&file);
+        fs::hard_link(&file, other.path().join("invoices.sqlite")).unwrap();
+        for at in [tmp.path(), other.path()] {
+            let refused = DataDir::open(at);
+            assert!(
+                matches!(refused, Err(DataDirError::Linked(n)) if n == "invoices.sqlite"),
+                "{at:?}"
+            );
+        }
+        fs::remove_file(other.path().join("invoices.sqlite")).unwrap();
+        assert!(DataDir::open(tmp.path()).is_ok());
+    }
+
+    /// The lock is on the directory that was opened. When its path leads elsewhere, the files of the
+    /// path are not the files that are held.
+    #[test]
+    fn a_directory_moved_away_under_its_holder_is_noticed() {
+        let tmp = dir(0o700);
+        let at = tmp.path().join("data");
+        let make = || {
+            fs::create_dir(&at).unwrap();
+            fs::set_permissions(&at, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        make();
+        let opened = DataDir::open(&at).unwrap();
+        assert!(opened.check_files().is_ok());
+        fs::rename(&at, tmp.path().join("moved")).unwrap();
+        assert!(matches!(opened.check_files(), Err(DataDirError::Moved)));
+        make();
+        assert!(matches!(opened.check_files(), Err(DataDirError::Moved)));
+        // Back in its place it is the held directory again.
+        fs::remove_dir(&at).unwrap();
+        fs::rename(tmp.path().join("moved"), &at).unwrap();
+        assert!(opened.check_files().is_ok());
+    }
+
+    #[test]
+    fn a_directory_is_held_by_one_opener_at_a_time() {
+        let tmp = dir(0o700);
+        let first = DataDir::open(tmp.path()).unwrap();
+        assert!(matches!(
+            DataDir::open(tmp.path()),
+            Err(DataDirError::InUse)
+        ));
+        drop(first);
+        assert!(DataDir::open(tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn only_a_plain_file_name_gives_a_path() {
+        let tmp = dir(0o700);
+        let opened = DataDir::open(tmp.path()).unwrap();
+        for name in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "/etc/passwd",
+            ".hidden",
+            "a b",
+            "a\0b",
+        ] {
+            assert!(
+                matches!(opened.file(name), Err(DataDirError::Name(_))),
+                "{name:?}"
+            );
+        }
+    }
+}

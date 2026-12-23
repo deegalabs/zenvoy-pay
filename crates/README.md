@@ -2,9 +2,9 @@
 
 | Directory | What it is for | State |
 |---|---|---|
-| `core` (`pay-core`) | what more than one crate needs: chain parameters, the invoice states, the settlement trait, the secret file loader, the TLS provider | written |
+| `core` (`pay-core`) | what more than one crate needs: chain parameters, the invoice states, the settlement trait, the secret file loader, the TLS provider, the checked data directory, the rate | written |
 | `bsc-settle` | the settlement adapter for BNB Smart Chain; the only crate that may use EVM code | written |
-| `facilitator` | the service: invoices, verification, serve once, the payout queue | only the command `check`, for the settler key, the BSC node and the contract |
+| `facilitator` | the service: invoices, verification, serve once, the payout queue | the command `check`, for the settler key, the BSC node and the contract; the database, merchants and issuing an invoice as a library, with no command or API yet |
 | `zcash-watch` | view-only Zcash scanning and memo reading | empty |
 | `merchant-client` | canonical bytes of the request digest and of the API MAC | empty |
 | `merchant` | the merchant command, with the reverse proxy `merchant serve` | prints "not implemented yet" |

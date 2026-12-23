@@ -224,3 +224,35 @@ fn deadlines_follow_the_vectors() {
         assert_eq!(open, is(&row, "open"), "{row}");
     }
 }
+
+#[test]
+fn the_payout_of_an_amount_follows_the_rate_vectors() {
+    use pay_core::rate::{Rate, RateError};
+
+    let file = vectors("rate");
+    let case = |v: &Value| {
+        let rate: Rate = text(&v["units_per_zec"]).parse().unwrap();
+        let zatoshis: u64 = text(&v["zatoshis"]).parse().unwrap();
+        rate.payout_units(zatoshis)
+    };
+    let paid = file["payout"].as_array().unwrap();
+    let refused = file["refused"].as_array().unwrap();
+    assert!(paid.len() >= 10 && refused.len() >= 8);
+    for v in paid {
+        let units = case(v).map(|units| units.to_string());
+        assert_eq!(units, Ok(text(&v["expected"])), "{v}");
+    }
+    let mut reasons = BTreeSet::new();
+    for v in refused {
+        let reason = match case(v) {
+            Err(RateError::ZeroAmount) => "zero_amount",
+            Err(RateError::AmountTooLarge) => "amount_too_large",
+            Err(RateError::ZeroPayout) => "zero_payout",
+            Err(RateError::PayoutTooLarge) => "payout_too_large",
+            Ok(units) => panic!("{v} pays {units}"),
+        };
+        assert_eq!(reason, text(&v["reason"]), "{v}");
+        reasons.insert(reason);
+    }
+    assert_eq!(reasons.len(), 4, "a reason has no vector");
+}

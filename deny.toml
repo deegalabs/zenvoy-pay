@@ -11,7 +11,7 @@ all-features = false
 ignore = [
   # Bundled SQLite < 3.54 (CVE-2026-119375): needs a crafted database and -wal pair that the victim
   # opens. The fix needs zcash_client_sqlite to move to libsqlite3-sys >= 0.39.
-  { id = "RUSTSEC-2026-0459", reason = "no code of this service opens a database yet; when it does, it will open only files it created, in a 0700 directory of its own OS user; awaiting zcash_client_sqlite" },
+  { id = "RUSTSEC-2026-0459", reason = "database files are opened only through pay_core::datadir: a directory of the service's own OS user, mode 0700, holding regular files of that user that no one else may write, and held by one process; a file that this user copies in is trusted; awaiting zcash_client_sqlite" },
 ]
 
 [licenses]

@@ -5,6 +5,8 @@
 //! written anywhere else, when an address is written outside the records it lists, or when a main
 //! network is named.
 
+use crate::rate::{Rate, RateError};
+
 /// Every network-dependent value. Non-exhaustive, so another crate cannot build one from
 /// parts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +15,8 @@ pub struct ChainParams {
     pub zcash: ZcashParams,
     pub settlement: SettlementParams,
     pub invoice: InvoiceParams,
+    /// The fixed payout rate. An issued invoice keeps the rate it was issued with.
+    pub rate: Rate,
 }
 
 /// The chain the payer pays on.
@@ -43,6 +47,9 @@ pub struct SettlementParams {
     /// to the contract, not to the token. `None` on a chain without one.
     pub token: Option<[u8; 20]>,
     pub token_decimals: u8,
+    /// What the contract was deployed to pay per day at most, in the smallest units of the token. A
+    /// copy: the contract's owner can change the contract's value, and this one does not follow.
+    pub daily_cap: u128,
 }
 
 /// The one source of the invoice clocks. Heights are derived, never stored as constants.
@@ -131,13 +138,22 @@ pub const TESTNET: ChainParams = ChainParams {
         contract: Some(address("4E4fB71156Fbe863531fc77B44da4071dC87a283")),
         token: Some(address("DD1e1664dC44E4B09F085fF0932fa17836b18cF5")),
         token_decimals: 18,
+        daily_cap: 100 * TOKEN,
     },
     invoice: InvoiceParams {
         max_timeout_secs: 300,
         margin_blocks: 120,
         client_retry_window_secs: 120,
     },
+    rate: Rate::per_zec(50 * TOKEN),
 };
+
+/// One whole token of the testnet deployment, in its smallest units.
+const TOKEN: u128 = 10u128.pow(18);
+
+/// A merchant's most per day is at most one part in this many of the contract's day
+/// ([`ChainParams::merchant_daily_cap_fits`]).
+const MERCHANT_DAYS_PER_CONTRACT_DAY: u128 = 4;
 
 /// Chain id of a development node on this machine (`anvil`). An adapter may sign for it in tests; no
 /// network uses it.
@@ -190,6 +206,26 @@ impl ChainParams {
         now_ms < self.payment_closes_at_ms(issued_ms)
     }
 
+    /// The payout for `zatoshis` at the rate of today, as the decimal text of the smallest units of the
+    /// payout token.
+    pub fn payout_amount(&self, zatoshis: u64) -> Result<String, RateError> {
+        self.rate
+            .payout_units(zatoshis)
+            .map(|units| units.to_string())
+    }
+
+    /// Whether a merchant may be given `zatoshis` as the most it is paid for per day: the payout of
+    /// it is at most a quarter of what the contract pays in its day. The days of a merchant and the
+    /// day of the contract do not start at the same moment, so two days of one merchant can fall into
+    /// one of the contract; half of that day then stays for the others. The cap counts payouts, not
+    /// invoices that were issued and never paid. This guards a merchant record against a wrong
+    /// number; it knows the contract's value only as deployed.
+    pub fn merchant_daily_cap_fits(&self, zatoshis: u64) -> bool {
+        self.rate
+            .payout_units(zatoshis)
+            .is_ok_and(|units| units <= self.settlement.daily_cap / MERCHANT_DAYS_PER_CONTRACT_DAY)
+    }
+
     fn blocks_for(&self, secs: u32) -> u32 {
         secs.div_ceil(self.zcash.block_target_secs)
     }
@@ -207,6 +243,55 @@ mod tests {
         assert_eq!(TESTNET.zcash.lightwalletd, "https://testnet.zec.rocks:443");
         assert_eq!(TESTNET.settlement.chain_id, 97);
         assert_eq!(TESTNET.settlement.token_decimals, 18);
+        assert_eq!(TESTNET.settlement.daily_cap, 100_000_000_000_000_000_000);
+        assert_eq!(TESTNET.rate.to_string(), "50000000000000000000");
+    }
+
+    #[test]
+    fn a_merchant_cap_is_a_quarter_of_the_contract_day_at_most() {
+        // 0.5 ZEC pays 25 tokens, a quarter of the 100 of the contract's day.
+        assert!(TESTNET.merchant_daily_cap_fits(1));
+        assert!(TESTNET.merchant_daily_cap_fits(50_000_000));
+        assert!(!TESTNET.merchant_daily_cap_fits(50_000_001));
+        assert!(!TESTNET.merchant_daily_cap_fits(100_000_000));
+        assert!(!TESTNET.merchant_daily_cap_fits(200_000_000));
+        assert!(!TESTNET.merchant_daily_cap_fits(0));
+        assert!(!TESTNET.merchant_daily_cap_fits(u64::MAX));
+
+        // Two full days of one merchant inside one day of the contract leave half of it.
+        let two_days = 2 * TESTNET.rate.payout_units(50_000_000).unwrap();
+        assert_eq!(two_days, TESTNET.settlement.daily_cap / 2);
+    }
+
+    /// The same number of zatoshis is another payout at another rate, and the contract's day is
+    /// counted in the payout token.
+    #[test]
+    fn a_merchant_cap_is_measured_at_the_rate_and_the_contract_day_given() {
+        let mut dearer = TESTNET;
+        dearer.rate = Rate::per_zec(2 * 50_000_000_000_000_000_000);
+        assert!(dearer.merchant_daily_cap_fits(25_000_000));
+        assert!(!dearer.merchant_daily_cap_fits(25_000_001));
+        assert!(!dearer.merchant_daily_cap_fits(50_000_000));
+
+        let mut smaller = TESTNET;
+        smaller.settlement.daily_cap /= 2;
+        assert!(smaller.merchant_daily_cap_fits(25_000_000));
+        assert!(!smaller.merchant_daily_cap_fits(25_000_001));
+    }
+
+    #[test]
+    fn the_payout_amount_is_the_text_of_the_rate_conversion() {
+        assert_eq!(
+            TESTNET.payout_amount(123_456_789).unwrap(),
+            "61728394500000000000"
+        );
+        let mut cheaper = TESTNET;
+        cheaper.rate = Rate::per_zec(3_000_000_000_000_000_000);
+        assert_eq!(
+            cheaper.payout_amount(123_456_789).unwrap(),
+            "3703703670000000000"
+        );
+        assert!(TESTNET.payout_amount(0).is_err());
     }
 
     #[test]
@@ -227,15 +312,27 @@ mod tests {
     /// reach depth k and for the client to present it.
     #[test]
     fn nonce_lifetime_covers_the_timeout_and_the_confirmations() {
-        let InvoiceParams {
-            max_timeout_secs: timeout,
-            client_retry_window_secs: retry,
-            ..
-        } = TESTNET.invoice;
-        let spacing = TESTNET.zcash.block_target_secs;
-        let deadline = TESTNET.payment_deadline(0);
-        let after = TESTNET.nonce_lifetime(0) - deadline;
-        assert!(deadline * spacing >= timeout);
-        assert!(after * spacing >= timeout + retry + TESTNET.zcash.confirmations * spacing);
+        for timeout in [
+            TESTNET.invoice.max_timeout_secs,
+            1,
+            24,
+            25,
+            26,
+            60,
+            299,
+            301,
+            3_600,
+        ] {
+            let mut p = TESTNET;
+            p.invoice.max_timeout_secs = timeout;
+            let retry = p.invoice.client_retry_window_secs;
+            let (spacing, k) = (p.zcash.block_target_secs, p.zcash.confirmations);
+            let deadline = p.payment_deadline(0);
+            let after = p.nonce_lifetime(0) - deadline;
+            assert!(deadline >= timeout.div_ceil(spacing) + p.invoice.margin_blocks);
+            assert!(deadline * spacing >= timeout);
+            assert!(after >= (timeout + retry).div_ceil(spacing) + k);
+            assert!(after * spacing >= timeout + retry + k * spacing);
+        }
     }
 }

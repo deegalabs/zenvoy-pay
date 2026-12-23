@@ -1,0 +1,28 @@
+{
+  "comment": "Payout for an amount in zatoshis at a fixed rate: floor(zatoshis * units_per_zec / 100000000), in the smallest units of the payout token. Every number is decimal text. An amount of zero, an amount above 21 million ZEC, a payout that rounds down to zero and a product of zatoshis and rate above 2^128 - 1 are refused.",
+  "payout": [
+    { "units_per_zec": "50000000000000000000", "zatoshis": "1", "expected": "500000000000" },
+    { "units_per_zec": "50000000000000000000", "zatoshis": "100000000", "expected": "50000000000000000000" },
+    { "units_per_zec": "50000000000000000000", "zatoshis": "123456789", "expected": "61728394500000000000" },
+    { "units_per_zec": "50000000000000000000", "zatoshis": "2100000000000000", "expected": "1050000000000000000000000000" },
+    { "units_per_zec": "3", "zatoshis": "33333334", "expected": "1" },
+    { "units_per_zec": "3", "zatoshis": "66666666", "expected": "1" },
+    { "units_per_zec": "3", "zatoshis": "66666667", "expected": "2" },
+    { "units_per_zec": "100000000", "zatoshis": "7", "expected": "7" },
+    { "units_per_zec": "99999999", "zatoshis": "100000000", "expected": "99999999" },
+    { "units_per_zec": "99999999", "zatoshis": "199999999", "expected": "199999997" },
+    { "units_per_zec": "162039222343304030220654", "zatoshis": "2100000000000000", "expected": "3402823669209384634633734000000" },
+    { "units_per_zec": "340282366920938463463374607431768211455", "zatoshis": "1", "expected": "3402823669209384634633746074317" }
+  ],
+  "refused": [
+    { "units_per_zec": "50000000000000000000", "zatoshis": "0", "reason": "zero_amount" },
+    { "units_per_zec": "50000000000000000000", "zatoshis": "2100000000000001", "reason": "amount_too_large" },
+    { "units_per_zec": "50000000000000000000", "zatoshis": "18446744073709551615", "reason": "amount_too_large" },
+    { "units_per_zec": "3", "zatoshis": "33333333", "reason": "zero_payout" },
+    { "units_per_zec": "0", "zatoshis": "100000000", "reason": "zero_payout" },
+    { "units_per_zec": "99999999", "zatoshis": "1", "reason": "zero_payout" },
+    { "units_per_zec": "162039222343304030220655", "zatoshis": "2100000000000000", "reason": "payout_too_large" },
+    { "units_per_zec": "340282366920938463463374607431768211455", "zatoshis": "2", "reason": "payout_too_large" },
+    { "units_per_zec": "170141183460469231731687303715884105728", "zatoshis": "2", "reason": "payout_too_large" }
+  ]
+}
