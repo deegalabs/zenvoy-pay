@@ -103,6 +103,11 @@ pub fn next_size(size: u32, done: &Result<Progress, SyncError>) -> u32 {
 /// handed back when that thread ended in a panic; a caller that drops the future before its end has
 /// no wallet either. In both cases the wallet is opened again from its file, where a scan and a
 /// rewind are stored whole or not at all.
+///
+/// Dropping the future does not stop that thread: it may still be writing to the file. Wait for it
+/// before the wallet is opened again. A caller that may have to stop waiting runs the step in a task
+/// of its own (`tokio::spawn`), keeps the handle and awaits it, and neither drops nor aborts the
+/// step.
 pub async fn sync_step<F: BlockFeed>(
     wallet: Wallet,
     feed: &F,

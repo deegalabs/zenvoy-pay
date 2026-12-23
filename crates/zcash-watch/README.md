@@ -9,7 +9,7 @@ here. It is a library: the service does not call it yet, and no command runs it.
 |---|---|
 | `Wallet` | the wallet database `wallet.sqlite` in the data directory, kept by `zcash_client_sqlite`. It says how far it has scanned and which transactions pay one of its accounts: an id and a height, nothing else |
 | `Lightwalletd` | the one client of a lightwalletd server, over TLS: the tip, one transaction, the mempool, the state an account starts from, and the blocks, states and block hashes of a sync |
-| `sync_step` | brings a wallet nearer to the tip: asks for at most 100 blocks, checks them, scans them, and takes the wallet back when its last blocks were replaced |
+| `sync_step` | brings a wallet nearer to the tip: asks for at most 99 blocks, checks them, scans them, and takes the wallet back when its last blocks were replaced |
 | `check` | the only way to blocks that `Wallet::scan` takes |
 | `load_viewing_key` | reads the unified full viewing key of one account from a file |
 | `read_payment` | what one transaction pays to one account, read from the bytes a server returned. It stores nothing, the memo included |
@@ -33,7 +33,9 @@ from the height stored there. The blocks of a step are stored together or not at
 stop at any point leaves a height to go on from: a stop between the search for the common block and the rewind
 changes nothing, and the next step searches again. `sync_step` takes the wallet and hands it back. When its
 thread ends in a panic, or the caller drops the step before its end, there is no wallet to hand back: open it
-again. The caller keeps its own cursor for `detected_since`.
+again. A dropped step may still be writing in its thread, so a caller that may stop waiting runs the step in a task
+of its own and awaits the handle of that task before it opens the wallet. The caller keeps its own cursor for
+`detected_since`.
 
 `detected_since` lists what is true now. A reorganisation of the chain can place a transaction at a height that
 was scanned before, move one that was listed to another height, or take a listed one out of the chain. A caller
@@ -50,28 +52,44 @@ One step asks for the tip, for the state of the chain at the last block the wall
 after it. Before the wallet sees them:
 
 - the state has to be of the test network and of that height, with the block hash and the three note trees the
-  wallet holds there;
+  wallet holds there. Before the first scan the wallet holds neither, and the state has to have the note tree
+  sizes the account with the lowest birthday was imported with;
 - each block has the next height, names the hash of the block before it, and states note tree sizes that are the
   sizes before it plus its own outputs;
 - each hash, id, nullifier, commitment, key and ciphertext has the length of its type, and no header is there;
-- there are at most 100 blocks and 32 MiB of them. A block the server did not send yet is not an error: what came
-  is scanned.
+- no block has a transaction the wallet lists at the last block scanned or below;
+- there are at most 99 blocks and 32 MiB of them, each at most 1 MiB and 27,000 transactions. A block the server did
+  not send yet is not an error: what came is scanned.
+
+At the tip there is no block to ask for, and the state there is compared all the same. `at_tip` is set only after
+that.
 
 The hashes are statements of the server. The checks show that its answers are consistent with each other and with
 the wallet. They do not show which chain is the main one: proof of work is not checked.
 
-The first block after a birthday is anchored by the note trees, not by a stored hash: the wallet keeps no hash of
-the block before the birthday. That block has to follow the state the server gives, by its previous hash and by
-the tree sizes.
+Before the first scan the wallet has no hash of the block before the birthday. The first state is compared with the
+birthday by the sizes of the note trees only. Its hash, and what the trees hold, are the word of the server, as the
+birthday was. The first block has to follow that state, by its previous hash and by the tree sizes.
 
-When the last block of the wallet has another hash at the server, the step asks for the hashes of the 99 blocks
-below it, takes the wallet back to the highest one both have, and goes on from there. It does so once in a step,
-and for no other error. When none of the 99 is common (`DeepReorg`), or when an account was imported below blocks
-that were replaced since (`HashDifference`), the wallet is left as it is and does not go on: scan a new wallet
-file, as in "Scanning again". A server whose tip is below the wallet is reported and changes nothing.
+When the last block of the wallet has another hash at the server, the step asks for the hashes of the blocks below
+it, from the top down and at most 99, takes the wallet back to the highest one both have, and goes on from there. It
+does so once in a step, and for no other error. An answer without every hash that was asked is an error of that
+answer and changes nothing. A server whose tip is below the wallet is reported and changes nothing.
 
-When an answer is over a limit or late, `SyncError::wants_fewer` says so and `next_size` gives the size for the
-next step: half, down to one block, and twice as many again after a scan.
+These errors stop a wallet, which is left as it is:
+
+- `DeepReorg`: none of the 99 blocks is common;
+- `Rewind`: the library cannot go back to the common block any more;
+- `NoteTree`: the note trees at the last block are others than the wallet holds, under the same hash;
+- `FirstState`: the first state has other note tree sizes than the birthday;
+- `HashDifference` or `Rewind`, when an account was imported below blocks that were replaced since.
+
+When one of them comes again with an answer that is known to be good, the way out is the same for all: a new wallet
+file, with the accounts imported again, as in "Scanning again".
+
+When the answer with the blocks is over a limit or late, `SyncError::wants_fewer` says so and `next_size` gives the
+size for the next step: half, down to one block, and twice as many again after a scan. The search for the common
+block does not use that size: it makes its own questions smaller, down to one hash.
 
 ## The birthday of an account
 
@@ -80,7 +98,7 @@ found. Choose the height of a block before the first address of the account was 
 height only costs scan time, a higher one loses payments. `Lightwalletd::birthday` asks the server for the
 state of the chain at the end of the block before that height, and takes only a state of the test network at
 that block whose trees can be read. What the state holds is the word of that server: a state with empty trees
-is taken here, and the first block of the sync then has to state the sizes that follow from it. An account that
+is taken here, and the first state and the first block of the sync then have to agree with its sizes. An account that
 is in the wallet cannot be imported again, and neither can its key under another number.
 
 ## Scanning again
@@ -93,8 +111,11 @@ reached the tip.
 ## Limits
 
 - Nothing here compares two servers, and nothing repeats `sync_step`: the caller does.
-- A wallet is taken back at most 99 blocks.
-- The memory a step uses is not measured. The 32 MiB bound is on the encoded blocks, and decoded ones take more.
+- A wallet cannot go back further than 99 blocks. The library keeps what a rewind needs for about 100 blocks, so
+  after a rewind the wallet can go back less far until as many blocks are scanned again. When the chain was replaced
+  below that point, a new wallet file is needed.
+- The byte limits count encoded bytes. The decoded blocks take a multiple of that in memory, which was not measured
+  on real blocks.
 - `detected_since` returns every transaction above the cursor in one list.
 - The scan is tested with blocks made in the tests; the client is tested against local servers only. Test
   transactions are built in the tests and are not valid on any network.
