@@ -18,10 +18,8 @@ use zcash_client_backend::proto::service::{
     TreeState, TxFilter,
 };
 
+use crate::blocks::chain_state;
 use crate::source::{found, tip_height, ChainSource, Found, SourceError, TXID_BYTES};
-
-/// The name a server gives the test network in a state of the chain.
-const TEST_NETWORK_NAME: &str = "test";
 
 /// The most transactions read from one mempool answer. A server that sends more is not followed
 /// further: the deadline would end the call anyway, and the list is held in memory.
@@ -115,7 +113,7 @@ impl Lightwalletd {
                 })
                 .await
                 .map_err(refused)?;
-            birthday_at(state.into_inner(), before)
+            birthday_at(&state.into_inner(), before)
         })
         .await
     }
@@ -174,28 +172,13 @@ fn mempool_id(txid: &[u8], held: usize) -> Result<[u8; TXID_BYTES], SourceError>
     <[u8; TXID_BYTES]>::try_from(txid).map_err(|_| SourceError::Answer("transaction id"))
 }
 
-/// The birthday a state of the chain gives, when it is the state that was asked: of the test
-/// network, at the end of the block `asked`. A state of another height would start the scan of an
-/// account somewhere else than its owner chose.
-///
-/// Each tree is read before the library takes the state, which expects the trees of a chain: one
-/// with a right leaf or a parent has its left leaf. What the trees and the hash hold is the word of
-/// this server; nothing here compares it with anything.
-fn birthday_at(state: TreeState, asked: u32) -> Result<AccountBirthday, SourceError> {
-    if state.network != TEST_NETWORK_NAME || state.height != u64::from(asked) {
-        return Err(SourceError::Answer("tree state"));
-    }
-    let whole = state.sapling_tree().is_ok_and(|tree| {
-        tree.left().is_some() || (tree.right().is_none() && tree.parents().is_empty())
-    }) && state.orchard_tree().is_ok_and(|tree| {
-        tree.left().is_some() || (tree.right().is_none() && tree.parents().is_empty())
-    }) && state.ironwood_tree().is_ok_and(|tree| {
-        tree.left().is_some() || (tree.right().is_none() && tree.parents().is_empty())
-    });
-    if !whole {
-        return Err(SourceError::Answer("tree state"));
-    }
-    AccountBirthday::from_treestate(state, None).map_err(|_| SourceError::Answer("tree state"))
+/// The birthday a state of the chain gives, when it is the state that was asked. A state of another
+/// height would start the scan of an account somewhere else than its owner chose.
+fn birthday_at(state: &TreeState, asked: u32) -> Result<AccountBirthday, SourceError> {
+    Ok(AccountBirthday::from_parts(
+        chain_state(state, asked)?,
+        None,
+    ))
 }
 
 /// A refusal of the server or of the way to it. Its text is dropped: it can name the server.
@@ -350,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_birthday_of_another_height_or_network_is_refused() {
-        let birthday = birthday_at(state("test", 4_199_999), 4_199_999).unwrap();
+        let birthday = birthday_at(&state("test", 4_199_999), 4_199_999).unwrap();
         assert_eq!(u32::from(birthday.height()), 4_200_000);
         for (network, height) in [
             ("main", 4_199_999),
@@ -363,7 +346,7 @@ mod tests {
             ("test", 4_199_999 + (1 << 32)),
         ] {
             assert_eq!(
-                birthday_at(state(network, height), 4_199_999).unwrap_err(),
+                birthday_at(&state(network, height), 4_199_999).unwrap_err(),
                 SourceError::Answer("tree state"),
                 "{network} {height}"
             );

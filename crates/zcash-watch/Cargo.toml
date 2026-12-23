@@ -9,10 +9,11 @@ publish.workspace = true
 
 [dependencies]
 pay-core.workspace = true
+prost.workspace = true
 rand.workspace = true
 rusqlite = { workspace = true, features = ["bundled", "array"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 tonic.workspace = true
 zcash_client_backend.workspace = true
 zcash_client_sqlite.workspace = true
@@ -25,7 +26,6 @@ bytes.workspace = true
 h2.workspace = true
 http.workspace = true
 orchard.workspace = true
-prost.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tempfile.workspace = true

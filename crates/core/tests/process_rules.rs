@@ -228,6 +228,7 @@ const DEPENDENCIES: &[&str] = &[
     "hex",
     "hmac",
     "pay_core",
+    "prost",
     "rand",
     "reqwest",
     "rusqlite",

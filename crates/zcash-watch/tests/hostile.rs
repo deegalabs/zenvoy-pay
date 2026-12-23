@@ -21,16 +21,16 @@ use orchard::{Anchor, Proof};
 use pay_core::datadir::{DataDir, DataDirError};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use support::{
-    birthday, blocks, data_dir, key, key_text, memo, mode, put, state_before, transaction, Pool,
-    Transfer, HEIGHT,
+    birthday, blocks, data_dir, key, key_text, memo, mode, put, scan, transaction, Pool, Transfer,
+    HEIGHT,
 };
 use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_primitives::transaction::{Authorized as TxAuthorized, TransactionData};
 use zcash_protocol::consensus::{BlockHeight, BranchId, TEST_NETWORK};
 use zcash_protocol::value::ZatBalance;
 use zcash_watch::{
-    found, read_payment, tip_height, Found, Lightwalletd, PaymentError, Place, SourceError, Wallet,
-    WalletError, WalletScan, MEMO_BYTES, WALLET_FILE,
+    check, found, read_payment, tip_height, AccountKeys, Flaw, Found, Lightwalletd, PaymentError,
+    Place, SourceError, Wallet, WalletError, WalletScan, MEMO_BYTES, WALLET_FILE,
 };
 
 const TIP: u32 = HEIGHT + 10;
@@ -232,9 +232,7 @@ fn made_under_the_umask_of_the_caller() {
     let mut wallet = Wallet::open(&dir).unwrap();
     wallet.import(0, &key(1), &birthday(HEIGHT)).unwrap();
     let paid = transaction(Pool::Paid, &[to(1, 0, 1_000, "test")]);
-    wallet
-        .scan(&blocks(HEIGHT, &[&[&paid]]), &state_before(HEIGHT), 10)
-        .unwrap();
+    scan(&mut wallet, &blocks(HEIGHT, &[&[&paid]]));
     // While the wallet is open, with whatever the library keeps beside it.
     for name in names(path) {
         assert!(name.starts_with(WALLET_FILE), "{name}");
@@ -508,7 +506,8 @@ fn opened_by_another_process() {
 }
 
 /// Another connection holds the file for a moment. A question of the wallet waits for one that
-/// shuts everyone out; a write tells what it does against one that only reserved its own write.
+/// shuts everyone out. A write against one that only reserved its own write ends, with or without
+/// an error, and the wallet goes on afterwards.
 #[test]
 fn a_question_waits_for_a_connection_that_holds_the_file_for_a_moment() {
     for (begin, write) in [("BEGIN EXCLUSIVE", false), ("BEGIN IMMEDIATE", true)] {
@@ -544,8 +543,9 @@ fn a_question_waits_for_a_connection_that_holds_the_file_for_a_moment() {
 // ---------------------------------------------------------------------------------------------
 // Blocks a hostile server could send to the scan
 
-/// Each block is wrong in one way. The scan refuses it, reads what it can, or ends in a panic of
-/// the wallet library; the wallet scans the true chain afterwards in each case.
+/// Each block is wrong in one way. It is refused before the wallet sees it, or, where only the
+/// content of a field is wrong, the wallet library refuses it or reads what it can. Nothing ends in
+/// a panic, and the wallet scans the true chain afterwards.
 #[test]
 fn a_block_that_is_wrong_in_one_way_leaves_a_wallet_that_scans_the_true_chain() {
     let paid = transaction(Pool::Paid, &[to(1, 0, 1_000, "test")]);
@@ -590,51 +590,45 @@ fn a_block_that_is_wrong_in_one_way_leaves_a_wallet_that_scans_the_true_chain() 
         }),
         ("no tree sizes", |b| b.0[0].chain_metadata = None),
     ];
-    let mut stopped = Vec::new();
+    let mut seen = Vec::new();
     for (what, change) in changes {
         let (_tmp, dir) = with_wallet();
         let mut wallet = Wallet::open(&dir).unwrap();
         let mut chain = blocks(HEIGHT, &[&[&paid]]);
         change(&mut chain);
-        let scanned = scan_caught(&mut wallet, &chain);
-        if scanned.is_none() {
-            stopped.push(what);
-        }
-        let detected = wallet.detected_since(0).unwrap();
-        if scanned != Some(true) {
-            assert_eq!(detected, [], "{what}");
+        let before = wallet.prior(&chain.state_at(HEIGHT - 1)).unwrap();
+        let scanned = match check(HEIGHT..=HEIGHT, &before, chain.0) {
+            Ok(checked) => {
+                seen.push(what);
+                wallet.scan(&checked).is_ok()
+            }
+            Err(_) => false,
+        };
+        if !scanned {
+            assert_eq!(wallet.detected_since(0).unwrap(), [], "{what}");
             assert_eq!(wallet.fully_scanned().unwrap(), None, "{what}");
             // The true chain is scanned after the refusal.
-            wallet
-                .scan(&blocks(HEIGHT, &[&[&paid]]), &state_before(HEIGHT), 10)
-                .unwrap();
+            scan(&mut wallet, &blocks(HEIGHT, &[&[&paid]]));
             assert_eq!(wallet.detected_since(0).unwrap().len(), 1, "{what}");
         }
     }
-    // The wallet library ends the call with a panic for these two. The wallet of the
-    // test goes on afterwards; a caller that does not catch it loses its task.
+    // What the wallet is handed has the right lengths.
     assert_eq!(
-        stopped,
-        ["transaction id of 31 bytes", "block hash of 31 bytes"],
-        "zcash_client_backend 0.26.0 panics for these; if it returns an error now, shorten this \
-         list and the `# Panics` text of `Wallet::scan`"
+        seen,
+        [
+            "commitment not in the field",
+            "nullifier not in the field",
+            "key not on the curve"
+        ]
     );
 }
 
-/// `Some(true)` when the block was scanned, `Some(false)` when it was refused, `None` when the
-/// library panicked.
-fn scan_caught(wallet: &mut Wallet, chain: &support::Blocks) -> Option<bool> {
-    let scan = std::panic::AssertUnwindSafe(|| wallet.scan(chain, &state_before(HEIGHT), 10));
-    std::panic::catch_unwind(scan)
-        .ok()
-        .map(|scanned| scanned.is_ok())
-}
-
-/// Heights a server could give a block: nothing is listed at a height the block does not have. A
-/// height above 32 bits ends the scan in a panic of the wallet library.
+/// Heights a server could give a block. The wallet library panics on one above 32 bits, and is
+/// never handed it.
 #[test]
-fn a_block_at_a_height_that_does_not_fit_is_not_listed() {
-    let paid = transaction(Pool::Paid, &[to(1, 0, 1_000, "test")]);
+fn a_block_at_a_height_that_does_not_fit_is_not_scanned() {
+    let (_tmp, dir) = with_wallet();
+    let wallet = Wallet::open(&dir).unwrap();
     for height in [
         0,
         1,
@@ -644,24 +638,11 @@ fn a_block_at_a_height_that_does_not_fit_is_not_listed() {
         u64::from(u32::MAX) + 1,
         u64::MAX,
     ] {
-        let (_tmp, dir) = with_wallet();
-        let mut wallet = Wallet::open(&dir).unwrap();
-        let mut chain = blocks(HEIGHT, &[&[&paid]]);
+        let mut chain = blocks(HEIGHT, &[&[]]);
+        let before = wallet.prior(&chain.state_at(HEIGHT - 1)).unwrap();
         chain.0[0].height = height;
-        let scanned = scan_caught(&mut wallet, &chain);
-        // A height of more than 32 bits is a panic of the wallet library.
-        assert_eq!(
-            scanned.is_none(),
-            height > u64::from(u32::MAX),
-            "{height}: zcash_client_backend 0.26.0 panics above 32 bits only; if this changed, \
-             change the `# Panics` text of `Wallet::scan`"
-        );
-        assert_eq!(wallet.detected_since(HEIGHT).unwrap(), [], "{height}");
-        let known = wallet.detected_since(0).unwrap();
-        assert!(
-            known.iter().all(|found| found.height == HEIGHT),
-            "{height}: {known:?}"
-        );
+        let refusal = check(HEIGHT..=HEIGHT, &before, chain.0).unwrap_err();
+        assert_eq!(refusal.flaw, Flaw::Height, "{height}");
     }
 }
 
@@ -982,6 +963,7 @@ async fn an_address_written_in_an_unusual_way_is_refused_or_has_no_credentials()
         "https://lightwalletd.example:443/",
         "https://127.0.0.1:9067",
         "https://[::1]:9067",
+        "https://[::1]:443",
     ] {
         assert!(Lightwalletd::new(good, deadline).is_ok(), "{good}");
     }
@@ -1001,16 +983,15 @@ fn the_key_of_the_tests_is_a_test_key() {
 /// height does not list the payment, and a cursor below the replaced blocks does.
 #[test]
 fn a_payment_mined_by_a_reorganisation_is_listed_from_a_cursor_below_it_only() {
-    use zcash_client_backend::data_api::{chain::ChainState, WalletWrite};
+    use zcash_client_backend::data_api::WalletWrite;
     use zcash_client_sqlite::{util::SystemClock, WalletDb};
-    use zcash_primitives::block::BlockHash;
 
     let (tmp, dir) = with_wallet();
     let late = transaction(Pool::Paid, &[to(1, 0, 1_000, "late")]);
     let moved = transaction(Pool::Paid, &[to(1, 0, 2_000, "moved")]);
     let mut wallet = Wallet::open(&dir).unwrap();
     let first = blocks(HEIGHT, &[&[], &[], &[&moved]]);
-    wallet.scan(&first, &state_before(HEIGHT), 10).unwrap();
+    scan(&mut wallet, &first);
     let cursor = wallet.fully_scanned().unwrap().unwrap();
     assert_eq!(cursor, HEIGHT + 2);
     assert_eq!(wallet.detected_since(0).unwrap().len(), 1);
@@ -1032,8 +1013,7 @@ fn a_payment_mined_by_a_reorganisation_is_listed_from_a_cursor_below_it_only() {
     // The payment that was in a replaced block is in no block now, so it is not listed.
     assert_eq!(wallet.detected_since(0).unwrap(), []);
     let second = first.fork(1, HEIGHT + 1, &[&[&late, &moved], &[]]);
-    let prior = ChainState::empty(kept, BlockHash(support::block_hash(0, HEIGHT)));
-    wallet.scan(&second, &prior, 10).unwrap();
+    scan(&mut wallet, &second);
 
     assert_eq!(wallet.fully_scanned().unwrap(), Some(cursor));
     assert_eq!(wallet.detected_since(cursor).unwrap(), []);
@@ -1108,9 +1088,7 @@ fn detected_payments_are_listed_by_height() {
     paid.sort_by_key(|transaction| std::cmp::Reverse(transaction.txid));
     let contents: Vec<Vec<&_>> = paid.iter().map(|transaction| vec![transaction]).collect();
     let contents: Vec<&[&_]> = contents.iter().map(Vec::as_slice).collect();
-    wallet
-        .scan(&blocks(HEIGHT, &contents), &state_before(HEIGHT), 10)
-        .unwrap();
+    scan(&mut wallet, &blocks(HEIGHT, &contents));
     let listed = wallet.detected_since(0).unwrap();
     let ids: Vec<_> = listed.iter().map(|found| found.txid).collect();
     let expected: Vec<_> = paid.iter().map(|transaction| transaction.txid).collect();

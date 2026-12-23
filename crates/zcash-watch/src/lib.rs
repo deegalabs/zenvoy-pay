@@ -16,14 +16,19 @@
 //! keys in clear text, so its file is created for its owner alone and refused when anyone else can
 //! read it.
 
+mod blocks;
 mod keys;
 mod lightwalletd;
 mod payment;
 mod source;
 mod wallet;
 
+pub use blocks::{
+    check, BlockError, BlockFeed, CheckedBlocks, Flaw, Prior, HASH_BYTES, MAX_BLOCKS, MAX_BYTES,
+    MAX_REWIND,
+};
 pub use keys::{load as load_viewing_key, Address, KeyError, ViewingKey, RECEIVER_BYTES};
 pub use lightwalletd::Lightwalletd;
 pub use payment::{read_payment, Output, Payment, PaymentError, MEMO_BYTES};
 pub use source::{found, tip_height, ChainSource, Found, Place, SourceError, TXID_BYTES};
-pub use wallet::{Detected, Wallet, WalletError, WalletScan, FILE as WALLET_FILE};
+pub use wallet::{AccountKeys, Detected, Wallet, WalletError, WalletScan, FILE as WALLET_FILE};

@@ -26,7 +26,7 @@ use zcash_primitives::merkle_tree::write_commitment_tree;
 use zcash_primitives::transaction::{Authorized as TxAuthorized, TransactionData};
 use zcash_protocol::consensus::{BlockHeight, BranchId, TEST_NETWORK};
 use zcash_protocol::value::ZatBalance;
-use zcash_watch::{ViewingKey, MEMO_BYTES, RECEIVER_BYTES};
+use zcash_watch::{check, CheckedBlocks, ViewingKey, Wallet, MEMO_BYTES, RECEIVER_BYTES};
 
 /// A height at which the testnet has the pool payments are made in.
 pub const HEIGHT: u32 = 4_200_000;
@@ -355,4 +355,23 @@ pub fn mode(path: &Path) -> u32 {
 pub fn put(path: &Path, bytes: &[u8], mode: u32) {
     std::fs::write(path, bytes).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Asks `chain` for what follows the last block the wallet scanned, at most `most` blocks, and
+/// checks it as a sync does.
+pub fn next(wallet: &mut Wallet, chain: &Blocks, most: usize) -> CheckedBlocks {
+    let base = wallet.base().unwrap();
+    let prior = wallet.prior(&chain.state_at(base)).unwrap();
+    let raw = chain.0.iter().filter(|b| b.height > u64::from(base));
+    let raw: Vec<CompactBlock> = raw.take(most).cloned().collect();
+    let last = base + u32::try_from(raw.len()).unwrap();
+    check(base + 1..=last, &prior, raw).unwrap()
+}
+
+/// Checks and scans every block of `chain` the wallet has not scanned, 100 at a time.
+pub fn scan(wallet: &mut Wallet, chain: &Blocks) {
+    while wallet.base().unwrap() < chain.last() {
+        let blocks = next(wallet, chain, 100);
+        wallet.scan(&blocks).unwrap();
+    }
 }

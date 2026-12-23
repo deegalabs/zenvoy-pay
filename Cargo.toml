@@ -23,6 +23,8 @@ zcash_primitives = "=0.32.1"
 zcash_protocol = "=0.12.1"
 # The gRPC client under `zcash_client_backend`, named by `zcash-watch` to build the one channel.
 tonic = { version = "=0.14.11", default-features = false, features = ["tls-webpki-roots"] }
+# The encoding under `tonic`, named by `zcash-watch` for the size of a block.
+prost = "0.14"
 
 # Runtime / plumbing
 axum = "0.8"
@@ -62,7 +64,6 @@ zcash_address = "=0.15.1"
 bytes = "1"
 h2 = "0.4"
 http = "1"
-prost = "0.14"
 tokio-rustls = { version = "0.26", default-features = false }
 
 pay-core = { path = "crates/core" }

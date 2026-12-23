@@ -15,13 +15,16 @@ use std::time::Duration;
 use pay_core::datadir::{DataDir, DataDirError};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use rusqlite::{Connection, OpenFlags};
-use zcash_client_backend::data_api::chain::{scan_cached_blocks, BlockSource, ChainState};
+use zcash_client_backend::data_api::chain::{error::Error as ChainError, scan_cached_blocks};
 use zcash_client_backend::data_api::{
     Account, AccountBirthday, AccountPurpose, TransactionDataRequest, WalletRead, WalletWrite,
 };
-use zcash_client_sqlite::{util::SystemClock, wallet::init::init_wallet_db, WalletDb};
-use zcash_protocol::consensus::{TestNetwork, TEST_NETWORK};
+use zcash_client_backend::proto::service::TreeState;
+use zcash_client_backend::scanning::ScanError;
+use zcash_client_sqlite::{util::SystemClock, wallet::init::init_wallet_db, AccountUuid, WalletDb};
+use zcash_protocol::consensus::{BlockHeight, TestNetwork, TEST_NETWORK};
 
+use crate::blocks::{chain_state, AtHand, CheckedBlocks, Prior, HASH_BYTES};
 use crate::keys::ViewingKey;
 use crate::source::TXID_BYTES;
 
@@ -90,6 +93,16 @@ pub enum WalletError {
     AccountExists(u32),
     #[error("the viewing key is in the wallet already")]
     KeyExists,
+    #[error("the wallet has no account to scan for")]
+    NoAccount,
+    #[error("the state of the chain is not one of the test network after block {0}")]
+    ChainState(u32),
+    #[error("block {0} has another hash than the wallet stored")]
+    HashDifference(u32),
+    #[error("a note tree has another size after block {0} than the wallet stored")]
+    TreeSize(u32),
+    #[error("the blocks do not follow block {0}, the last one the wallet scanned")]
+    NotNext(u32),
 }
 
 /// A transaction the wallet found to pay one of its accounts, and the height it was mined at.
@@ -117,6 +130,13 @@ pub trait WalletScan {
     /// Importing an account can empty this list and lower [`WalletScan::fully_scanned`] until the
     /// blocks are scanned again; the caller then starts from a cursor below the new birthday.
     fn detected_since(&self, cursor: u32) -> Result<Vec<Detected>, WalletError>;
+}
+
+/// The viewing keys of the accounts. A payment is always read with the key of the account its
+/// merchant row names.
+pub trait AccountKeys {
+    /// The viewing key of the account `account`, `None` when there is no such account.
+    fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError>;
 }
 
 /// The open wallet database. It keeps the data directory held.
@@ -207,16 +227,23 @@ impl Wallet {
         Ok(())
     }
 
-    /// The viewing key of the account `account`, `None` when the wallet has no such account. A
-    /// payment is always read with the key of the account its merchant row names.
-    pub fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError> {
-        Ok(self.find(account)?.map(ViewingKey::from_inner))
+    /// The height the account `account` is scanned from, `None` when the wallet has no such account.
+    /// A payment mined below it is never found.
+    pub fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError> {
+        let Some((id, _)) = self.find(account)? else {
+            return Ok(None);
+        };
+        let height = self
+            .library
+            .get_account_birthday(id)
+            .map_err(|_| WalletError::Library("birthday of an account"))?;
+        Ok(Some(u32::from(height)))
     }
 
     fn find(
         &self,
         account: u32,
-    ) -> Result<Option<zcash_keys::keys::UnifiedFullViewingKey>, WalletError> {
+    ) -> Result<Option<(AccountUuid, zcash_keys::keys::UnifiedFullViewingKey)>, WalletError> {
         let name = format!("{ACCOUNT_NAME}{account}");
         let ids = self
             .library
@@ -232,40 +259,69 @@ impl Wallet {
                 let key = found
                     .ufvk()
                     .ok_or(WalletError::Library("key of an account"))?;
-                return Ok(Some(key.clone()));
+                return Ok(Some((id, key.clone())));
             }
         }
         Ok(None)
     }
 
-    /// Scans blocks that are at hand: at most `limit` of `blocks`, from the height after `prior`.
-    /// The caller answers for the blocks: the wallet takes what it is given, and nothing here takes
-    /// back what an earlier scan stored.
-    ///
-    /// # Panics
-    ///
-    /// The wallet library can end this call with a panic when a block is not well formed, for
-    /// example a height above 32 bits or an id that is not 32 bytes. A caller with blocks of a
-    /// server checks each one first.
-    pub fn scan<B>(
-        &mut self,
-        blocks: &B,
-        prior: &ChainState,
-        limit: usize,
-    ) -> Result<(), WalletError>
-    where
-        B: BlockSource,
-    {
+    /// The height the next scan goes on from: the last one scanned, or the one before the lowest
+    /// birthday when nothing was scanned from there.
+    pub fn base(&self) -> Result<u32, WalletError> {
+        if let Some(scanned) = self.fully_scanned()? {
+            return Ok(scanned);
+        }
+        let birthday = self
+            .library
+            .get_wallet_birthday()
+            .map_err(|_| WalletError::Library("birthday of the wallet"))?
+            .ok_or(WalletError::NoAccount)?;
+        Ok(u32::from(birthday).saturating_sub(1))
+    }
+
+    /// The hash of the block the wallet scanned at `height`, `None` when it scanned none there.
+    pub fn hash_at(&self, height: u32) -> Result<Option<[u8; HASH_BYTES]>, WalletError> {
+        let hash = self
+            .library
+            .get_block_hash(BlockHeight::from_u32(height))
+            .map_err(|_| WalletError::Library("hash of a block"))?;
+        Ok(hash.map(|hash| hash.0))
+    }
+
+    /// The state the next scan goes on from, made of the answer of a server.
+    pub fn prior(&self, raw: &TreeState) -> Result<Prior, WalletError> {
+        let base = self.base()?;
+        let state = chain_state(raw, base).map_err(|_| WalletError::ChainState(base))?;
+        Ok(Prior::new(state))
+    }
+
+    /// Scans the blocks that follow the last one scanned.
+    pub fn scan(&mut self, blocks: &CheckedBlocks) -> Result<(), WalletError> {
+        let prior = blocks.prior();
         scan_cached_blocks(
             &TEST_NETWORK,
-            blocks,
+            &AtHand(blocks),
             &mut self.library,
             prior.block_height() + 1,
             prior,
-            limit,
+            blocks.len(),
         )
-        .map_err(|_| WalletError::Library("scan"))?;
+        .map_err(|error| match error {
+            ChainError::Scan(
+                ScanError::PrevHashMismatch { at_height }
+                | ScanError::BlockHashMismatch { at_height, .. },
+            ) => WalletError::HashDifference(u32::from(at_height)),
+            _ => WalletError::Library("scan"),
+        })?;
         Ok(())
+    }
+}
+
+impl AccountKeys for Wallet {
+    fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError> {
+        Ok(self
+            .find(account)?
+            .map(|(_, key)| ViewingKey::from_inner(key)))
     }
 }
 
