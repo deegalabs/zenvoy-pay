@@ -13,6 +13,9 @@ sealed/
 *.key
 *.pem
 *.seed
+*.age
+seed*.txt
+/wallets/
 .env.*
 !.env.example
 
@@ -20,3 +23,16 @@ sealed/
 contracts/out/
 contracts/cache/
 contracts/broadcast/
+
+# Local Claude Code overrides
+.claude/settings.local.json
+CLAUDE.local.md
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+__pycache__/
+*.pyc
