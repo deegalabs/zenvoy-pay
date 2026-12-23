@@ -116,14 +116,14 @@ async fn three_steps_end_where_one_pass_ends() {
     assert_eq!(
         ends,
         [
-            (HEIGHT..=HEIGHT + 99, false),
-            (HEIGHT + 100..=HEIGHT + 199, false),
-            (HEIGHT + 200..=HEIGHT + 249, true),
+            (HEIGHT..=HEIGHT + 98, false),
+            (HEIGHT + 99..=HEIGHT + 197, false),
+            (HEIGHT + 198..=HEIGHT + 249, true),
         ]
     );
     // The other wallet takes the blocks with sizes that end elsewhere.
     let (_tmp, _dir, mut other) = wallet();
-    for size in [1, 77, 100, 72] {
+    for size in [1, 77, 99, 73] {
         (other, _) = step(other, &feed, size).await;
     }
     assert_eq!(says(&stepped), says(&other));
@@ -236,12 +236,13 @@ async fn replaced_blocks_are_taken_back_and_scanned_again() {
         scan(&mut wallet, &chain);
         let (other, [first, last]) = replaced(&chain, depth);
         let feed = Feed::of(&other);
-        let (wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
+        let (mut wallet, done) = step(wallet, &feed, MAX_BLOCKS).await;
         let common = chain.last() - depth;
+        let end = other.last().min(common + MAX_BLOCKS);
         let whole = Progress {
-            scanned: Some(common + 1..=other.last()),
+            scanned: Some(common + 1..=end),
             rewound_to: Some(common),
-            at_tip: true,
+            at_tip: end == other.last(),
         };
         assert_eq!(done.unwrap(), whole, "{depth}");
         assert_eq!(
@@ -251,9 +252,12 @@ async fn replaced_blocks_are_taken_back_and_scanned_again() {
                 Asked::State(chain.last()),
                 Asked::HashesBelow(chain.last()),
                 Asked::State(common),
-                Asked::Blocks(common + 1..=other.last()),
+                Asked::Blocks(common + 1..=end),
             ]
         );
+        if end < other.last() {
+            (wallet, _) = step(wallet, &feed, MAX_BLOCKS).await;
+        }
         let (base, hash, found) = says(&wallet);
         assert_eq!(base, other.last());
         assert_eq!(hash, Some(block_hash(1, base)));
@@ -305,6 +309,23 @@ async fn a_reorganisation_that_reaches_the_birthday_leaves_the_wallet_as_it_was(
     let feed = Feed::of(&replaced(&chain, 4).0);
     let (_, done) = step(wallet, &feed, MAX_BLOCKS).await;
     assert_eq!(done.unwrap().rewound_to, Some(HEIGHT));
+}
+
+/// The blocks of the largest step can all be replaced: the wallet goes back below them.
+#[tokio::test]
+async fn a_whole_step_of_replaced_blocks_is_taken_back() {
+    let (chain, _) = long_chain(120);
+    let mut held = chain.clone();
+    held.0.truncate(10);
+    let (_tmp, _dir, mut wallet) = wallet();
+    scan(&mut wallet, &held);
+    let contents: Vec<Transactions> = vec![&[]; 110];
+    let other = Feed::of(&held.fork(1, held.last() + 1, &contents));
+    let (wallet, done) = step(wallet, &other, MAX_BLOCKS).await;
+    assert_eq!(done.unwrap().rewound_to, None);
+    let (wallet, done) = step(wallet, &Feed::of(&chain), MAX_BLOCKS).await;
+    assert_eq!(done.unwrap().rewound_to, Some(held.last()));
+    assert_eq!(wallet.base().unwrap(), held.last() + MAX_BLOCKS);
 }
 
 /// Hashes of heights that were not asked are not looked at.
@@ -532,7 +553,7 @@ async fn a_range_over_the_byte_limit_is_scanned_in_smaller_steps() {
         sizes.push(size);
         size = next_size(size, &done);
     }
-    assert_eq!(sizes[..5], [100, 50, 25, 12, 24]);
+    assert_eq!(sizes[..5], [99, 49, 24, 12, 24]);
     assert_eq!(says(&wallet).2.len(), 2);
 }
 
@@ -554,19 +575,12 @@ fn the_next_size_follows_what_the_step_did() {
     let too_much = ended(SyncCause::Blocks(SourceError::TooMuch));
     let late = ended(SyncCause::Blocks(SourceError::Deadline));
     for fewer in [&too_much, &late] {
-        for (size, next) in [(100, 50), (3, 1), (2, 1), (1, 1), (0, 1), (u32::MAX, 50)] {
+        for (size, next) in [(99, 49), (3, 1), (2, 1), (1, 1), (0, 1), (u32::MAX, 49)] {
             assert_eq!(next_size(size, fewer), next, "{size}");
         }
     }
     let some = scanned(Some(1..=2));
-    for (size, next) in [
-        (0, 2),
-        (1, 2),
-        (50, 100),
-        (51, 100),
-        (100, 100),
-        (u32::MAX, 100),
-    ] {
+    for (size, next) in [(0, 2), (1, 2), (49, 98), (50, 99), (99, 99), (u32::MAX, 99)] {
         assert_eq!(next_size(size, &some), next, "{size}");
     }
     // What says nothing about the size does not change it.

@@ -401,7 +401,7 @@ fn an_import_below_replaced_blocks_ends_in_a_hash_difference() {
     wallet.import(1, &key(2), &birthday(HEIGHT)).unwrap();
     let base = wallet.base().unwrap();
     let other = chain.fork(1, later + 1, &contents[6..]);
-    let blocks = next(&mut wallet, &other, 100);
+    let blocks = next(&mut wallet, &other, 99);
     let scanned = wallet.scan(&blocks);
     assert!(
         matches!(scanned, Err(WalletError::HashDifference(at)) if at == later + 1),

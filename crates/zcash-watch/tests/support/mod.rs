@@ -392,10 +392,10 @@ pub fn next(wallet: &mut Wallet, chain: &Blocks, most: usize) -> CheckedBlocks {
     check(base + 1..=last, &prior, raw).unwrap()
 }
 
-/// Checks and scans every block of `chain` the wallet has not scanned, 100 at a time.
+/// Checks and scans every block of `chain` the wallet has not scanned, 99 at a time.
 pub fn scan(wallet: &mut Wallet, chain: &Blocks) {
     while wallet.base().unwrap() < chain.last() {
-        let blocks = next(wallet, chain, 100);
+        let blocks = next(wallet, chain, 99);
         wallet.scan(&blocks).unwrap();
     }
 }

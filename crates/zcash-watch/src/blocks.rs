@@ -17,8 +17,8 @@ use zcash_protocol::consensus::BlockHeight;
 
 use crate::source::{ChainSource, SourceError, TXID_BYTES};
 
-/// The most blocks of one step.
-pub const MAX_BLOCKS: u32 = 100;
+/// The most blocks of one step: a wallet can be taken back below all of them.
+pub const MAX_BLOCKS: u32 = 99;
 
 /// The most bytes of the blocks of one step, as they are encoded on the wire: 32 MiB.
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -26,6 +26,8 @@ pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// The most blocks a wallet is taken back. The wallet library keeps what it needs to stop at a
 /// given height for about 100 blocks; asked for a lower one, it can go back further than that.
 pub const MAX_REWIND: u32 = 99;
+
+const _: () = assert!(MAX_BLOCKS <= MAX_REWIND);
 
 /// The length of a block hash.
 pub const HASH_BYTES: usize = 32;
