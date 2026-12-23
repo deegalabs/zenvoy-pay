@@ -11,17 +11,18 @@ use std::sync::Arc;
 use orchard::builder::{Builder, BundleType};
 use orchard::bundle::{Authorized, BundleVersion};
 use orchard::primitives::redpallas::Signature;
+use orchard::tree::MerkleHashOrchard;
 use orchard::value::NoteValue;
 use orchard::{Anchor, Proof};
 use pay_core::datadir::DataDir;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use zcash_client_backend::data_api::chain::{error::Error as ChainError, BlockSource, ChainState};
 use zcash_client_backend::data_api::AccountBirthday;
-use zcash_client_backend::proto::compact_formats::{
-    ChainMetadata, CompactBlock, CompactOrchardAction, CompactTx,
-};
+use zcash_client_backend::proto::compact_formats::{CompactBlock, CompactOrchardAction, CompactTx};
+use zcash_client_backend::proto::service::TreeState;
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_primitives::block::BlockHash;
+use zcash_primitives::merkle_tree::write_commitment_tree;
 use zcash_primitives::transaction::{Authorized as TxAuthorized, TransactionData};
 use zcash_protocol::consensus::{BlockHeight, BranchId, TEST_NETWORK};
 use zcash_protocol::value::ZatBalance;
@@ -173,15 +174,31 @@ pub fn transaction(pool: Pool, transfers: &[Transfer]) -> TestTransaction {
     }
 }
 
+/// The hash of the block at `height` of the chain `branch`. No two are equal, and none reads the
+/// same from its end.
+pub fn block_hash(branch: u8, height: u32) -> [u8; 32] {
+    let mut hash: [u8; 32] = std::array::from_fn(|at| u8::try_from(at).unwrap());
+    hash[0] = 0xb0;
+    hash[1] = branch;
+    hash[2..6].copy_from_slice(&height.to_le_bytes());
+    hash
+}
+
 /// The state of an empty chain at the end of the block before `height`.
 pub fn state_before(height: u32) -> ChainState {
-    ChainState::empty(BlockHeight::from_u32(height - 1), BlockHash([1u8; 32]))
+    let before = height - 1;
+    ChainState::empty(
+        BlockHeight::from_u32(before),
+        BlockHash(block_hash(0, before)),
+    )
 }
 
 pub fn birthday(height: u32) -> AccountBirthday {
     AccountBirthday::from_parts(state_before(height), None)
 }
 
+/// Blocks of a chain that follow each other. The note trees are empty before the first.
+#[derive(Clone)]
 pub struct Blocks(pub Vec<CompactBlock>);
 
 impl BlockSource for Blocks {
@@ -211,46 +228,116 @@ impl BlockSource for Blocks {
 
 /// The blocks from `first` on, one for each list of transactions, on an empty chain.
 pub fn blocks(first: u32, contents: &[&[&TestTransaction]]) -> Blocks {
-    let mut made = Vec::new();
-    let (mut paid, mut older) = (0u32, 0u32);
-    for (at, transactions) in contents.iter().enumerate() {
-        let height = first + u32::try_from(at).unwrap();
-        let mut vtx = Vec::new();
-        for (index, transaction) in transactions.iter().enumerate() {
-            let actions = transaction.compact.clone();
-            let count = u32::try_from(actions.len()).unwrap();
-            let mut compact = CompactTx {
-                index: u64::try_from(index).unwrap() + 1,
-                txid: transaction.txid.to_vec(),
+    let mut made = Blocks(Vec::new());
+    made.extend(0, first, contents);
+    made
+}
+
+impl Blocks {
+    pub fn first(&self) -> u32 {
+        u32::try_from(self.0[0].height).unwrap()
+    }
+
+    pub fn last(&self) -> u32 {
+        u32::try_from(self.0.last().unwrap().height).unwrap()
+    }
+
+    /// Another chain: the blocks below `height` are these, and the ones from it on are of the
+    /// chain `branch`, one for each list of transactions.
+    pub fn fork(&self, branch: u8, height: u32, contents: &[&[&TestTransaction]]) -> Self {
+        let mut made = self.clone();
+        made.0.retain(|block| block.height < u64::from(height));
+        made.extend(branch, height, contents);
+        made
+    }
+
+    /// The same blocks with one of them changed.
+    pub fn edited(&self, height: u32, edit: impl FnOnce(&mut CompactBlock)) -> Self {
+        let mut made = self.clone();
+        let block = made.0.iter_mut().find(|b| b.height == u64::from(height));
+        edit(block.unwrap());
+        made
+    }
+
+    fn extend(&mut self, branch: u8, first: u32, contents: &[&[&TestTransaction]]) {
+        let last = self.0.last();
+        let mut before = last.map_or(block_hash(0, first - 1).to_vec(), |b| b.hash.clone());
+        let mut sizes = last.and_then(|b| b.chain_metadata).unwrap_or_default();
+        for (height, transactions) in (first..).zip(contents) {
+            let mut vtx = Vec::new();
+            for (index, transaction) in (1..).zip(*transactions) {
+                let actions = transaction.compact.clone();
+                let count = u32::try_from(actions.len()).unwrap();
+                let mut compact = CompactTx {
+                    index,
+                    txid: transaction.txid.to_vec(),
+                    ..Default::default()
+                };
+                match transaction.pool {
+                    Pool::Paid => {
+                        compact.ironwood_actions = actions;
+                        sizes.ironwood_commitment_tree_size += count;
+                    }
+                    Pool::Older => {
+                        compact.actions = actions;
+                        sizes.orchard_commitment_tree_size += count;
+                    }
+                }
+                vtx.push(compact);
+            }
+            let hash = block_hash(branch, height).to_vec();
+            self.0.push(CompactBlock {
+                height: u64::from(height),
+                hash: hash.clone(),
+                prev_hash: std::mem::replace(&mut before, hash),
+                vtx,
+                chain_metadata: Some(sizes),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// The state at the end of the block `height`, or at the end of the block before the first.
+    pub fn state_at(&self, height: u32) -> TreeState {
+        let upto = self.0.iter().filter(|b| b.height <= u64::from(height));
+        let upto: Vec<CompactBlock> = upto.cloned().collect();
+        if upto.is_empty() {
+            return TreeState {
+                network: "test".to_owned(),
+                height: u64::from(height),
+                hash: BlockHash(block_hash(0, height)).to_string(),
                 ..Default::default()
             };
-            match transaction.pool {
-                Pool::Paid => {
-                    compact.ironwood_actions = actions;
-                    paid += count;
-                }
-                Pool::Older => {
-                    compact.actions = actions;
-                    older += count;
-                }
-            }
-            vtx.push(compact);
         }
-        made.push(CompactBlock {
-            height: u64::from(height),
-            // The block before the first has the hash `state_before` gives it.
-            hash: vec![u8::try_from(at).unwrap() + 2; 32],
-            prev_hash: vec![u8::try_from(at).unwrap() + 1; 32],
-            vtx,
-            chain_metadata: Some(ChainMetadata {
-                ironwood_commitment_tree_size: paid,
-                orchard_commitment_tree_size: older,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+        state_after(&upto)
     }
-    Blocks(made)
+}
+
+/// The state a server gives at the end of the last of `blocks`, which start on an empty chain.
+pub fn state_after(blocks: &[CompactBlock]) -> TreeState {
+    let last = blocks.last().unwrap();
+    let transactions = || blocks.iter().flat_map(|block| &block.vtx);
+    TreeState {
+        network: "test".to_owned(),
+        height: last.height,
+        hash: BlockHash(last.hash.clone().try_into().unwrap()).to_string(),
+        orchard_tree: tree_of(transactions().flat_map(|t| &t.actions)),
+        ironwood_tree: tree_of(transactions().flat_map(|t| &t.ironwood_actions)),
+        ..Default::default()
+    }
+}
+
+/// The note tree with the commitments of these actions, as a server writes it.
+fn tree_of<'a>(actions: impl Iterator<Item = &'a CompactOrchardAction>) -> String {
+    let mut tree = TreeState::default().orchard_tree().unwrap();
+    for action in actions {
+        let commitment = action.cmx.clone().try_into().unwrap();
+        tree.append(MerkleHashOrchard::from_bytes(&commitment).unwrap())
+            .unwrap();
+    }
+    let mut bytes = Vec::new();
+    write_commitment_tree(&tree, &mut bytes).unwrap();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A data directory as the service makes it.

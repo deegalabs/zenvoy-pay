@@ -1031,11 +1031,8 @@ fn a_payment_mined_by_a_reorganisation_is_listed_from_a_cursor_below_it_only() {
     let mut wallet = Wallet::open(&dir).unwrap();
     // The payment that was in a replaced block is in no block now, so it is not listed.
     assert_eq!(wallet.detected_since(0).unwrap(), []);
-    let mut second = blocks(HEIGHT, &[&[], &[&late, &moved], &[]]);
-    second.0[1].hash = vec![0x51; 32];
-    second.0[2].prev_hash = vec![0x51; 32];
-    second.0[2].hash = vec![0x52; 32];
-    let prior = ChainState::empty(kept, BlockHash([2; 32]));
+    let second = first.fork(1, HEIGHT + 1, &[&[&late, &moved], &[]]);
+    let prior = ChainState::empty(kept, BlockHash(support::block_hash(0, HEIGHT)));
     wallet.scan(&second, &prior, 10).unwrap();
 
     assert_eq!(wallet.fully_scanned().unwrap(), Some(cursor));
