@@ -62,3 +62,8 @@ test("only named scenarios control the demo invoice and wallet", async t => {
     assert.equal(await source.get(nonce), null);
   }
 });
+
+test("the simulated decline happens during connection before a send", async () => {
+  const { browser } = demo("wallet=declined");
+  await assert.rejects(browser.connect(), { reason: "DECLINED" });
+});

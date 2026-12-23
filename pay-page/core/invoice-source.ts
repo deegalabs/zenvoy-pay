@@ -1,5 +1,7 @@
 import table from "../../spec/vectors/states.json" with { type: "json" };
-import { amountZec, zip321 } from "./zip321.ts";
+import { InvalidInvoice, memoBytes, validateRecipient } from "./validation.ts";
+import { amountZec } from "./zip321.ts";
+export { InvalidInvoice, MemoTooLong } from "./validation.ts";
 
 // Section 3 of the facilitator spec owns the states. This page reads the same file as the facilitator's tests.
 export type State = keyof typeof table.states;
@@ -58,9 +60,6 @@ export class HttpInvoiceSource implements InvoiceSource {
   }
 }
 
-export class InvalidInvoice extends Error {}
-export class MemoTooLong extends InvalidInvoice {}
-
 export function invoiceMemo(nonce: string): string {
   if (typeof nonce !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(nonce)) {
     throw new InvalidInvoice("Invalid nonce");
@@ -97,15 +96,17 @@ function validReview({ reason, transactionIds, receivedZatoshis }: Invoice & { s
 }
 
 // Keep a payable deadline within one browser timer interval.
-const maxDelay = 2_147_483_647;
+export const maxDelay = 2_147_483_647;
+
+export const paymentNetwork = "testnet";
 
 function supportedRoute({ network, payout }: Invoice) {
-  return network === "testnet" && payout?.chain === "BSC" && payout.network === "testnet";
+  return network === paymentNetwork && payout?.chain === "BSC" && payout.network === "testnet";
 }
 
 export function validateInvoice(invoice: Invoice, requestedNonce: string, now = Date.now()): void {
   const expected = invoiceMemo(requestedNonce);
-  if (new TextEncoder().encode(invoice.memo).length > 512) throw new MemoTooLong();
+  memoBytes(invoice.memo);
   if (invoice.nonce !== requestedNonce || invoice.memo !== expected ||
       !states.includes(invoice.state) || !Number.isFinite(new Date(invoice.expiresAt).valueOf()) ||
       typeof invoice.expiresAt !== "number" || invoice.expiresAt - now > maxDelay ||
@@ -116,10 +117,11 @@ export function validateInvoice(invoice: Invoice, requestedNonce: string, now = 
     throw new InvalidInvoice();
   }
   try {
-    zip321(invoice.address, invoice.amountZatoshis, invoice.memo);
+    validateRecipient(invoice.address);
+    amountZec(invoice.amountZatoshis);
     if (invoice.state === "UNDERPAID") {
       amountZec(invoice.receivedZatoshis);
-      amountZec(invoice.amountZatoshis - invoice.receivedZatoshis);
+      amountZec(due(invoice));
     }
     if (invoice.state === "UNDER_REVIEW" && !validReview(invoice)) throw new InvalidInvoice();
     if (invoice.state === "SETTLED" && (typeof invoice.invoiceKey !== "string" ||
@@ -135,8 +137,12 @@ export function payoutExplorer(invoice: Invoice & { state: "SETTLED" }): URL | n
   return new URL(invoice.explorerUrl);
 }
 
+export function paymentWindowOpen(invoice: Invoice, now: number): boolean {
+  return now < invoice.expiresAt;
+}
+
 export function canPay(invoice: Invoice, now = Date.now()): boolean {
-  return supportedRoute(invoice) && now < invoice.expiresAt && asksForPayment(invoice.state);
+  return supportedRoute(invoice) && paymentWindowOpen(invoice, now) && asksForPayment(invoice.state);
 }
 
 export function due(invoice: Invoice): bigint {

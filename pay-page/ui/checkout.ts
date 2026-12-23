@@ -1,8 +1,8 @@
 import {
   asksForPayment, canPay, endsPayment, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong, regressed, validateInvoice,
-  type Invoice, type InvoiceSource,
+  maxDelay, paymentWindowOpen, type Invoice, type InvoiceSource,
 } from "../core/invoice-source.ts";
-import { preparePayment, sendPayment } from "../core/payment.ts";
+import { ConnectionTimeout, preparePayment, sendPayment } from "../core/payment.ts";
 import { WalletError, type Payment, type Wallet } from "../wallets/types.ts";
 import { div, el, notice } from "./elements.ts";
 import type { Encoder } from "./qr.ts";
@@ -170,7 +170,10 @@ export class ZenvoyCheckout extends HTMLElement {
     if (issue === "CHANGED" || issue === "REGRESSED") {
       this.#stopReason = issue;
       if (uncertain) issue = "UNKNOWN";
+    } else if (uncertain && invoice?.state === "EXPIRED") {
+      issue = "UNKNOWN";
     } else if (uncertain && (!invoice || asksForPayment(invoice.state))) {
+      if (this.#issue === "PENDING" && this.#windowClosed) this.#render();
       return;
     }
     // Keep the quote that was actually rendered, even if a source reuses objects.
@@ -220,7 +223,7 @@ export class ZenvoyCheckout extends HTMLElement {
   // The cutoff only withdraws payment: the facilitator alone says how the invoice ends. Setting the
   // clock back does not open payment again.
   #closeWindow(invoice: Invoice, now = Date.now()) {
-    this.#windowClosed ||= now >= invoice.expiresAt;
+    this.#windowClosed ||= !paymentWindowOpen(invoice, now);
   }
 
   #payable(invoice: Invoice, now = Date.now()) {
@@ -243,12 +246,13 @@ export class ZenvoyCheckout extends HTMLElement {
     }
     const invoice = this.#invoice;
     const { nonce, walletName, detected, encoder, uri } = this.#options;
+    const now = Date.now();
+    const payable = !!invoice && this.#payable(invoice, now);
+    if (this.#issue === "PENDING" && this.#windowClosed) this.#issue = "UNKNOWN";
     let view: HTMLElement;
     if (!invoice || this.#issue) {
       view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume, !!this.#stopReason);
     } else {
-      const now = Date.now();
-      const payable = this.#payable(invoice, now);
       const actions: Actions = {
         walletName, detected, encoder, check: this.#check, notices: this.#options.notices,
         container: this.#content,
@@ -256,10 +260,10 @@ export class ZenvoyCheckout extends HTMLElement {
         review: route => this.#review(invoice, route),
       };
       view = statusView(invoice, actions, payable);
-      if (payable) {
-        this.#deadline = window.setTimeout(() => this.#render(),
-          Math.min(2_147_483_647, Math.max(0, invoice.expiresAt - Date.now())));
-      }
+    }
+    if (invoice && payable && (!this.#issue || this.#issue === "PENDING")) {
+      this.#deadline = window.setTimeout(() => this.#render(),
+        Math.min(maxDelay, Math.max(0, invoice.expiresAt - Date.now())));
     }
 
     if (this.#stopReason && this.#issue === "UNKNOWN") {
@@ -289,8 +293,11 @@ export class ZenvoyCheckout extends HTMLElement {
     if (this.#busy || this.#issue || this.#invoice !== invoice) return;
     // The click can notice the cutoff first. The next read sees no change, so show it now.
     if (!this.#payable(invoice)) return this.#render();
-    const name = route === "mobile" ? "Mobile wallet" : this.#options.walletName + " review";
-    const dialog = reviewDialog(invoice, name, this.#options.notices?.review,
+    if (route === "browser" && !this.#options.detected) {
+      this.#render(this.#options.walletName + " unavailable. Scan the QR code or open the payment link.");
+      return;
+    }
+    const dialog = reviewDialog(invoice, route, this.#options.walletName, this.#options.notices?.review,
       review => void this.#handoff(invoice, route, review),
       () => {
         if (this.#invoice === invoice) this.#feedback("Cancelled. Wallet request closed.");
@@ -321,15 +328,15 @@ export class ZenvoyCheckout extends HTMLElement {
       }
     } catch (error) {
       if (!current()) return;
-      if (error instanceof InvalidInvoice || (error instanceof WalletError && error.reason !== "UNKNOWN")) {
+      if (error instanceof InvalidInvoice || error instanceof ConnectionTimeout) {
         this.#clearPending();
-      }
-      if (error instanceof InvalidInvoice) {
         this.#invoice = this.#latest;
         this.#issue = undefined;
-        this.#render(this.#invoice ? "The invoice changed or expired. The wallet request stopped." : "");
+        this.#render(error instanceof ConnectionTimeout ? "Wallet connection timed out. No payment was sent."
+          : this.#invoice ? "The invoice changed or expired. The wallet request stopped." : "");
       } else {
         this.#issue = error instanceof WalletError ? error.reason : "UNKNOWN";
+        if (this.#issue !== "UNKNOWN") this.#clearPending();
         this.#render();
       }
     } finally {

@@ -1,6 +1,6 @@
 # zenvoy-pay checkout demo
 
-The root page and `/production.html` show **Payments unavailable**. Both load `assets/production.js` and ignore query parameters. The HTTP invoice source and real wallet integration are unfinished.
+The root page and `/production.html` show **Payments unavailable**. Both load `assets/production.js` and ignore query parameters. The HTTP invoice source is still unwired. The [NoirWallet provider binding](../docs/spikes/2026-12-22-noirwallet-sdk.md) is tested with simulated requests only.
 
 Only [the local demo](http://127.0.0.1:8080/demo.html) simulates checkout. It uses a public test address, fictional invoices and fake wallets. **Continue to wallet** advances the simulation without opening a wallet or broadcasting a transaction. **Do not pay the QR code or use the receipt as evidence.** The explorer link has no corresponding payout.
 
@@ -38,6 +38,6 @@ Use `pay-page/` as the Vercel project root and keep the files outside it availab
 ## Folders
 
 - `core/` validates invoices and receivers, builds ZIP-321 requests and checks the wallet network.
-- `wallets/` contains the adapter contract, protocol handoff and caller-supplied NoirWallet SDK interface.
+- `wallets/` contains the adapter contract, protocol handoff and injected NoirWallet provider adapter.
 - `ui/` renders the checkout, dialogs, recovery and receipt. Only `qr.ts` loads the encoder.
 - `hosted/` supplies the static pages, styles and demo wiring. `test/` contains the Node tests.

@@ -127,7 +127,9 @@ export function walletOptions(actions: Actions) {
       el("h2", "", detected ? "Review in " + walletName : walletName + " not found"),
       detected ? p(`Switch ${walletName} to testnet in its settings. Confirm or cancel in your wallet.`)
         : p("Scan the QR code or open the payment link with a testnet wallet."),
-      div("row", ...(detected ? [payControl(button("Pay with " + walletName, () => review("browser"), "btn primary"))] : []), help)),
+      div("row", detected
+        ? payControl(button("Pay with " + walletName, () => review("browser"), "btn primary"))
+        : button("Check for " + walletName, () => review("browser")), help)),
     div("feedback"),
     div("split check", "Already sent your payment?", checkButton("Check status", check)));
 }
@@ -148,9 +150,10 @@ export function checkout(invoice: Invoice, actions: Actions) {
 }
 
 export function reviewDialog(
-  invoice: Invoice, name: string, notice: string | undefined,
+  invoice: Invoice, route: Route, walletName: string, notice: string | undefined,
   proceed: (dialog: HTMLDialogElement) => void, cancel: () => void,
 ) {
+  const name = route === "mobile" ? "Mobile wallet" : walletName + " review";
   const balance = invoice.state === "UNDERPAID";
   const amount = amountZec(due(invoice)) + " ZEC";
   const title = el("h2", "", "Review before opening your wallet");
@@ -166,6 +169,8 @@ export function reviewDialog(
   }, "btn light");
   const detail = div("stack",
     div("", div("value", amount), p("Shielded Zcash · Testnet · Test coins")),
+    ...(route === "browser" ? [p("Funding source · Shielded", "small"),
+      p("Connecting shares your wallet addresses with this page.", "small")] : []),
     div("stack compact", recipient(invoice, true),
       p(`Merchant payout · ${invoice.payout.amount} on ${invoice.payout.chain} testnet`, "small muted"),
       p("Invoice expires at " + expiry(invoice), "small")),

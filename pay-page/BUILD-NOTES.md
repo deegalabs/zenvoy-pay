@@ -9,6 +9,10 @@ This section replaces what the older rounds below say about eight states, a tran
 - UNDER_REVIEW and PAYOUT_MISMATCH have views. The first shows the reason, the transaction ids and the amount received.
 - `test/vectors.test.ts` reads the deadline, memo and invoice key vectors that the Rust and contract tests use.
 
+## Production bundle size
+
+The 100 KiB limit applies to the whitespace-minified `hosted/assets/production.js` before compression. With esbuild 0.28.2, the NoirWallet build measured 75,286 bytes (73.5 KiB) with `--minify-whitespace` and 106,571 bytes (104.1 KiB) without it.
+
 ## Round 6
 
 Work began at `a1ab8df` on `zv/ui-pay-page-build`.
@@ -42,7 +46,7 @@ These changes start at `8fb73dd` on `zv/ui-pay-page-build`. Round 6 moved the de
 | --- | --- | --- |
 | 1 | Fixed | `test/checkout.test.ts` sends stale payable states, errors and the opposite final state after both SETTLED and EXPIRED. Neither screen reopens payment. |
 | 2 | Fixed | Checkout tests change address, amounts, networks and merchant details across reads, including after outages and during wallet connection. The original QR disappears and the payer is directed to the merchant. |
-| 3 | Fixed | `test/demo.test.ts` checks fixed scenarios and query overrides. Checkout and boundary tests cover demo-only issue previews, visible labels and the disabled production bundle. |
+| 3 | Fixed | `test/demo.test.ts` checks fixed scenarios and query overrides. Checkout and boundary tests cover demo-only issue previews, visible labels and the wallet binding in the production bundle. The static pages omit checkout while the invoice service is unwired. |
 | 4 | Fixed | Checkout tests allow HTTPS on `testnet.bscscan.com` for BNB Smart Chain testnet and suppress other hosts, credentials, custom ports and malformed URLs while preserving the receipt. |
 | 5 | config added, deployed headers unverified | `test/boundaries.test.ts` checks `vercel.json` on all paths for the page CSP plus frame-ancestors, framing denial, no referrer, nosniff and restricted permissions. |
 | 6 | Fixed | The settlement test requires merchant evidence guidance and omits the unfinished verification command. |
@@ -76,12 +80,12 @@ The four earlier audits covered `df726aa`. The summary below includes later chan
 | --- | --- |
 | 1 | One TypeScript package with four source folders, a native checkout element and plain CSS. |
 | 2 | The only runtime dependency is qrcode-generator 2.0.4. TypeScript 6.0.3 and esbuild 0.28.2 are pinned. The lockfile also pins jsQR 1.4.0 for tests. |
-| 3 | ZIP-321 and the caller-supplied NoirWallet client share a wallet contract. Tests use the adapters with simulated clients. No SDK is installed. |
+| 3 | ZIP-321 and the injected NoirWallet adapter share a wallet contract. Hosted checkout detects `window.noirwallet` and calls its Zcash provider directly. Tests simulate provider requests. See the [binding and manual checks](../docs/spikes/2026-12-22-noirwallet-sdk.md). |
 | 4 | Only BSC testnet payouts and the approved testnet explorer are supported. |
 | 5 | The checkout polls every two seconds and covers eight states and the recovery screens. The demo simulates both wallets and the source. HTTP still throws `not wired yet`. |
 | 6 | ZIP-321 tests cover integer amounts, unpadded base64url and the 512-byte memo limit. The page checks the testnet Unified Address checksum and receiver list. The wallet validates the receiver key. |
 | 7 | The nonce and exact versioned memo are checked before connecting. A changed quote stops the handoff. |
-| 8 | Payment controls carry testnet badges and switch instructions. Both wallet adapters must confirm testnet. ZIP-321 defaults to unknown and stays blocked without a network check. |
+| 8 | Payment controls carry testnet badges and switch instructions. NoirWallet requires a testnet Orchard account. Hosted and demo ZIP-321 handoffs use the validated invoice network. Payers must verify testnet in the receiving wallet. |
 | 9 | Settlement includes both identifiers, an optional allowlisted explorer link, merchant evidence guidance and required viewing-key text. Demo evidence is simulated. |
 | 10 | Both routes, QR and copy controls work at all tested widths for the full amount and remaining balance. Scanning or pasting the URI in a wallet skips page review. Page buttons open review first. |
 | 11 | Node tests cover announcements, focus and labels. Firefox checks covered keyboard use and reflow. Screen reader and physical device checks remain open. |
@@ -149,7 +153,7 @@ IDs follow each audit's pay-page section. The code review uses numbered items an
 | A6 | fixed | Expiry includes the local date and time with UTC in brackets. |
 | A7 | fixed | A changed invoice closes review with a visible and announced reason, including during the last status check. |
 | A8 | fixed | Recovery actions check status or return directly to the invoice. |
-| A9 | fixed | A missing browser wallet has no enabled pay button. Other routes remain available. |
+| A9 | fixed | A missing browser wallet offers a detection retry. The QR and payment link remain available. |
 | A10 | fixed | The missing-handler message uses a wallet icon. |
 | A11 | fixed | Both wallet options and QR remain reachable below and above 48rem. |
 | A12 | fixed | The masthead Demo tag is visible on phones. |
