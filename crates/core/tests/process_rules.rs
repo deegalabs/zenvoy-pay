@@ -126,6 +126,13 @@ const TLS_NAMES: &[&str] = &[
     "keylog",
     "native_tls",
     "kx_groups",
+    "ca_certificate",
+    "trust_anchor",
+    "with_native_roots",
+    "with_enabled_roots",
+    "Identity",
+    "assume_http2",
+    "rustls_client_config",
 ];
 
 fn tls_names_in(src: &str) -> Vec<&'static str> {
@@ -159,6 +166,13 @@ fn the_tls_check_sees_each_way_to_change_a_client() {
         "builder.add_root_certificate(cert)",
         "builder.tls_certs_only(certs)",
         "provider.kx_groups.clear()",
+        "tls.ca_certificate(cert)",
+        "tls.trust_anchor(anchor)",
+        "tls.with_native_roots()",
+        "tls.with_enabled_roots()",
+        "tls.identity(Identity::from_pem(cert, key))",
+        "tls.assume_http2(true)",
+        "tls.rustls_client_config(config)",
     ] {
         assert!(!tls_names_in(line).is_empty(), "{line}");
     }
@@ -167,10 +181,22 @@ fn the_tls_check_sees_each_way_to_change_a_client() {
 }
 
 const RPC: &str = "crates/bsc-settle/src/rpc.rs";
+const LIGHTWALLETD: &str = "crates/zcash-watch/src/lightwalletd.rs";
 
 /// The only files that may name something that opens a connection, and each use they make of it,
 /// which appears once.
 const NETWORK_USES: &[(&str, &[&str])] = &[
+    (
+        LIGHTWALLETD,
+        &[
+            "use tonic::transport::{Channel, ClientTlsConfig, Endpoint};",
+            "use tonic::Code;",
+            "compact_tx_streamer_client::CompactTxStreamerClient,",
+            "client: CompactTxStreamerClient<Channel>,",
+            "client: CompactTxStreamerClient::new(endpoint.connect_lazy()),",
+            "fn refused(status: tonic::Status)",
+        ],
+    ),
     (
         RPC,
         &[
@@ -201,7 +227,6 @@ const DEPENDENCIES: &[&str] = &[
     "clap",
     "hex",
     "hmac",
-    "orchard",
     "pay_core",
     "rand",
     "reqwest",
@@ -214,9 +239,12 @@ const DEPENDENCIES: &[&str] = &[
     "sha3",
     "thiserror",
     "tokio",
+    "tonic",
     "zcash_client_backend",
     "zcash_client_sqlite",
     "zcash_keys",
+    "zcash_primitives",
+    "zcash_protocol",
     "zeroize",
 ];
 
@@ -229,6 +257,7 @@ const FEATURES: &[(&str, &[&str])] = &[
         "rustls",
         &["aws_lc_rs", "prefer-post-quantum", "std", "tls12"],
     ),
+    ("tonic", &["tls-webpki-roots"]),
     (
         "zcash_client_backend",
         &[
@@ -236,7 +265,6 @@ const FEATURES: &[(&str, &[&str])] = &[
             "lightwalletd-tonic",
             "lightwalletd-tonic-tls-webpki-roots",
             "orchard",
-            "sync",
         ],
     ),
 ];
@@ -328,6 +356,30 @@ fn the_network_check_refuses_a_client_that_is_not_listed() {
     assert_eq!(network_names_in(RPC, &one.repeat(2)), ["reqwest"]);
     assert_eq!(network_names_in(RPC, "reqwest::get(url)"), ["reqwest"]);
     assert_eq!(network_names_in(TLS, one), ["reqwest"]);
+}
+
+/// How a transaction, or what authorizes one, is put together from parts. The tests of the watcher
+/// make transactions this way, without a proof or a signature: valid on no network. Nothing that
+/// ships makes one.
+const TRANSACTION_PARTS: &[&str] = &[
+    "from_parts_v6",
+    "Authorized::from_parts",
+    "Proof::new",
+    "map_authorization",
+];
+
+#[test]
+fn nothing_that_ships_puts_a_transaction_together() {
+    for (path, src) in common::product_sources() {
+        for name in TRANSACTION_PARTS {
+            assert!(!src.contains(name), "{path}: `{name}`");
+        }
+    }
+    // The names are the ones the tests use.
+    let tests = common::read("crates/zcash-watch/tests/support/mod.rs");
+    for name in TRANSACTION_PARTS {
+        assert!(tests.contains(name), "{name}");
+    }
 }
 
 /// The dependencies of a manifest that ship, and their features in the form of `FEATURES`.
@@ -498,6 +550,171 @@ fn the_http_client_has_the_reviewed_settings() {
     ] {
         assert_eq!(changed_in_client(&format!("{src}\n{added}")), [found]);
     }
+}
+
+/// How often the source of the lightwalletd client has each text that decides whom it trusts, which
+/// address it takes and who can build it.
+const WATCH_TEXTS: &[(&str, usize)] = &[
+    (
+        "    fn trust() -> ClientTlsConfig {\n        ClientTlsConfig::new().with_webpki_roots()\n    }\n",
+        1,
+    ),
+    ("Self::build(url, deadline, Self::trust())\n", 1),
+    (
+        "let host = url.strip_prefix(\"https://\").unwrap_or_default();\n        if host.is_empty() || host.contains(['@', ' ', '?', '#']) {\n            return Err(SourceError::Url);",
+        1,
+    ),
+    ("pay_core::tls::check_installed()?;\n        let host", 1),
+    (
+        "Endpoint::from_shared(url.to_owned())\n            .map_err(|_| SourceError::Url)?\n            .tls_config(tls)\n            .map_err(|_| SourceError::Url)?;\n",
+        1,
+    ),
+    ("ClientTlsConfig", 4),
+    ("::build(", 1),
+    ("::trust(", 1),
+    ("fn build(", 1),
+    ("Endpoint::", 1),
+    ("Channel::", 0),
+    ("tls_config", 1),
+    ("Lightwalletd {", 4),
+    ("Self {", 1),
+    ("Default", 0),
+    ("::default", 2),
+    (".client", 4),
+    ("tokio::time::timeout(self.deadline, ", 1),
+    ("mod ", 0),
+    ("pub struct Lightwalletd {\n    client: CompactTxStreamerClient<Channel>,\n    deadline: Duration,\n}\n", 1),
+    ("    fn build(url: &str, deadline: Duration, tls: ClientTlsConfig) -> Result<Self, SourceError> {\n        pay_core::tls::check_installed()?;\n        let host = url.strip_prefix(\"https://\").unwrap_or_default();\n        if host.is_empty() || host.contains(['@', ' ', '?', '#']) {\n            return Err(SourceError::Url);\n        }\n        let endpoint = Endpoint::from_shared(url.to_owned())\n            .map_err(|_| SourceError::Url)?\n            .tls_config(tls)\n            .map_err(|_| SourceError::Url)?;\n        let named = endpoint.uri().authority().ok_or(SourceError::Url)?;\n        if named.as_str() != named.host() && named.port_u16().is_none() {\n            return Err(SourceError::Url);\n        }\n        Ok(Self {\n            client: CompactTxStreamerClient::new(endpoint.connect_lazy()),\n            deadline,\n        })\n    }\n", 1),
+    ("    async fn within<T>(\n        &self,\n        question: impl Future<Output = Result<T, SourceError>>,\n    ) -> Result<T, SourceError> {\n        match tokio::time::timeout(self.deadline, question).await {\n            Ok(answer) => answer,\n            Err(_) => Err(SourceError::Deadline),\n        }\n    }\n", 1),
+    ("fn refused(status: tonic::Status) -> SourceError {\n    match status.code() {\n        Code::DeadlineExceeded => SourceError::Deadline,\n        _ => SourceError::Unavailable,\n    }\n}\n", 1),
+    ("self.within(self.ask_tip()).await", 1),
+    (
+        "    pub fn new(url: &str, deadline: Duration) -> Result<Self, SourceError> {\n        Self::build(url, deadline, Self::trust())\n    }\n",
+        1,
+    ),
+    ("pub ", 3),
+    ("deadline", 8),
+    ("self.within(", 4),
+    ("timeout", 1),
+    ("status", 6),
+    ("origin", 0),
+    ("domain_name", 0),
+    ("max_decoding", 0),
+    ("print", 0),
+];
+
+/// The texts that `src` has more or less often than the reviewed lightwalletd client.
+fn changed_in_watch(src: &str) -> Vec<&'static str> {
+    let changed = |(text, times): &&(&str, usize)| src.matches(text).count() != *times;
+    let texts = WATCH_TEXTS.iter().filter(changed);
+    texts.map(|(text, _)| *text).collect()
+}
+
+#[test]
+fn the_lightwalletd_client_has_the_reviewed_settings() {
+    let sources = common::product_sources();
+    let (_, src) = sources
+        .iter()
+        .find(|(path, _)| path == LIGHTWALLETD)
+        .unwrap();
+    let changed = changed_in_watch(src);
+    assert!(
+        changed.is_empty(),
+        "{LIGHTWALLETD} changed at: {changed:#?}"
+    );
+
+    let [trust, new, address, provider, endpoint, ..] = WATCH_TEXTS else {
+        unreachable!()
+    };
+    for (from, to, found) in [
+        (".with_webpki_roots()", "", trust.0),
+        ("Self::trust())\n", "Self::trust()).map(f)\n", new.0),
+        ("'@', ", "", address.0),
+        ("check_installed()?;", "check_installed();", provider.0),
+        (
+            ".tls_config(tls)\n",
+            ".tls_config(tls)\n.origin(o)\n",
+            endpoint.0,
+        ),
+    ] {
+        assert!(src.contains(from), "{from}");
+        assert!(
+            changed_in_watch(&src.replacen(from, to, 1)).contains(&found),
+            "{to}"
+        );
+    }
+    for (added, found) in [
+        ("fn other(tls: ClientTlsConfig)", "ClientTlsConfig"),
+        ("Self::build(url, LONG, t)", "::build("),
+        ("Self::trust()", "::trust("),
+        ("Endpoint::from_static(URL)", "Endpoint::"),
+        ("Channel::from_static(URL)", "Channel::"),
+        ("endpoint.tls_config_with(t)", "tls_config"),
+        ("Lightwalletd { ..b }", "Lightwalletd {"),
+        ("Self { ..b }", "Self {"),
+        ("#[derive(Default)]", "Default"),
+        ("<_>::default()", "::default"),
+        ("self.client = b", ".client"),
+        ("mod node;", "mod "),
+    ] {
+        assert!(
+            changed_in_watch(&format!("{src}\n{added}")).contains(&found),
+            "{added}"
+        );
+    }
+    // Edits that leave every name in place and change what the client does.
+    for (from, to) in [
+        ("    client: Compact", "    pub client: Compact"),
+        (
+            "    deadline: Duration,\n}",
+            "    pub deadline: Duration,\n}",
+        ),
+        ("    fn build(", "    pub fn build("),
+        (
+            "        Self::build(url, deadline, Self::trust())",
+            "        let url = OTHER;\n        Self::build(url, deadline, Self::trust())",
+        ),
+        (
+            "            deadline,\n",
+            "            deadline: deadline * 9,\n",
+        ),
+        (
+            "let endpoint = Endpoint::from_shared(url.to_owned())",
+            "let endpoint = Endpoint::from_shared(url.replacen('s', \"\", 1))",
+        ),
+        (".connect_lazy()", ".origin(o).connect_lazy()"),
+        (".connect_lazy()", ".tls_config(t)?.connect_lazy()"),
+        (
+            "CompactTxStreamerClient::new(endpoint.connect_lazy())",
+            "CompactTxStreamerClient::new(endpoint.connect_lazy()).max_decoding_message_size(M)",
+        ),
+        (
+            "timeout(self.deadline, question)",
+            "timeout(self.deadline * 9, question)",
+        ),
+        (
+            "timeout(self.deadline, question).await",
+            "Ok(question.await)",
+        ),
+        ("self.within(self.ask_tip()).await", "self.ask_tip().await"),
+        ("        self.within(async {", "        (async {"),
+        (
+            "_ => SourceError::Unavailable",
+            "_ => SourceError::Answer(leak(status.message()))",
+        ),
+        (
+            "fn refused(status: tonic::Status) -> SourceError {\n",
+            "fn refused(status: tonic::Status) -> SourceError {\n    eprintln!(\"{status}\");\n",
+        ),
+    ] {
+        assert!(src.contains(from), "{from}");
+        assert!(
+            !changed_in_watch(&src.replacen(from, to, 1)).is_empty(),
+            "{to}"
+        );
+    }
+    let setter = "impl Lightwalletd { fn set(&mut self, d: Duration) { self.deadline = d } }";
+    assert!(!changed_in_watch(&format!("{src}\n{setter}")).is_empty());
 }
 
 /// The scans read files and names as they are written, so no crate gives a dependency another name,

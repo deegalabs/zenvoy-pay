@@ -14,6 +14,7 @@ export type Actions = {
   href: string;
   encoder: Encoder;
   check: () => void;
+  canRequest: () => boolean;
   review: (route: Route) => void;
 };
 
@@ -35,20 +36,26 @@ export function field(title: string, value: string, code = false) {
   return el("dl", "split small field", el("dt", "", title), el("dd", "", el(code ? "code" : "b", "", value)));
 }
 
-export function copyField(title: string, value: string, kind: "address" | "memo" | "payment link") {
+type RequestField = "address" | "payment link";
+
+export function copyField(title: string, value: string, kind: "memo"): HTMLDListElement;
+export function copyField(title: string, value: string, kind: RequestField, canRequest: () => boolean): HTMLDListElement;
+export function copyField(title: string, value: string, kind: "memo" | RequestField, canRequest?: () => boolean) {
+  const canCopy = () => kind === "memo" || canRequest?.();
   const text = el(kind === "address" ? "bdi" : "code", "copy-value", value);
   text.dir = "ltr";
   text.tabIndex = -1;
   const feedback = div("copy-result small");
   feedback.setAttribute("role", "status");
   const copy = button("Copy " + kind, async () => {
+    if (!canCopy()) return;
     try {
       await navigator.clipboard.writeText(value);
       feedback.textContent = title + " copied.";
     } catch {
       // Local HTTP and some browsers deny clipboard access. Leave the exact
       // text selected for the platform copy shortcut, including inside dialogs.
-      if (!text.isConnected) return;
+      if (!text.isConnected || !canCopy()) return;
       text.focus();
       const selection = window.getSelection();
       if (selection) {
@@ -66,9 +73,9 @@ export function copyField(title: string, value: string, kind: "address" | "memo"
     el("dd", "", feedback, text));
 }
 
-export function recipient(invoice: Invoice, review = false) {
+export function recipient(invoice: Invoice, canRequest: () => boolean, review = false) {
   return div("stack compact recipient",
-    copyField(review ? "Facilitator for " + invoice.merchant : "Address from invoice", invoice.address, "address"),
+    copyField(review ? "Facilitator for " + invoice.merchant : "Address from invoice", invoice.address, "address", canRequest),
     copyField("Memo", invoice.memo, "memo"));
 }
 
@@ -76,7 +83,7 @@ export function disclosure(invoice: Invoice) {
   return p(`Your address, amount and memo are shielded on Zcash. The facilitator sees each payment. The merchant and payout amount are public on ${invoice.payout.chain} testnet.`, "small muted");
 }
 
-function quote(invoice: Invoice) {
+function quote(invoice: Invoice, canRequest: () => boolean) {
   const { payout } = invoice;
   return el("aside", "receipt stack quote",
     div("desktop", merchant(invoice)), div("desktop rule"),
@@ -85,7 +92,7 @@ function quote(invoice: Invoice) {
       el("span", "mobile accent", icon("coin", 24))),
     div("payamount", amountZec(invoice.amountZatoshis), el("small", "", " ZEC")),
     div("mobile small muted", "Shielded Zcash · Test coins"),
-    recipient(invoice), div("tear"),
+    recipient(invoice, canRequest), div("tear"),
     div("desktop stack", label("Merchant receives"), el("b", "value", payout.amount),
       p(`${payout.assetLabel} · ${payout.chain} testnet`, "muted")),
     div("desktop", p(`The merchant and payout amount are public on ${payout.chain} testnet.`)),
@@ -120,7 +127,7 @@ export function walletOptions(actions: Actions) {
         el("h2", "", "Open or scan"),
         p("Switch your wallet to testnet. Check the address, amount and memo before confirming in your wallet."),
         payControl(button("Open in wallet", () => review("mobile"), "btn primary")))),
-      copyField("ZIP-321 payment link", href, "payment link")),
+      copyField("ZIP-321 payment link", href, "payment link", actions.canRequest)),
     el("section", "panel stack browser",
       div("split", label("Option 02   /   Browser wallet", "accent"),
         detected ? tag("Detected", "check") : tag("Unavailable", "refused")),
@@ -143,7 +150,7 @@ export function checkout(invoice: Invoice, actions: Actions) {
         div("mobile small muted", invoice.merchant),
         ...(actions.notices ? [p(actions.notices.invoice, "small muted")] : []))),
       div("row small accent", icon("clock"), el("span", "", "Expires " + expiry(invoice)))),
-    div("layout", quote(invoice), div("stack",
+    div("layout", quote(invoice, actions.canRequest), div("stack",
       p("Keep the memo. Sent funds cannot be recalled. Late payments may be lost.", "mobile small"),
       walletOptions(actions))),
     el("footer", "stack rule", disclosure(invoice)));
@@ -151,7 +158,7 @@ export function checkout(invoice: Invoice, actions: Actions) {
 
 export function reviewDialog(
   invoice: Invoice, route: Route, walletName: string, notice: string | undefined,
-  proceed: (dialog: HTMLDialogElement) => void, cancel: () => void,
+  canRequest: () => boolean, proceed: (dialog: HTMLDialogElement) => void, cancel: () => void,
 ) {
   const name = route === "mobile" ? "Mobile wallet" : walletName + " review";
   const balance = invoice.state === "UNDERPAID";
@@ -171,7 +178,7 @@ export function reviewDialog(
     div("", div("value", amount), p("Shielded Zcash · Testnet · Test coins")),
     ...(route === "browser" ? [p("Funding source · Shielded", "small"),
       p("Connecting shares your wallet addresses with this page.", "small")] : []),
-    div("stack compact", recipient(invoice, true),
+    div("stack compact", recipient(invoice, canRequest, true),
       p(`Merchant payout · ${invoice.payout.amount} on ${invoice.payout.chain} testnet`, "small muted"),
       p("Invoice expires at " + expiry(invoice), "small")),
     p("Your wallet will show the payment and ask for confirmation. Nothing is sent until you confirm in your wallet."),

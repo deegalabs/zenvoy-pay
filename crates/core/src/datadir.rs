@@ -11,7 +11,7 @@
 //! another user can rename. Name a path whose parents belong to root or to the service user.
 
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -42,6 +42,54 @@ pub enum DataDirError {
     Moved,
     #[error("`{0}` is not the name of a file in the data directory")]
     Name(String),
+    #[error("`{0}` in the data directory is not a database file")]
+    NotADatabase(String),
+}
+
+/// The first bytes of every SQLite database file, how long its header is, and where the header keeps
+/// the three values that an unused database has at zero.
+const DATABASE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const DATABASE_HEADER: usize = 100;
+const DATABASE_SCHEMA_COOKIE: std::ops::Range<usize> = 40..44;
+const DATABASE_USER_VERSION: std::ops::Range<usize> = 60..64;
+const DATABASE_APPLICATION_ID: std::ops::Range<usize> = 68..72;
+
+/// What a database file says about itself in its header, read as plain bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatabaseHead {
+    application_id: i32,
+    blank: bool,
+}
+
+impl DatabaseHead {
+    fn of(head: &[u8]) -> Option<Self> {
+        if head.len() < DATABASE_HEADER || !head.starts_with(DATABASE_MAGIC) {
+            return None;
+        }
+        let id: [u8; 4] = head[DATABASE_APPLICATION_ID].try_into().ok()?;
+        let blank = [
+            DATABASE_APPLICATION_ID,
+            DATABASE_USER_VERSION,
+            DATABASE_SCHEMA_COOKIE,
+        ]
+        .into_iter()
+        .all(|field| head[field] == [0; 4]);
+        Some(Self {
+            application_id: i32::from_be_bytes(id),
+            blank,
+        })
+    }
+
+    /// The `PRAGMA application_id` of the file: whose database it is.
+    pub fn application_id(&self) -> i32 {
+        self.application_id
+    }
+
+    /// Whether the file is as the library makes it before anything is written: no id, no version
+    /// and no schema. A first start that was cut short leaves it.
+    pub fn is_blank(&self) -> bool {
+        self.blank
+    }
 }
 
 /// A checked directory, held by this process alone until the value is dropped.
@@ -146,6 +194,53 @@ impl DataDir {
         Ok(self.path.join(name))
     }
 
+    /// The header of the database file `name`, before a database library reads any of the file.
+    /// `None` when there is no file or it is empty. The file is opened and closed as plain bytes, and
+    /// closing a file drops the locks a library of this process holds on it: call this only while
+    /// this process has no connection to that database.
+    pub fn database_head(&self, name: &str) -> Result<Option<DatabaseHead>, DataDirError> {
+        let mut head = Vec::with_capacity(DATABASE_HEADER);
+        match File::open(self.file(name)?) {
+            Ok(file) => {
+                file.take(DATABASE_HEADER as u64).read_to_end(&mut head)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if head.is_empty() {
+            return Ok(None);
+        }
+        match DatabaseHead::of(&head) {
+            Some(head) => Ok(Some(head)),
+            None => Err(DataDirError::NotADatabase(name.to_owned())),
+        }
+    }
+
+    /// Whether a log of the database `name` lies there without its database. A library would take
+    /// the log of a database that has no pages for a stale one and remove it, and it may be the only
+    /// copy of what was written. No file is opened for this, so it may be asked at every open.
+    pub fn log_without_database(&self, name: &str) -> Result<bool, DataDirError> {
+        let pages = match self.file(name)?.symlink_metadata() {
+            Ok(file) => file.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        // A database is never shorter than its header.
+        if pages >= DATABASE_HEADER as u64 {
+            return Ok(false);
+        }
+        for log in ["-wal", "-shm"] {
+            if self
+                .file(&format!("{name}{log}"))?
+                .symlink_metadata()
+                .is_ok()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Makes a file that was created, renamed or removed in the directory last through a power cut.
     pub fn sync(&self) -> io::Result<()> {
         self.held.sync_all()
@@ -191,6 +286,74 @@ mod tests {
     }
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    /// The first bytes of a file say whose database it is, or that it is none.
+    #[test]
+    fn a_header_is_read_as_a_database_of_someone_or_as_an_unused_one() {
+        let mut unused = vec![0u8; DATABASE_HEADER];
+        unused[..DATABASE_MAGIC.len()].copy_from_slice(DATABASE_MAGIC);
+        let head = DatabaseHead::of(&unused).unwrap();
+        assert!(head.is_blank());
+        assert_eq!(head.application_id(), 0);
+
+        let mut marked = unused.clone();
+        marked[DATABASE_APPLICATION_ID].copy_from_slice(&0x0102_0304i32.to_be_bytes());
+        marked[DATABASE_USER_VERSION].copy_from_slice(&1u32.to_be_bytes());
+        marked[DATABASE_SCHEMA_COOKIE].copy_from_slice(&2u32.to_be_bytes());
+        let head = DatabaseHead::of(&marked).unwrap();
+        assert!(!head.is_blank());
+        assert_eq!(head.application_id(), 0x0102_0304);
+
+        assert_eq!(DatabaseHead::of(&marked[..DATABASE_HEADER - 1]), None);
+        let mut other_start = marked.clone();
+        other_start[0] = b'x';
+        assert_eq!(DatabaseHead::of(&other_start), None);
+        for field in [
+            DATABASE_APPLICATION_ID,
+            DATABASE_USER_VERSION,
+            DATABASE_SCHEMA_COOKIE,
+        ] {
+            let mut written = unused.clone();
+            written[field.clone()].copy_from_slice(&1u32.to_be_bytes());
+            assert!(!DatabaseHead::of(&written).unwrap().is_blank(), "{field:?}");
+        }
+    }
+
+    #[test]
+    fn the_head_of_a_database_file_is_read_without_a_library() {
+        let tmp = dir(0o700);
+        let held = DataDir::open(tmp.path()).unwrap();
+        assert_eq!(held.database_head("a.sqlite").unwrap(), None);
+        put(&tmp.path().join("a.sqlite"));
+        fs::write(tmp.path().join("a.sqlite"), b"").unwrap();
+        assert_eq!(held.database_head("a.sqlite").unwrap(), None);
+        fs::write(tmp.path().join("a.sqlite"), b"not a database").unwrap();
+        assert!(matches!(
+            held.database_head("a.sqlite"),
+            Err(DataDirError::NotADatabase(name)) if name == "a.sqlite"
+        ));
+        let mut unused = vec![0u8; DATABASE_HEADER + 1];
+        unused[..DATABASE_MAGIC.len()].copy_from_slice(DATABASE_MAGIC);
+        fs::write(tmp.path().join("a.sqlite"), &unused).unwrap();
+        assert!(held.database_head("a.sqlite").unwrap().unwrap().is_blank());
+    }
+
+    #[test]
+    fn a_log_beside_a_database_without_pages_is_seen() {
+        let tmp = dir(0o700);
+        let held = DataDir::open(tmp.path()).unwrap();
+        assert!(!held.log_without_database("a.sqlite").unwrap());
+        for log in ["a.sqlite-wal", "a.sqlite-shm"] {
+            put(&tmp.path().join(log));
+            assert!(held.log_without_database("a.sqlite").unwrap(), "{log}");
+            fs::write(tmp.path().join("a.sqlite"), [0u8; DATABASE_HEADER - 1]).unwrap();
+            assert!(held.log_without_database("a.sqlite").unwrap(), "{log}");
+            fs::write(tmp.path().join("a.sqlite"), [0u8; DATABASE_HEADER]).unwrap();
+            assert!(!held.log_without_database("a.sqlite").unwrap(), "{log}");
+            fs::remove_file(tmp.path().join("a.sqlite")).unwrap();
+            fs::remove_file(tmp.path().join(log)).unwrap();
+        }
+    }
 
     fn dir(mode: u32) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

@@ -12,7 +12,6 @@
 //! to it is open: closing any other handle of a file drops the locks the library holds on it, and
 //! another program would then take the database for unused and remove its log.
 
-use std::io::Read;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -32,13 +31,6 @@ const BESIDE: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
 /// Marks a file as an invoice database of this service (`PRAGMA application_id`).
 const APPLICATION_ID: i32 = 0x7a70_6179;
-
-/// The first bytes of every SQLite database file, and where its header keeps the application id.
-const FILE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-const FILE_HEADER: usize = 100;
-const FILE_SCHEMA_COOKIE: std::ops::Range<usize> = 40..44;
-const FILE_USER_VERSION: std::ops::Range<usize> = 60..64;
-const FILE_APPLICATION_ID: std::ops::Range<usize> = 68..72;
 
 /// The schema, one entry per version.
 const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001.sql")];
@@ -267,63 +259,24 @@ fn open_file(dir: &DataDir, name: &str) -> Result<Connection, DbError> {
     Ok(Connection::open_with_flags(dir.file(name)?, flags)?)
 }
 
-/// Refuses a file that does not start as an invoice database of this service or as an empty one,
+/// Refuses a file that does not start as an invoice database of this service or as an unused one,
 /// before the database library reads any of it. Read as plain bytes: only for a file that this
 /// process has no connection to.
 fn refuse_foreign_bytes(dir: &DataDir) -> Result<(), DbError> {
-    let mut head = Vec::with_capacity(FILE_HEADER);
-    match std::fs::File::open(dir.file(FILE)?) {
-        Ok(file) => {
-            file.take(FILE_HEADER as u64)
-                .read_to_end(&mut head)
-                .map_err(DataDirError::Io)?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(DataDirError::Io(e).into()),
+    match dir.database_head(FILE) {
+        Ok(None) => Ok(()),
+        Ok(Some(head)) if head.application_id() == APPLICATION_ID || head.is_blank() => Ok(()),
+        Ok(Some(_)) | Err(DataDirError::NotADatabase(_)) => Err(DbError::NotOurs),
+        Err(e) => Err(e.into()),
     }
-    if !head.is_empty() && not_ours(&head) {
-        return Err(DbError::NotOurs);
-    }
-    Ok(())
 }
 
-/// Refuses a log that has lost its database: the library would take the log of a database that has
-/// no pages for a stale one and remove it, and it may be the only copy of what was written. No file
-/// is opened for this, so it is asked at every open.
+/// Refuses a log that has lost its database, at every open.
 fn refuse_lone_log(dir: &DataDir) -> Result<(), DbError> {
-    let pages = match dir.file(FILE)?.symlink_metadata() {
-        Ok(file) => file.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(DataDirError::Io(e).into()),
-    };
-    // A database is never shorter than its header.
-    if pages >= FILE_HEADER as u64 {
-        return Ok(());
-    }
-    for log in ["-wal", "-shm"] {
-        if dir
-            .file(&format!("{FILE}{log}"))?
-            .symlink_metadata()
-            .is_ok()
-        {
-            return Err(DbError::LogAlone);
-        }
+    if dir.log_without_database(FILE)? {
+        return Err(DbError::LogAlone);
     }
     Ok(())
-}
-
-/// Whether the first bytes of a file that is not empty are those of another program's file. Ours has
-/// our application id. One that the library made and nothing was written to has no id, no version
-/// and no schema: a first start that was cut short leaves it.
-fn not_ours(head: &[u8]) -> bool {
-    if head.len() < FILE_HEADER || !head.starts_with(FILE_MAGIC) {
-        return true;
-    }
-    let ours = head[FILE_APPLICATION_ID] == APPLICATION_ID.to_be_bytes();
-    let empty = [FILE_APPLICATION_ID, FILE_USER_VERSION, FILE_SCHEMA_COOKIE]
-        .into_iter()
-        .all(|field| head[field] == [0; 4]);
-    !(ours || empty)
 }
 
 /// Whether the database is as the library makes it: no id, no version, nothing in it. Nothing is
@@ -569,31 +522,6 @@ mod tests {
             let before = files(tmp.path());
             assert!(matches!(Db::open(&dir), Err(DbError::NotOurs)));
             assert!(files(tmp.path()) == before);
-        }
-    }
-
-    /// The first bytes of a file decide whether the library is given it at all.
-    #[test]
-    fn only_an_own_or_an_empty_database_is_handed_to_the_library() {
-        let mut empty = vec![0u8; FILE_HEADER];
-        empty[..FILE_MAGIC.len()].copy_from_slice(FILE_MAGIC);
-        assert!(!not_ours(&empty));
-        let mut ours = empty.clone();
-        ours[FILE_APPLICATION_ID].copy_from_slice(&APPLICATION_ID.to_be_bytes());
-        assert!(!not_ours(&ours));
-        // Ours with a version and a schema is still ours.
-        ours[FILE_USER_VERSION].copy_from_slice(&1u32.to_be_bytes());
-        ours[FILE_SCHEMA_COOKIE].copy_from_slice(&2u32.to_be_bytes());
-        assert!(!not_ours(&ours));
-
-        assert!(not_ours(&ours[..FILE_HEADER - 1]));
-        let mut other_start = ours.clone();
-        other_start[0] = b'x';
-        assert!(not_ours(&other_start));
-        for field in [FILE_APPLICATION_ID, FILE_USER_VERSION, FILE_SCHEMA_COOKIE] {
-            let mut written = empty.clone();
-            written[field.clone()].copy_from_slice(&1u32.to_be_bytes());
-            assert!(not_ours(&written), "{field:?}");
         }
     }
 
@@ -845,7 +773,7 @@ mod tests {
     fn a_new_file_is_marked_before_anything_else() {
         let head = |dir: &DataDir| {
             let mut bytes = std::fs::read(dir.file(FILE).unwrap()).unwrap();
-            bytes.truncate(FILE_HEADER);
+            bytes.truncate(100);
             bytes
         };
         // Cut short after the file was made.
@@ -863,11 +791,8 @@ mod tests {
             .unwrap();
         assert!(!untouched(&conn).unwrap());
         drop(conn);
-        assert_eq!(
-            head(&dir)[FILE_APPLICATION_ID],
-            APPLICATION_ID.to_be_bytes()
-        );
-        assert!(!not_ours(&head(&dir)));
+        assert_eq!(head(&dir)[68..72], APPLICATION_ID.to_be_bytes());
+        assert!(refuse_foreign_bytes(&dir).is_ok());
         assert_eq!(tables(&Db::open(&dir).unwrap()), ["invoice", "merchant"]);
 
         // A file the library made and nothing was written to: it has a first page and no mark.
@@ -875,15 +800,12 @@ mod tests {
         let conn = open_file(&dir, FILE).unwrap();
         conn.pragma_update(None, "journal_mode", "wal").unwrap();
         drop(conn);
-        assert_eq!(head(&dir).len(), FILE_HEADER);
-        assert!(!not_ours(&head(&dir)));
+        assert_eq!(head(&dir).len(), 100);
+        assert!(refuse_foreign_bytes(&dir).is_ok());
         let db = Db::open(&dir).unwrap();
         assert_eq!(tables(&db), ["invoice", "merchant"]);
         drop(db);
-        assert_eq!(
-            head(&dir)[FILE_APPLICATION_ID],
-            APPLICATION_ID.to_be_bytes()
-        );
+        assert_eq!(head(&dir)[68..72], APPLICATION_ID.to_be_bytes());
     }
 
     /// Each required setting is set by this module, whatever the connection had before.
