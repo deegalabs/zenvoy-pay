@@ -12,7 +12,7 @@ use std::str::FromStr;
 pub type PayoutTxId = [u8; 32];
 
 /// One payout, for one invoice. The caller stores every field with the invoice.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Payout<P, A> {
     /// [`Settlement::deployment`] of the adapter when the invoice was issued.
     pub deployment: String,
@@ -22,6 +22,17 @@ pub struct Payout<P, A> {
     /// The merchant's account, from the merchant's own record.
     pub payee: P,
     pub amount: A,
+}
+
+/// Rule F8 of `spec/v1.md`: the nonce hash is not printed.
+impl<P: Debug, A: Debug> Debug for Payout<P, A> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Payout")
+            .field("deployment", &self.deployment)
+            .field("payee", &self.payee)
+            .field("amount", &self.amount)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The payout that adapter `S` takes.

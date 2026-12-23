@@ -807,12 +807,16 @@ name = "facilitator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bsc-settle",
  "clap",
  "hex",
  "pay-core",
+ "rand 0.10.5",
+ "rusqlite",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
 ]
 

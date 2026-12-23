@@ -1,0 +1,1159 @@
+//! The invoice database: one SQLite file in a [`DataDir`], opened here and nowhere else.
+//!
+//! The schema moves forward only, by the SQL files of `migrations/` in their order. The migrations
+//! that a start has to run share one transaction with the version they leave, so a failure leaves the
+//! version from before that start. A file of a later version, or a file that is not an invoice
+//! database, is refused and its content stays as it was; a log that lies beside it may be folded into
+//! it by the database library. Whoever puts a file into the data directory as the service user is
+//! trusted with what the library does with it.
+//!
+//! No code of this process opens the database file, or a file the library keeps beside it, with
+//! anything but the library while a connection
+//! to it is open: closing any other handle of a file drops the locks the library holds on it, and
+//! another program would then take the database for unused and remove its log.
+
+use std::io::Read;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use pay_core::datadir::{DataDir, DataDirError};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+
+/// The name of the database file in its data directory. The wallet database of the watcher is another
+/// file.
+pub const FILE: &str = "invoices.sqlite";
+
+/// The name a backup has until it is whole and checked.
+const PARTIAL: &str = "invoices.sqlite.partial";
+
+/// What the database library may leave beside a database file.
+const BESIDE: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
+/// Marks a file as an invoice database of this service (`PRAGMA application_id`).
+const APPLICATION_ID: i32 = 0x7a70_6179;
+
+/// The first bytes of every SQLite database file, and where its header keeps the application id.
+const FILE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const FILE_HEADER: usize = 100;
+const FILE_SCHEMA_COOKIE: std::ops::Range<usize> = 40..44;
+const FILE_USER_VERSION: std::ops::Range<usize> = 60..64;
+const FILE_APPLICATION_ID: std::ops::Range<usize> = 68..72;
+
+/// The schema, one entry per version.
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001.sql")];
+
+/// How long a statement waits for another connection of this process before it fails.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often, and how far apart, a backup asks again for a database that is busy.
+const BACKUP_TRIES: u32 = 50;
+const BACKUP_WAIT: Duration = Duration::from_millis(100);
+
+/// One connection is opened at a time, and one backup written: the first connection of a new file
+/// creates it. The lock holds one entry for each open connection of this process: the address of its
+/// data directory. While a directory has an entry, its database is read through the library only.
+static OPENING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The entry of one open connection. It keeps the data directory held, so the address stays its own.
+#[derive(Debug)]
+struct Live(Arc<DataDir>);
+
+impl Live {
+    fn of(dir: &Arc<DataDir>) -> usize {
+        Arc::as_ptr(dir) as usize
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let mut live = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = Self::of(&self.0);
+        if let Some(at) = live.iter().position(|entry| *entry == own) {
+            live.swap_remove(at);
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error(transparent)]
+    DataDir(#[from] DataDirError),
+    #[error("database: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("the database has schema version {found}; this program knows up to {known}")]
+    NewerSchema { found: i64, known: usize },
+    #[error("the file is not an invoice database of this service")]
+    NotOurs,
+    #[error("there is a log of a database and no database: restore the file it belongs to")]
+    LogAlone,
+    #[error("the database did not take the setting {0}")]
+    Setting(&'static str),
+    #[error("the database holds a {0} this program did not write")]
+    Corrupt(&'static str),
+    #[error("the directory of the backup holds a database file already: {0}")]
+    BackupExists(String),
+    #[error("the backup did not finish: the database stayed busy")]
+    BackupBusy,
+    #[error("the backup is damaged: {0}")]
+    BackupDamaged(String),
+}
+
+/// The settings every connection has, read from the connection itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub journal_mode: String,
+    pub synchronous: i64,
+    pub foreign_keys: bool,
+    pub trusted_schema: bool,
+    pub recursive_triggers: bool,
+    pub busy_timeout_ms: i64,
+}
+
+impl Settings {
+    /// WAL, so a reader does not stop the writer; synchronous FULL, so a commit that was answered is
+    /// on disk: this file holds the only record that an invoice was served. Recursive triggers, so
+    /// that a statement which replaces a row runs the triggers that keep rows (`0001.sql`).
+    pub fn required() -> Self {
+        Self {
+            journal_mode: "wal".to_owned(),
+            synchronous: 2,
+            foreign_keys: true,
+            trusted_schema: false,
+            recursive_triggers: true,
+            busy_timeout_ms: BUSY_TIMEOUT.as_millis() as i64,
+        }
+    }
+}
+
+/// One connection to the invoice database. It keeps the data directory held.
+#[derive(Debug)]
+pub struct Db {
+    // Closed before its entry is removed: fields are dropped in this order.
+    conn: Connection,
+    _live: Live,
+}
+
+impl Db {
+    /// Opens the database of `dir`, creating or migrating it to the version of this program.
+    pub fn open(dir: &Arc<DataDir>) -> Result<Self, DbError> {
+        Self::open_with(dir, MIGRATIONS)
+    }
+
+    fn open_with(dir: &Arc<DataDir>, migrations: &[&str]) -> Result<Self, DbError> {
+        let mut live = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        dir.check_files()?;
+        refuse_lone_log(dir)?;
+        if !live.contains(&Live::of(dir)) {
+            // No connection of this process is open on the file, so its bytes may be read.
+            refuse_foreign_bytes(dir)?;
+        }
+        let mut conn = open_file(dir, FILE)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        if untouched(&conn)? {
+            // Into the file itself, before it has a write-ahead log: from its first commit on, the
+            // file says whose it is.
+            conn.pragma_update(None, "application_id", APPLICATION_ID)?;
+        }
+        // Before the first setting: the journal mode is written into the file.
+        recognise(&conn, migrations.len())?;
+        configure(&conn)?;
+        migrate(&mut conn, migrations)?;
+        // After the last step that can fail: an entry is removed only by the connection it is for.
+        live.push(Live::of(dir));
+        Ok(Self {
+            conn,
+            _live: Live(Arc::clone(dir)),
+        })
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    pub fn schema_version(&self) -> Result<i64, DbError> {
+        Ok(user_version(&self.conn)?)
+    }
+
+    pub fn settings(&self) -> Result<Settings, DbError> {
+        Ok(settings(&self.conn)?)
+    }
+
+    /// Writes a copy of the database into `to`, another data directory that holds no database yet,
+    /// through SQLite's backup API: a copy of the file itself can be torn while the service writes.
+    /// The copy gets the name of a database only after it was checked, so a backup that failed before
+    /// that leaves no file that could be taken for one. An error after it (the directory could not be
+    /// synced or read again) leaves the whole copy under its name. While a backup is written, no
+    /// new connection of this process is opened, and dropping one does not return: both wait for it.
+    pub fn backup_to(&self, to: &DataDir) -> Result<(), DbError> {
+        self.backup_with(to, BACKUP_TRIES, BACKUP_WAIT)
+    }
+
+    fn backup_with(&self, to: &DataDir, tries: u32, wait: Duration) -> Result<(), DbError> {
+        let _one = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        to.check_files()?;
+        for name in [FILE, PARTIAL] {
+            for beside in BESIDE {
+                let found = format!("{name}{beside}");
+                if to.file(&found)?.symlink_metadata().is_ok() {
+                    return Err(DbError::BackupExists(found));
+                }
+            }
+        }
+        let copied = self.copy_to(to, tries, wait);
+        // Whole or not, nothing of the copy stays under its first name.
+        for beside in &BESIDE[1..] {
+            let _ = std::fs::remove_file(to.file(&format!("{PARTIAL}{beside}"))?);
+        }
+        if let Err(failed) = copied {
+            let _ = std::fs::remove_file(to.file(PARTIAL)?);
+            return Err(failed);
+        }
+        if let Err(failed) = std::fs::rename(to.file(PARTIAL)?, to.file(FILE)?) {
+            let _ = std::fs::remove_file(to.file(PARTIAL)?);
+            return Err(DataDirError::Io(failed).into());
+        }
+        to.sync().map_err(DataDirError::Io)?;
+        Ok(to.check_files()?)
+    }
+
+    fn copy_to(&self, to: &DataDir, tries: u32, wait: Duration) -> Result<(), DbError> {
+        let mut copy = open_file(to, PARTIAL)?;
+        {
+            let backup = Backup::new(&self.conn, &mut copy)?;
+            let mut tried = 0;
+            // All pages in one step, so that no write of another connection falls between two steps.
+            while backup.step(-1)? != StepResult::Done {
+                tried += 1;
+                if tried >= tries {
+                    return Err(DbError::BackupBusy);
+                }
+                std::thread::sleep(wait);
+            }
+        }
+        let check: String = copy.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
+        if check != "ok" {
+            return Err(DbError::BackupDamaged(check));
+        }
+        if application_id(&copy)? != APPLICATION_ID {
+            return Err(DbError::NotOurs);
+        }
+        copy.close().map_err(|(_, e)| e)?;
+        Ok(())
+    }
+}
+
+/// Whether a statement failed on a UNIQUE or PRIMARY KEY constraint.
+pub(crate) fn is_unique_violation(error: &rusqlite::Error) -> bool {
+    use rusqlite::ffi::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE};
+    matches!(error, rusqlite::Error::SqliteFailure(e, _)
+        if e.extended_code == SQLITE_CONSTRAINT_UNIQUE
+            || e.extended_code == SQLITE_CONSTRAINT_PRIMARYKEY)
+}
+
+/// The one call that opens a database file, for the service and for a backup of it.
+fn open_file(dir: &DataDir, name: &str) -> Result<Connection, DbError> {
+    // The path of a data directory is absolute, so the library reads it as a path and as nothing
+    // else. NOFOLLOW: no part of it is a link; the links of its parents were followed when the
+    // directory was opened.
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    Ok(Connection::open_with_flags(dir.file(name)?, flags)?)
+}
+
+/// Refuses a file that does not start as an invoice database of this service or as an empty one,
+/// before the database library reads any of it. Read as plain bytes: only for a file that this
+/// process has no connection to.
+fn refuse_foreign_bytes(dir: &DataDir) -> Result<(), DbError> {
+    let mut head = Vec::with_capacity(FILE_HEADER);
+    match std::fs::File::open(dir.file(FILE)?) {
+        Ok(file) => {
+            file.take(FILE_HEADER as u64)
+                .read_to_end(&mut head)
+                .map_err(DataDirError::Io)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(DataDirError::Io(e).into()),
+    }
+    if !head.is_empty() && not_ours(&head) {
+        return Err(DbError::NotOurs);
+    }
+    Ok(())
+}
+
+/// Refuses a log that has lost its database: the library would take the log of a database that has
+/// no pages for a stale one and remove it, and it may be the only copy of what was written. No file
+/// is opened for this, so it is asked at every open.
+fn refuse_lone_log(dir: &DataDir) -> Result<(), DbError> {
+    let pages = match dir.file(FILE)?.symlink_metadata() {
+        Ok(file) => file.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(DataDirError::Io(e).into()),
+    };
+    // A database is never shorter than its header.
+    if pages >= FILE_HEADER as u64 {
+        return Ok(());
+    }
+    for log in ["-wal", "-shm"] {
+        if dir
+            .file(&format!("{FILE}{log}"))?
+            .symlink_metadata()
+            .is_ok()
+        {
+            return Err(DbError::LogAlone);
+        }
+    }
+    Ok(())
+}
+
+/// Whether the first bytes of a file that is not empty are those of another program's file. Ours has
+/// our application id. One that the library made and nothing was written to has no id, no version
+/// and no schema: a first start that was cut short leaves it.
+fn not_ours(head: &[u8]) -> bool {
+    if head.len() < FILE_HEADER || !head.starts_with(FILE_MAGIC) {
+        return true;
+    }
+    let ours = head[FILE_APPLICATION_ID] == APPLICATION_ID.to_be_bytes();
+    let empty = [FILE_APPLICATION_ID, FILE_USER_VERSION, FILE_SCHEMA_COOKIE]
+        .into_iter()
+        .all(|field| head[field] == [0; 4]);
+    !(ours || empty)
+}
+
+/// Whether the database is as the library makes it: no id, no version, nothing in it. Nothing is
+/// written.
+fn untouched(conn: &Connection) -> Result<bool, DbError> {
+    let objects: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+    Ok(application_id(conn)? == 0 && user_version(conn)? == 0 && objects == 0)
+}
+
+/// The migrations a database of this service has had, as the library reads them from the file and its
+/// log. No statement of this function writes.
+fn recognise(conn: &Connection, known: usize) -> Result<usize, DbError> {
+    if application_id(conn)? != APPLICATION_ID {
+        return Err(DbError::NotOurs);
+    }
+    let found = user_version(conn)?;
+    let Ok(done) = usize::try_from(found) else {
+        return Err(DbError::Corrupt("schema version"));
+    };
+    if done > known {
+        return Err(DbError::NewerSchema { found, known });
+    }
+    if done == 0 {
+        // Before its first migration a database is empty. Anything else was made by another program.
+        let objects: i64 =
+            conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+        if objects != 0 {
+            return Err(DbError::NotOurs);
+        }
+    }
+    Ok(done)
+}
+
+/// Gives a connection the settings of [`Settings::required`]. Each is set here, also where the
+/// library's default is the same today.
+fn configure(conn: &Connection) -> Result<(), DbError> {
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    let mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    if mode != "wal" {
+        return Err(DbError::Setting("journal_mode"));
+    }
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "trusted_schema", false)?;
+    conn.pragma_update(None, "recursive_triggers", true)?;
+    if settings(conn)? != Settings::required() {
+        return Err(DbError::Setting(
+            "journal, sync, foreign key, schema trust, trigger or wait",
+        ));
+    }
+    Ok(())
+}
+
+fn settings(conn: &Connection) -> rusqlite::Result<Settings> {
+    Ok(Settings {
+        journal_mode: conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?,
+        synchronous: conn.pragma_query_value(None, "synchronous", |row| row.get(0))?,
+        foreign_keys: conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?,
+        trusted_schema: conn.pragma_query_value(None, "trusted_schema", |row| row.get(0))?,
+        recursive_triggers: conn
+            .pragma_query_value(None, "recursive_triggers", |row| row.get(0))?,
+        busy_timeout_ms: conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?,
+    })
+}
+
+fn user_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+}
+
+fn application_id(conn: &Connection) -> rusqlite::Result<i32> {
+    conn.pragma_query_value(None, "application_id", |row| row.get(0))
+}
+
+fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<(), DbError> {
+    // IMMEDIATE: the version is read under the write lock, so two connections do not both migrate.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let done = recognise(&tx, migrations.len())?;
+    for (at, sql) in migrations.iter().enumerate().skip(done) {
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", at as i64 + 1)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir() -> (tempfile::TempDir, Arc<DataDir>) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = Arc::new(DataDir::open(tmp.path()).unwrap());
+        (tmp, dir)
+    }
+
+    /// A file as the service user makes it under the usual umask, whatever the umask of the test.
+    fn put(path: &std::path::Path, bytes: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    fn tables(db: &Db) -> Vec<String> {
+        let sql = "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name";
+        let mut statement = db.conn().prepare(sql).unwrap();
+        let names = statement.query_map([], |row| row.get(0)).unwrap();
+        names.map(Result::unwrap).collect()
+    }
+
+    const NEXT: &str = "ALTER TABLE invoice ADD COLUMN note TEXT; CREATE TABLE extra (id INTEGER);";
+
+    /// Every migration of this program, from the version before it, with rows of that version in
+    /// place: add the rows of a new version here when a migration is added.
+    #[test]
+    fn each_migration_runs_from_the_version_before_it() {
+        for target in 1..=MIGRATIONS.len() {
+            let (_tmp, dir) = dir();
+            // Before the first migration there is no file.
+            if target > 1 {
+                let before = Db::open_with(&dir, &MIGRATIONS[..target - 1]).unwrap();
+                assert_eq!(before.schema_version().unwrap(), target as i64 - 1);
+            }
+            let after = Db::open_with(&dir, &MIGRATIONS[..target]).unwrap();
+            assert_eq!(after.schema_version().unwrap(), target as i64);
+        }
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
+        assert_eq!(tables(&db), ["invoice", "merchant"]);
+    }
+
+    #[test]
+    fn a_later_migration_keeps_the_rows_and_runs_once() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        let merchant =
+            "INSERT INTO merchant (key_id, account, diversifier_index, address, receiver, \
+            payee, open_cap, daily_count_cap, daily_value_cap_zat, created_at_ms) \
+            VALUES ('shop', 0, 1, 'utest1x', zeroblob(43), 'payee', 1, 1, 1, 0)";
+        db.conn().execute(merchant, []).unwrap();
+        drop(db);
+
+        let two = [MIGRATIONS[0], NEXT];
+        for _ in 0..2 {
+            let db = Db::open_with(&dir, &two).unwrap();
+            assert_eq!(db.schema_version().unwrap(), 2);
+            assert_eq!(tables(&db), ["extra", "invoice", "merchant"]);
+            let kept: i64 = db
+                .conn()
+                .query_row("SELECT count(*) FROM merchant", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(kept, 1);
+        }
+    }
+
+    #[test]
+    fn a_database_of_a_later_version_is_refused_and_left_as_it_is() {
+        let (_tmp, dir) = dir();
+        drop(Db::open_with(&dir, &[MIGRATIONS[0], NEXT]).unwrap());
+        match Db::open(&dir) {
+            Err(DbError::NewerSchema { found: 2, known }) => assert_eq!(known, MIGRATIONS.len()),
+            other => panic!("{other:?}"),
+        }
+        let db = Db::open_with(&dir, &[MIGRATIONS[0], NEXT]).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(tables(&db), ["extra", "invoice", "merchant"]);
+    }
+
+    #[test]
+    fn a_migration_that_fails_leaves_the_version_before_it() {
+        let (_tmp, dir) = dir();
+        drop(Db::open(&dir).unwrap());
+        let broken = "CREATE TABLE extra (id INTEGER); INSERT INTO missing VALUES (1);";
+        let failed = Db::open_with(&dir, &[MIGRATIONS[0], broken]);
+        assert!(matches!(failed, Err(DbError::Sqlite(_))));
+        let db = Db::open(&dir).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(tables(&db), ["invoice", "merchant"]);
+    }
+
+    /// What is in a directory, by name and bytes.
+    fn files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// A database made by anything other than this module.
+    fn other_database(dir: &DataDir, sql: &str) {
+        let other = Connection::open(dir.file(FILE).unwrap()).unwrap();
+        other.execute_batch(sql).unwrap();
+    }
+
+    /// The wallet database of the watcher, or any other file, under the name of this one. It is
+    /// refused, and its bytes stay as they were: no journal mode, no file beside it. None of these
+    /// has a log beside it; a log would be read, and may be folded into its file.
+    #[test]
+    fn a_database_of_another_program_is_refused_and_gets_no_invoice_schema() {
+        let ours = APPLICATION_ID;
+        let made: [String; 7] = [
+            "CREATE TABLE accounts (id INTEGER)".to_owned(),
+            "CREATE TABLE accounts (id INTEGER); PRAGMA user_version = 1".to_owned(),
+            "CREATE TABLE accounts (id INTEGER); PRAGMA user_version = 1; \
+                PRAGMA application_id = 4660"
+                .to_owned(),
+            // Marked as ours, with a table that no migration of ours made.
+            format!("CREATE TABLE accounts (id INTEGER); PRAGMA application_id = {ours}"),
+            // No table at all, and the mark of another program.
+            "PRAGMA application_id = 4660".to_owned(),
+            "PRAGMA user_version = 1".to_owned(),
+            // A version that no program of ours wrote.
+            format!("PRAGMA application_id = {ours}; PRAGMA user_version = -1"),
+        ];
+        for sql in &made {
+            let (tmp, dir) = dir();
+            other_database(&dir, sql);
+            let before = files(tmp.path());
+            assert_eq!(before.len(), 1, "{sql}");
+
+            let refused = Db::open(&dir);
+            if sql.ends_with("-1") {
+                assert!(matches!(refused, Err(DbError::Corrupt(_))), "{sql}");
+            } else {
+                assert!(matches!(refused, Err(DbError::NotOurs)), "{sql}");
+            }
+            assert!(files(tmp.path()) == before, "{sql}");
+        }
+
+        // Not a database at all: shorter than a header, and long enough with other bytes.
+        for bytes in [&b"x"[..], &[b'x'; 99][..], &[b'x'; 4096][..]] {
+            let (tmp, dir) = dir();
+            put(&dir.file(FILE).unwrap(), bytes);
+            let before = files(tmp.path());
+            assert!(matches!(Db::open(&dir), Err(DbError::NotOurs)));
+            assert!(files(tmp.path()) == before);
+        }
+    }
+
+    /// The first bytes of a file decide whether the library is given it at all.
+    #[test]
+    fn only_an_own_or_an_empty_database_is_handed_to_the_library() {
+        let mut empty = vec![0u8; FILE_HEADER];
+        empty[..FILE_MAGIC.len()].copy_from_slice(FILE_MAGIC);
+        assert!(!not_ours(&empty));
+        let mut ours = empty.clone();
+        ours[FILE_APPLICATION_ID].copy_from_slice(&APPLICATION_ID.to_be_bytes());
+        assert!(!not_ours(&ours));
+        // Ours with a version and a schema is still ours.
+        ours[FILE_USER_VERSION].copy_from_slice(&1u32.to_be_bytes());
+        ours[FILE_SCHEMA_COOKIE].copy_from_slice(&2u32.to_be_bytes());
+        assert!(!not_ours(&ours));
+
+        assert!(not_ours(&ours[..FILE_HEADER - 1]));
+        let mut other_start = ours.clone();
+        other_start[0] = b'x';
+        assert!(not_ours(&other_start));
+        for field in [FILE_APPLICATION_ID, FILE_USER_VERSION, FILE_SCHEMA_COOKIE] {
+            let mut written = empty.clone();
+            written[field.clone()].copy_from_slice(&1u32.to_be_bytes());
+            assert!(not_ours(&written), "{field:?}");
+        }
+    }
+
+    /// A log without its database is not removed: it may be all that is left of what was written.
+    #[test]
+    fn a_log_that_lost_its_database_is_refused_and_kept() {
+        let (from_tmp, from) = dir();
+        let db = Db::open(&from).unwrap();
+        db.conn().execute_batch("CREATE TABLE kept (a)").unwrap();
+        // The log is read as it is while its database is open; the library holds no lock on it.
+        let written = std::fs::read(from_tmp.path().join(format!("{FILE}-wal"))).unwrap();
+        assert!(!written.is_empty());
+        for (log, bytes) in [("-wal", written), ("-shm", vec![0; 32_768])] {
+            let name = format!("{FILE}{log}");
+            for main in [None, Some(&b""[..])] {
+                let (tmp, dir) = dir();
+                put(&tmp.path().join(&name), &bytes);
+                if let Some(main) = main {
+                    put(&tmp.path().join(FILE), main);
+                }
+                let before = files(tmp.path());
+                let refused = Db::open(&dir);
+                assert!(matches!(refused, Err(DbError::LogAlone)), "{refused:?}");
+                assert!(files(tmp.path()) == before);
+            }
+        }
+
+        // The database is taken away under a service that has it open: the next connection is refused
+        // too, and the log stays.
+        let (tmp, dir) = self::dir();
+        let open = Db::open(&dir).unwrap();
+        open.conn().execute_batch("CREATE TABLE kept (a)").unwrap();
+        let log = tmp.path().join(format!("{FILE}-wal"));
+        let logged = std::fs::metadata(&log).unwrap().len();
+        assert!(logged > 0);
+        std::fs::remove_file(tmp.path().join(FILE)).unwrap();
+        let refused = Db::open(&dir);
+        assert!(matches!(refused, Err(DbError::LogAlone)), "{refused:?}");
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), logged);
+        assert!(!tmp.path().join(FILE).exists());
+        drop(open);
+
+        // The same for a database that was cut to less than a header.
+        for left in [0, 1, 99] {
+            let (tmp, dir) = self::dir();
+            let open = Db::open(&dir).unwrap();
+            open.conn().execute_batch("CREATE TABLE kept (a)").unwrap();
+            let log = tmp.path().join(format!("{FILE}-wal"));
+            let logged = std::fs::read(&log).unwrap();
+            assert!(!logged.is_empty());
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(tmp.path().join(FILE));
+            file.unwrap().set_len(left).unwrap();
+            let refused = Db::open(&dir);
+            assert!(
+                matches!(refused, Err(DbError::LogAlone)),
+                "{left}: {refused:?}"
+            );
+            assert!(std::fs::read(&log).unwrap() == logged, "{left}");
+            // Not dropped: closing it is not what this row is about.
+            std::mem::forget(open);
+        }
+
+        // Another program's database with its log, the file itself without a mark: it is read, found
+        // to hold something, and neither marked nor given a schema.
+        for (theirs, tables) in [
+            ("CREATE TABLE accounts (id INTEGER)", vec!["accounts"]),
+            ("PRAGMA user_version = 1", vec![]),
+        ] {
+            let (other_tmp, other_dir) = self::dir();
+            let other = Connection::open(other_dir.file(FILE).unwrap()).unwrap();
+            other
+                .execute_batch(&format!("PRAGMA journal_mode = wal; {theirs}"))
+                .unwrap();
+            let (tmp, dir) = self::dir();
+            for name in [FILE.to_owned(), format!("{FILE}-wal")] {
+                let bytes = std::fs::read(other_tmp.path().join(&name)).unwrap();
+                put(&tmp.path().join(&name), &bytes);
+            }
+            drop(other);
+            let refused = Db::open(&dir);
+            assert!(
+                matches!(refused, Err(DbError::NotOurs)),
+                "{theirs}: {refused:?}"
+            );
+            let left = Connection::open(dir.file(FILE).unwrap()).unwrap();
+            assert_eq!(application_id(&left).unwrap(), 0, "{theirs}");
+            let names: Vec<String> = left
+                .prepare("SELECT name FROM sqlite_schema")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(names, tables, "{theirs}");
+        }
+
+        // What a first start that was cut short can leave is no log of a database: it opens.
+        let (tmp, dir) = self::dir();
+        put(&tmp.path().join(format!("{FILE}-journal")), b"");
+        let db = Db::open(&dir).unwrap();
+        assert_eq!(tables(&db), ["invoice", "merchant"]);
+    }
+
+    /// The locks of this process on the database file, as the kernel lists them for its own open
+    /// files. (The list of the whole system shifts while it is read.)
+    fn locks(dir: &DataDir) -> usize {
+        use std::os::unix::fs::MetadataExt;
+        let inode = dir.file(FILE).unwrap().metadata().unwrap().ino();
+        let (pid, inode) = (std::process::id().to_string(), format!(":{inode}"));
+        let mut found = std::collections::BTreeSet::new();
+        for open in std::fs::read_dir("/proc/self/fdinfo").unwrap() {
+            // A file of another test may be closed while this reads the list.
+            let Ok(info) = std::fs::read_to_string(open.unwrap().path()) else {
+                continue;
+            };
+            for line in info.lines().filter(|line| line.starts_with("lock:")) {
+                let fields: Vec<&str> = line.split_whitespace().skip(2).collect();
+                if fields.first() == Some(&"POSIX")
+                    && fields.contains(&pid.as_str())
+                    && fields.iter().any(|field| field.ends_with(&inode))
+                {
+                    found.insert(fields.join(" "));
+                }
+            }
+        }
+        found.len()
+    }
+
+    /// A second connection of the same process leaves the first one its lock on the file: without it
+    /// another program takes the database for unused.
+    #[test]
+    fn a_second_connection_leaves_the_lock_of_the_first() {
+        let (_tmp, dir) = dir();
+        let first = Db::open(&dir).unwrap();
+        let held = locks(&dir);
+        assert!(held > 0);
+        let second = Db::open(&dir).unwrap();
+        assert!(locks(&dir) >= held);
+        drop(second);
+        assert!(locks(&dir) >= held);
+        // A failed open leaves it too.
+        assert!(matches!(
+            Db::open_with(&dir, &[]),
+            Err(DbError::NewerSchema { .. })
+        ));
+        assert!(locks(&dir) >= held);
+        drop(first);
+        assert_eq!(locks(&dir), 0);
+        // With no connection left the bytes are read again: the entry of each one was removed.
+        let live = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!live.contains(&Live::of(&dir)));
+    }
+
+    /// The entries are per directory: a connection to one database says nothing about another.
+    #[test]
+    fn a_connection_to_another_database_changes_nothing_for_this_one() {
+        let (_a_tmp, a) = dir();
+        let first = Db::open(&a).unwrap();
+        let held = locks(&a);
+        assert!(held > 0);
+        let (b_tmp, b) = dir();
+        drop(Db::open(&b).unwrap());
+        // The entry of the first is still its own: another connection to it reads no bytes.
+        let second = Db::open(&a).unwrap();
+        assert!(locks(&a) >= held);
+        drop(second);
+        assert!(locks(&a) >= held);
+
+        // And the other file is read as bytes while the first is open: it is not ours.
+        put(&b_tmp.path().join(FILE), &[b'x'; 4096]);
+        let before = files(b_tmp.path());
+        assert!(matches!(Db::open(&b), Err(DbError::NotOurs)));
+        assert!(files(b_tmp.path()) == before);
+        drop(first);
+    }
+
+    /// Many first connections at once make one database.
+    #[test]
+    fn connections_opened_at_once_make_one_database() {
+        for _ in 0..30 {
+            let (_tmp, dir) = dir();
+            let opening: Vec<_> = (0..8)
+                .map(|_| {
+                    let dir = Arc::clone(&dir);
+                    std::thread::spawn(move || tables(&Db::open(&dir).unwrap()))
+                })
+                .collect();
+            for opened in opening {
+                assert_eq!(opened.join().unwrap(), ["invoice", "merchant"]);
+            }
+        }
+    }
+
+    /// A check of the directory while connections open and close finds nothing wrong with a log that
+    /// is being removed.
+    #[test]
+    fn checks_while_connections_come_and_go_all_pass() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_tmp, dir) = dir();
+        drop(Db::open(&dir).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let cycles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let other = {
+            let (dir, stop, cycles) = (Arc::clone(&dir), Arc::clone(&stop), Arc::clone(&cycles));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    drop(Db::open(&dir).unwrap());
+                    cycles.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        // Counted in what the other thread did: it is slow while other tests open databases.
+        let mut failed = None;
+        while failed.is_none() && cycles.load(Ordering::Relaxed) < 500 && !other.is_finished() {
+            failed = dir.check_files().err();
+        }
+        stop.store(true, Ordering::Relaxed);
+        other.join().unwrap();
+        assert!(failed.is_none(), "{failed:?}");
+    }
+
+    /// The database is opened by its own name, never through a link under that name.
+    #[test]
+    fn a_link_under_the_name_of_the_database_is_not_opened() {
+        let (tmp, dir) = dir();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join(FILE);
+        put(&target, b"");
+        std::os::unix::fs::symlink(&target, tmp.path().join(FILE)).unwrap();
+        assert!(open_file(&dir, FILE).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
+    }
+
+    /// A database of a later version of this program is left byte for byte too.
+    #[test]
+    fn a_database_of_a_later_version_is_not_written() {
+        let (tmp, dir) = dir();
+        drop(Db::open_with(&dir, &[MIGRATIONS[0], NEXT]).unwrap());
+        let before = files(tmp.path());
+        assert!(matches!(Db::open(&dir), Err(DbError::NewerSchema { .. })));
+        assert!(files(tmp.path()) == before);
+    }
+
+    /// From its first commit on, the file itself carries the mark, not only its log: a database whose
+    /// first start was cut short opens again and gets its schema.
+    #[test]
+    fn a_new_file_is_marked_before_anything_else() {
+        let head = |dir: &DataDir| {
+            let mut bytes = std::fs::read(dir.file(FILE).unwrap()).unwrap();
+            bytes.truncate(FILE_HEADER);
+            bytes
+        };
+        // Cut short after the file was made.
+        let (_tmp, dir) = dir();
+        let conn = open_file(&dir, FILE).unwrap();
+        assert!(untouched(&conn).unwrap());
+        drop(conn);
+        assert_eq!(head(&dir), b"");
+        assert_eq!(tables(&Db::open(&dir).unwrap()), ["invoice", "merchant"]);
+
+        // Cut short after the mark.
+        let (_tmp, dir) = self::dir();
+        let conn = open_file(&dir, FILE).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        assert!(!untouched(&conn).unwrap());
+        drop(conn);
+        assert_eq!(
+            head(&dir)[FILE_APPLICATION_ID],
+            APPLICATION_ID.to_be_bytes()
+        );
+        assert!(!not_ours(&head(&dir)));
+        assert_eq!(tables(&Db::open(&dir).unwrap()), ["invoice", "merchant"]);
+
+        // A file the library made and nothing was written to: it has a first page and no mark.
+        let (_tmp, dir) = self::dir();
+        let conn = open_file(&dir, FILE).unwrap();
+        conn.pragma_update(None, "journal_mode", "wal").unwrap();
+        drop(conn);
+        assert_eq!(head(&dir).len(), FILE_HEADER);
+        assert!(!not_ours(&head(&dir)));
+        let db = Db::open(&dir).unwrap();
+        assert_eq!(tables(&db), ["invoice", "merchant"]);
+        drop(db);
+        assert_eq!(
+            head(&dir)[FILE_APPLICATION_ID],
+            APPLICATION_ID.to_be_bytes()
+        );
+    }
+
+    /// Each required setting is set by this module, whatever the connection had before.
+    #[test]
+    fn a_connection_is_given_every_required_setting() {
+        let (_tmp, dir) = dir();
+        let conn = open_file(&dir, FILE).unwrap();
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        conn.execute_batch(
+            "PRAGMA synchronous = OFF; PRAGMA foreign_keys = OFF; PRAGMA trusted_schema = ON; \
+            PRAGMA recursive_triggers = OFF;",
+        )
+        .unwrap();
+        let before = settings(&conn).unwrap();
+        let required = Settings::required();
+        assert_ne!(before.journal_mode, required.journal_mode);
+        assert_ne!(before.synchronous, required.synchronous);
+        assert_ne!(before.foreign_keys, required.foreign_keys);
+        assert_ne!(before.trusted_schema, required.trusted_schema);
+        assert_ne!(before.recursive_triggers, required.recursive_triggers);
+        assert_ne!(before.busy_timeout_ms, required.busy_timeout_ms);
+        configure(&conn).unwrap();
+        assert_eq!(settings(&conn).unwrap(), required);
+    }
+
+    /// A directory whose relative name a database library would read as an address of another kind:
+    /// the database is made in that directory and nowhere else.
+    #[test]
+    fn the_database_is_made_in_the_directory_that_was_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let made = tempfile::Builder::new()
+            .prefix("file:")
+            .tempdir_in(".")
+            .unwrap();
+        std::fs::set_permissions(made.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let name = made.path().file_name().unwrap().to_owned();
+        let dir = Arc::new(DataDir::open(std::path::Path::new(&name)).unwrap());
+        let db = Db::open(&dir).unwrap();
+        assert!(made.path().join(FILE).is_file());
+        drop(db);
+    }
+
+    /// A file that appears in the directory after it was opened is checked before the database is.
+    #[test]
+    fn the_files_of_the_directory_are_checked_at_every_open() {
+        let (tmp, dir) = dir();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join(FILE);
+        put(&target, b"");
+        std::os::unix::fs::symlink(&target, tmp.path().join(FILE)).unwrap();
+        let refused = Db::open(&dir);
+        assert!(matches!(
+            refused,
+            Err(DbError::DataDir(DataDirError::NotAFile(_)))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
+    }
+
+    const MERCHANT: &str =
+        "INSERT INTO merchant (id, key_id, account, diversifier_index, address, \
+        receiver, payee, open_cap, daily_count_cap, daily_value_cap_zat, created_at_ms) \
+        VALUES (?1, 'shop-' || ?1, ?1, 0, 'utest1shop' || ?1, randomblob(43), 'payee', 1, 1, 1, 0)";
+
+    const INVOICE: &str =
+        "INSERT INTO invoice (id, nonce, merchant_id, request_digest, amount_zat, \
+        network, rate, payout_amount, payee, deployment, nonce_hash, invoice_key, issued_height, \
+        deadline, lifetime, issued_at_ms, closes_at_ms, state) \
+        VALUES (?1, printf('%022d', ?1), 1, zeroblob(32), 1, 'net', '1', '1', 'payee', 'here', \
+        randomblob(32), randomblob(32), 1, 2, 3, 0, 1, 'CREATED')";
+
+    fn rows(db: &Db) -> Vec<String> {
+        let sql = "SELECT 'merchant' || id || key_id || account || diversifier_index || address \
+            || hex(receiver) || payee FROM merchant \
+            UNION ALL SELECT 'invoice' || id || nonce || merchant_id || amount_zat || payee \
+            || payout_amount || hex(nonce_hash) || hex(invoice_key) || state FROM invoice \
+            ORDER BY 1";
+        let mut statement = db.conn().prepare(sql).unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// On a connection of the service, a merchant and an invoice stay as they were written, whatever
+    /// form the statement has: one that replaces a row, one that deletes it, one that names the row
+    /// id by another of its names.
+    #[test]
+    fn no_statement_of_the_service_replaces_deletes_or_renumbers_a_row() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        for id in [1, 2] {
+            db.conn().execute(MERCHANT, [id]).unwrap();
+            db.conn().execute(INVOICE, [id]).unwrap();
+        }
+        let before = rows(&db);
+        assert_eq!(before.len(), 4);
+
+        let replace_merchant = MERCHANT.replace("INSERT INTO", "INSERT OR REPLACE INTO");
+        let replace_by_key = replace_merchant
+            .replace("'shop-' || ?1", "'shop-2'")
+            .replace("(?1, ", "(?1 + 7, ");
+        let replace_invoice = INVOICE.replace("INSERT INTO", "INSERT OR REPLACE INTO");
+        let replace_by_nonce = replace_invoice
+            .replace("(?1, printf", "(?1 + 7, printf")
+            .replace("'payee'", "'another'");
+        let refused: [(&str, &str); 14] = [
+            (&replace_merchant, "never deleted"),
+            (&replace_by_key, "never deleted"),
+            (
+                "UPDATE OR REPLACE merchant SET key_id = 'shop-2' WHERE id = ?1",
+                "never deleted",
+            ),
+            ("DELETE FROM merchant WHERE id = ?1", "never deleted"),
+            (
+                "UPDATE merchant SET id = id + 70 WHERE id = ?1",
+                "never changes",
+            ),
+            (
+                "UPDATE merchant SET rowid = 77 WHERE id = ?1",
+                "never changes",
+            ),
+            (
+                "UPDATE merchant SET _rowid_ = 78 WHERE id = ?1",
+                "never changes",
+            ),
+            (
+                "UPDATE merchant SET oid = 79 WHERE id = ?1",
+                "never changes",
+            ),
+            (&replace_invoice, "never deleted"),
+            (&replace_by_nonce, "never deleted"),
+            ("DELETE FROM invoice WHERE id = ?1", "never deleted"),
+            (
+                "UPDATE invoice SET rowid = 77 WHERE id = ?1",
+                "never change",
+            ),
+            (
+                "UPDATE invoice SET _rowid_ = 78 WHERE id = ?1",
+                "never change",
+            ),
+            (
+                "UPDATE OR REPLACE invoice SET nonce = printf('%022d', 2) WHERE id = ?1",
+                "never change",
+            ),
+        ];
+        for (sql, why) in refused {
+            let error = db.conn().execute(sql, [1]).unwrap_err().to_string();
+            assert!(error.contains(why), "{sql}: {error}");
+            assert_eq!(rows(&db), before, "{sql}");
+        }
+
+        // What may change still does: the state of an invoice, the key id, payee and caps of a
+        // merchant.
+        let allowed = [
+            "UPDATE invoice SET state = 'EXPIRED' WHERE id = ?1",
+            "UPDATE merchant SET key_id = 'shop-9', payee = 'other', open_cap = 2 WHERE id = ?1",
+        ];
+        for sql in allowed {
+            assert_eq!(db.conn().execute(sql, [1]), Ok(1), "{sql}");
+        }
+        assert_ne!(rows(&db), before);
+    }
+
+    /// A database held under a foreign connection, for the backups that must fail.
+    fn foreign(sql: &str) -> (tempfile::TempDir, Db) {
+        let (tmp, dir) = dir();
+        other_database(&dir, sql);
+        let conn = Connection::open(dir.file(FILE).unwrap()).unwrap();
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let live = Live(dir);
+        (tmp, Db { conn, _live: live })
+    }
+
+    /// A backup that fails leaves its directory as it found it, so that nothing there can be taken
+    /// for a backup and restored, and the next try is not told that one exists.
+    #[test]
+    fn a_backup_that_fails_leaves_no_file() {
+        let ours = format!("PRAGMA application_id = {APPLICATION_ID}; CREATE TABLE t (a)");
+
+        // The source stays busy.
+        let (tmp, db) = foreign(&ours);
+        let holder = Connection::open(tmp.path().join(FILE)).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let (to_tmp, to) = dir();
+        let failed = db.backup_with(&to, 3, Duration::from_millis(1));
+        assert!(matches!(failed, Err(DbError::BackupBusy)), "{failed:?}");
+        assert_eq!(files(to_tmp.path()), []);
+        // It was the wait that failed: with the source free the same call makes the copy.
+        holder.execute_batch("ROLLBACK").unwrap();
+        db.backup_with(&to, 3, Duration::from_millis(1)).unwrap();
+        let names: Vec<String> = files(to_tmp.path()).into_iter().map(|f| f.0).collect();
+        assert_eq!(names, [FILE]);
+
+        // The copy is not a database of this service.
+        let (_tmp, db) = foreign("PRAGMA application_id = 4660; CREATE TABLE t (a)");
+        let (to_tmp, to) = dir();
+        assert!(matches!(db.backup_to(&to), Err(DbError::NotOurs)));
+        assert_eq!(files(to_tmp.path()), []);
+
+        // The copy does not pass the library's own check: its header counts free pages it has not.
+        let (tmp, db) = foreign(&ours);
+        let Db { conn, _live: live } = db;
+        drop(conn);
+        let path = tmp.path().join(FILE);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[36..40].copy_from_slice(&5u32.to_be_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let db = Db { conn, _live: live };
+        let (to_tmp, to) = dir();
+        let failed = db.backup_to(&to);
+        assert!(
+            matches!(failed, Err(DbError::BackupDamaged(_))),
+            "{failed:?}"
+        );
+        assert_eq!(files(to_tmp.path()), []);
+    }
+
+    /// A directory that holds any file of a database, whole or left over, takes no backup.
+    #[test]
+    fn a_backup_never_writes_into_a_directory_that_holds_a_database() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        for name in [FILE, PARTIAL] {
+            for beside in BESIDE {
+                let (to_tmp, to) = self::dir();
+                let left = format!("{name}{beside}");
+                put(&to_tmp.path().join(&left), b"left");
+                let refused = db.backup_to(&to);
+                assert!(
+                    matches!(&refused, Err(DbError::BackupExists(found)) if *found == left),
+                    "{left}: {refused:?}"
+                );
+                assert_eq!(files(to_tmp.path()), [(left, b"left".to_vec())]);
+            }
+        }
+
+        // A directory that would not pass as a data directory is not written to either.
+        let (to_tmp, to) = self::dir();
+        std::fs::create_dir(to_tmp.path().join("inner")).unwrap();
+        let refused = db.backup_to(&to);
+        assert!(
+            matches!(refused, Err(DbError::DataDir(DataDirError::NotAFile(_)))),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read_dir(to_tmp.path()).unwrap().count(), 1);
+    }
+
+    /// Two backups into one directory at the same time: one is written, the other is told that a
+    /// database is there, and what is left is one whole copy.
+    #[test]
+    fn two_backups_at_once_into_one_directory_make_one_copy() {
+        let (_tmp, dir) = dir();
+        let _kept = Db::open(&dir).unwrap();
+        for _ in 0..20 {
+            let (to_tmp, to) = self::dir();
+            let both: Vec<_> = (0..2)
+                .map(|_| {
+                    let (dir, to) = (Arc::clone(&dir), Arc::clone(&to));
+                    std::thread::spawn(move || Db::open(&dir).unwrap().backup_to(&to))
+                })
+                .collect();
+            let ended: Vec<_> = both.into_iter().map(|one| one.join().unwrap()).collect();
+            let written = ended.iter().filter(|end| end.is_ok()).count();
+            let told = ended
+                .iter()
+                .filter(|end| matches!(end, Err(DbError::BackupExists(found)) if found == FILE))
+                .count();
+            assert_eq!((written, told), (1, 1), "{ended:?}");
+            let names: Vec<String> = files(to_tmp.path()).into_iter().map(|f| f.0).collect();
+            assert_eq!(names, [FILE]);
+            assert_eq!(tables(&Db::open(&to).unwrap()), ["invoice", "merchant"]);
+        }
+    }
+}

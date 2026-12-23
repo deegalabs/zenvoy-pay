@@ -26,6 +26,11 @@ macro_rules! named {
                     $(Self::$variant => $name,)+
                 }
             }
+
+            /// The value that a stored text names.
+            pub fn from_name(name: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|value| value.name() == name)
+            }
         }
     };
 }
