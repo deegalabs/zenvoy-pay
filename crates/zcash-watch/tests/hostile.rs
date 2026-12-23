@@ -628,7 +628,7 @@ fn a_block_that_is_wrong_in_one_way_leaves_a_wallet_that_scans_the_true_chain() 
 #[test]
 fn a_block_at_a_height_that_does_not_fit_is_not_scanned() {
     let (_tmp, dir) = with_wallet();
-    let wallet = Wallet::open(&dir).unwrap();
+    let mut wallet = Wallet::open(&dir).unwrap();
     for height in [
         0,
         1,
@@ -983,10 +983,7 @@ fn the_key_of_the_tests_is_a_test_key() {
 /// height does not list the payment, and a cursor below the replaced blocks does.
 #[test]
 fn a_payment_mined_by_a_reorganisation_is_listed_from_a_cursor_below_it_only() {
-    use zcash_client_backend::data_api::WalletWrite;
-    use zcash_client_sqlite::{util::SystemClock, WalletDb};
-
-    let (tmp, dir) = with_wallet();
+    let (_tmp, dir) = with_wallet();
     let late = transaction(Pool::Paid, &[to(1, 0, 1_000, "late")]);
     let moved = transaction(Pool::Paid, &[to(1, 0, 2_000, "moved")]);
     let mut wallet = Wallet::open(&dir).unwrap();
@@ -995,21 +992,8 @@ fn a_payment_mined_by_a_reorganisation_is_listed_from_a_cursor_below_it_only() {
     let cursor = wallet.fully_scanned().unwrap().unwrap();
     assert_eq!(cursor, HEIGHT + 2);
     assert_eq!(wallet.detected_since(0).unwrap().len(), 1);
-    drop(wallet);
 
-    // A rewind of the wallet, which this crate has no call for yet: done with the library.
-    let mut library = WalletDb::for_path(
-        tmp.path().join(WALLET_FILE),
-        TEST_NETWORK,
-        SystemClock,
-        UnwrapErr(SysRng),
-    )
-    .unwrap();
-    let kept = BlockHeight::from_u32(HEIGHT);
-    assert_eq!(library.truncate_to_height(kept).unwrap(), kept);
-    drop(library);
-
-    let mut wallet = Wallet::open(&dir).unwrap();
+    assert_eq!(wallet.rewind(HEIGHT).unwrap(), HEIGHT);
     // The payment that was in a replaced block is in no block now, so it is not listed.
     assert_eq!(wallet.detected_since(0).unwrap(), []);
     let second = first.fork(1, HEIGHT + 1, &[&[&late, &moved], &[]]);

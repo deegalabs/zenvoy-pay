@@ -1,0 +1,261 @@
+//! What the wallet keeps of the chain, and how it goes on, goes back and refuses another chain.
+
+// clippy.toml allows this in test functions, not in the helpers of an integration test.
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::sync::Arc;
+
+use pay_core::datadir::DataDir;
+use support::{
+    birthday, block_hash, blocks, data_dir, key, memo, next, scan, transaction, Blocks, Pool,
+    TestTransaction, Transfer, HEIGHT,
+};
+use zcash_client_backend::data_api::AccountBirthday;
+use zcash_watch::{
+    check, AccountKeys, Detected, Flaw, Wallet, WalletError, WalletScan, MAX_REWIND,
+};
+
+fn pay(seed: u8) -> TestTransaction {
+    let to = Transfer {
+        owner: seed,
+        sender: None,
+        receiver: key(seed).address(0).unwrap().receiver,
+        value_zat: 1_000,
+        memo: memo("test"),
+    };
+    transaction(Pool::Paid, &[to])
+}
+
+/// A wallet with account 0, scanned from [`HEIGHT`] on.
+fn wallet() -> (tempfile::TempDir, Arc<DataDir>, Wallet) {
+    let (tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    wallet.import(0, &key(1), &birthday(HEIGHT)).unwrap();
+    (tmp, dir, wallet)
+}
+
+/// The birthday of an account at `height` of this chain.
+fn born(chain: &Blocks, height: u32) -> AccountBirthday {
+    let before = chain.state_at(height - 1).to_chain_state().unwrap();
+    AccountBirthday::from_parts(before, None)
+}
+
+fn detected(transaction: &TestTransaction, height: u32) -> Detected {
+    Detected {
+        txid: transaction.txid,
+        height,
+    }
+}
+
+#[test]
+fn the_hash_of_a_scanned_block_is_kept_as_the_block_gives_it() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    assert_eq!(wallet.base().unwrap(), HEIGHT - 1);
+    // The wallet library keeps no hash of the block before the first.
+    assert_eq!(wallet.hash_at(HEIGHT - 1).unwrap(), None);
+    scan(&mut wallet, &blocks(HEIGHT, &[&[], &[]]));
+    assert_eq!(wallet.base().unwrap(), HEIGHT + 1);
+    for height in [HEIGHT, HEIGHT + 1] {
+        assert_eq!(wallet.hash_at(height).unwrap(), Some(block_hash(0, height)));
+    }
+    assert_eq!(wallet.hash_at(HEIGHT + 2).unwrap(), None);
+}
+
+#[test]
+fn each_account_has_the_birthday_it_was_imported_with() {
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    assert!(matches!(wallet.base(), Err(WalletError::NoAccount)));
+    wallet.import(0, &key(1), &birthday(HEIGHT)).unwrap();
+    wallet.import(1, &key(2), &birthday(HEIGHT - 7)).unwrap();
+    assert_eq!(wallet.birthday(0).unwrap(), Some(HEIGHT));
+    assert_eq!(wallet.birthday(1).unwrap(), Some(HEIGHT - 7));
+    assert_eq!(wallet.birthday(2).unwrap(), None);
+    // Both are scanned from the lower one.
+    assert_eq!(wallet.base().unwrap(), HEIGHT - 8);
+    assert!(wallet.viewing_key(1).unwrap().is_some());
+}
+
+#[test]
+fn a_state_of_another_height_or_network_is_refused() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let chain = blocks(HEIGHT, &[&[], &[], &[]]);
+    let two = next(&mut wallet, &chain, 2);
+    wallet.scan(&two).unwrap();
+    for height in [HEIGHT, HEIGHT + 2] {
+        let refused = wallet.prior(&chain.state_at(height)).unwrap_err();
+        assert!(matches!(refused, WalletError::ChainState(at) if at == HEIGHT + 1));
+    }
+    let mut state = chain.state_at(HEIGHT + 1);
+    state.network = "main".to_owned();
+    assert!(wallet.prior(&state).is_err());
+}
+
+#[test]
+fn a_state_with_another_hash_is_a_hash_difference() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let chain = blocks(HEIGHT, &[&[], &[]]);
+    scan(&mut wallet, &chain);
+    let other = chain.fork(1, HEIGHT + 1, &[&[]]);
+    let refused = wallet.prior(&other.state_at(HEIGHT + 1)).unwrap_err();
+    assert!(matches!(refused, WalletError::HashDifference(at) if at == HEIGHT + 1));
+    assert!(wallet.prior(&chain.state_at(HEIGHT + 1)).is_ok());
+}
+
+/// The hash is right and the trees are not those of the blocks that were scanned.
+#[test]
+fn a_state_with_other_note_trees_is_refused() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let chain = blocks(HEIGHT, &[&[&pay(1)], &[]]);
+    scan(&mut wallet, &chain);
+    let right = chain.state_at(HEIGHT + 1);
+    let of_the_same_size = blocks(HEIGHT, &[&[&pay(1)], &[]]).state_at(HEIGHT + 1);
+    let mut empty = right.clone();
+    empty.ironwood_tree = String::new();
+    let mut in_the_other_pool = right.clone();
+    in_the_other_pool.orchard_tree = right.ironwood_tree.clone();
+    for wrong in [of_the_same_size, empty, in_the_other_pool] {
+        assert_eq!(wrong.hash, right.hash);
+        let refused = wallet.prior(&wrong).unwrap_err();
+        assert!(matches!(refused, WalletError::NoteTree(at) if at == HEIGHT + 1));
+    }
+    assert!(wallet.prior(&right).is_ok());
+}
+
+/// Before the first scan the wallet library shows neither the hash nor the trees of the birthday,
+/// so another state is told by the blocks that have to follow it.
+#[test]
+fn the_first_block_has_to_follow_the_state_the_first_scan_goes_on_from() {
+    let chain = blocks(HEIGHT, &[&[&pay(1)], &[&pay(1)]]);
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    let start = born(&chain, HEIGHT + 1);
+    wallet.import(0, &key(1), &start).unwrap();
+    let mut other_hash = chain.state_at(HEIGHT);
+    other_hash.hash = blocks(HEIGHT, &[]).state_at(HEIGHT + 1).hash;
+    let mut other_trees = chain.state_at(HEIGHT);
+    other_trees.ironwood_tree = String::new();
+    for (state, flaw) in [(other_hash, Flaw::Link), (other_trees, Flaw::TreeSize)] {
+        let prior = wallet.prior(&state).unwrap();
+        let first = vec![chain.0[1].clone()];
+        let refusal = check(HEIGHT + 1..=HEIGHT + 1, &prior, first).unwrap_err();
+        assert_eq!(refusal.flaw, flaw);
+    }
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(HEIGHT + 1));
+    let found = wallet.detected_since(0).unwrap();
+    assert_eq!(found.len(), 1);
+}
+
+/// Checked blocks belong to the place they were checked for.
+#[test]
+fn blocks_that_were_scanned_are_not_scanned_again() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let chain = blocks(HEIGHT, &[&[], &[], &[]]);
+    let one = next(&mut wallet, &chain, 1);
+    wallet.scan(&one).unwrap();
+    let two = next(&mut wallet, &chain, 1);
+    assert!(matches!(
+        wallet.scan(&one),
+        Err(WalletError::NotNext(at)) if at == HEIGHT
+    ));
+    wallet.scan(&two).unwrap();
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(HEIGHT + 2));
+}
+
+#[test]
+fn a_rewind_takes_back_what_is_above_the_height() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let (kept, lost) = (pay(1), pay(1));
+    let chain = blocks(HEIGHT, &[&[&kept], &[], &[&lost]]);
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.detected_since(0).unwrap().len(), 2);
+    assert_eq!(wallet.rewind(HEIGHT + 1).unwrap(), HEIGHT + 1);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(HEIGHT + 1));
+    assert_eq!(wallet.hash_at(HEIGHT + 2).unwrap(), None);
+    assert_eq!(wallet.detected_since(0).unwrap(), [detected(&kept, HEIGHT)]);
+    // The state it goes on from is the one it had there.
+    scan(&mut wallet, &chain);
+    let both = [detected(&kept, HEIGHT), detected(&lost, HEIGHT + 2)];
+    assert_eq!(wallet.detected_since(0).unwrap(), both);
+}
+
+/// A height that was not scanned is no height to go back to.
+#[test]
+fn a_rewind_to_a_block_the_wallet_did_not_scan_is_refused() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    scan(&mut wallet, &blocks(HEIGHT, &[&[], &[]]));
+    for to in [0, HEIGHT - 1, HEIGHT + 2] {
+        let refused = wallet.rewind(to).unwrap_err();
+        assert!(matches!(refused, WalletError::Rewind(at) if at == to));
+        assert_eq!(wallet.fully_scanned().unwrap(), Some(HEIGHT + 1));
+    }
+    assert_eq!(wallet.rewind(HEIGHT + 1).unwrap(), HEIGHT + 1);
+}
+
+/// The bound is the same whether the blocks changed a note tree or not.
+#[test]
+fn a_rewind_reaches_99_blocks() {
+    let to_a_stranger = pay(9);
+    rewinds_99_blocks(&[]);
+    rewinds_99_blocks(&[&to_a_stranger]);
+}
+
+fn rewinds_99_blocks(each: &[&TestTransaction]) {
+    let paid: Vec<TestTransaction> = (0..3).map(|_| pay(1)).collect();
+    let mut contents = vec![each; 250];
+    let (first, second, third) = ([&paid[0]], [&paid[1]], [&paid[2]]);
+    contents[0] = &first;
+    contents[150] = &second;
+    contents[249] = &third;
+    let chain = blocks(HEIGHT, &contents).apart();
+    let last = chain.last();
+    let (_tmp, _dir, mut wallet) = wallet();
+    scan(&mut wallet, &chain);
+    let before = wallet.detected_since(0).unwrap();
+    assert_eq!(before.len(), 3);
+
+    let refused = wallet.rewind(last - MAX_REWIND - 1);
+    assert!(
+        matches!(refused, Err(WalletError::Rewind(_))),
+        "{refused:?}"
+    );
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(last));
+    assert_eq!(wallet.detected_since(0).unwrap(), before);
+
+    let to = last - MAX_REWIND;
+    assert_eq!(wallet.rewind(to).unwrap(), to);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(to));
+    assert_eq!(wallet.detected_since(0).unwrap(), before[..2]);
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.detected_since(0).unwrap(), before);
+}
+
+/// An account imported below blocks that are stored already sends the scan back over them. When
+/// they were replaced meanwhile, the scan names the height and stores nothing.
+#[test]
+fn an_import_below_replaced_blocks_ends_in_a_hash_difference() {
+    let mut contents: Vec<&[&TestTransaction]> = vec![&[]; 130];
+    let paid = pay(1);
+    let to_first = [&paid];
+    contents[3] = &to_first;
+    let chain = blocks(HEIGHT, &contents);
+    let later = HEIGHT + 5;
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    wallet.import(0, &key(1), &born(&chain, later)).unwrap();
+    scan(&mut wallet, &chain);
+    wallet.import(1, &key(2), &birthday(HEIGHT)).unwrap();
+    let base = wallet.base().unwrap();
+    let other = chain.fork(1, later + 1, &contents[6..]);
+    let blocks = next(&mut wallet, &other, 100);
+    let scanned = wallet.scan(&blocks);
+    assert!(
+        matches!(scanned, Err(WalletError::HashDifference(at)) if at == later + 1),
+        "{scanned:?}"
+    );
+    assert_eq!(wallet.base().unwrap(), base);
+}

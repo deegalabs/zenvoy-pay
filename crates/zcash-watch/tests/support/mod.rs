@@ -297,6 +297,25 @@ impl Blocks {
         }
     }
 
+    /// The same chain, where a transaction that was put in many blocks is another one in each: no
+    /// transaction and no nullifier is on a chain twice. Only its first copy can be decrypted.
+    pub fn apart(mut self) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        for block in &mut self.0 {
+            let height = block.height.to_le_bytes();
+            for transaction in &mut block.vtx {
+                if seen.insert(transaction.txid.clone()) {
+                    continue;
+                }
+                transaction.txid[..8].copy_from_slice(&height);
+                for action in &mut transaction.ironwood_actions {
+                    action.nullifier[..8].copy_from_slice(&height);
+                }
+            }
+        }
+        self
+    }
+
     /// The state at the end of the block `height`, or at the end of the block before the first.
     pub fn state_at(&self, height: u32) -> TreeState {
         let upto = self.0.iter().filter(|b| b.height <= u64::from(height));

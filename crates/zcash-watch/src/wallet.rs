@@ -15,16 +15,20 @@ use std::time::Duration;
 use pay_core::datadir::{DataDir, DataDirError};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use rusqlite::{Connection, OpenFlags};
-use zcash_client_backend::data_api::chain::{error::Error as ChainError, scan_cached_blocks};
+use zcash_client_backend::data_api::chain::{
+    error::Error as ChainError, scan_cached_blocks, ChainState,
+};
 use zcash_client_backend::data_api::{
-    Account, AccountBirthday, AccountPurpose, TransactionDataRequest, WalletRead, WalletWrite,
+    Account, AccountBirthday, AccountPurpose, TransactionDataRequest, WalletCommitmentTrees,
+    WalletRead, WalletWrite,
 };
 use zcash_client_backend::proto::service::TreeState;
 use zcash_client_backend::scanning::ScanError;
+use zcash_client_sqlite::error::SqliteClientError;
 use zcash_client_sqlite::{util::SystemClock, wallet::init::init_wallet_db, AccountUuid, WalletDb};
 use zcash_protocol::consensus::{BlockHeight, TestNetwork, TEST_NETWORK};
 
-use crate::blocks::{chain_state, AtHand, CheckedBlocks, Prior, HASH_BYTES};
+use crate::blocks::{chain_state, AtHand, CheckedBlocks, Prior, HASH_BYTES, MAX_REWIND};
 use crate::keys::ViewingKey;
 use crate::source::TXID_BYTES;
 
@@ -99,10 +103,12 @@ pub enum WalletError {
     ChainState(u32),
     #[error("block {0} has another hash than the wallet stored")]
     HashDifference(u32),
-    #[error("a note tree has another size after block {0} than the wallet stored")]
-    TreeSize(u32),
+    #[error("a note tree after block {0} is not the one the wallet holds")]
+    NoteTree(u32),
     #[error("the blocks do not follow block {0}, the last one the wallet scanned")]
     NotNext(u32),
+    #[error("the wallet cannot be taken back to block {0}")]
+    Rewind(u32),
 }
 
 /// A transaction the wallet found to pay one of its accounts, and the height it was mined at.
@@ -288,16 +294,61 @@ impl Wallet {
         Ok(hash.map(|hash| hash.0))
     }
 
-    /// The state the next scan goes on from, made of the answer of a server.
-    pub fn prior(&self, raw: &TreeState) -> Result<Prior, WalletError> {
+    /// The state the next scan goes on from ([`Wallet::base`]), made of the answer of a server. It
+    /// has to be the state the wallet holds there: the hash of the block, and the three note trees.
+    ///
+    /// Before the first scan the wallet library shows neither a hash nor a tree, so the state is the
+    /// word of the server, as the birthday of the account was. The first block has to follow it
+    /// ([`check`](crate::check)): by its previous hash and by the sizes of the trees.
+    pub fn prior(&mut self, raw: &TreeState) -> Result<Prior, WalletError> {
         let base = self.base()?;
         let state = chain_state(raw, base).map_err(|_| WalletError::ChainState(base))?;
+        let stored = self.hash_at(base)?;
+        if stored.is_some_and(|hash| hash != state.block_hash().0) {
+            return Err(WalletError::HashDifference(base));
+        }
+        if !self.holds_trees_of(&state)? {
+            return Err(WalletError::NoteTree(base));
+        }
         Ok(Prior::new(state))
     }
 
-    /// Scans the blocks that follow the last one scanned.
+    /// Whether the note trees of this state are the ones the wallet holds at its height. A tree
+    /// the wallet has no root of at that height differs from none.
+    fn holds_trees_of(&mut self, state: &ChainState) -> Result<bool, WalletError> {
+        let at = state.block_height();
+        let unread = |_: SqliteClientError| WalletError::Library("note tree");
+        let sapling = self
+            .library
+            .with_sapling_tree_mut(|tree| Ok(tree.root_at_checkpoint_id(&at)?))
+            .map_err(unread)?;
+        let orchard = self
+            .library
+            .with_orchard_tree_mut(|tree| Ok(tree.root_at_checkpoint_id(&at)?))
+            .map_err(unread)?;
+        let ironwood = self
+            .library
+            .with_ironwood_tree_mut(|tree| Ok(tree.root_at_checkpoint_id(&at)?))
+            .map_err(unread)?
+            .flatten();
+        Ok(
+            sapling.is_none_or(|root| root == state.final_sapling_tree().root())
+                && orchard.is_none_or(|root| root == state.final_orchard_tree().root())
+                && ironwood.is_none_or(|root| root == state.final_ironwood_tree().root()),
+        )
+    }
+
+    /// Scans blocks that follow the last one scanned. They are stored together or not at all.
+    ///
+    /// A block whose hash is not the one the wallet stored is [`WalletError::HashDifference`]. That
+    /// is found here only when an account was imported below blocks that were scanned before, and
+    /// those were replaced since; the wallet does not scan past them, and a new wallet file does.
     pub fn scan(&mut self, blocks: &CheckedBlocks) -> Result<(), WalletError> {
         let prior = blocks.prior();
+        let base = self.base()?;
+        if u32::from(prior.block_height()) != base {
+            return Err(WalletError::NotNext(base));
+        }
         scan_cached_blocks(
             &TEST_NETWORK,
             &AtHand(blocks),
@@ -314,6 +365,28 @@ impl Wallet {
             _ => WalletError::Library("scan"),
         })?;
         Ok(())
+    }
+
+    /// Takes back every block above `to`, a block the wallet scanned, and returns the height
+    /// reached. What was found in those blocks is not listed any more until it is found again.
+    ///
+    /// A height more than [`MAX_REWIND`] blocks below the highest one scanned is refused: the wallet
+    /// library goes back further only when no note tree changed in between. A refusal leaves the
+    /// wallet as it was.
+    pub fn rewind(&mut self, to: u32) -> Result<u32, WalletError> {
+        let highest = self
+            .library
+            .block_max_scanned()
+            .map_err(|_| WalletError::Library("highest block"))?
+            .map_or(0, |block| u32::from(block.block_height()));
+        if self.hash_at(to)?.is_none() || highest.saturating_sub(to) > MAX_REWIND {
+            return Err(WalletError::Rewind(to));
+        }
+        let reached = self
+            .library
+            .truncate_to_height(BlockHeight::from_u32(to))
+            .map_err(|_| WalletError::Rewind(to))?;
+        Ok(u32::from(reached))
     }
 }
 
