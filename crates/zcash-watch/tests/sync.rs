@@ -15,8 +15,8 @@ use support::{
     Hashes, Pool, TestTransaction, Transfer, HEIGHT,
 };
 use zcash_watch::{
-    next_size, sync_step, AccountKeys, Detected, Flaw, Progress, SourceError, SyncCause, SyncError,
-    Wallet, WalletError, WalletScan, MAX_BLOCKS, MAX_REWIND,
+    next_size, sync_step, AccountKeys, BlockError, Detected, Flaw, Progress, SourceError,
+    SyncCause, SyncError, Wallet, WalletError, WalletScan, MAX_BLOCKS, MAX_REWIND,
 };
 
 type Transactions<'a> = &'a [&'a TestTransaction];
@@ -640,7 +640,9 @@ fn the_next_size_follows_what_the_step_did() {
     };
     let too_much = ended(SyncCause::Blocks(SourceError::TooMuch));
     let late = ended(SyncCause::Blocks(SourceError::Deadline));
-    for fewer in [&too_much, &late] {
+    let height = HEIGHT;
+    let refused = |flaw| ended(SyncCause::Refused(BlockError { height, flaw }));
+    for fewer in [&too_much, &late, &refused(Flaw::Bytes)] {
         for (size, next) in [(99, 49), (3, 1), (2, 1), (1, 1), (0, 1), (u32::MAX, 49)] {
             assert_eq!(next_size(size, fewer), next, "{size}");
         }
@@ -654,6 +656,7 @@ fn the_next_size_follows_what_the_step_did() {
         scanned(None),
         ended(SyncCause::Source(SourceError::Deadline)),
         ended(SyncCause::Blocks(SourceError::Unavailable)),
+        refused(Flaw::Count),
         ended(SyncCause::Ended),
     ] {
         assert_eq!(next_size(25, &same), 25, "{same:?}");
@@ -698,4 +701,42 @@ async fn a_wallet_without_an_account_has_nothing_to_scan_for() {
         "{refused:?}"
     );
     assert_eq!(feed.asked(), []);
+}
+
+/// An account imported below blocks that are stored already sends the scan back over them. When
+/// they were replaced meanwhile, the wallet stops at the first replaced block, or cannot be taken
+/// back below it because of the blocks stored far above.
+#[tokio::test]
+async fn an_import_below_replaced_blocks_stops_the_wallet() {
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    let contents: Vec<Transactions> = vec![&[]; 250];
+    let chain = blocks(HEIGHT, &contents);
+    let later = HEIGHT + 5;
+    let before = chain.state_at(later - 1).to_chain_state().unwrap();
+    let born = zcash_client_backend::data_api::AccountBirthday::from_parts(before, None);
+    wallet.import(0, &key(1), &born).unwrap();
+    scan(&mut wallet, &chain);
+    // The import itself takes back about 100 blocks and leaves the others.
+    wallet.import(1, &key(2), &birthday(HEIGHT)).unwrap();
+
+    let other = Feed::of(&chain.fork(1, later + 1, &contents[6..]));
+    let (wallet, done) = step(wallet, &other, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(refused.cause, SyncCause::Wallet(WalletError::HashDifference(at)) if at == later + 1),
+        "{refused:?}"
+    );
+
+    // Two of the stored blocks are scanned again before they are replaced.
+    let (wallet, done) = step(wallet, &Feed::of(&chain), 8).await;
+    assert_eq!(done.unwrap().scanned, Some(HEIGHT..=later + 2));
+    let before = says(&wallet);
+    let (wallet, done) = step(wallet, &other, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(refused.cause, SyncCause::Wallet(WalletError::Rewind(at)) if at == later),
+        "{refused:?}"
+    );
+    assert_eq!(says(&wallet), before);
 }

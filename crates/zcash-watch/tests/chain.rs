@@ -256,6 +256,28 @@ fn blocks_that_were_scanned_are_not_scanned_again() {
     assert_eq!(wallet.fully_scanned().unwrap(), Some(HEIGHT + 2));
 }
 
+/// Checked blocks belong to the chain they were checked for: the wallet may hold another block at
+/// the same height by the time they are scanned.
+#[test]
+fn blocks_checked_for_a_replaced_block_are_not_scanned() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let chain = blocks(HEIGHT, &[&[], &[], &[], &[]]);
+    let two = next(&mut wallet, &chain, 2);
+    wallet.scan(&two).unwrap();
+    let last = next(&mut wallet, &chain, 2);
+    wallet.rewind(HEIGHT).unwrap();
+    let other = chain.fork(1, HEIGHT + 1, &[&[], &[]]);
+    let one = next(&mut wallet, &other, 1);
+    wallet.scan(&one).unwrap();
+    let refused = wallet.scan(&last);
+    assert!(
+        matches!(refused, Err(WalletError::HashDifference(at)) if at == HEIGHT + 1),
+        "{refused:?}"
+    );
+    scan(&mut wallet, &other);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(HEIGHT + 2));
+}
+
 #[test]
 fn a_rewind_takes_back_what_is_above_the_height() {
     let (_tmp, _dir, mut wallet) = wallet();

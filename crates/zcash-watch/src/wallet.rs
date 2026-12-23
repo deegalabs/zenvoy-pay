@@ -321,10 +321,7 @@ impl Wallet {
     pub fn prior(&mut self, raw: &TreeState) -> Result<Prior, WalletError> {
         let base = self.base()?;
         let state = chain_state(raw, base).map_err(|_| WalletError::ChainState(base))?;
-        let stored = self.hash_at(base)?;
-        if stored.is_some_and(|hash| hash != state.block_hash().0) {
-            return Err(WalletError::HashDifference(base));
-        }
+        self.refuse_replaced(&state)?;
         if self.fully_scanned()?.is_none() && !self.starts_from(&state)? {
             return Err(WalletError::FirstState(base));
         }
@@ -332,6 +329,15 @@ impl Wallet {
             return Err(WalletError::NoteTree(base));
         }
         Ok(Prior::new(state))
+    }
+
+    /// Refuses a state with another hash than the wallet stored at that height, when it has one.
+    fn refuse_replaced(&self, state: &ChainState) -> Result<(), WalletError> {
+        let at = u32::from(state.block_height());
+        match self.hash_at(at)? {
+            Some(hash) if hash != state.block_hash().0 => Err(WalletError::HashDifference(at)),
+            _ => Ok(()),
+        }
     }
 
     /// Whether every account whose birthday is the block after this state was imported with note
@@ -395,8 +401,9 @@ impl Wallet {
     /// Scans blocks that follow the last one scanned. They are stored together or not at all.
     ///
     /// A block whose hash is not the one the wallet stored is [`WalletError::HashDifference`]. That
-    /// is found here only when an account was imported below blocks that were scanned before, and
-    /// those were replaced since; the wallet does not scan past them, and a new wallet file does.
+    /// is found here when the last block scanned was replaced after these were checked, and when an
+    /// account was imported below blocks that were scanned before and replaced since. The wallet
+    /// does not scan past the latter, and a new wallet file does.
     ///
     /// A block with a transaction the wallet has at the last block scanned or below is refused: a
     /// transaction is on a chain once, and the library would move it to the later height. This
@@ -407,6 +414,7 @@ impl Wallet {
         if u32::from(prior.block_height()) != base {
             return Err(WalletError::NotNext(base));
         }
+        self.refuse_replaced(prior)?;
         self.refuse_repeated(blocks, base)?;
         scan_cached_blocks(
             &TEST_NETWORK,
