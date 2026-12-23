@@ -585,7 +585,7 @@ const WATCH_TEXTS: &[(&str, usize)] = &[
     ("tokio::time::timeout(self.deadline, ", 1),
     ("mod ", 0),
     ("pub struct Lightwalletd {\n    client: CompactTxStreamerClient<Channel>,\n    deadline: Duration,\n}\n", 1),
-    ("    fn build(url: &str, deadline: Duration, tls: ClientTlsConfig) -> Result<Self, SourceError> {\n        pay_core::tls::check_installed()?;\n        let host = url.strip_prefix(\"https://\").unwrap_or_default();\n        if host.is_empty() || host.contains(['@', ' ', '?', '#']) {\n            return Err(SourceError::Url);\n        }\n        let endpoint = Endpoint::from_shared(url.to_owned())\n            .map_err(|_| SourceError::Url)?\n            .tls_config(tls)\n            .map_err(|_| SourceError::Url)?;\n        let named = endpoint.uri().authority().ok_or(SourceError::Url)?;\n        if named.as_str() != named.host() && named.port_u16().is_none() {\n            return Err(SourceError::Url);\n        }\n        Ok(Self {\n            client: CompactTxStreamerClient::new(endpoint.connect_lazy()),\n            deadline,\n        })\n    }\n", 1),
+    ("    fn build(url: &str, deadline: Duration, tls: ClientTlsConfig) -> Result<Self, SourceError> {\n        pay_core::tls::check_installed()?;\n        let host = url.strip_prefix(\"https://\").unwrap_or_default();\n        if host.is_empty() || host.contains(['@', ' ', '?', '#']) {\n            return Err(SourceError::Url);\n        }\n        let endpoint = Endpoint::from_shared(url.to_owned())\n            .map_err(|_| SourceError::Url)?\n            .tls_config(tls)\n            .map_err(|_| SourceError::Url)?;\n        let named = endpoint.uri().authority().ok_or(SourceError::Url)?;\n        let after = named.as_str().strip_prefix(named.host());\n        let port = named.port().map(|port| format!(\":{port}\"));\n        if after != Some(port.as_deref().unwrap_or_default()) {\n            return Err(SourceError::Url);\n        }\n        Ok(Self {\n            client: CompactTxStreamerClient::new(endpoint.connect_lazy()),\n            deadline,\n        })\n    }\n", 1),
     ("    async fn within<T>(\n        &self,\n        question: impl Future<Output = Result<T, SourceError>>,\n    ) -> Result<T, SourceError> {\n        match tokio::time::timeout(self.deadline, question).await {\n            Ok(answer) => answer,\n            Err(_) => Err(SourceError::Deadline),\n        }\n    }\n", 1),
     ("fn refused(status: tonic::Status) -> SourceError {\n    match status.code() {\n        Code::DeadlineExceeded => SourceError::Deadline,\n        _ => SourceError::Unavailable,\n    }\n}\n", 1),
     ("self.within(self.ask_tip()).await", 1),
@@ -712,6 +712,10 @@ fn the_lightwalletd_client_has_the_reviewed_settings() {
             "self.ask_state(height).await",
         ),
         ("self.within(self.ask_blocks(", "(self.ask_blocks("),
+        (
+            "if after != Some(port.as_deref().unwrap_or_default()) {",
+            "if false {",
+        ),
         ("if kept.len() >= most {", "if false {"),
         ("if bytes > MAX_BYTES {", "if false {"),
         (

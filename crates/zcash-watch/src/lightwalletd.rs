@@ -76,9 +76,11 @@ impl Lightwalletd {
             .map_err(|_| SourceError::Url)?
             .tls_config(tls)
             .map_err(|_| SourceError::Url)?;
-        // A port that is written is a port number: the library takes any other as no port.
+        // After the host there is a port number or nothing: the library drops any other text.
         let named = endpoint.uri().authority().ok_or(SourceError::Url)?;
-        if named.as_str() != named.host() && named.port_u16().is_none() {
+        let after = named.as_str().strip_prefix(named.host());
+        let port = named.port().map(|port| format!(":{port}"));
+        if after != Some(port.as_deref().unwrap_or_default()) {
             return Err(SourceError::Url);
         }
         Ok(Self {
@@ -309,6 +311,13 @@ mod tests {
             "https://lightwalletd example",
             "https://",
             "lightwalletd.example:443",
+            "https://lightwalletd.example:",
+            "https://lightwalletd.example:x",
+            "https://lightwalletd.example:65536",
+            "https://[::1]x:443",
+            "https://[::1].example:443",
+            "https://[::1]x",
+            "https://[::1]:",
             "",
         ] {
             let refused = Lightwalletd::new(bad, DEADLINE).unwrap_err();
