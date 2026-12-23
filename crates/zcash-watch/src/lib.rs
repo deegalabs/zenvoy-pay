@@ -9,14 +9,13 @@
 //!   else: what a transaction pays is read from its bytes by [`read_payment`], with the viewing key of
 //!   one account.
 //!
-//! Both facts of a wallet (the scanned height, a detected transaction) come from its sync with one
-//! server. Nothing here compares two servers.
+//! Both facts of a wallet (the scanned height, a detected transaction) come from the blocks it was
+//! given to scan. Nothing here downloads those blocks yet, and nothing compares two servers.
 //!
 //! No spending key or seed is read, held or derived here. The wallet database holds the viewing
 //! keys in clear text, so its file is created for its owner alone and refused when anyone else can
 //! read it.
 
-mod cache;
 mod keys;
 mod lightwalletd;
 mod payment;
@@ -24,7 +23,7 @@ mod source;
 mod wallet;
 
 pub use keys::{load as load_viewing_key, Address, KeyError, ViewingKey, RECEIVER_BYTES};
-pub use lightwalletd::{Lightwalletd, SyncError};
+pub use lightwalletd::Lightwalletd;
 pub use payment::{read_payment, Output, Payment, PaymentError, MEMO_BYTES};
 pub use source::{found, tip_height, ChainSource, Found, Place, SourceError, TXID_BYTES};
 pub use wallet::{Detected, Wallet, WalletError, WalletScan, FILE as WALLET_FILE};

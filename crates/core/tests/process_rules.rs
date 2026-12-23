@@ -256,7 +256,6 @@ const FEATURES: &[(&str, &[&str])] = &[
             "lightwalletd-tonic",
             "lightwalletd-tonic-tls-webpki-roots",
             "orchard",
-            "sync",
         ],
     ),
 ];
@@ -571,10 +570,24 @@ const WATCH_TEXTS: &[(&str, usize)] = &[
     ("Lightwalletd {", 4),
     ("Self {", 1),
     ("Default", 0),
-    ("::default", 3),
-    (".client", 5),
+    ("::default", 2),
+    (".client", 4),
     ("tokio::time::timeout(self.deadline, ", 1),
     ("mod ", 0),
+    ("pub struct Lightwalletd {\n    client: CompactTxStreamerClient<Channel>,\n    deadline: Duration,\n}\n", 1),
+    ("    fn build(url: &str, deadline: Duration, tls: ClientTlsConfig) -> Result<Self, SourceError> {\n        pay_core::tls::check_installed()?;\n        let host = url.strip_prefix(\"https://\").unwrap_or_default();\n        if host.is_empty() || host.contains(['@', ' ', '?', '#']) {\n            return Err(SourceError::Url);\n        }\n        let endpoint = Endpoint::from_shared(url.to_owned())\n            .map_err(|_| SourceError::Url)?\n            .tls_config(tls)\n            .map_err(|_| SourceError::Url)?;\n        Ok(Self {\n            client: CompactTxStreamerClient::new(endpoint.connect_lazy()),\n            deadline,\n        })\n    }\n", 1),
+    ("    async fn within<T>(\n        &self,\n        question: impl Future<Output = Result<T, SourceError>>,\n    ) -> Result<T, SourceError> {\n        match tokio::time::timeout(self.deadline, question).await {\n            Ok(answer) => answer,\n            Err(_) => Err(SourceError::Deadline),\n        }\n    }\n", 1),
+    ("fn refused(status: tonic::Status) -> SourceError {\n    match status.code() {\n        Code::DeadlineExceeded => SourceError::Deadline,\n        _ => SourceError::Unavailable,\n    }\n}\n", 1),
+    ("self.within(self.ask_tip()).await", 1),
+    ("pub ", 3),
+    ("deadline", 8),
+    ("self.within(", 4),
+    ("timeout", 1),
+    ("status", 6),
+    ("origin", 0),
+    ("domain_name", 0),
+    ("max_decoding", 0),
+    ("print", 0),
 ];
 
 /// The texts that `src` has more or less often than the reviewed lightwalletd client.
@@ -612,7 +625,10 @@ fn the_lightwalletd_client_has_the_reviewed_settings() {
         ),
     ] {
         assert!(src.contains(from), "{from}");
-        assert_eq!(changed_in_watch(&src.replacen(from, to, 1)), [found]);
+        assert!(
+            changed_in_watch(&src.replacen(from, to, 1)).contains(&found),
+            "{to}"
+        );
     }
     for (added, found) in [
         ("fn other(tls: ClientTlsConfig)", "ClientTlsConfig"),
@@ -628,8 +644,60 @@ fn the_lightwalletd_client_has_the_reviewed_settings() {
         ("self.client = b", ".client"),
         ("mod node;", "mod "),
     ] {
-        assert_eq!(changed_in_watch(&format!("{src}\n{added}")), [found]);
+        assert!(
+            changed_in_watch(&format!("{src}\n{added}")).contains(&found),
+            "{added}"
+        );
     }
+    // Edits that leave every name in place and change what the client does.
+    for (from, to) in [
+        ("    client: Compact", "    pub client: Compact"),
+        (
+            "    deadline: Duration,\n}",
+            "    pub deadline: Duration,\n}",
+        ),
+        ("    fn build(", "    pub fn build("),
+        (
+            "            deadline,\n",
+            "            deadline: deadline * 9,\n",
+        ),
+        (
+            "let endpoint = Endpoint::from_shared(url.to_owned())",
+            "let endpoint = Endpoint::from_shared(url.replacen('s', \"\", 1))",
+        ),
+        (".connect_lazy()", ".origin(o).connect_lazy()"),
+        (".connect_lazy()", ".tls_config(t)?.connect_lazy()"),
+        (
+            "CompactTxStreamerClient::new(endpoint.connect_lazy())",
+            "CompactTxStreamerClient::new(endpoint.connect_lazy()).max_decoding_message_size(M)",
+        ),
+        (
+            "timeout(self.deadline, question)",
+            "timeout(self.deadline * 9, question)",
+        ),
+        (
+            "timeout(self.deadline, question).await",
+            "Ok(question.await)",
+        ),
+        ("self.within(self.ask_tip()).await", "self.ask_tip().await"),
+        ("        self.within(async {", "        (async {"),
+        (
+            "_ => SourceError::Unavailable",
+            "_ => SourceError::Answer(leak(status.message()))",
+        ),
+        (
+            "fn refused(status: tonic::Status) -> SourceError {\n",
+            "fn refused(status: tonic::Status) -> SourceError {\n    eprintln!(\"{status}\");\n",
+        ),
+    ] {
+        assert!(src.contains(from), "{from}");
+        assert!(
+            !changed_in_watch(&src.replacen(from, to, 1)).is_empty(),
+            "{to}"
+        );
+    }
+    let setter = "impl Lightwalletd { fn set(&mut self, d: Duration) { self.deadline = d } }";
+    assert!(!changed_in_watch(&format!("{src}\n{setter}")).is_empty());
 }
 
 /// The scans read files and names as they are written, so no crate gives a dependency another name,

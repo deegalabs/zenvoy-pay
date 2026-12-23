@@ -108,10 +108,10 @@ pub trait WalletScan {
     /// every transaction it ever found, so the caller keeps the cursor.
     ///
     /// This is a list of what is true now, not a stream. A reorganisation of the chain can place a
-    /// transaction at a height that was scanned before, and a sync rewinds and scans again inside
-    /// one call, so [`WalletScan::fully_scanned`] does not show it. A caller that must miss nothing
-    /// asks from a cursor below every height a reorganisation can still change, and handles each
-    /// transaction id once however often it is listed.
+    /// transaction at a height that was scanned before, or move one that was listed to another
+    /// height, and [`WalletScan::fully_scanned`] need not show it. A caller that must miss nothing
+    /// asks from a cursor below every height a reorganisation can still change, handles each pair
+    /// of transaction id and height once, and reads a transaction again when its height changed.
     fn detected_since(&self, cursor: u32) -> Result<Vec<Detected>, WalletError>;
 }
 
@@ -235,8 +235,7 @@ impl Wallet {
     }
 
     /// Scans blocks that are at hand: at most `limit` of `blocks`, from the height after `prior`.
-    /// The service scans through [`crate::Lightwalletd::sync`]; this is the same step of the
-    /// library without a server.
+    /// The caller answers for the blocks: the wallet takes what it is given.
     pub fn scan<B>(
         &mut self,
         blocks: &B,
@@ -256,10 +255,6 @@ impl Wallet {
         )
         .map_err(|_| WalletError::Library("scan"))?;
         Ok(())
-    }
-
-    pub(crate) fn library_mut(&mut self) -> &mut Library {
-        &mut self.library
     }
 }
 

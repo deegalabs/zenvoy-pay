@@ -1,8 +1,10 @@
 //! The one client of a lightwalletd server.
 //!
 //! The channel takes the TLS provider of the process (`pay_core::tls`) and the web's certificate
-//! authorities. Every question ends at the deadline of the client, in one place (`within`); the
-//! sync of the wallet ends at a deadline of its own.
+//! authorities. Every question ends at the deadline of the client, in one place (`within`).
+//!
+//! It does not bring a wallet to the tip: the blocks of a sync are answers of the server too, and
+//! the step that takes them checks each one before the wallet sees it.
 
 use std::future::Future;
 use std::time::Duration;
@@ -12,16 +14,13 @@ use tonic::Code;
 use zcash_client_backend::data_api::AccountBirthday;
 use zcash_client_backend::proto::service::{
     compact_tx_streamer_client::CompactTxStreamerClient, BlockId, ChainSpec, GetMempoolTxRequest,
-    TxFilter,
+    TreeState, TxFilter,
 };
-use zcash_protocol::consensus::TEST_NETWORK;
 
-use crate::cache::MemoryCache;
 use crate::source::{found, tip_height, ChainSource, Found, SourceError, TXID_BYTES};
-use crate::wallet::Wallet;
 
-/// How many blocks one step of a sync downloads and scans.
-const SYNC_BATCH: u32 = 1000;
+/// The name a server gives the test network in a state of the chain.
+const TEST_NETWORK_NAME: &str = "test";
 
 /// The most transactions read from one mempool answer. A server that sends more is not followed
 /// further: the deadline would end the call anyway, and the list is held in memory.
@@ -41,15 +40,6 @@ impl std::fmt::Debug for Lightwalletd {
             .field("deadline", &self.deadline)
             .finish_non_exhaustive()
     }
-}
-
-/// Why a sync of the wallet did not finish. A text of the libraries is kept out of it.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SyncError {
-    #[error("the sync did not finish in time")]
-    Deadline,
-    #[error("the sync stopped: the server or the wallet refused a step")]
-    Stopped,
 }
 
 impl Lightwalletd {
@@ -119,30 +109,9 @@ impl Lightwalletd {
                 })
                 .await
                 .map_err(refused)?;
-            AccountBirthday::from_treestate(state.into_inner(), None)
-                .map_err(|_| SourceError::Answer("tree state"))
+            birthday_at(state.into_inner(), before)
         })
         .await
-    }
-
-    /// Brings the wallet to the tip of this server: downloads the blocks it has not scanned and
-    /// scans them. `deadline` covers the whole sync, which takes as long as there are blocks; a sync
-    /// that is cut short has kept the blocks it scanned.
-    pub async fn sync(&self, wallet: &mut Wallet, deadline: Duration) -> Result<(), SyncError> {
-        let mut client = self.client.clone();
-        let cache = MemoryCache::default();
-        let run = zcash_client_backend::sync::run(
-            &mut client,
-            &TEST_NETWORK,
-            &cache,
-            wallet.library_mut(),
-            SYNC_BATCH,
-        );
-        match tokio::time::timeout(deadline, run).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(SyncError::Stopped),
-            Err(_) => Err(SyncError::Deadline),
-        }
     }
 }
 
@@ -199,6 +168,16 @@ fn mempool_id(txid: &[u8], held: usize) -> Result<[u8; TXID_BYTES], SourceError>
     <[u8; TXID_BYTES]>::try_from(txid).map_err(|_| SourceError::Answer("transaction id"))
 }
 
+/// The birthday a state of the chain gives, when it is the state that was asked: of the test
+/// network, at the end of the block `asked`. A state of another height would start the scan of an
+/// account somewhere else than its owner chose.
+fn birthday_at(state: TreeState, asked: u32) -> Result<AccountBirthday, SourceError> {
+    if state.network != TEST_NETWORK_NAME || state.height != u64::from(asked) {
+        return Err(SourceError::Answer("tree state"));
+    }
+    AccountBirthday::from_treestate(state, None).map_err(|_| SourceError::Answer("tree state"))
+}
+
 /// A refusal of the server or of the way to it. Its text is dropped: it can name the server.
 fn refused(status: tonic::Status) -> SourceError {
     match status.code() {
@@ -211,7 +190,6 @@ fn refused(status: tonic::Status) -> SourceError {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -298,7 +276,7 @@ mod tests {
     }
 
     /// A server that takes the connection and never says a word. Every question ends at the
-    /// deadline, the sync at its own.
+    /// deadline. A question that lost its deadline fails here by name instead of hanging.
     #[tokio::test]
     async fn every_question_to_a_silent_server_ends_at_the_deadline() {
         installed();
@@ -308,24 +286,20 @@ mod tests {
         let server = Lightwalletd::new(&url, DEADLINE).unwrap();
 
         let started = Instant::now();
-        assert_eq!(server.tip().await, Err(SourceError::Deadline));
-        assert_eq!(
-            server.transaction(&[1; 32]).await,
-            Err(SourceError::Deadline)
-        );
-        assert_eq!(server.mempool().await, Err(SourceError::Deadline));
-        assert_eq!(
-            server.birthday(4_200_000).await.unwrap_err(),
-            SourceError::Deadline
-        );
+        let asked = tokio::time::timeout(SOON, async {
+            assert_eq!(server.tip().await, Err(SourceError::Deadline));
+            assert_eq!(
+                server.transaction(&[1; 32]).await,
+                Err(SourceError::Deadline)
+            );
+            assert_eq!(server.mempool().await, Err(SourceError::Deadline));
+            assert_eq!(
+                server.birthday(4_200_000).await.unwrap_err(),
+                SourceError::Deadline
+            );
+        });
+        assert!(asked.await.is_ok(), "a question has no deadline");
         assert!(started.elapsed() >= DEADLINE);
-
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let dir = Arc::new(pay_core::datadir::DataDir::open(tmp.path()).unwrap());
-        let mut wallet = Wallet::open(&dir).unwrap();
-        assert!(server.sync(&mut wallet, DEADLINE).await.is_err());
-        assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
         drop(listener);
     }
 
@@ -337,6 +311,43 @@ mod tests {
             server.birthday(0).await.unwrap_err(),
             SourceError::Answer("birthday height")
         );
+    }
+
+    /// An empty tree of notes, as a server writes it.
+    const EMPTY_TREE: &str = "000000";
+
+    fn state(network: &str, height: u64) -> TreeState {
+        TreeState {
+            network: network.to_owned(),
+            height,
+            hash: "00".repeat(32),
+            time: 0,
+            sapling_tree: EMPTY_TREE.to_owned(),
+            orchard_tree: EMPTY_TREE.to_owned(),
+            ironwood_tree: EMPTY_TREE.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_birthday_of_another_height_or_network_is_refused() {
+        let birthday = birthday_at(state("test", 4_199_999), 4_199_999).unwrap();
+        assert_eq!(u32::from(birthday.height()), 4_200_000);
+        for (network, height) in [
+            ("main", 4_199_999),
+            ("", 4_199_999),
+            ("test", 4_249_999),
+            ("test", 4_200_000),
+            ("test", 4_199_998),
+            ("test", 0),
+            ("test", u64::MAX),
+            ("test", 4_199_999 + (1 << 32)),
+        ] {
+            assert_eq!(
+                birthday_at(state(network, height), 4_199_999).unwrap_err(),
+                SourceError::Answer("tree state"),
+                "{network} {height}"
+            );
+        }
     }
 
     /// The tripwire of `pay-core`, on the wire: this client takes the process provider, so a peer
