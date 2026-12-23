@@ -16,6 +16,6 @@ Never send a private key or a seed.
 
 ## Scope
 
-What is on the `main` branch in `crates/`, `contracts/`, `spec/` and `deploy/`, the workflows and scripts in
-`.github/`, and the contracts deployed on BSC testnet. There is no release yet. Code under `spikes/` is throwaway
-and is not part of the product.
+What is on the `main` branch in `crates/`, `contracts/`, `pay-page/`, `spec/` and `deploy/`, the workflows and
+scripts in `.github/`, and the contracts deployed on BSC testnet. There is no release yet. Code under `spikes/` is
+throwaway and is not part of the product.
