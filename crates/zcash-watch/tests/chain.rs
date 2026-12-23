@@ -124,6 +124,44 @@ fn a_state_with_other_note_trees_is_refused() {
     assert!(wallet.prior(&right).is_ok());
 }
 
+/// Each of the three trees is compared: a state where only that one differs is refused.
+#[test]
+fn a_state_with_one_other_note_tree_is_refused() {
+    let (_tmp, _dir, mut wallet) = wallet();
+    let older = transaction(
+        Pool::Older,
+        &[Transfer {
+            owner: 1,
+            sender: None,
+            receiver: key(1).address(0).unwrap().receiver,
+            value_zat: 1_000,
+            memo: memo("test"),
+        }],
+    );
+    let chain = blocks(HEIGHT, &[&[&pay(1), &older], &[]]);
+    scan(&mut wallet, &chain);
+    let right = chain.state_at(HEIGHT + 1);
+    let other = blocks(HEIGHT, &[&[&pay(1)]]).state_at(HEIGHT).ironwood_tree;
+    let mut sapling = right.clone();
+    sapling.sapling_tree = other.clone();
+    let mut orchard = right.clone();
+    orchard.orchard_tree = other.clone();
+    let mut ironwood = right.clone();
+    ironwood.ironwood_tree = other;
+    for (tree, wrong) in [
+        ("sapling", sapling),
+        ("orchard", orchard),
+        ("ironwood", ironwood),
+    ] {
+        let refused = wallet.prior(&wrong);
+        assert!(
+            matches!(refused, Err(WalletError::NoteTree(at)) if at == HEIGHT + 1),
+            "{tree}: {refused:?}"
+        );
+    }
+    assert!(wallet.prior(&right).is_ok());
+}
+
 /// Before the first scan the wallet library shows neither the hash nor the trees of the birthday,
 /// so another state is told by the blocks that have to follow it.
 #[test]
