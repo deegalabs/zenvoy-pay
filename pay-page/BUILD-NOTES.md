@@ -94,7 +94,7 @@ The four earlier audits covered `df726aa`. The summary below includes later chan
 
 ## Changes from the boards
 
-The shared accent is `#BD9AFF`. The reference boards use gold. The page keeps the board sizes and uses locally available fonts. The masthead names the x402 facilitator and marks the demo at every width. The example memo includes `x402:v1:nonce=`.
+The checkout originally used a different accent from the gold reference boards. It now uses `#F4B728` so the site and checkout share one brand color. The page keeps the board sizes and uses locally available fonts. The masthead now names ZenvoyPay in place of the x402 facilitator label and marks the demo at every width. The example memo includes `x402:v1:nonce=`.
 
 **Continue to wallet** replaces the board's wallet confirmation mockup. The wallet shows the payment and asks the payer to confirm. The page explains what Zcash shields, what the facilitator sees and what the payout makes public. The demo supplies the preview notices. Additional demo scenarios exercise missing handlers, rejected requests and uncertain outcomes.
 
@@ -158,7 +158,7 @@ IDs follow each audit's pay-page section. The code review uses numbered items an
 | A10 | fixed | The missing-handler message uses a wallet icon. |
 | A11 | fixed | Both wallet options and QR remain reachable below and above 48rem. |
 | A12 | fixed | The masthead Demo tag is visible on phones. |
-| A13 | fixed | The pay-page accent remains `#BD9AFF`. |
+| A13 | fixed | This review retained the original accent. The checkout later adopted `#F4B728` to share one brand color with the site. |
 | A14 | fixed | A focused heading is excluded from the live message. Actual speech remains unverified. |
 
 ### Accessibility

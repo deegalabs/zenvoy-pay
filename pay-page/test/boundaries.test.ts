@@ -164,6 +164,20 @@ test("production includes the wallet binding and excludes the labelled demo", as
   assert.doesNotMatch(result.outputFiles[0].text, /FakeInvoiceSource|demoOptions|simulatePayment|report-7J4D-6TW3/);
 });
 
+test("checkout uses the new accent, wordmark and titles", () => {
+  const violations: string[] = [];
+  for (const dir of ["hosted", "ui"]) {
+    for (const file of ts.sys.readDirectory(join(root, dir))) {
+      const source = readFileSync(file, "utf8");
+      if (/#bd9af{2}/i.test(source)) violations.push(file + " accent");
+      if (/<title>[^<]*zenvoy402|document\.title\s*=[^;]*zenvoy402/i.test(source)) violations.push(file + " title");
+      const logo = source.match(/class=["']logo["'][^>]*>(.*?)<\/div>/is)?.[1] ?? "";
+      if (/zenvoy\s*402/i.test(logo.replace(/<[^>]+>/g, ""))) violations.push(file + " logo");
+    }
+  }
+  assert.deepEqual(violations, []);
+});
+
 test("the hosted masthead has no board-specific desktop label", () => {
   const page = readFileSync(join(root, "hosted/demo.html"), "utf8");
   assert.doesNotMatch(page, /\bDesktop\b/);

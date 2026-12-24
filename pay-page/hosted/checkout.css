@@ -8,7 +8,7 @@
   --fg: #f3f4f7;
   --copy: #d1d5df;
   --muted: #adb5c4;
-  --accent: #BD9AFF;
+  --accent: #F4B728;
   --ink: #0b0d11;
   --wash: color-mix(in srgb, var(--accent) 6%, transparent);
   --sans: "DM Sans", Arial, sans-serif;
@@ -217,7 +217,6 @@ footer.rule { margin-top: 28px; padding-top: 24px; }
 .status, .recovery { max-width: 36rem; margin: 48px auto 0; }
 .status h1, .recovery h1 { font-size: var(--value); }
 .recovery { max-width: 28rem; gap: 18px; }
-.recovery .tile { color: var(--accent); }
 .status .rule, dialog .rule { padding-top: 16px; }
 .steps { margin: 16px 0; list-style: none; }
 .step { display: flex; position: relative; gap: 16px; }
