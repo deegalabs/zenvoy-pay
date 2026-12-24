@@ -9,11 +9,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use support::{
-    birthday, blocks, data_dir, key, memo, state_before, transaction, Pool, TestTransaction,
-    Transfer, HEIGHT,
+    birthday, blocks, data_dir, key, memo, scan, transaction, Pool, TestTransaction, Transfer,
+    HEIGHT,
 };
 use zcash_watch::{
-    read_payment, ChainSource, Found, PaymentError, Place, SourceError, Wallet, WalletScan,
+    read_payment, AccountKeys, ChainSource, Found, PaymentError, Place, SourceError, Wallet,
+    WalletScan,
 };
 
 const TIP: u32 = HEIGHT + 10;
@@ -85,13 +86,7 @@ async fn the_memo_read_is_the_memo_paid_with_one_fetch_for_each_transaction() {
     wallet.import(0, &key(1), &birthday(HEIGHT)).unwrap();
     let first = transaction(Pool::Paid, &[to(1, 5, 12_345, "x402:v1:nonce=first")]);
     let second = transaction(Pool::Paid, &[to(1, 6, 777, "x402:v1:nonce=second")]);
-    wallet
-        .scan(
-            &blocks(HEIGHT, &[&[&first, &second]]),
-            &state_before(HEIGHT),
-            10,
-        )
-        .unwrap();
+    scan(&mut wallet, &blocks(HEIGHT, &[&[&first, &second]]));
     let server = Server::holding(&[
         (&first, Place::Mined(HEIGHT)),
         (&second, Place::Mined(HEIGHT)),

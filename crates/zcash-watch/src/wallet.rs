@@ -14,14 +14,22 @@ use std::time::Duration;
 
 use pay_core::datadir::{DataDir, DataDirError};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use rusqlite::{Connection, OpenFlags};
-use zcash_client_backend::data_api::chain::{scan_cached_blocks, BlockSource, ChainState};
-use zcash_client_backend::data_api::{
-    Account, AccountBirthday, AccountPurpose, TransactionDataRequest, WalletRead, WalletWrite,
+use rusqlite::{Connection, ErrorCode, OpenFlags};
+use zcash_client_backend::data_api::chain::{
+    error::Error as ChainError, scan_cached_blocks, ChainState,
 };
-use zcash_client_sqlite::{util::SystemClock, wallet::init::init_wallet_db, WalletDb};
-use zcash_protocol::consensus::{TestNetwork, TEST_NETWORK};
+use zcash_client_backend::data_api::{
+    Account, AccountBirthday, AccountPurpose, TransactionDataRequest, WalletCommitmentTrees,
+    WalletRead, WalletWrite,
+};
+use zcash_client_backend::proto::service::TreeState;
+use zcash_client_backend::scanning::ScanError;
+use zcash_client_sqlite::error::SqliteClientError;
+use zcash_client_sqlite::{util::SystemClock, wallet::init::init_wallet_db, AccountUuid, WalletDb};
+use zcash_protocol::consensus::{BlockHeight, TestNetwork, TEST_NETWORK};
+use zcash_protocol::TxId;
 
+use crate::blocks::{chain_state, AtHand, CheckedBlocks, Prior, HASH_BYTES, MAX_REWIND};
 use crate::keys::ViewingKey;
 use crate::source::TXID_BYTES;
 
@@ -90,6 +98,38 @@ pub enum WalletError {
     AccountExists(u32),
     #[error("the viewing key is in the wallet already")]
     KeyExists,
+    #[error("the wallet has no account to scan for")]
+    NoAccount,
+    #[error("the state of the chain is not one of the test network after block {0}")]
+    ChainState(u32),
+    #[error("block {0} has another hash than the wallet stored")]
+    HashDifference(u32),
+    /// The blocks the wallet scanned made other note trees than the server has under the same block
+    /// hash. The wallet does not go on, and is not taken back: a new wallet file, with the accounts
+    /// imported again, does.
+    #[error("a note tree after block {0} is not the one the wallet holds")]
+    NoteTree(u32),
+    /// The first scan goes on from trees of the sizes the account with the lowest birthday was
+    /// imported with, and accounts of one birthday are imported with the same sizes. When the
+    /// birthday that was imported first is the wrong one, the way out is that of
+    /// [`WalletError::NoteTree`].
+    #[error("the note trees after block {0} do not have the sizes an account was imported with")]
+    FirstState(u32),
+    #[error("the blocks do not follow block {0}, the last one the wallet scanned")]
+    NotNext(u32),
+    /// The wallet lists a transaction of this block at another height already. The way out is that
+    /// of [`WalletError::NoteTree`].
+    #[error("block {0} has a transaction the wallet has at another height")]
+    Repeated(u32),
+    /// The database of the wallet refused the blocks because of what it keeps already, for example a
+    /// note it holds that comes under another transaction id. It keeps the notes of blocks that were
+    /// taken back too. The way out is that of [`WalletError::NoteTree`].
+    #[error("the blocks do not agree with what the wallet keeps already")]
+    Conflict,
+    /// The block was not scanned, or the library cannot go back to it any more. The way out is that
+    /// of [`WalletError::NoteTree`].
+    #[error("the wallet cannot be taken back to block {0}")]
+    Rewind(u32),
 }
 
 /// A transaction the wallet found to pay one of its accounts, and the height it was mined at.
@@ -117,6 +157,13 @@ pub trait WalletScan {
     /// Importing an account can empty this list and lower [`WalletScan::fully_scanned`] until the
     /// blocks are scanned again; the caller then starts from a cursor below the new birthday.
     fn detected_since(&self, cursor: u32) -> Result<Vec<Detected>, WalletError>;
+}
+
+/// The viewing keys of the accounts. A payment is always read with the key of the account its
+/// merchant row names.
+pub trait AccountKeys {
+    /// The viewing key of the account `account`, `None` when there is no such account.
+    fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError>;
 }
 
 /// The open wallet database. It keeps the data directory held.
@@ -179,6 +226,14 @@ impl Wallet {
 
     /// Adds the account `account` with its viewing key, to be scanned from `birthday` on. The
     /// account can only be read: the wallet never holds a key that spends.
+    ///
+    /// The sizes of the note trees before `birthday` are kept with the account, for
+    /// [`Wallet::prior`].
+    ///
+    /// Refused, with the wallet as it was: a birthday whose state differs from the block the wallet
+    /// holds there, by its hash or its note trees, and one with other sizes than an account of the
+    /// same birthday was imported with. A state before a block the wallet does not hold, with no
+    /// account of that birthday, is compared with nothing.
     pub fn import(
         &mut self,
         account: u32,
@@ -195,28 +250,39 @@ impl Wallet {
         if known.is_some() {
             return Err(WalletError::KeyExists);
         }
+        let before = birthday.prior_chain_state();
+        self.refuse_replaced(before)?;
+        self.refuse_other_sizes(before)?;
+        self.refuse_other_trees(before)?;
         self.library
             .import_account_ufvk(
                 &format!("{ACCOUNT_NAME}{account}"),
                 key.inner(),
                 birthday,
                 AccountPurpose::ViewOnly,
-                None,
+                Some(&tree_sizes(before)),
             )
             .map_err(|_| WalletError::Library("import"))?;
         Ok(())
     }
 
-    /// The viewing key of the account `account`, `None` when the wallet has no such account. A
-    /// payment is always read with the key of the account its merchant row names.
-    pub fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError> {
-        Ok(self.find(account)?.map(ViewingKey::from_inner))
+    /// The height the account `account` is scanned from, `None` when the wallet has no such
+    /// account. A payment mined below it is never found.
+    pub fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError> {
+        let Some((id, _)) = self.find(account)? else {
+            return Ok(None);
+        };
+        let height = self
+            .library
+            .get_account_birthday(id)
+            .map_err(|_| WalletError::Library("birthday of an account"))?;
+        Ok(Some(u32::from(height)))
     }
 
     fn find(
         &self,
         account: u32,
-    ) -> Result<Option<zcash_keys::keys::UnifiedFullViewingKey>, WalletError> {
+    ) -> Result<Option<(AccountUuid, zcash_keys::keys::UnifiedFullViewingKey)>, WalletError> {
         let name = format!("{ACCOUNT_NAME}{account}");
         let ids = self
             .library
@@ -232,40 +298,233 @@ impl Wallet {
                 let key = found
                     .ufvk()
                     .ok_or(WalletError::Library("key of an account"))?;
-                return Ok(Some(key.clone()));
+                return Ok(Some((id, key.clone())));
             }
         }
         Ok(None)
     }
 
-    /// Scans blocks that are at hand: at most `limit` of `blocks`, from the height after `prior`.
-    /// The caller answers for the blocks: the wallet takes what it is given, and nothing here takes
-    /// back what an earlier scan stored.
+    /// The height the next scan goes on from: the last one scanned, or the one before the lowest
+    /// birthday when nothing was scanned from there.
+    pub fn base(&self) -> Result<u32, WalletError> {
+        if let Some(scanned) = self.fully_scanned()? {
+            return Ok(scanned);
+        }
+        let birthday = self
+            .library
+            .get_wallet_birthday()
+            .map_err(|_| WalletError::Library("birthday of the wallet"))?
+            .ok_or(WalletError::NoAccount)?;
+        Ok(u32::from(birthday).saturating_sub(1))
+    }
+
+    /// The hash of the block the wallet scanned at `height`, `None` when it scanned none there.
+    pub fn hash_at(&self, height: u32) -> Result<Option<[u8; HASH_BYTES]>, WalletError> {
+        let hash = self
+            .library
+            .get_block_hash(BlockHeight::from_u32(height))
+            .map_err(|_| WalletError::Library("hash of a block"))?;
+        Ok(hash.map(|hash| hash.0))
+    }
+
+    /// The state the next scan goes on from ([`Wallet::base`]), made of the answer of a server. It
+    /// has to be the state the wallet holds there: the hash of the block, and the three note trees.
     ///
-    /// # Panics
+    /// Before the first scan the wallet library shows neither a hash nor a tree. The sizes of the
+    /// trees then have to be the ones the account with the lowest birthday was imported with. What
+    /// else the state holds, its hash included, is the word of the server, as the birthday was; the
+    /// first block has to follow it ([`check`](crate::check)).
+    pub fn prior(&mut self, raw: &TreeState) -> Result<Prior, WalletError> {
+        let base = self.base()?;
+        let state = chain_state(raw, base).map_err(|_| WalletError::ChainState(base))?;
+        self.refuse_replaced(&state)?;
+        if self.fully_scanned()?.is_none() {
+            self.refuse_other_sizes(&state)?;
+        }
+        self.refuse_other_trees(&state)?;
+        Ok(Prior::new(state))
+    }
+
+    /// Refuses a state with another hash than the wallet stored at that height, when it has one.
+    fn refuse_replaced(&self, state: &ChainState) -> Result<(), WalletError> {
+        let at = u32::from(state.block_height());
+        match self.hash_at(at)? {
+            Some(hash) if hash != state.block_hash().0 => Err(WalletError::HashDifference(at)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses a state with note trees of other sizes than an account was imported with whose
+    /// birthday is the block after it.
+    fn refuse_other_sizes(&self, state: &ChainState) -> Result<(), WalletError> {
+        let first = state.block_height() + 1;
+        let sizes = tree_sizes(state);
+        let unread = |_: SqliteClientError| WalletError::Library("birthday of an account");
+        for id in self.library.get_account_ids().map_err(unread)? {
+            if self.library.get_account_birthday(id).map_err(unread)? != first {
+                continue;
+            }
+            let account = self.library.get_account(id).map_err(unread)?;
+            let account = account.ok_or(WalletError::Library("account"))?;
+            if account.source().key_source() != Some(sizes.as_str()) {
+                return Err(WalletError::FirstState(u32::from(state.block_height())));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a state with other note trees than the wallet holds at its height: other sizes than
+    /// it stored with the block, or other roots. What it does not hold there differs from nothing.
+    fn refuse_other_trees(&mut self, state: &ChainState) -> Result<(), WalletError> {
+        let at = state.block_height();
+        let trees = [
+            state.final_sapling_tree().tree_size(),
+            state.final_orchard_tree().tree_size(),
+            state.final_ironwood_tree().tree_size(),
+        ];
+        let block = self
+            .library
+            .block_metadata(at)
+            .map_err(|_| WalletError::Library("note tree sizes"))?;
+        let sizes = block.map_or([None; 3], |block| {
+            [
+                block.sapling_tree_size(),
+                block.orchard_tree_size(),
+                block.ironwood_tree_size(),
+            ]
+        });
+        let roots = [
+            state.final_sapling_tree().root().to_bytes(),
+            state.final_orchard_tree().root().to_bytes(),
+            state.final_ironwood_tree().root().to_bytes(),
+        ];
+        if differs(sizes.map(|size| size.map(u64::from)), trees)
+            || differs(self.roots_at(at)?, roots)
+        {
+            return Err(WalletError::NoteTree(u32::from(at)));
+        }
+        Ok(())
+    }
+
+    /// The roots of the Sapling, the Orchard and the Ironwood tree at the end of the block `at`,
+    /// `None` for one the wallet library does not have there. It keeps them for about 100 blocks.
+    fn roots_at(&mut self, at: BlockHeight) -> Result<[Option<[u8; 32]>; 3], WalletError> {
+        let unread = |_: SqliteClientError| WalletError::Library("note tree");
+        let sapling = self
+            .library
+            .with_sapling_tree_mut(|tree| Ok(tree.root_at_checkpoint_id(&at)?))
+            .map_err(unread)?;
+        let orchard = self
+            .library
+            .with_orchard_tree_mut(|tree| Ok(tree.root_at_checkpoint_id(&at)?))
+            .map_err(unread)?;
+        let ironwood = self
+            .library
+            .with_ironwood_tree_mut(|tree| Ok(tree.root_at_checkpoint_id(&at)?))
+            .map_err(unread)?
+            .flatten();
+        Ok([
+            sapling.map(|root| root.to_bytes()),
+            orchard.map(|root| root.to_bytes()),
+            ironwood.map(|root| root.to_bytes()),
+        ])
+    }
+
+    /// Scans blocks that follow the last one scanned. They are stored together or not at all.
     ///
-    /// The wallet library can end this call with a panic when a block is not well formed, for
-    /// example a height above 32 bits or an id that is not 32 bytes. A caller with blocks of a
-    /// server checks each one first.
-    pub fn scan<B>(
-        &mut self,
-        blocks: &B,
-        prior: &ChainState,
-        limit: usize,
-    ) -> Result<(), WalletError>
-    where
-        B: BlockSource,
-    {
+    /// A block whose hash is not the one the wallet stored is [`WalletError::HashDifference`]. That
+    /// is found here when the last block scanned was replaced after these were checked, and when an
+    /// account was imported below blocks that were scanned before and replaced since. The wallet
+    /// does not scan past the latter, and a new wallet file does. [`WalletError::Conflict`] is the
+    /// refusal of the database for blocks that do not agree with what it keeps.
+    ///
+    /// A block with a transaction the wallet lists at another height is [`WalletError::Repeated`].
+    /// One it lists at the height of that block is scanned: this is so when an account was imported
+    /// below it. This takes one query by transaction id for each transaction of the blocks.
+    pub fn scan(&mut self, blocks: &CheckedBlocks) -> Result<(), WalletError> {
+        let prior = blocks.prior();
+        let base = self.base()?;
+        if u32::from(prior.block_height()) != base {
+            return Err(WalletError::NotNext(base));
+        }
+        self.refuse_replaced(prior)?;
+        self.refuse_repeated(blocks)?;
         scan_cached_blocks(
             &TEST_NETWORK,
-            blocks,
+            &AtHand(blocks),
             &mut self.library,
             prior.block_height() + 1,
             prior,
-            limit,
+            blocks.len(),
         )
-        .map_err(|_| WalletError::Library("scan"))?;
+        .map_err(|error| match error {
+            ChainError::Scan(
+                ScanError::PrevHashMismatch { at_height }
+                | ScanError::BlockHashMismatch { at_height, .. },
+            ) => WalletError::HashDifference(u32::from(at_height)),
+            ChainError::Wallet(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(
+                e,
+                _,
+            ))) if e.code == ErrorCode::ConstraintViolation => WalletError::Conflict,
+            _ => WalletError::Library("scan"),
+        })?;
         Ok(())
+    }
+
+    fn refuse_repeated(&self, blocks: &CheckedBlocks) -> Result<(), WalletError> {
+        let unread = |_: SqliteClientError| WalletError::Library("height of a transaction");
+        if self.library.chain_height().map_err(unread)?.is_none() {
+            // No transaction has a height yet, and the library refuses to look one up.
+            return Ok(());
+        }
+        for (height, id) in blocks.transactions() {
+            let id = <[u8; TXID_BYTES]>::try_from(id)
+                .map_err(|_| WalletError::Library("transaction id"))?;
+            let mined = self.library.get_tx_height(TxId::from_bytes(id));
+            if mined
+                .map_err(unread)?
+                .is_some_and(|at| u32::from(at) != height)
+            {
+                return Err(WalletError::Repeated(height));
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes back every block above `to`, a block the wallet scanned, and returns the height
+    /// reached, which is `to`. What was found in those blocks is not listed any more until it is
+    /// found again.
+    ///
+    /// Refused, with the wallet as it was: a height more than [`MAX_REWIND`] blocks below the
+    /// highest one scanned, and one at which the library does not hold all three note trees any
+    /// more. It holds them for about 100 blocks, so what is left after a rewind goes back less far
+    /// than the first one did, until as many blocks are scanned again.
+    pub fn rewind(&mut self, to: u32) -> Result<u32, WalletError> {
+        let highest = self
+            .library
+            .block_max_scanned()
+            .map_err(|_| WalletError::Library("highest block"))?
+            .map_or(0, |block| u32::from(block.block_height()));
+        if self.hash_at(to)?.is_none() || highest.saturating_sub(to) > MAX_REWIND {
+            return Err(WalletError::Rewind(to));
+        }
+        let target = BlockHeight::from_u32(to);
+        if self.roots_at(target)?.contains(&None) {
+            return Err(WalletError::Rewind(to));
+        }
+        // The library goes to the highest block at or below the target that has the three trees or
+        // can do without them. This is the target itself, since it has them.
+        let reached = self.library.truncate_to_height(target);
+        let reached = reached.map_err(|_| WalletError::Rewind(to))?;
+        Ok(u32::from(reached))
+    }
+}
+
+impl AccountKeys for Wallet {
+    fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError> {
+        Ok(self
+            .find(account)?
+            .map(|(_, key)| ViewingKey::from_inner(key)))
     }
 }
 
@@ -306,6 +565,25 @@ impl WalletScan for Wallet {
         detected.sort_by_key(|found| (found.height, found.txid));
         Ok(detected)
     }
+}
+
+/// Whether one of the three values that are held is another than the one given.
+fn differs<T: PartialEq>(held: [Option<T>; 3], given: [T; 3]) -> bool {
+    held.iter()
+        .zip(&given)
+        .any(|(held, given)| held.as_ref().is_some_and(|held| held != given))
+}
+
+/// The sizes of the three note trees as they are kept with an account, in the field the wallet
+/// library leaves to the application (`key_source`). The library has a column for two of the three
+/// and shows neither.
+fn tree_sizes(state: &ChainState) -> String {
+    format!(
+        "birthday trees: sapling {}, orchard {}, ironwood {}",
+        state.final_sapling_tree().tree_size(),
+        state.final_orchard_tree().tree_size(),
+        state.final_ironwood_tree().tree_size(),
+    )
 }
 
 /// Refuses a wallet file, or a file the library left beside it, that anyone but its owner may read.

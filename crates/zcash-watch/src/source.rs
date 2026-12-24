@@ -45,6 +45,8 @@ pub enum SourceError {
     Deadline,
     #[error("the chain server could not be asked")]
     Unavailable,
+    #[error("the chain server gave more than was asked or than one question takes")]
+    TooMuch,
     #[error("the chain server gave an answer that cannot be true: {0}")]
     Answer(&'static str),
 }

@@ -9,10 +9,10 @@ use std::path::Path;
 
 use pay_core::datadir::DataDirError;
 use support::{
-    birthday, blocks, data_dir, key, memo, mode, put, state_before, transaction, Pool, Transfer,
+    birthday, blocks, data_dir, key, memo, mode, next, put, scan, transaction, Pool, Transfer,
     HEIGHT,
 };
-use zcash_watch::{Detected, Wallet, WalletError, WalletScan, WALLET_FILE};
+use zcash_watch::{AccountKeys, Detected, Wallet, WalletError, WalletScan, WALLET_FILE};
 
 fn pay(seed: u8, position: u32, value_zat: u64) -> support::TestTransaction {
     transaction(
@@ -57,9 +57,7 @@ fn the_wallet_file_is_made_for_its_owner_alone() {
     let mut wallet = Wallet::open(&dir).unwrap();
     wallet.import(0, &key(1), &birthday(HEIGHT)).unwrap();
     let paid = pay(1, 0, 1_000);
-    wallet
-        .scan(&blocks(HEIGHT, &[&[&paid]]), &state_before(HEIGHT), 10)
-        .unwrap();
+    scan(&mut wallet, &blocks(HEIGHT, &[&[&paid]]));
     let found = names(tmp.path());
     assert!(found.contains(&WALLET_FILE.to_owned()), "{found:?}");
     for name in &found {
@@ -197,7 +195,8 @@ fn a_restart_resumes_from_the_stored_height() {
     let mut wallet = Wallet::open(&dir).unwrap();
     assert_eq!(wallet.fully_scanned().unwrap(), None);
     wallet.import(0, &key(1), &birthday(HEIGHT)).unwrap();
-    wallet.scan(&chain, &state_before(HEIGHT), 2).unwrap();
+    let two = next(&mut wallet, &chain, 2);
+    wallet.scan(&two).unwrap();
     assert_eq!(wallet.fully_scanned().unwrap(), Some(HEIGHT + 1));
     let found = [Detected {
         txid: first.txid,
@@ -235,7 +234,7 @@ fn the_wallet_names_the_transactions_that_pay_its_accounts() {
             &[&to_first_elsewhere, &to_second],
         ],
     );
-    wallet.scan(&chain, &state_before(HEIGHT), 10).unwrap();
+    scan(&mut wallet, &chain);
 
     let mut later = [to_first_elsewhere.txid, to_second.txid];
     later.sort();
