@@ -110,9 +110,10 @@ pub enum WalletError {
     #[error("a note tree after block {0} is not the one the wallet holds")]
     NoteTree(u32),
     /// The first scan goes on from trees of the sizes the account with the lowest birthday was
-    /// imported with. When the birthday itself was wrong, the way out is that of
+    /// imported with, and accounts of one birthday are imported with the same sizes. When the
+    /// birthday that was imported first is the wrong one, the way out is that of
     /// [`WalletError::NoteTree`].
-    #[error("the note trees after block {0} do not have the sizes the account was imported with")]
+    #[error("the note trees after block {0} do not have the sizes an account was imported with")]
     FirstState(u32),
     #[error("the blocks do not follow block {0}, the last one the wallet scanned")]
     NotNext(u32),
@@ -228,6 +229,11 @@ impl Wallet {
     ///
     /// The sizes of the note trees before `birthday` are kept with the account, for
     /// [`Wallet::prior`].
+    ///
+    /// Refused, with the wallet as it was: a birthday whose state differs from the block the wallet
+    /// holds there, by its hash or its note trees, and one with other sizes than an account of the
+    /// same birthday was imported with. A state before a block the wallet does not hold, with no
+    /// account of that birthday, is compared with nothing.
     pub fn import(
         &mut self,
         account: u32,
@@ -244,13 +250,17 @@ impl Wallet {
         if known.is_some() {
             return Err(WalletError::KeyExists);
         }
+        let before = birthday.prior_chain_state();
+        self.refuse_replaced(before)?;
+        self.refuse_other_sizes(before)?;
+        self.refuse_other_trees(before)?;
         self.library
             .import_account_ufvk(
                 &format!("{ACCOUNT_NAME}{account}"),
                 key.inner(),
                 birthday,
                 AccountPurpose::ViewOnly,
-                Some(&tree_sizes(birthday.prior_chain_state())),
+                Some(&tree_sizes(before)),
             )
             .map_err(|_| WalletError::Library("import"))?;
         Ok(())
@@ -328,12 +338,10 @@ impl Wallet {
         let base = self.base()?;
         let state = chain_state(raw, base).map_err(|_| WalletError::ChainState(base))?;
         self.refuse_replaced(&state)?;
-        if self.fully_scanned()?.is_none() && !self.starts_from(&state)? {
-            return Err(WalletError::FirstState(base));
+        if self.fully_scanned()?.is_none() {
+            self.refuse_other_sizes(&state)?;
         }
-        if !self.holds_trees_of(&state)? {
-            return Err(WalletError::NoteTree(base));
-        }
+        self.refuse_other_trees(&state)?;
         Ok(Prior::new(state))
     }
 
@@ -346,9 +354,9 @@ impl Wallet {
         }
     }
 
-    /// Whether every account whose birthday is the block after this state was imported with note
-    /// trees of these sizes.
-    fn starts_from(&self, state: &ChainState) -> Result<bool, WalletError> {
+    /// Refuses a state with note trees of other sizes than an account was imported with whose
+    /// birthday is the block after it.
+    fn refuse_other_sizes(&self, state: &ChainState) -> Result<(), WalletError> {
         let first = state.block_height() + 1;
         let sizes = tree_sizes(state);
         let unread = |_: SqliteClientError| WalletError::Library("birthday of an account");
@@ -359,25 +367,43 @@ impl Wallet {
             let account = self.library.get_account(id).map_err(unread)?;
             let account = account.ok_or(WalletError::Library("account"))?;
             if account.source().key_source() != Some(sizes.as_str()) {
-                return Ok(false);
+                return Err(WalletError::FirstState(u32::from(state.block_height())));
             }
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// Whether the note trees of this state are the ones the wallet holds at its height. A tree
-    /// the wallet has no root of at that height differs from none.
-    fn holds_trees_of(&mut self, state: &ChainState) -> Result<bool, WalletError> {
-        let given = [
+    /// Refuses a state with other note trees than the wallet holds at its height: other sizes than
+    /// it stored with the block, or other roots. What it does not hold there differs from nothing.
+    fn refuse_other_trees(&mut self, state: &ChainState) -> Result<(), WalletError> {
+        let at = state.block_height();
+        let trees = [
+            state.final_sapling_tree().tree_size(),
+            state.final_orchard_tree().tree_size(),
+            state.final_ironwood_tree().tree_size(),
+        ];
+        let block = self
+            .library
+            .block_metadata(at)
+            .map_err(|_| WalletError::Library("note tree sizes"))?;
+        let sizes = block.map_or([None; 3], |block| {
+            [
+                block.sapling_tree_size(),
+                block.orchard_tree_size(),
+                block.ironwood_tree_size(),
+            ]
+        });
+        let roots = [
             state.final_sapling_tree().root().to_bytes(),
             state.final_orchard_tree().root().to_bytes(),
             state.final_ironwood_tree().root().to_bytes(),
         ];
-        let held = self.roots_at(state.block_height())?;
-        Ok(held
-            .iter()
-            .zip(given)
-            .all(|(held, given)| held.is_none_or(|root| root == given)))
+        if differs(sizes.map(|size| size.map(u64::from)), trees)
+            || differs(self.roots_at(at)?, roots)
+        {
+            return Err(WalletError::NoteTree(u32::from(at)));
+        }
+        Ok(())
     }
 
     /// The roots of the Sapling, the Orchard and the Ironwood tree at the end of the block `at`,
@@ -540,6 +566,13 @@ impl WalletScan for Wallet {
         detected.sort_by_key(|found| (found.height, found.txid));
         Ok(detected)
     }
+}
+
+/// Whether one of the three values that are held is another than the one given.
+fn differs<T: PartialEq>(held: [Option<T>; 3], given: [T; 3]) -> bool {
+    held.iter()
+        .zip(&given)
+        .any(|(held, given)| held.as_ref().is_some_and(|held| held != given))
 }
 
 /// The sizes of the three note trees as they are kept with an account, in the field the wallet

@@ -490,6 +490,106 @@ fn a_second_rewind_below_the_kept_blocks_changes_nothing() {
     assert_eq!(wallet.detected_since(0).unwrap(), found);
 }
 
+/// The state before a birthday is compared with the block the wallet holds there: its hash, the
+/// sizes of the three note trees, and their roots as long as the wallet library keeps them.
+#[test]
+fn an_import_that_differs_from_a_held_block_is_refused() {
+    let each = [&pay(9)];
+    let contents: Vec<&[&TestTransaction]> = vec![&each; 130];
+    let chain = blocks(HEIGHT, &contents).apart();
+    let (_tmp, _dir, mut wallet) = wallet();
+    scan(&mut wallet, &chain);
+    // The roots at the first height are not kept any more.
+    let (low, high) = (HEIGHT + 9, HEIGHT + 99);
+    let mut wrong = Vec::new();
+    for at in [low, high] {
+        let fork = chain.fork(1, at, &[&each]).apart();
+        wrong.push(("hash", at, fork.state_at(at)));
+        let (right, less) = (chain.state_at(at), chain.state_at(at - 1));
+        let mut sapling = right.clone();
+        sapling.sapling_tree = less.ironwood_tree.clone();
+        let mut orchard = right.clone();
+        orchard.orchard_tree = less.ironwood_tree.clone();
+        let mut ironwood = right;
+        ironwood.ironwood_tree = less.ironwood_tree;
+        wrong.push(("sapling", at, sapling));
+        wrong.push(("orchard", at, orchard));
+        wrong.push(("ironwood", at, ironwood));
+    }
+    let mut of_the_same_size = chain.state_at(high);
+    let to_another = [&pay(8)];
+    let contents: Vec<&[&TestTransaction]> = vec![&to_another; 130];
+    of_the_same_size.ironwood_tree = blocks(HEIGHT, &contents).state_at(high).ironwood_tree;
+    wrong.push(("roots", high, of_the_same_size));
+    for (what, at, state) in wrong {
+        let start = AccountBirthday::from_parts(state.to_chain_state().unwrap(), None);
+        let refused = wallet.import(1, &key(2), &start);
+        let expected = match &refused {
+            Err(WalletError::HashDifference(height)) => what == "hash" && *height == at,
+            Err(WalletError::NoteTree(height)) => what != "hash" && *height == at,
+            _ => false,
+        };
+        assert!(expected, "{what} {at}: {refused:?}");
+        assert_eq!(wallet.birthday(1).unwrap(), None);
+        assert_eq!(wallet.fully_scanned().unwrap(), Some(chain.last()));
+    }
+    let start = born(&chain, low + 1);
+    wallet.import(1, &key(2), &start).unwrap();
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(chain.last()));
+}
+
+/// Two accounts of one birthday start from the same state, so the second is refused when its sizes
+/// are others, before the first scan and after it.
+#[test]
+fn accounts_of_one_birthday_have_the_same_tree_sizes() {
+    let each = [&pay(9)];
+    let contents: Vec<&[&TestTransaction]> = vec![&each; 40];
+    let chain = blocks(HEIGHT, &contents).apart();
+    let other = chain.fork(1, HEIGHT + 2, &[&[]]);
+    for scanned in [0, 21] {
+        let (_tmp, dir) = data_dir();
+        let mut wallet = Wallet::open(&dir).unwrap();
+        let (right, wrong) = (born(&chain, HEIGHT + 3), born(&other, HEIGHT + 3));
+        wallet.import(0, &key(1), &right).unwrap();
+        if scanned > 0 {
+            let mut held = chain.clone();
+            held.0.truncate(scanned);
+            scan(&mut wallet, &held);
+        }
+        let before = wallet.base().unwrap();
+        let refused = wallet.import(1, &key(2), &wrong);
+        assert!(
+            matches!(refused, Err(WalletError::FirstState(at)) if at == HEIGHT + 2),
+            "{refused:?}"
+        );
+        assert_eq!(wallet.birthday(1).unwrap(), None);
+        assert_eq!(wallet.base().unwrap(), before);
+        wallet.import(1, &key(2), &right).unwrap();
+        scan(&mut wallet, &chain);
+        assert_eq!(wallet.base().unwrap(), chain.last());
+    }
+}
+
+/// The sizes an account was imported with count for the first scan only. A wallet that scanned the
+/// blocks before a later birthday goes on from its own trees.
+#[test]
+fn the_sizes_of_a_later_birthday_do_not_stop_a_scan() {
+    let each = [&pay(9)];
+    let contents: Vec<&[&TestTransaction]> = vec![&each; 20];
+    let chain = blocks(HEIGHT, &contents).apart();
+    let other = chain.fork(1, HEIGHT + 9, &[&[]]);
+    let (_tmp, _dir, mut wallet) = wallet();
+    let later = born(&other, HEIGHT + 10);
+    wallet.import(1, &key(2), &later).unwrap();
+    let mut held = chain.clone();
+    held.0.truncate(10);
+    scan(&mut wallet, &held);
+    assert_eq!(wallet.base().unwrap(), HEIGHT + 9);
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.base().unwrap(), chain.last());
+}
+
 /// An account imported below blocks that are stored already sends the scan back over them. When
 /// they were replaced meanwhile, the scan names the height and stores nothing.
 #[test]

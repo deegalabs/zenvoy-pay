@@ -101,6 +101,10 @@ that block whose trees can be read. What the state holds is the word of that ser
 is taken here, and the first state and the first block of the sync then have to agree with its sizes. An account that
 is in the wallet cannot be imported again, and neither can its key under another number.
 
+`Wallet::import` compares that state with what the wallet has, and refuses a difference with the wallet as it was:
+another hash (`HashDifference`) or other note trees (`NoteTree`) than the block the wallet holds before the
+birthday, and other note tree sizes than another account of the same birthday was imported with (`FirstState`).
+
 ## Scanning again
 
 There is no call that scans a wallet again. To scan from the start, stop the process, move `wallet.sqlite` and
