@@ -86,6 +86,20 @@ pub enum ReportReason {
     AfterExpired,
     /// The payments say something that the state of the invoice cannot follow.
     NoMove,
+    /// An output to an account of the facilitator names no invoice.
+    NoInvoice,
+    /// Outputs to an account of the facilitator in a pool that no payment is made in.
+    OtherPool,
+    /// The wallet lists the transaction, and it could not be read in more than one step.
+    NotRead,
+    /// The wallet and the source give the transaction another place.
+    OtherPlace,
+    /// The source gave bytes that are not the transaction it was asked for.
+    OtherBytes,
+    /// [`CheckError::OtherAmount`].
+    OtherAmount,
+    /// [`CheckError::Sum`].
+    Sum,
 }
 
 impl ReportReason {
@@ -97,6 +111,13 @@ impl ReportReason {
             Self::OverBound => "over_bound",
             Self::AfterExpired => "after_expired",
             Self::NoMove => "no_move",
+            Self::NoInvoice => "no_invoice",
+            Self::OtherPool => "other_pool",
+            Self::NotRead => "not_read",
+            Self::OtherPlace => "other_place",
+            Self::OtherBytes => "other_bytes",
+            Self::OtherAmount => "other_amount",
+            Self::Sum => "sum",
         }
     }
 }

@@ -14,11 +14,16 @@ use pay_core::settlement::{Payout, PayoutOf, Settlement};
 use rand::TryCryptoRng;
 use rusqlite::{named_params, params, OptionalExtension, Row, Transaction, TransactionBehavior};
 
+use zcash_watch::{
+    read_payment, AccountKeys, ChainSource, Found, PaymentError, SourceError, ViewingKey,
+    WalletError, TXID_BYTES,
+};
+
 use crate::db::{is_unique_violation, Db, DbError};
 use crate::merchant::MerchantId;
 use crate::verify::{
-    check_payment, mined_height, CheckError, Checked, Payment, Reading, ReadingNumber, Report,
-    ReportReason, Scan, Terms,
+    check_payment, mined_height, CheckError, Checked, Output, Payment, Reading, ReadingNumber,
+    Report, ReportReason, Scan, Terms,
 };
 
 /// Random bytes in a nonce: 128 bits (rule S1).
@@ -210,7 +215,7 @@ pub fn issue<S: Settlement, R: TryCryptoRng>(
         Err(e) => return Err(e.into()),
     }
     let stored = tx
-        .query_row(SELECT_BY_NONCE, [&nonce], read)
+        .query_row(SELECT_BY_NONCE, [&nonce], from_row)
         .optional()?
         .ok_or(DbError::Corrupt("invoice"))??;
     tx.commit()?;
@@ -219,7 +224,7 @@ pub fn issue<S: Settlement, R: TryCryptoRng>(
 
 /// The invoice of a nonce (rule S2), in whatever state it is.
 pub fn by_nonce(db: &Db, nonce: &str) -> Result<Option<Invoice>, DbError> {
-    match db.conn().query_row(SELECT_BY_NONCE, [nonce], read) {
+    match db.conn().query_row(SELECT_BY_NONCE, [nonce], from_row) {
         Ok(invoice) => Ok(Some(invoice?)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
@@ -248,7 +253,7 @@ const SELECT_BY_NONCE: &str = "SELECT i.nonce, i.merchant_id, m.address, i.reque
     FROM invoice i JOIN merchant m ON m.id = i.merchant_id WHERE i.nonce = ?1";
 
 /// The outer error is SQLite's; the inner one is a row that this program would not have written.
-fn read(row: &Row<'_>) -> rusqlite::Result<Result<Invoice, DbError>> {
+fn from_row(row: &Row<'_>) -> rusqlite::Result<Result<Invoice, DbError>> {
     let rate: String = row.get("rate")?;
     let Ok(rate) = rate.parse() else {
         return Ok(Err(DbError::Corrupt("rate")));
@@ -315,20 +320,90 @@ pub fn begin_reading(db: &Db) -> Result<ReadingNumber, DbError> {
     Ok(ReadingNumber(number))
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    #[error(transparent)]
+    Source(#[from] SourceError),
+    /// The answer is not the transaction that was asked for. Nothing of it is used.
+    #[error(transparent)]
+    Bytes(#[from] PaymentError),
+    #[error("the wallet has no viewing key of the merchant's account")]
+    NoKey,
+    #[error(transparent)]
+    Wallet(#[from] WalletError),
+}
+
+/// Asks `source` for the transaction `txid` and reads what it pays to `account`, the one in the row
+/// of the invoice's merchant. The key is that account's and no other.
+///
+/// It takes no database: `number` is from [`begin_reading`], and what is read counts for nothing
+/// before [`apply`]. `tip` is the chain tip that was reported last.
+pub async fn read<S: ChainSource, K: AccountKeys>(
+    source: &S,
+    keys: &K,
+    account: u32,
+    txid: &[u8; TXID_BYTES],
+    number: ReadingNumber,
+    tip: u32,
+) -> Result<Reading, ReadError> {
+    let key = keys.viewing_key(account)?.ok_or(ReadError::NoKey)?;
+    let found = source.transaction(txid).await?;
+    Ok(reading_of(&key, txid, found.as_ref(), number, tip)?.0)
+}
+
+/// What an answer says to the account of `key`, and how many outputs to it are in pools that no
+/// payment is made in.
+pub(crate) fn reading_of(
+    key: &ViewingKey,
+    txid: &[u8; TXID_BYTES],
+    found: Option<&Found>,
+    number: ReadingNumber,
+    tip: u32,
+) -> Result<(Reading, usize), PaymentError> {
+    let mut reading = Reading {
+        number,
+        txid: *txid,
+        place: Place::Gone,
+        outputs: Vec::new(),
+    };
+    let Some(found) = found else {
+        return Ok((reading, 0));
+    };
+    let payment = read_payment(key, txid, found, tip)?;
+    reading.place = match payment.place {
+        zcash_watch::Place::Mined(height) => Place::Mined(height),
+        zcash_watch::Place::Mempool => Place::Mempool,
+        zcash_watch::Place::NotOnChain => Place::NotOnChain,
+    };
+    let outputs = payment.outputs.into_iter().map(|output| Output {
+        action: output.index,
+        receiver: output.receiver,
+        value_zat: output.value_zat,
+        memo: output.memo,
+    });
+    reading.outputs = outputs.collect();
+    Ok((reading, payment.elsewhere))
+}
+
 /// Puts `readings` into the payments of the invoice of `nonce` and moves the invoice by what they say.
 /// Without a reading it moves by what is stored and by how far the chain was read.
 ///
 /// The one way in which a payment reaches an invoice. The rows are read here, under the write lock of
 /// `tx` ([`Db::write`]), so what another connection wrote before is seen. A transaction of the chain
 /// that pays several invoices is applied to all of them in one `tx`.
+///
+/// `covered` says whether the wallet scans the merchant's account from the height of issue on. When
+/// it does not, no block counts as read for this invoice: a payment can be in one that never will be,
+/// so the invoice is not closed.
 pub fn apply(
     tx: &Transaction<'_>,
     params: &ChainParams,
     nonce: &str,
+    covered: bool,
     readings: &[Reading],
 ) -> Result<Applied, ApplyError> {
     let invoice = tx
-        .query_row(SELECT_BY_NONCE, [nonce], read)
+        .query_row(SELECT_BY_NONCE, [nonce], from_row)
         .optional()?
         .ok_or(ApplyError::NoInvoice)??;
     let (id, receiver): (i64, [u8; 43]) = tx.query_row(
@@ -348,6 +423,10 @@ pub fn apply(
             })
         },
     )?;
+    let scan = Scan {
+        decided: scan.decided.filter(|_| covered),
+        ..scan
+    };
     let last_reason = match invoice.state {
         State::UnderReview => Some(stored_reason(tx, id)?),
         _ => None,

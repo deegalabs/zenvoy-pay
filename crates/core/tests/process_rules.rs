@@ -246,6 +246,7 @@ const DEPENDENCIES: &[&str] = &[
     "zcash_keys",
     "zcash_primitives",
     "zcash_protocol",
+    "zcash_watch",
     "zeroize",
 ];
 

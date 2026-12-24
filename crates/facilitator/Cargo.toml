@@ -18,13 +18,22 @@ rand.workspace = true
 rusqlite = { workspace = true, features = ["bundled", "backup"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time"] }
+zcash-watch.workspace = true
 
 [dev-dependencies]
 bsc-settle = { workspace = true, features = ["fake"] }
 hex.workspace = true
+# The chain builder of the zcash-watch tests, which the tests of the watcher include.
+orchard.workspace = true
+prost.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+zcash_client_backend.workspace = true
+zcash_keys.workspace = true
+zcash_primitives.workspace = true
+zcash_protocol.workspace = true
+zip32.workspace = true
 
 [lints]
 workspace = true

@@ -112,7 +112,7 @@ impl Shop {
 
     fn apply(&mut self, invoice: &Invoice, readings: &[Reading]) -> Result<Applied, ApplyError> {
         self.db
-            .write(|tx| invoice::apply(tx, &TESTNET, &invoice.nonce, readings))
+            .write(|tx| invoice::apply(tx, &TESTNET, &invoice.nonce, true, readings))
     }
 
     /// Reads that transaction `tx` pays `value` to the invoice, and gives the state after it.
@@ -424,7 +424,7 @@ fn one_transaction_pays_the_invoices_of_two_merchants_together_or_not_at_all() {
 
     let stopped: Result<(), ApplyError> = shop.db.write(|tx| {
         for invoice in [&one, &two] {
-            let applied = invoice::apply(tx, &TESTNET, &invoice.nonce, &reading)?;
+            let applied = invoice::apply(tx, &TESTNET, &invoice.nonce, true, &reading)?;
             assert_eq!(applied.state, State::Seen);
         }
         Err(DbError::Corrupt("a stop before the commit").into())
@@ -435,7 +435,7 @@ fn one_transaction_pays_the_invoices_of_two_merchants_together_or_not_at_all() {
 
     let done: Result<(), ApplyError> = shop.db.write(|tx| {
         for invoice in [&one, &two] {
-            let applied = invoice::apply(tx, &TESTNET, &invoice.nonce, &reading)?;
+            let applied = invoice::apply(tx, &TESTNET, &invoice.nonce, true, &reading)?;
             assert!(applied.reports.is_empty(), "{:?}", applied.reports);
         }
         Ok(())
@@ -610,7 +610,7 @@ fn an_unknown_nonce_and_a_review_without_a_reason_are_errors() {
     let mut shop = shop();
     let unknown = shop
         .db
-        .write(|tx| invoice::apply(tx, &TESTNET, "unknown", &[]));
+        .write(|tx| invoice::apply(tx, &TESTNET, "unknown", true, &[]));
     assert!(matches!(unknown, Err(ApplyError::NoInvoice)), "{unknown:?}");
     let invoice = shop.issue();
     let review = "UPDATE invoice SET state = 'UNDER_REVIEW'";
