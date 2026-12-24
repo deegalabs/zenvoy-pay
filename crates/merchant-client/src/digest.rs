@@ -59,8 +59,8 @@ pub fn canonical(request: &Request<'_>) -> Result<Vec<u8>, Error> {
 /// A DNS name in lower case, with one trailing dot removed: `API.Example.com.` and
 /// `api.example.com` are one host. A port, an address in brackets and a name outside ASCII are
 /// refused; a name in another script is sent in its `xn--` form. So is a name whose last label
-/// is a number, which programs read as an address.
-fn host(host: &str) -> Result<String, Error> {
+/// is a number, which programs read as an address. The result is the one spelling of a host.
+pub fn host(host: &str) -> Result<String, Error> {
     let name = host.strip_suffix('.').unwrap_or(host);
     let last = name
         .rsplit('.')
