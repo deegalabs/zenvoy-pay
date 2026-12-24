@@ -512,12 +512,11 @@ impl Wallet {
         if self.roots_at(target)?.contains(&None) {
             return Err(WalletError::Rewind(to));
         }
-        // The library may stop at a lower height than the one asked. An error here undoes it.
-        self.library
-            .transactionally(|library| match library.truncate_to_height(target) {
-                Ok(reached) if reached == target => Ok(to),
-                _ => Err(WalletError::Rewind(to)),
-            })
+        // The library goes to the highest block at or below the target that has the three trees or
+        // can do without them. This is the target itself, since it has them.
+        let reached = self.library.truncate_to_height(target);
+        let reached = reached.map_err(|_| WalletError::Rewind(to))?;
+        Ok(u32::from(reached))
     }
 }
 

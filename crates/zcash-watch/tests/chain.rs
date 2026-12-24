@@ -8,11 +8,14 @@ mod support;
 use std::sync::Arc;
 
 use pay_core::datadir::DataDir;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use support::{
-    birthday, block_hash, blocks, data_dir, key, memo, next, scan, transaction, Blocks, Pool,
-    TestTransaction, Transfer, HEIGHT,
+    birthday, block_hash, blocks, data_dir, key, key_text, memo, next, scan, transaction, Blocks,
+    Pool, TestTransaction, Transfer, HEIGHT,
 };
-use zcash_client_backend::data_api::AccountBirthday;
+use zcash_client_backend::data_api::{AccountBirthday, AccountPurpose, WalletWrite};
+use zcash_client_sqlite::{util::SystemClock, WalletDb};
+use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters, TEST_NETWORK};
 use zcash_watch::{
     check, AccountKeys, Detected, Flaw, Wallet, WalletError, WalletScan, MAX_REWIND,
@@ -490,6 +493,61 @@ fn a_second_rewind_below_the_kept_blocks_changes_nothing() {
     assert_eq!(wallet.detected_since(0).unwrap(), found);
 }
 
+/// The same where the wallet was paid nothing: the wallet library itself would go back to such a
+/// height, without the note trees the wallet had there.
+#[test]
+fn a_second_rewind_of_a_wallet_without_a_payment_changes_nothing() {
+    let each = [&pay(9)];
+    let contents: Vec<&[&TestTransaction]> = vec![&each; 250];
+    let chain = blocks(HEIGHT, &contents).apart();
+    let (_tmp, _dir, mut wallet) = wallet();
+    scan(&mut wallet, &chain);
+    let reached = chain.last() - MAX_REWIND;
+    assert_eq!(wallet.rewind(reached).unwrap(), reached);
+    for to in [reached - MAX_REWIND, reached - 50, reached - 10] {
+        let refused = wallet.rewind(to);
+        assert!(
+            matches!(refused, Err(WalletError::Rewind(at)) if at == to),
+            "{refused:?}"
+        );
+        assert_eq!(wallet.fully_scanned().unwrap(), Some(reached));
+    }
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(chain.last()));
+}
+
+/// After a lower import the wallet can hold the note trees before a birthday and not the block. That
+/// height is no height to go back to: the wallet library would end at a lower block.
+#[test]
+fn a_rewind_to_note_trees_without_their_block_changes_nothing() {
+    let each = [&pay(9)];
+    let contents: Vec<&[&TestTransaction]> = vec![&each; 201];
+    let chain = blocks(HEIGHT, &contents).apart();
+    let upto = |last: u32| {
+        let mut held = chain.clone();
+        held.0.retain(|block| block.height <= u64::from(last));
+        held
+    };
+    let to = HEIGHT + 100;
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    wallet.import(0, &key(1), &born(&chain, to + 1)).unwrap();
+    scan(&mut wallet, &chain);
+    wallet.import(1, &key(2), &born(&chain, to - 20)).unwrap();
+    scan(&mut wallet, &upto(to - 11));
+    assert_eq!(wallet.hash_at(to).unwrap(), None);
+    assert!(wallet.hash_at(to + 1).unwrap().is_some());
+    let refused = wallet.rewind(to);
+    assert!(
+        matches!(refused, Err(WalletError::Rewind(at)) if at == to),
+        "{refused:?}"
+    );
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(to - 11));
+    assert!(wallet.hash_at(to + 1).unwrap().is_some());
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(chain.last()));
+}
+
 /// The state before a birthday is compared with the block the wallet holds there: its hash, the
 /// sizes of the three note trees, and their roots as long as the wallet library keeps them.
 #[test]
@@ -569,6 +627,30 @@ fn accounts_of_one_birthday_have_the_same_tree_sizes() {
         scan(&mut wallet, &chain);
         assert_eq!(wallet.base().unwrap(), chain.last());
     }
+}
+
+/// An account that was put into the file without the sizes agrees with no first state.
+#[test]
+fn an_account_without_tree_sizes_is_not_scanned_for() {
+    let (_tmp, dir) = data_dir();
+    drop(Wallet::open(&dir).unwrap());
+    let file = dir.file(zcash_watch::WALLET_FILE).unwrap();
+    let rng = UnwrapErr(SysRng);
+    let mut library = WalletDb::for_path(file, TEST_NETWORK, SystemClock, rng).unwrap();
+    let viewing = UnifiedFullViewingKey::decode(&TEST_NETWORK, &key_text(1)).unwrap();
+    let purpose = AccountPurpose::ViewOnly;
+    library
+        .import_account_ufvk("account-0", &viewing, &birthday(HEIGHT), purpose, None)
+        .unwrap();
+    drop(library);
+    let mut wallet = Wallet::open(&dir).unwrap();
+    assert_eq!(wallet.birthday(0).unwrap(), Some(HEIGHT));
+    let state = blocks(HEIGHT, &[&[]]).state_at(HEIGHT - 1);
+    let refused = wallet.prior(&state);
+    assert!(
+        matches!(refused, Err(WalletError::FirstState(at)) if at == HEIGHT - 1),
+        "{refused:?}"
+    );
 }
 
 /// The sizes an account was imported with count for the first scan only. A wallet that scanned the

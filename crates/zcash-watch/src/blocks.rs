@@ -334,24 +334,51 @@ pub(crate) fn chain_state(state: &TreeState, asked: u32) -> Result<ChainState, S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zcash_client_backend::proto::compact_formats::{ChainMetadata, CompactTx};
+    use zcash_client_backend::proto::compact_formats::{
+        ChainMetadata, CompactOrchardAction, CompactTx,
+    };
 
     /// A sum above 32 bits is not the small number its low bits are.
     #[test]
     fn a_tree_size_does_not_wrap() {
-        let full = Sizes {
-            sapling: 0,
-            orchard: 0,
-            ironwood: u64::from(u32::MAX),
-        };
-        let mut block = CompactBlock {
-            chain_metadata: Some(ChainMetadata::default()),
+        let (height, hash) = (4_200_000, "00".repeat(HASH_BYTES));
+        // One leaf and all 31 parents: 2^32 - 1 notes.
+        let leaf = format!("01{hash}");
+        let state = TreeState {
+            network: TEST_NETWORK_NAME.to_owned(),
+            height: u64::from(height),
+            hash,
+            ironwood_tree: format!("{leaf}001f{}", leaf.repeat(31)),
             ..Default::default()
         };
-        block.vtx.push(CompactTx {
-            ironwood_actions: vec![Default::default()],
-            ..Default::default()
-        });
-        assert!(Sizes::stated(&block) != Some(full.after(&block)));
+        let prior = Prior::new(chain_state(&state, height).unwrap());
+        let checked = |outputs: usize, stated: u32| {
+            let action = CompactOrchardAction {
+                nullifier: vec![1; FIELD_BYTES],
+                cmx: vec![2; FIELD_BYTES],
+                ephemeral_key: vec![3; FIELD_BYTES],
+                ciphertext: vec![4; COMPACT_CIPHERTEXT_BYTES],
+            };
+            let block = CompactBlock {
+                height: u64::from(height + 1),
+                hash: vec![5; HASH_BYTES],
+                prev_hash: vec![0; HASH_BYTES],
+                vtx: vec![CompactTx {
+                    txid: vec![6; TXID_BYTES],
+                    ironwood_actions: vec![action; outputs],
+                    ..Default::default()
+                }],
+                chain_metadata: Some(ChainMetadata {
+                    ironwood_commitment_tree_size: stated,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            check(height + 1..=height + 1, &prior, vec![block]).map_err(|error| error.flaw)
+        };
+        assert!(checked(0, u32::MAX).is_ok());
+        for stated in [0, u32::MAX] {
+            assert_eq!(checked(1, stated).err(), Some(Flaw::TreeSize), "{stated}");
+        }
     }
 }

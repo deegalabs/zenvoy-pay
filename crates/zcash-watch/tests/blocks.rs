@@ -7,10 +7,12 @@ mod support;
 
 use std::sync::OnceLock;
 
+use prost::Message;
 use support::{birthday, blocks, data_dir, key, memo, transaction, Blocks, Pool, Transfer, HEIGHT};
+use zcash_client_backend::data_api::AccountBirthday;
 use zcash_client_backend::proto::compact_formats::{
     ChainMetadata, CompactBlock, CompactOrchardAction, CompactSaplingOutput, CompactSaplingSpend,
-    CompactTx,
+    CompactTx, CompactTxIn,
 };
 use zcash_watch::{check, BlockError, CheckedBlocks, Flaw, Prior, Wallet, MAX_BLOCKS, MAX_BYTES};
 
@@ -300,9 +302,80 @@ fn more_blocks_than_one_step_takes_are_refused() {
 
 #[test]
 fn more_bytes_than_one_step_takes_are_refused() {
-    let chain = chain().edited(HEIGHT + 2, |b| {
-        b.vtx[0].vin = vec![Default::default(); MAX_BYTES / 2 + 1];
-    });
-    let refusal = checked(&chain).unwrap_err();
-    assert_eq!(refusal.flaw, Flaw::Bytes);
+    let bytes = |chain: &Blocks| chain.0.iter().map(Message::encoded_len).sum::<usize>();
+    let filled = |length| {
+        chain().edited(HEIGHT + 2, |block| {
+            block.vtx[0].vin = vec![CompactTxIn {
+                prevout_txid: vec![1; length],
+                prevout_index: 0,
+            }];
+        })
+    };
+    // The length of the filling has as many bytes in both.
+    let about = MAX_BYTES - 10_000;
+    let exact = about + MAX_BYTES - bytes(&filled(about));
+    let (most, more) = (filled(exact), filled(exact + 1));
+    assert_eq!((bytes(&most), bytes(&more)), (MAX_BYTES, MAX_BYTES + 1));
+    assert!(checked(&most).is_ok());
+    assert_eq!(checked(&more).unwrap_err().flaw, Flaw::Bytes);
+}
+
+/// The sizes go on from the ones of the state, each from its own.
+#[test]
+fn the_tree_sizes_go_on_from_those_of_the_state() {
+    let to = |pool| {
+        let to = Transfer {
+            owner: 9,
+            sender: None,
+            receiver: key(9).address(0).unwrap().receiver,
+            value_zat: 1_000,
+            memo: memo("test"),
+        };
+        transaction(pool, &[to])
+    };
+    let (paid, older) = (to(Pool::Paid), to(Pool::Older));
+    let before = blocks(HEIGHT - 1, &[&[&paid, &older, &older, &older]]);
+    let mut state = before.state_at(HEIGHT - 1);
+    // Two leaves and a parent with two below it.
+    let leaf = format!("01{}", "00".repeat(32));
+    state.sapling_tree = format!("{leaf}{leaf}01{leaf}");
+    let start = before.0[0].chain_metadata.unwrap();
+    let sapling = 4;
+    let (orchard, ironwood) = (
+        start.orchard_commitment_tree_size,
+        start.ironwood_commitment_tree_size,
+    );
+    assert!(ironwood > 0 && orchard > ironwood && orchard != sapling && ironwood != sapling);
+
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    let birthday = AccountBirthday::from_parts(state.to_chain_state().unwrap(), None);
+    wallet.import(0, &key(1), &birthday).unwrap();
+    let prior = wallet.prior(&state).unwrap();
+    let mut raw = chain().0;
+    raw[0].prev_hash = before.0[0].hash.clone();
+    let on = |from: [u32; 3]| {
+        let mut raw = raw.clone();
+        for block in &mut raw {
+            let stated = sizes(block);
+            stated.sapling_commitment_tree_size += from[0];
+            stated.orchard_commitment_tree_size += from[1];
+            stated.ironwood_commitment_tree_size += from[2];
+        }
+        check(HEIGHT..=HEIGHT + 2, &prior, raw)
+    };
+    assert!(on([sapling, orchard, ironwood]).is_ok());
+    for wrong in [
+        [0, orchard, ironwood],
+        [sapling, 0, ironwood],
+        [sapling, orchard, 0],
+        [orchard, sapling, ironwood],
+    ] {
+        let refusal = on(wrong).unwrap_err();
+        assert_eq!(
+            (refusal.height, refusal.flaw),
+            (HEIGHT, Flaw::TreeSize),
+            "{wrong:?}"
+        );
+    }
 }

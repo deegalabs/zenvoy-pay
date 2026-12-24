@@ -539,8 +539,8 @@ mod tests {
     // the wire and not only in the helpers.
 
     use zcash_client_backend::proto::compact_formats::{
-        ChainMetadata, CompactOrchardAction, CompactSaplingOutput, CompactSaplingSpend, CompactTx,
-        CompactTxIn, TxOut,
+        ChainMetadata, CompactOrchardAction, CompactPqTxOut, CompactSaplingOutput,
+        CompactSaplingSpend, CompactTx, CompactTxIn, TxOut,
     };
     use zcash_client_backend::proto::service::RawTransaction;
 
@@ -1101,6 +1101,14 @@ mod tests {
         given[1].vtx[0].vout.push(TxOut {
             value: 1,
             script_pub_key: vec![1; 25],
+        });
+        given[1].vtx[0].pq_vin.push(CompactTxIn {
+            prevout_txid: vec![1; 32],
+            prevout_index: 0,
+        });
+        given[1].vtx[0].pq_vout.push(CompactPqTxOut {
+            value: 1,
+            ..Default::default()
         });
         let script = Script::from([("GetBlockRange", chain_of(&given))]);
         let (server, asked) = answering(script, SOON).await;
