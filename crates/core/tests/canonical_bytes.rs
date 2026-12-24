@@ -90,3 +90,13 @@ fn the_scan_sees_each_way_to_build_the_bytes() {
         assert_eq!(named(&format!("let a = 1;\nlet b = \"{name}\";\n")), [2]);
     }
 }
+
+/// A key id is checked where it is sent and where it is registered. The two take the same ids
+/// because both ask the owner, and the module that registers has no letters of its own.
+#[test]
+fn a_merchant_is_registered_by_the_key_id_rule_of_the_owner() {
+    let path = "crates/facilitator/src/merchant.rs";
+    let source = common::product_part(&common::read(path));
+    assert_eq!(source.matches("merchant_client::key_id(").count(), 1);
+    assert!(!source.contains("b'-'"), "{path} has a second rule");
+}

@@ -28,8 +28,8 @@ impl MerchantId {
 /// the account; this module stores them and does not derive them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewMerchant {
-    /// Names the merchant's request key. Lower-case letters, digits and `-`, 64 at most, and not a
-    /// `-` first: the name is also a file name and a command argument.
+    /// Names the merchant's request key, by the rule of [`merchant_client::key_id`]. The name is also
+    /// a file name and a command argument.
     pub key_id: String,
     pub account: u32,
     pub diversifier_index: u32,
@@ -98,15 +98,7 @@ pub fn register<S: Settlement>(
     new: &NewMerchant,
     now_ms: u64,
 ) -> Result<MerchantId, MerchantError> {
-    let key_id = new.key_id.as_bytes();
-    let named = (1..=64).contains(&key_id.len())
-        && key_id[0] != b'-'
-        && key_id
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
-    if !named {
-        return Err(MerchantError::KeyId);
-    }
+    merchant_client::key_id(&new.key_id).map_err(|_| MerchantError::KeyId)?;
     let prefix = params.zcash.unified_address_prefix;
     let rest = new.address.strip_prefix(prefix).unwrap_or_default();
     if rest.is_empty()
