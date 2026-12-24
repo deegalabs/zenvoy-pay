@@ -144,8 +144,8 @@ fn the_names_of_the_api_are_those_of_the_spec() {
     let mut written = BTreeSet::new();
     let mut kinds = BTreeSet::new();
     for (answer, _) in answers() {
-        // A kind of answer added later does not compile here until it has a line, and then a
-        // row in the table.
+        // A kind of answer added later does not compile until it is named here, which is
+        // where its line in `answers` and its row in the table are asked for.
         kinds.insert(match answer {
             VerifyAnswer::Serve { .. } => 0,
             VerifyAnswer::NotYet { .. } => 1,
@@ -290,6 +290,11 @@ fn an_answer_with_an_unknown_tag_is_one_that_serves_nothing() {
         let text = text.replace(r#""result":"not-yet","#, "");
         assert_eq!(read::<InvoiceAnswer>(text.as_bytes()), Err(Unreadable));
     }
+    // Only a field this side knows is refused when it comes twice.
+    assert_eq!(
+        decode(r#"{"result":"already-served","x":1,"x":2}"#),
+        Ok(VerifyAnswer::AlreadyServed)
+    );
     let doubled = format!(
         r#"{{"result":"refused","result":"serve","txid":"{txid}","network":"zcash:testnet"}}"#
     );
