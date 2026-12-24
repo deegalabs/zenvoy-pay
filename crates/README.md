@@ -21,6 +21,12 @@ Known limits of the watcher in `facilitator`:
 - A review is read a last time in the step that ends its watch. When that step stops after it wrote the heights and
   before this reading, no later step makes it and nothing is reported. The invoice stays `UNDER_REVIEW`. The loop
   has to let a step end before it stops, and a crash there needs the operator.
+- A step that gets no usable chain tip changes nothing, so a stored `CONFIRMED` can be old. A payout may take an
+  invoice only from a step that ran to its end a short time ago.
+- When a step stops before it read the payments again, a payment that moved to a higher block counts from its old
+  one, and its invoice can stay `CONFIRMED` too early, until a step ends. The same condition for a payout covers it.
+- One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
+  Before a loop runs the steps, the operator needs a way to set such a transaction aside.
 
 `bsc-settle` is EVM-generic: its encoding, signing and calls hold nothing that only BSC has. Another EVM test
 network that takes legacy transactions and supports the `cancun` EVM version needs a new decision record and:
