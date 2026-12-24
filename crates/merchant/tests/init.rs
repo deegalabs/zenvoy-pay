@@ -370,6 +370,49 @@ fn a_key_pasted_into_an_argument_is_refused_and_not_printed() {
     }
 }
 
+/// `merchant` with `before`, then the arguments of a whole `init`.
+fn before_init(f: &Files, before: &[&str]) -> Output {
+    let init = command(&f.config, &f.key);
+    let mut cmd = Command::new(init.get_program());
+    cmd.args(before).args(init.get_args());
+    cmd.stdin(Stdio::null()).output().unwrap()
+}
+
+#[test]
+fn a_key_before_init_is_not_printed() {
+    let with_value = format!("--key={KEY}");
+    for before in [
+        vec![KEY],
+        vec!["--", KEY],
+        vec![&with_value as &str],
+        vec!["--key", KEY],
+        vec!["help", KEY],
+        vec!["help", "init", KEY],
+    ] {
+        let f = files();
+        let out = before_init(&f, &before);
+        assert!(!out.status.success(), "{before:?}: {}", text(&out));
+        holds_no_key(&text(&out));
+        assert!(!f.key.exists() && !f.config.exists());
+    }
+}
+
+/// The one form still printed, as the help says: the key made into a flag. Nothing is written,
+/// and a change to how it is refused shows here.
+#[test]
+fn a_key_made_into_a_flag_before_init_is_refused_by_the_parser() {
+    let f = files();
+    let out = before_init(&f, &[&format!("--{KEY}")]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("error: unexpected argument '--"),
+        "{stderr}"
+    );
+    assert!(!f.key.exists() && !f.config.exists());
+}
+
 #[test]
 fn the_configuration_is_0600_whatever_the_umask() {
     let f = files();

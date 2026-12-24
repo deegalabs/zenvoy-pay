@@ -12,8 +12,12 @@ use clap::{Parser, Subcommand};
 mod init;
 
 /// Zenvoy Pay merchant (testnets only).
+///
+/// The API key is never an argument. A word in the place of the command is refused without being
+/// printed; a flag the command line does not know is printed in the error, so never give the key
+/// as a flag.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, disable_help_subcommand = true)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -44,6 +48,9 @@ enum Command {
         #[arg(hide = true, allow_hyphen_values = true)]
         rest: Vec<OsString>,
     },
+    /// Any other word in the place of the command, refused without being printed.
+    #[command(external_subcommand)]
+    Other(Vec<OsString>),
 }
 
 fn main() -> ExitCode {
@@ -81,6 +88,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 std::io::stdout(),
                 "wrote the configuration and the key file"
             );
+        }
+        Command::Other(words) => {
+            // Dropped unread: it may be a pasted key.
+            drop(words);
+            anyhow::bail!("the command must be init; nothing was written");
         }
     }
     Ok(())
