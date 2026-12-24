@@ -592,6 +592,29 @@ fn a_folder_others_may_change_is_refused_for_either_file() {
 
 /// A configuration folder that does not exist is refused before the key file is made.
 #[test]
+fn a_link_in_a_folder_others_may_change_is_refused_for_either_file() {
+    use std::os::unix::fs::PermissionsExt;
+    for which in ["configuration", "key file"] {
+        let f = files();
+        let dir = f.config.parent().unwrap();
+        let (private, shared) = (dir.join("private"), dir.join("shared"));
+        std::fs::create_dir(&private).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        std::os::unix::fs::symlink(&private, shared.join("link")).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let through = shared.join("link").join("made");
+        let (config, key) = match which {
+            "configuration" => (&through, &f.key),
+            _ => (&f.config, &through),
+        };
+        let out = run_with_key(command(config, key));
+        assert!(!out.status.success(), "{which}: {}", text(&out));
+        assert!(text(&out).contains(which), "{}", text(&out));
+        assert!(!private.join("made").exists() && !f.key.exists() && !f.config.exists());
+    }
+}
+
+#[test]
 fn a_missing_config_folder_writes_nothing() {
     let f = files();
     let config = f.config.with_file_name("missing").join("merchant.toml");

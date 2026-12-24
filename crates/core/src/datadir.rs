@@ -7,9 +7,9 @@
 //! does not get the same directory.
 //!
 //! The path is made absolute and the links in its parents are followed once, when the directory is
-//! opened; the directory itself may not be a link. The folders above it must pass
-//! [`folders::check_above`](crate::folders::check_above): no one but root and the service user may
-//! rename what is in them.
+//! opened; the directory itself may not be a link. The folders passed through must pass
+//! [`folders::checked`](crate::folders::checked): no one but root and the service user may rename
+//! what is in them.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -111,8 +111,10 @@ impl DataDir {
     }
 
     fn open_owned_by(path: &Path, uid: u32) -> Result<Self, DataDirError> {
-        let path = crate::folders::settled(path)?;
-        crate::folders::check_above(&path)?;
+        let path = crate::folders::checked(path).map_err(|e| match e {
+            crate::folders::FolderError::Io(e) => DataDirError::Io(e),
+            refused => refused.into(),
+        })?;
         // NOFOLLOW: a link in place of the directory is refused, whoever made it.
         let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let held = match OpenOptions::new()

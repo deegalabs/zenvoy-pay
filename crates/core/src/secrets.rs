@@ -102,8 +102,9 @@ fn load_owned_by(path: &Path, uid: u32) -> Result<Secret, SecretError> {
 
 /// Writes a new secret file that `load` reads back: mode 0600 from the moment it exists, never
 /// over a file or through a link at its name. The folders above it must pass
-/// [`folders::check_above`](crate::folders::check_above): a failed write removes the entry at the
-/// path, which is the file this call made only while no one else can rename those folders.
+/// [`folders::checked`](crate::folders::checked): a failed write removes the entry at the path,
+/// which is the file this call made only while no one else can rename those folders or repoint a
+/// link among them. The file is made and removed through the path that was checked.
 pub fn create(path: &Path, value: &[u8]) -> Result<(), SecretError> {
     if value.is_empty() {
         return Err(SecretError::Empty);
@@ -111,7 +112,10 @@ pub fn create(path: &Path, value: &[u8]) -> Result<(), SecretError> {
     if value.len() as u64 > MAX_SECRET_BYTES {
         return Err(SecretError::TooLarge);
     }
-    crate::folders::check_above(&crate::folders::settled(path).map_err(SecretError::Write)?)?;
+    let path = &crate::folders::checked(path).map_err(|e| match e {
+        crate::folders::FolderError::Io(e) => SecretError::Write(e),
+        refused => refused.into(),
+    })?;
     // `create_new` refuses any entry at the path, a link to nothing included; `NOFOLLOW` repeats
     // that for the name. No umask can widen the mode given here.
     let opened = OpenOptions::new()
@@ -153,6 +157,23 @@ mod tests {
         fs::write(&path, content).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn create_refuses_a_link_in_a_folder_others_may_change() {
+        let top = tempfile::tempdir().unwrap();
+        let (private, shared) = (top.path().join("private"), top.path().join("shared"));
+        fs::create_dir(&private).unwrap();
+        fs::create_dir(&shared).unwrap();
+        std::os::unix::fs::symlink(&private, shared.join("link")).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let path = shared.join("link").join("key");
+        let refused = create(&path, b"value");
+        assert!(
+            matches!(refused, Err(SecretError::Folder(_))),
+            "{refused:?}"
+        );
+        assert!(!private.join("key").exists());
     }
 
     #[test]
