@@ -12,7 +12,7 @@ use pay_core::params::{ChainParams, InvoiceHeights};
 use pay_core::rate::{Rate, RateError};
 use pay_core::settlement::{Payout, PayoutOf, Settlement};
 use rand::TryCryptoRng;
-use rusqlite::{named_params, params, OptionalExtension, Row, Transaction, TransactionBehavior};
+use rusqlite::{named_params, params, OptionalExtension, Row, Transaction};
 
 use zcash_watch::{
     read_payment, AccountKeys, ChainSource, Found, PaymentError, SourceError, ViewingKey,
@@ -109,6 +109,8 @@ pub enum InvoiceError {
     AboveDailyValueCap,
     #[error("the amount is more than a merchant can be paid in a day at this rate")]
     AboveContractDay,
+    #[error("the merchant has as many open invoices as it may have")]
+    OpenCap,
     #[error("the time of issue is not a time the database can hold")]
     Time,
     #[error("the settlement adapter refuses the payout: {0}")]
@@ -141,6 +143,19 @@ pub fn issue<S: Settlement, R: TryCryptoRng>(
     at: IssuedAt,
     new: &NewInvoice,
 ) -> Result<Invoice, InvoiceError> {
+    db.write(|tx| issue_in(tx, params, settlement, rng, at, new))
+}
+
+/// [`issue`] for a caller that writes more in the same transaction. `tx` holds the write lock
+/// ([`Db::write`]), so between the count of the open invoices and the new row nobody adds one.
+pub(crate) fn issue_in<S: Settlement, R: TryCryptoRng>(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    settlement: &S,
+    rng: &mut R,
+    at: IssuedAt,
+    new: &NewInvoice,
+) -> Result<Invoice, InvoiceError> {
     let mut random = [0u8; NONCE_BYTES];
     rng.try_fill_bytes(&mut random)
         .map_err(|_| InvoiceError::Generator)?;
@@ -158,23 +173,23 @@ pub fn issue<S: Settlement, R: TryCryptoRng>(
     let closes_at_ms =
         i64::try_from(params.payment_closes_at_ms(at.now_ms)).map_err(|_| InvoiceError::Time)?;
 
-    let tx = db
-        .conn_mut()
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let merchant: Option<(String, u64)> = tx
+    let merchant: Option<(String, u64, u32)> = tx
         .query_row(
-            "SELECT payee, daily_value_cap_zat FROM merchant WHERE id = ?1",
+            "SELECT payee, daily_value_cap_zat, open_cap FROM merchant WHERE id = ?1",
             [new.merchant.0],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let (payee, daily_value_cap_zat) = merchant.ok_or(InvoiceError::NoMerchant)?;
+    let (payee, daily_value_cap_zat, open_cap) = merchant.ok_or(InvoiceError::NoMerchant)?;
     // The stored cap was measured at the rate of its day, so the amount is measured at today's too.
     if new.amount_zat > daily_value_cap_zat {
         return Err(InvoiceError::AboveDailyValueCap);
     }
     if !params.merchant_daily_cap_fits(new.amount_zat) {
         return Err(InvoiceError::AboveContractDay);
+    }
+    if open_invoices(tx, new.merchant, &heights)? >= open_cap as usize {
+        return Err(InvoiceError::OpenCap);
     }
     let payee: S::Payee = payee
         .parse()
@@ -218,8 +233,37 @@ pub fn issue<S: Settlement, R: TryCryptoRng>(
         .query_row(SELECT_BY_NONCE, [&nonce], from_row)
         .optional()?
         .ok_or(DbError::Corrupt("invoice"))??;
-    tx.commit()?;
     Ok(stored)
+}
+
+/// How many invoices of the merchant count for its open cap ([`State::counts_for_cap`]). `new` are
+/// the heights of the one that is asked for.
+fn open_invoices(
+    tx: &Transaction<'_>,
+    merchant: MerchantId,
+    new: &InvoiceHeights,
+) -> Result<usize, DbError> {
+    let decided: Option<u32> =
+        tx.query_row("SELECT decided_height FROM scan", [], |row| row.get(0))?;
+    let sql = "SELECT deadline, lifetime FROM invoice WHERE merchant_id = ?1 AND state = ?2";
+    let mut statement = tx.prepare(sql)?;
+    let mut open = 0;
+    // While nothing is decided every state that can count does. The others are not read: a merchant
+    // comes to have many invoices that are over.
+    let can_count = |state: &&State| state.counts_for_cap(new, None);
+    for state in State::ALL.iter().filter(can_count) {
+        let of_state = params![merchant.0, state.name()];
+        let heights = statement.query_map(of_state, |row| {
+            Ok(InvoiceHeights {
+                deadline: row.get(0)?,
+                lifetime: row.get(1)?,
+            })
+        })?;
+        for heights in heights {
+            open += usize::from(state.counts_for_cap(&heights?, decided));
+        }
+    }
+    Ok(open)
 }
 
 /// The invoice of a nonce (rule S2), in whatever state it is.

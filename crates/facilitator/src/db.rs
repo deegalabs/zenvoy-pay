@@ -166,10 +166,6 @@ impl Db {
         &self.conn
     }
 
-    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
-        &mut self.conn
-    }
-
     /// Runs `work` in one transaction that holds the write lock from its start. Nothing of it stays
     /// when `work` fails.
     pub fn write<T, E: From<DbError>>(
