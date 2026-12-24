@@ -9,6 +9,24 @@ pub mod digest;
 mod line;
 pub mod mac;
 
+/// The longest key id.
+pub const MAX_KEY_ID: usize = 64;
+
+/// The id a merchant's key is known by: 1 to 64 of lower-case letters, digits and `-`, not
+/// starting with `-`. The facilitator registers it and the proxy sends it; both check it here.
+pub fn key_id(id: &str) -> Result<&str, Error> {
+    let letter = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    let bytes = id.as_bytes();
+    if (1..=MAX_KEY_ID).contains(&bytes.len())
+        && bytes.first() != Some(&b'-')
+        && bytes.iter().all(|b| letter(*b))
+    {
+        Ok(id)
+    } else {
+        Err(Error::KeyId)
+    }
+}
+
 /// The part of a request that cannot be put into canonical bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -24,4 +42,10 @@ pub enum Error {
     RequestId,
     #[error("the key is shorter than 32 bytes")]
     Key,
+    #[error("the key is not 64 lower-case hexadecimal characters")]
+    KeyText,
+    #[error(
+        "the key id is not 1 to 64 of lower-case letters, digits and '-', not starting with '-'"
+    )]
+    KeyId,
 }

@@ -1,7 +1,10 @@
 //! The MAC of a request from a merchant to the facilitator (`spec/v1.md` 2.8).
 
+use std::fmt;
+
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use crate::{line, Error};
 
@@ -12,6 +15,36 @@ pub const LABEL: &str = "zenvoy-pay-mac-v1";
 pub const MIN_KEY: usize = 32;
 const MIN_REQUEST_ID: usize = 22;
 const MAX_REQUEST_ID: usize = 64;
+
+/// A merchant's API key as its file holds it: 32 bytes written as 64 lower-case hex characters.
+/// The proxy and the facilitator decode it here alone. It prints nothing of itself, and its memory
+/// is cleared on drop. Reading the file is `pay_core::secrets`' part.
+pub struct Key(Box<Zeroizing<[u8; MIN_KEY]>>);
+
+impl Key {
+    /// The key of this text, which is the whole content: no prefix, space or line feed.
+    pub fn from_hex(text: &[u8]) -> Result<Self, Error> {
+        let digit = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        if text.len() != 2 * MIN_KEY || !text.iter().all(digit) {
+            return Err(Error::KeyText);
+        }
+        // On the heap before the key is in it, so moving `Key` copies no key bytes.
+        let mut key = Box::new(Zeroizing::new([0; MIN_KEY]));
+        hex::decode_to_slice(text, key.as_mut_slice()).map_err(|_| Error::KeyText)?;
+        Ok(Self(key))
+    }
+
+    /// The bytes, for [`tag`] and [`verify`]. Never log or format them.
+    pub fn bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Key([redacted])")
+    }
+}
 
 /// What a merchant's request to the facilitator signs. It has no `Debug`.
 #[derive(Clone, Copy)]
