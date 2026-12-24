@@ -240,6 +240,8 @@ pub struct Decision {
     /// Whether the payment is enough to serve the request now (section 2.4). Whether the proof is
     /// still accepted and the invoice was not served before are other questions.
     pub may_serve: bool,
+    /// Which of [`Facts::payments`] is the first of those that are enough, when it may be served.
+    pub served_by: Option<usize>,
     /// The sum of the payments that count.
     pub received_zat: u64,
 }
@@ -324,9 +326,15 @@ pub fn decide(params: &ChainParams, facts: &Facts<'_>) -> Result<Decision, SumTo
     } else {
         View::Unchanged
     };
+    let may_serve = found().next().is_some() && reaches(sum_of(&serves)?);
+    let first = || {
+        let mut payments = facts.payments.iter();
+        payments.position(|p| p.is_found(heights) && serves(p.place))
+    };
     Ok(Decision {
         view,
-        may_serve: found().next().is_some() && reaches(sum_of(&serves)?),
+        may_serve,
+        served_by: may_serve.then(first).flatten(),
         received_zat,
     })
 }

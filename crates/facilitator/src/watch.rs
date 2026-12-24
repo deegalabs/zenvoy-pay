@@ -48,6 +48,12 @@ pub trait Birthdays {
     fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError>;
 }
 
+/// Whether an account that is scanned from `birthday` on is scanned for all of the time of an invoice
+/// that was issued at `issued`: the `covered` of [`invoice::apply`].
+pub(crate) fn covers(birthday: Option<u32>, issued: u32) -> bool {
+    birthday.is_some_and(|birthday| birthday <= issued)
+}
+
 impl Birthdays for Wallet {
     fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError> {
         Wallet::birthday(self, account)
@@ -589,7 +595,7 @@ impl Accounts {
     /// Whether the wallet scans `account` from the height of issue `issued` on.
     fn cover(&self, account: u32, issued: u32) -> bool {
         let birthday = self.0.get(&account).and_then(|account| account.birthday);
-        birthday.is_some_and(|birthday| birthday <= issued)
+        covers(birthday, issued)
     }
 }
 

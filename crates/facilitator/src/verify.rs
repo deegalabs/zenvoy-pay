@@ -174,6 +174,8 @@ pub struct Checked {
     /// The payments of the invoice, with the readings in them.
     pub payments: Vec<Payment>,
     pub decision: Decision,
+    /// The first of the payments of the present readings that are enough to serve the request.
+    pub served_by: Option<[u8; 32]>,
     /// What the payments of the present readings say alone.
     pub current: View,
     pub reports: Vec<Report>,
@@ -282,10 +284,14 @@ pub fn check_payment(
     };
     let all = decide_from(None)?;
     let current = decide_from(Some(since))?;
+    let mut present = payments.iter().filter(|p| p.reading >= since);
+    let served_by = current.served_by.and_then(|first| present.nth(first));
     Ok(Checked {
+        served_by: served_by.map(|payment| payment.txid),
         payments,
         decision: Decision {
             may_serve: current.may_serve,
+            served_by: None,
             ..all
         },
         current: current.view,

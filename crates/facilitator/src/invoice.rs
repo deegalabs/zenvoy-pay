@@ -12,7 +12,7 @@ use pay_core::params::{ChainParams, InvoiceHeights};
 use pay_core::rate::{Rate, RateError};
 use pay_core::settlement::{Payout, PayoutOf, Settlement};
 use rand::TryCryptoRng;
-use rusqlite::{named_params, params, OptionalExtension, Row, Transaction};
+use rusqlite::{named_params, params, Connection, OptionalExtension, Row, Transaction};
 
 use zcash_watch::{
     read_payment, AccountKeys, ChainSource, Found, PaymentError, SourceError, ViewingKey,
@@ -268,11 +268,13 @@ fn open_invoices(
 
 /// The invoice of a nonce (rule S2), in whatever state it is.
 pub fn by_nonce(db: &Db, nonce: &str) -> Result<Option<Invoice>, DbError> {
-    match db.conn().query_row(SELECT_BY_NONCE, [nonce], from_row) {
-        Ok(invoice) => Ok(Some(invoice?)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    find(db.conn(), nonce)
+}
+
+/// [`by_nonce`] for a caller that is in a transaction.
+pub(crate) fn find(conn: &Connection, nonce: &str) -> Result<Option<Invoice>, DbError> {
+    let found = conn.query_row(SELECT_BY_NONCE, [nonce], from_row);
+    found.optional()?.transpose()
 }
 
 impl Invoice {
@@ -336,6 +338,8 @@ pub struct Applied {
     pub state: State,
     /// Whether the payment is enough to serve the request now. Not whether it was served before.
     pub may_serve: bool,
+    /// The payment to name when it is served: the first that was stored of those that are enough.
+    pub served_by: Option<[u8; TXID_BYTES]>,
     /// For the operator. They are not stored here.
     pub reports: Vec<Report>,
 }
@@ -359,8 +363,13 @@ impl From<rusqlite::Error> for ApplyError {
 /// Gives a reading its number. Taken before the source is asked, so that an answer that was asked for
 /// earlier never replaces a later one. The count is in the database and goes on after a restart.
 pub fn begin_reading(db: &Db) -> Result<ReadingNumber, DbError> {
+    next_reading(db.conn())
+}
+
+/// [`begin_reading`] for a caller that is in a transaction.
+pub(crate) fn next_reading(conn: &Connection) -> Result<ReadingNumber, DbError> {
     let sql = "UPDATE scan SET last_reading = last_reading + 1 RETURNING last_reading";
-    let number = db.conn().query_row(sql, [], |row| row.get(0))?;
+    let number = conn.query_row(sql, [], |row| row.get(0))?;
     Ok(ReadingNumber(number))
 }
 
@@ -508,10 +517,7 @@ fn judge(
     readings: &[Reading],
     moves: Moves,
 ) -> Result<Applied, ApplyError> {
-    let invoice = tx
-        .query_row(SELECT_BY_NONCE, [nonce], from_row)
-        .optional()?
-        .ok_or(ApplyError::NoInvoice)??;
+    let invoice = find(tx, nonce)?.ok_or(ApplyError::NoInvoice)?;
     let (id, receiver): (i64, [u8; 43]) = tx.query_row(
         "SELECT i.id, m.receiver FROM invoice i JOIN merchant m ON m.id = i.merchant_id \
         WHERE i.nonce = ?1",
@@ -627,6 +633,7 @@ fn transition(
     let Checked {
         payments,
         decision,
+        served_by,
         current,
         mut reports,
     } = checked;
@@ -683,6 +690,7 @@ fn transition(
     Ok(Applied {
         state,
         may_serve: decision.may_serve,
+        served_by,
         reports,
     })
 }
@@ -729,7 +737,8 @@ fn place_of(name: &str, mined_height: Option<u32>) -> Option<Place> {
     }
 }
 
-fn stored_payments(tx: &Transaction<'_>, id: i64) -> Result<Vec<Payment>, DbError> {
+/// The payments of the invoice in the row `id`, in the order they were stored.
+pub(crate) fn stored_payments(tx: &Transaction<'_>, id: i64) -> Result<Vec<Payment>, DbError> {
     let mut statement = tx.prepare(
         "SELECT txid, value_zat, place, mined_height, seen_mined, first_seen_decided, reading \
         FROM payment WHERE invoice_id = ?1 ORDER BY id",
