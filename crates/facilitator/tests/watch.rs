@@ -1,0 +1,1195 @@
+//! A step of the watcher (`spec/v1.md` section 3): what the wallet found and what the source
+//! answers, with the database on disk.
+
+// clippy.toml allows this in test functions, not in the helpers of an integration test.
+#![allow(clippy::unwrap_used)]
+
+mod world;
+
+use std::time::Duration;
+
+use facilitator::invoice::ReadError;
+use facilitator::sync::QUESTION_LIMIT;
+use facilitator::verify::{CheckError, MAX_TRANSACTIONS};
+use facilitator::watch::{look, step, Left, Round, StepError, Why};
+use pay_core::invoice::State;
+use pay_core::params::{MAX_TIP_ABOVE_SCAN, TESTNET};
+use tokio::time::Instant;
+use world::support::{self, blocks, transaction, Pool, HEIGHT};
+use world::{pay, to, transfer, world, World, AMOUNT, NOW_MS};
+use zcash_client_backend::data_api::AccountBirthday;
+use zcash_watch::{Found, Place, SourceError, Wallet, WalletScan};
+
+/// Deep in the block `mined`, and no deeper.
+fn deep(mined: u32) -> u32 {
+    mined + TESTNET.zcash.confirmations - 1
+}
+
+#[tokio::test]
+async fn a_payment_the_wallet_found_is_read_and_confirmed() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    let first = [&paid];
+    let chain = blocks(HEIGHT, &[&[], &first, &[], &[]]);
+    let mut wallet = Wallet::open(&world.dir).unwrap();
+    for account in [0, 1] {
+        let start = AccountBirthday::from_parts(support::state_before(HEIGHT), None);
+        let key = support::key(world::seed(account));
+        wallet.import(account, &key, &start).unwrap();
+    }
+    support::scan(&mut wallet, &chain);
+    assert_eq!(wallet.detected_since(0).unwrap().len(), 1);
+    world.source.feed.tip = chain.last();
+    world.source.place(&paid, Place::Mined(HEIGHT + 1));
+
+    for applied in [1, 0] {
+        let seen = look(&world.db, &TESTNET, &wallet).unwrap();
+        let round = Round {
+            now_ms: NOW_MS,
+            at_tip: true,
+            until: Instant::now() + Duration::from_secs(60),
+            question: QUESTION_LIMIT,
+        };
+        let done = step(&mut world.db, &TESTNET, &world.source, &seen, round).await;
+        let done = done.unwrap();
+        assert_eq!(
+            (done.applied, done.left.len(), done.reported),
+            (applied, 0, 0)
+        );
+        assert_eq!(world.state(&invoice), State::Confirmed);
+        // Once in each step: a payment that is applied already is read again.
+        assert_eq!(world.source.take_asked(), [paid.txid]);
+    }
+    let last = HEIGHT + 3;
+    assert_eq!(world.stored(), format!("{last} {last} {last}"));
+    assert_eq!(world.payments(), [format!("mined {} {AMOUNT}", HEIGHT + 1)]);
+}
+
+#[tokio::test]
+async fn a_transaction_that_was_not_read_holds_the_decided_height() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    let at = HEIGHT + 40;
+    world.mine(&paid, at);
+    let answer = world.source.answers.lock().unwrap()[&paid.txid].clone();
+    world
+        .source
+        .answer(paid.txid, Err(SourceError::Unavailable));
+
+    let past = invoice.heights.lifetime + 10;
+    let done = world.step_at(past).await;
+    assert_eq!((done.scanned, done.decided), (Some(past), Some(at - 1)));
+    assert_eq!(done.left[0].listed, Some(at));
+    assert_eq!(world.stored(), format!("{past} {} {past}", at - 1));
+    assert_eq!(world.state(&invoice), State::Created);
+    // One late answer is no news, and it is told once when it stays.
+    assert!(world.reported().is_empty());
+    for _ in 0..2 {
+        world.step_at(past).await;
+        assert_eq!(world.reported(), ["not_read transaction -1 - -"]);
+    }
+
+    world.source.answer(paid.txid, answer);
+    let done = world.step_at(past).await;
+    assert_eq!(done.decided, Some(past));
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_transaction_that_was_not_read_stays_on_the_list_however_far_the_scan_is() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let at = invoice.heights.lifetime + 1;
+    world.step_at(at - 1).await;
+    assert_eq!(world.state(&invoice), State::Expired);
+
+    // No invoice is watched any more, and the scan goes on in one run.
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, at);
+    let answer = world.source.answers.lock().unwrap()[&paid.txid].clone();
+    world
+        .source
+        .answer(paid.txid, Err(SourceError::Unavailable));
+    let done = world.step_at(at + 200).await;
+    assert_eq!(done.decided, Some(at - 1));
+    // The wallet can be scanned from the start again in between.
+    for scanned in [Some(at + 200), None, Some(at + 200)] {
+        world.said.scanned = scanned;
+        let done = world.step().await.unwrap();
+        assert_eq!(done.decided, scanned.map(|_| at - 1));
+        assert_eq!(done.left.len(), 1);
+    }
+    world.source.answer(paid.txid, answer);
+    let done = world.step().await.unwrap();
+    assert_eq!((done.applied, done.decided), (1, Some(at + 200)));
+    let late = format!("after_expired transaction -1 {AMOUNT} 1");
+    let reported = world.reported();
+    assert_eq!(reported, ["not_read transaction -1 - -", &late]);
+}
+
+#[tokio::test]
+async fn an_invoice_expires_when_the_wallet_passed_l_and_not_when_the_tip_did() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let l = invoice.heights.lifetime;
+    world.scan(l - 1);
+    world.source.feed.tip = l + 1_000;
+    world.at_tip = false;
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Created);
+    world.step_at(l).await;
+    assert_eq!(world.state(&invoice), State::Expired);
+}
+
+#[tokio::test]
+async fn an_answer_with_another_transaction_changes_nothing() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (paid, other) = (pay(&invoice, AMOUNT), pay(&invoice, AMOUNT));
+    world.list(&paid, HEIGHT + 1);
+    let wrong = |place| {
+        let bytes = other.bytes.clone();
+        Ok(Some(Found { bytes, place }))
+    };
+    world
+        .source
+        .answer(paid.txid, wrong(Place::Mined(HEIGHT + 1)));
+    let done = world.step_at(deep(HEIGHT + 1)).await;
+    let refused = matches!(done.left[0].why, Why::Read(ReadError::Bytes(_)));
+    assert!(refused, "{:?}", done.left);
+    assert_eq!(done.decided, Some(HEIGHT));
+    assert_eq!(world.state(&invoice), State::Created);
+    assert!(world.payments().is_empty());
+    assert_eq!(world.reported(), ["other_bytes transaction -1 - -"]);
+
+    // The same for a payment that is stored.
+    world.mine(&paid, HEIGHT + 1);
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    let stored = world.payments();
+    for place in [Place::NotOnChain, Place::Mempool, Place::Mined(HEIGHT + 3)] {
+        world.source.answer(paid.txid, wrong(place));
+        let done = world.step().await.unwrap();
+        assert_eq!(done.left.len(), 1);
+        // It was not read, so nothing says that it is deep.
+        assert_eq!(world.state(&invoice), State::Seen);
+        assert_eq!(world.payments(), stored);
+    }
+}
+
+#[tokio::test]
+async fn the_wallet_and_the_source_must_name_the_same_block() {
+    for answer in [
+        Some(Place::Mempool),
+        Some(Place::NotOnChain),
+        Some(Place::Mined(HEIGHT + 2)),
+        None,
+    ] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let paid = pay(&invoice, AMOUNT);
+        world.list(&paid, HEIGHT + 1);
+        match answer {
+            Some(place) => world.source.place(&paid, place),
+            None => world.source.answer(paid.txid, Ok(None)),
+        }
+        // The source may be a moment behind the wallet, so it is told from the second step on.
+        for told in [0, 1] {
+            let done = world.step_at(HEIGHT + 9).await;
+            assert!(matches!(done.left[0].why, Why::OtherPlace), "{answer:?}");
+            assert_eq!(done.decided, Some(HEIGHT));
+            assert_eq!(world.reported().len(), told);
+        }
+        assert_eq!(world.state(&invoice), State::Created);
+        assert!(world.payments().is_empty());
+        assert_eq!(world.reported(), ["other_place transaction -1 - -"]);
+    }
+}
+
+#[tokio::test]
+async fn a_stored_payment_is_in_the_block_where_the_wallet_found_it() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 5);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&invoice), State::Seen);
+
+    // A block below the one the wallet has would make it deep.
+    world.source.place(&paid, Place::Mined(HEIGHT + 1));
+    let done = world.step().await.unwrap();
+    assert!(matches!(done.left[0].why, Why::OtherPlace));
+    assert_eq!(world.state(&invoice), State::Seen);
+    assert_eq!(world.reported(), ["other_place transaction -1 - 1"]);
+
+    // Mined again: the wallet lists the other height, so it is applied again.
+    world.mine(&paid, HEIGHT + 6);
+    let done = world.step_at(HEIGHT + 6).await;
+    assert_eq!((done.applied, done.left.len()), (1, 0));
+    assert_eq!(world.payments(), [format!("mined {} {AMOUNT}", HEIGHT + 6)]);
+}
+
+#[tokio::test]
+async fn a_payment_the_wallet_lists_is_in_no_other_place() {
+    for answer in [Some(Place::Mempool), Some(Place::NotOnChain), None] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let paid = pay(&invoice, AMOUNT);
+        world.mine(&paid, HEIGHT + 3);
+        world.step_at(HEIGHT + 5).await;
+        assert_eq!(world.state(&invoice), State::Confirmed);
+        let stored = world.payments();
+        match answer {
+            Some(place) => world.source.place(&paid, place),
+            None => world.source.answer(paid.txid, Ok(None)),
+        }
+        let end = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+        for height in [HEIGHT + 6, end + 1] {
+            let done = world.step_at(height).await;
+            assert!(
+                matches!(
+                    &done.left[..],
+                    [Left {
+                        why: Why::OtherPlace,
+                        ..
+                    }]
+                ),
+                "{answer:?} {:?}",
+                done.left
+            );
+            // It was not read, so it is not deep, and nothing else is said of it.
+            assert_eq!(world.state(&invoice), State::Seen);
+            assert_eq!(world.payments(), stored);
+        }
+        assert_eq!(world.reported(), ["other_place transaction -1 - 1"]);
+
+        world.source.place(&paid, Place::Mined(HEIGHT + 3));
+        world.step().await.unwrap();
+        assert_eq!(world.state(&invoice), State::Confirmed);
+    }
+}
+
+#[tokio::test]
+async fn what_the_wallet_lists_counts_for_nothing_by_itself() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    // To an account of nobody here.
+    let stranger = transaction(Pool::Paid, &[to(&invoice, 6, 0, AMOUNT)]);
+    world.mine(&stranger, HEIGHT + 1);
+    let done = world.step_at(HEIGHT + 9).await;
+    assert_eq!((done.applied, done.decided), (1, Some(HEIGHT + 9)));
+    assert_eq!(world.state(&invoice), State::Created);
+    assert!(world.payments().is_empty() && world.reported().is_empty());
+    // It was handled at this height.
+    world.source.take_asked();
+    world.step().await.unwrap();
+    assert!(world.source.take_asked().is_empty());
+}
+
+/// The invoice, and the account and the position the payment goes to instead.
+#[tokio::test]
+async fn a_payment_counts_only_for_the_merchant_it_was_made_to() {
+    for (merchant, account, position) in [(0, 1, 0), (2, 0, 0), (0, 0, 1), (1, 0, 0)] {
+        let mut world = world();
+        let invoice = world.issue(merchant, HEIGHT);
+        // The merchant that is paid has an invoice too.
+        for other in 0..3 {
+            world.issue(other, HEIGHT);
+        }
+        let paid = transaction(Pool::Paid, &[to(&invoice, account, position, AMOUNT)]);
+        world.mine(&paid, HEIGHT + 1);
+        world.step_at(HEIGHT + 9).await;
+        assert_eq!(world.state(&invoice), State::Created);
+        assert!(world.payments().is_empty());
+        let reported = world.reported();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        let row = &reported[0];
+        assert!(row.starts_with("other_receiver payment "), "{row}");
+        let end = format!(" {AMOUNT} {}", merchant + 1);
+        assert!(row.ends_with(&end), "{row}");
+    }
+}
+
+#[tokio::test]
+async fn one_transaction_pays_invoices_of_two_accounts() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(2, HEIGHT));
+    let paid = [to(&one, 0, 0, AMOUNT), to(&two, 1, 0, AMOUNT - 1)];
+    let paid = transaction(Pool::Paid, &paid);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 9).await;
+    assert_eq!(world.state(&one), State::Confirmed);
+    assert_eq!(world.state(&two), State::Underpaid);
+    assert!(world.reported().is_empty());
+}
+
+#[tokio::test]
+async fn an_output_to_another_account_takes_nothing_from_the_payment() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = [to(&invoice, 0, 0, AMOUNT), to(&invoice, 1, 0, 5)];
+    let paid = transaction(Pool::Paid, &paid);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 9).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    let reported = world.reported();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(reported[0].starts_with("other_receiver payment "));
+    assert!(reported[0].ends_with(" 5 1"));
+}
+
+#[tokio::test]
+async fn money_that_names_no_invoice_is_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let free = transaction(Pool::Paid, &[transfer("thank you", 0, 0, 5)]);
+    let older = transaction(Pool::Older, &[to(&invoice, 0, 0, AMOUNT)]);
+    world.mine(&free, HEIGHT + 1);
+    world.mine(&older, HEIGHT + 2);
+    let done = world.step_at(HEIGHT + 9).await;
+    assert_eq!((done.applied, done.reported), (2, 2));
+    assert_eq!(world.state(&invoice), State::Created);
+    let reported = world.reported();
+    assert!(reported[0].starts_with("no_invoice payment "));
+    assert!(reported[0].ends_with(" 5 -"));
+    // Only the number of outputs is known, so there is no amount.
+    assert_eq!(reported[1], "other_pool other 0 - -");
+}
+
+#[tokio::test]
+async fn an_output_without_an_amount_is_not_reported() {
+    let mut world = world();
+    let empty = transaction(Pool::Paid, &[transfer("thank you", 0, 0, 0)]);
+    world.mine(&empty, HEIGHT + 1);
+    let done = world.step_at(HEIGHT + 1).await;
+    assert_eq!((done.applied, done.reported), (1, 0));
+    assert!(world.reported().is_empty());
+}
+
+#[tokio::test]
+async fn a_transaction_that_moved_is_applied_once_in_its_new_block() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    for height in [HEIGHT + 1, HEIGHT + 2] {
+        world.mine(&paid, height);
+        for applied in [1, 0] {
+            assert_eq!(world.step_at(HEIGHT + 2).await.applied, applied);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_payment_above_the_scan_is_in_no_block_the_wallet_knows() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 5);
+    world.step_at(HEIGHT + 9).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    // The wallet was taken back below it, and the source still has it.
+    world.said.listed.clear();
+    world.said.scanned = Some(HEIGHT + 4);
+    let done = world.step().await.unwrap();
+    assert!(done.left.is_empty(), "{:?}", done.left);
+    assert_eq!(world.state(&invoice), State::Seen);
+    assert!(world.reported().is_empty());
+}
+
+#[tokio::test]
+async fn the_decided_height_is_never_above_the_scan() {
+    let mut world = world();
+    let paid = transaction(Pool::Paid, &[transfer("thank you", 0, 0, 5)]);
+    // In a block above one that the wallet did not scan yet.
+    world.list(&paid, HEIGHT + 9);
+    let done = world.step_at(HEIGHT + 3).await;
+    assert_eq!(done.left.len(), 1);
+    assert_eq!(done.decided, Some(HEIGHT + 3));
+}
+
+#[tokio::test]
+async fn a_confirmed_payment_that_left_its_block_moves_the_invoice_back() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let e = one.heights.deadline;
+    let (first, second) = (pay(&one, AMOUNT), pay(&two, AMOUNT));
+    world.mine(&first, HEIGHT + 1);
+    world.mine(&second, e);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&one), State::Confirmed);
+    world.said.listed.retain(|item| item.txid != first.txid);
+    for place in [Place::NotOnChain, Place::Mempool] {
+        world.source.place(&first, place);
+        world.step().await.unwrap();
+        assert_eq!(world.state(&one), State::Seen, "{place:?}");
+    }
+
+    // The scan passed E.
+    world.step_at(deep(e)).await;
+    assert_eq!(world.state(&two), State::Confirmed);
+    world.said.listed.clear();
+    world.source.answer(second.txid, Ok(None));
+    world.step().await.unwrap();
+    assert_eq!(world.state(&two), State::UnderReview);
+}
+
+#[tokio::test]
+async fn a_tip_far_above_the_scan_is_refused_and_the_next_one_counts() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 1);
+    world.scan(HEIGHT + 1);
+    let before = world.stored();
+    world.source.feed.tip = HEIGHT + 1 + MAX_TIP_ABOVE_SCAN + 1;
+    let refused = world.step().await;
+    assert!(matches!(refused, Err(StepError::TipAbove { .. })));
+    assert_eq!(world.stored(), before);
+    assert_eq!(world.state(&invoice), State::Created);
+
+    // While the wallet is behind, any tip is taken, and makes no payment deep.
+    world.at_tip = false;
+    world.source.feed.tip = u32::MAX - 1;
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Seen);
+
+    world.at_tip = true;
+    world.step_at(deep(HEIGHT + 1)).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    let last = deep(HEIGHT + 1);
+    assert_eq!(world.stored(), format!("{last} {last} {last}"));
+}
+
+#[tokio::test]
+async fn a_tip_below_the_scan_writes_nothing() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    world.step_at(HEIGHT + 1).await;
+    world.mine(&pay(&invoice, AMOUNT), HEIGHT + 2);
+    world.scan(HEIGHT + 9);
+    world.source.feed.tip = HEIGHT + 8;
+    let before = world.stored();
+    let refused = world.step().await;
+    assert!(matches!(refused, Err(StepError::TipBelow { .. })));
+    assert_eq!(world.stored(), before);
+    assert_eq!(world.state(&invoice), State::Created);
+}
+
+#[tokio::test]
+async fn an_invoice_issued_below_the_birthday_of_its_account_is_not_closed() {
+    let mut world = world();
+    let late = world.issue(2, HEIGHT);
+    let covered = world.issue(0, HEIGHT);
+    let none = world.issue(1, HEIGHT - 1);
+    world.said.accounts.insert(1, (world::seed(1), HEIGHT + 1));
+    let past = late.heights.lifetime + 10;
+    let done = world.step_at(past).await;
+    let ids = [&late, &none].map(|invoice| world.id(invoice));
+    assert_eq!(done.not_covered, ids);
+    assert_eq!(world.state(&late), State::Created);
+    assert_eq!(world.state(&none), State::Created);
+    assert_eq!(world.state(&covered), State::Expired);
+
+    // It is still paid like any other.
+    let paid = transaction(Pool::Paid, &[to(&late, 1, 0, AMOUNT)]);
+    world.mine(&paid, HEIGHT + 5);
+    world.step().await.unwrap();
+    assert_eq!(world.state(&late), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_review_is_read_again_in_the_step_that_ends_its_watch() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT - 1);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(invoice.heights.deadline).await;
+    let review = "SELECT reason || ' ' || received_zat FROM review";
+    let under = format!("underpaid {}", AMOUNT - 1);
+    assert_eq!(world.texts(review), [under]);
+
+    // The scan goes past the end of the watch in one run, and the payment left its block in between.
+    world.said.listed.clear();
+    world.source.place(&paid, Place::NotOnChain);
+    let end = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+    world.source.take_asked();
+    world.step_at(end + 50).await;
+    assert_eq!(world.source.take_asked(), [paid.txid]);
+    assert_eq!(world.state(&invoice), State::UnderReview);
+    assert_eq!(world.texts(review), ["dropped 0"]);
+
+    world.step_at(end + 51).await;
+    assert!(world.source.take_asked().is_empty());
+}
+
+#[tokio::test]
+async fn a_review_that_is_not_read_when_its_watch_ends_is_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT - 1);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(invoice.heights.deadline).await;
+    assert_eq!(world.state(&invoice), State::UnderReview);
+    let unavailable = Err(SourceError::Unavailable);
+    world.source.answer(paid.txid, unavailable);
+    // One late answer is no news while the invoice is read again.
+    let end = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+    world.step_at(end - 1).await;
+    assert!(world.reported().is_empty());
+    world.source.place(&paid, Place::Mined(HEIGHT + 1));
+    world.step().await.unwrap();
+
+    let unavailable = Err(SourceError::Unavailable);
+    world.source.answer(paid.txid, unavailable);
+    world.step_at(end).await;
+    assert_eq!(world.reported(), ["not_read transaction -1 - 1"]);
+    world.source.take_asked();
+    world.step().await.unwrap();
+    assert!(world.source.take_asked().is_empty());
+}
+
+#[tokio::test]
+async fn a_wallet_that_was_taken_back_closes_nothing() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let l = invoice.heights.lifetime;
+    let paid = pay(&invoice, AMOUNT);
+    world.step_at(l - 1).await;
+    for scanned in [Some(l - 60), None] {
+        world.said.scanned = scanned;
+        world.source.feed.tip = l + 5;
+        let done = world.step().await.unwrap();
+        assert_eq!(done.decided, scanned);
+        assert_eq!(world.state(&invoice), State::Created);
+    }
+    // The other chain has the payment in a block that was scanned before.
+    world.mine(&paid, HEIGHT + 3);
+    world.step_at(l + 5).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_found_payment_is_as_deep_as_the_wallet_is_now() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (small, paid) = (pay(&invoice, 1), pay(&invoice, AMOUNT));
+    world.mine(&small, HEIGHT + 2);
+    world.step_at(HEIGHT + 20).await;
+
+    // The wallet was taken back, and the other payment is not read.
+    let unavailable = Err(SourceError::Unavailable);
+    world.source.answer(small.txid, unavailable);
+    world.mine(&paid, HEIGHT + 10);
+    for _ in 0..2 {
+        world.step_at(HEIGHT + 10).await;
+        assert_eq!(world.state(&invoice), State::Seen);
+    }
+    world.source.place(&small, Place::Mined(HEIGHT + 2));
+    world.step_at(deep(HEIGHT + 10)).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_confirmed_invoice_moves_back_while_another_payment_is_not_read() {
+    for silent in [false, true] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (small, paid) = (pay(&invoice, 1), pay(&invoice, AMOUNT));
+        world.mine(&small, HEIGHT + 2);
+        world.mine(&paid, HEIGHT + 3);
+        world.step_at(HEIGHT + 5).await;
+        assert_eq!(world.state(&invoice), State::Confirmed);
+
+        // Long enough for an answer that comes while every other test runs.
+        world.question = Duration::from_millis(500);
+        if silent {
+            *world.source.silent.lock().unwrap() = Some(small.txid);
+        } else {
+            let unavailable = Err(SourceError::Unavailable);
+            world.source.answer(small.txid, unavailable);
+        }
+        // What was read is deep and enough.
+        world.step_at(HEIGHT + 6).await;
+        assert_eq!(world.state(&invoice), State::Confirmed, "{silent}");
+
+        world.said.listed.retain(|item| item.txid != paid.txid);
+        world.source.answer(paid.txid, Ok(None));
+        for height in [7, 8, 200] {
+            world.step_at(HEIGHT + height).await;
+            assert_eq!(world.state(&invoice), State::Seen, "{silent} {height}");
+        }
+
+        *world.source.silent.lock().unwrap() = None;
+        world.source.place(&small, Place::Mined(HEIGHT + 2));
+        world.step().await.unwrap();
+        assert_eq!(world.state(&invoice), State::UnderReview);
+    }
+}
+
+#[tokio::test]
+async fn an_invoice_is_not_confirmed_while_its_payment_is_not_read() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 3);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    let unavailable = Err(SourceError::Unavailable);
+    world.source.answer(paid.txid, unavailable);
+    for height in [6, 400] {
+        world.step_at(HEIGHT + height).await;
+        assert_eq!(world.state(&invoice), State::Seen);
+    }
+    world.source.place(&paid, Place::Mined(HEIGHT + 3));
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn an_invoice_does_not_rise_while_a_payment_it_does_not_need_is_not_read() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (small, paid) = (pay(&invoice, 1), pay(&invoice, AMOUNT));
+    world.mine(&small, HEIGHT + 2);
+    world.mine(&paid, HEIGHT + 3);
+    world.step_at(HEIGHT + 4).await;
+    assert_eq!(world.state(&invoice), State::Seen);
+
+    let unavailable = Err(SourceError::Unavailable);
+    world.source.answer(small.txid, unavailable);
+    for height in [5, 9] {
+        world.step_at(HEIGHT + height).await;
+        assert_eq!(world.state(&invoice), State::Seen);
+    }
+    world.source.place(&small, Place::Mined(HEIGHT + 2));
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_payment_read_for_another_invoice_only_is_not_read_for_this_one() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(2, HEIGHT));
+    let paid = [to(&one, 0, 0, AMOUNT), to(&two, 1, 0, 1)];
+    let paid = transaction(Pool::Paid, &paid);
+    world.mine(&paid, HEIGHT + 3);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&one), State::Confirmed);
+
+    // The wallet has the account of the second invoice only, and the block is another one.
+    world.said.accounts.remove(&0);
+    world.mine(&paid, HEIGHT + 6);
+    let done = world.step_at(HEIGHT + 7).await;
+    assert_eq!(done.applied, 1);
+    assert_eq!(world.state(&one), State::Seen);
+    assert_eq!(world.state(&two), State::Underpaid);
+    assert_eq!(done.left.len(), 1);
+    world.step().await.unwrap();
+    assert_eq!(world.reported(), ["not_read transaction -1 - 1"]);
+}
+
+#[tokio::test]
+async fn a_step_that_stops_leaves_nothing_confirmed_that_is_not_deep() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 3);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+
+    // The wallet was taken back by one block, and the step is dropped at its first question.
+    world.scan(HEIGHT + 4);
+    world.cut_step(paid.txid).await;
+    let at = HEIGHT + 4;
+    assert_eq!(world.stored(), format!("{at} {at} {at}"));
+    assert_eq!(world.state(&invoice), State::Seen);
+}
+
+#[tokio::test]
+async fn a_payment_that_cannot_be_read_again_leaves_its_invoice_as_it_was() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let (first, second) = (pay(&one, AMOUNT), pay(&two, AMOUNT));
+    world.mine(&first, HEIGHT + 1);
+    world.mine(&second, HEIGHT + 1);
+    world.step_at(HEIGHT + 1).await;
+    world.source.answer(first.txid, Err(SourceError::Deadline));
+    let done = world.step_at(HEIGHT + 9).await;
+    assert_eq!((done.left.len(), done.left[0].txid), (1, first.txid));
+    // It is on no list, so it holds no height.
+    assert_eq!(done.decided, Some(HEIGHT + 9));
+    assert_eq!(world.state(&one), State::Seen);
+    assert_eq!(world.state(&two), State::Confirmed);
+    // One late answer is no news, and it is told once when it stays.
+    assert!(world.reported().is_empty());
+    for _ in 0..2 {
+        world.step().await.unwrap();
+        assert_eq!(world.reported(), ["not_read transaction -1 - 1"]);
+    }
+    assert_eq!(world.state(&one), State::Seen);
+}
+
+#[tokio::test]
+async fn a_payment_that_was_read_between_two_failures_is_not_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 9).await;
+    for _ in 0..3 {
+        world.source.answer(paid.txid, Err(SourceError::Deadline));
+        world.step().await.unwrap();
+        world.source.place(&paid, Place::Mined(HEIGHT + 1));
+        world.step().await.unwrap();
+    }
+    assert!(world.reported().is_empty());
+}
+
+#[tokio::test]
+async fn every_payment_of_an_invoice_that_is_not_read_is_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = [1, 2, 3].map(|value| pay(&invoice, value));
+    for one in &paid {
+        world.mine(one, HEIGHT + 1);
+    }
+    world.step_at(HEIGHT + 1).await;
+    for one in &paid[..2] {
+        let unavailable = Err(SourceError::Unavailable);
+        world.source.answer(one.txid, unavailable);
+    }
+    for _ in 0..2 {
+        let done = world.step().await.unwrap();
+        assert_eq!(done.left.len(), 2);
+    }
+    let twice = ["not_read transaction -1 - 1"; 2];
+    assert_eq!(world.reported(), twice);
+}
+
+#[tokio::test]
+async fn a_payment_that_no_step_has_time_for_is_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (paid, silent) = (pay(&invoice, AMOUNT), pay(&invoice, 1));
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 9).await;
+    world.mine(&silent, HEIGHT + 2);
+    *world.source.silent.lock().unwrap() = Some(silent.txid);
+    // Long enough for the step to reach its first question while every other test runs.
+    world.limit = Duration::from_secs(2);
+    for _ in 0..2 {
+        world.step().await.unwrap();
+    }
+    let reported = world.reported();
+    assert!(reported.contains(&"not_read transaction -1 - 1".to_owned()));
+}
+
+#[tokio::test]
+async fn an_invoice_is_paid_only_by_payments_that_were_read_in_the_step() {
+    let old_block = Place::Mined(HEIGHT + 2);
+    for answers in [false, true] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+        world.mine(&first, HEIGHT + 2);
+        world.step_at(HEIGHT + 9).await;
+        assert_eq!(world.state(&invoice), State::Underpaid);
+
+        world.said.listed.clear();
+        if answers {
+            world.source.place(&first, old_block);
+        } else {
+            let answer = Err(SourceError::Unavailable);
+            world.source.answer(first.txid, answer);
+        }
+        world.mine(&second, HEIGHT + 8);
+        let done = world.step_at(HEIGHT + 20).await;
+        assert_eq!((done.applied, done.left.len()), (1, 1));
+        assert_eq!(world.payments().len(), 2);
+        assert_eq!(world.state(&invoice), State::Underpaid, "{answers}");
+
+        world.source.answer(first.txid, Ok(None));
+        world.step().await.unwrap();
+        assert_eq!(world.state(&invoice), State::UnderReview);
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_stops_before_it_read_every_payment_pays_nothing() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+    world.mine(&first, HEIGHT + 2);
+    world.step_at(HEIGHT + 9).await;
+    world.mine(&second, HEIGHT + 8);
+    world.scan(HEIGHT + 20);
+    world.cut_step(first.txid).await;
+    assert_eq!(world.payments().len(), 2);
+    assert_eq!(world.state(&invoice), State::Underpaid);
+
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_payment_found_after_the_last_reading_brings_the_others_with_it() {
+    // The wallet is not asked for its transactions from so far below as the first height.
+    for at in [HEIGHT + 1, HEIGHT + 100] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+        world.mine(&first, at);
+        let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+        world.step_at(last).await;
+        assert_eq!(world.state(&invoice), State::UnderReview);
+        world.source.take_asked();
+        world.step().await.unwrap();
+        assert!(world.source.take_asked().is_empty());
+
+        world.mine(&second, invoice.heights.deadline);
+        world.step().await.unwrap();
+        assert_eq!(world.source.take_asked(), [second.txid, first.txid]);
+        assert_eq!(world.state(&invoice), State::Confirmed);
+        assert!(world.reported().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_payment_below_the_list_is_in_the_block_where_it_was_applied() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+    world.mine(&first, HEIGHT + 1);
+    let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+    world.step_at(last).await;
+    world.step().await.unwrap();
+
+    world.mine(&second, invoice.heights.deadline);
+    world.source.place(&first, Place::Mined(HEIGHT + 2));
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::UnderReview);
+    assert_eq!(world.reported(), ["other_place transaction -1 - 1"]);
+}
+
+#[tokio::test]
+async fn a_payment_below_the_list_counts_also_when_another_account_was_missing() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+    let account = world.said.accounts.remove(&1).unwrap();
+    world.mine(&first, HEIGHT + 1);
+    let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+    world.step_at(last).await;
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::UnderReview);
+
+    world.said.accounts.insert(1, account);
+    world.mine(&second, invoice.heights.deadline);
+    world.step().await.unwrap();
+    assert!(world.reported().is_empty(), "{:?}", world.reported());
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_payment_that_left_its_block_is_not_in_it_again_without_the_wallet() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+    world.mine(&first, HEIGHT + 1);
+    world.step_at(HEIGHT + 5).await;
+    world.said.listed.clear();
+    world.source.answer(first.txid, Ok(None));
+    world.step_at(HEIGHT + 6).await;
+    let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+    world.step_at(last).await;
+    assert_eq!(world.state(&invoice), State::UnderReview);
+
+    world.source.place(&first, Place::Mined(HEIGHT + 1));
+    world.mine(&second, invoice.heights.deadline);
+    world.step_at(last + 1).await;
+    assert_eq!(world.state(&invoice), State::UnderReview);
+    assert_eq!(world.reported(), ["other_place transaction -1 - 1"]);
+}
+
+#[tokio::test]
+async fn a_payment_below_the_list_that_the_source_does_not_have_is_reported() {
+    for answer in [Some(Place::Mempool), Some(Place::NotOnChain), None] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+        world.mine(&first, HEIGHT + 1);
+        let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+        world.step_at(last).await;
+        match answer {
+            Some(place) => world.source.place(&first, place),
+            None => world.source.answer(first.txid, Ok(None)),
+        }
+        world.mine(&second, invoice.heights.deadline);
+        world.step().await.unwrap();
+        assert_eq!(world.state(&invoice), State::UnderReview);
+        let reported = world.reported();
+        assert_eq!(reported, ["other_place transaction -1 - 1"], "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_stops_at_a_new_transaction_has_written_the_heights() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (paid, new) = (pay(&invoice, AMOUNT), pay(&invoice, 1));
+    world.mine(&paid, HEIGHT + 3);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+
+    // The wallet was taken back by one block.
+    world.mine(&new, HEIGHT + 4);
+    world.scan(HEIGHT + 4);
+    world.cut_step(new.txid).await;
+    let at = HEIGHT + 4;
+    assert_eq!(world.stored(), format!("{at} {at} {at}"));
+    assert_eq!(world.state(&invoice), State::Seen);
+}
+
+#[tokio::test]
+async fn a_step_that_stops_has_not_decided_the_blocks_it_did_not_apply() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.step_at(HEIGHT + 5).await;
+    world.mine(&paid, HEIGHT + 7);
+    let past = invoice.heights.lifetime + 1;
+    world.scan(past);
+    world.cut_step(paid.txid).await;
+    assert_eq!(world.stored(), format!("{past} {} {past}", HEIGHT + 5));
+
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_confirmed_invoice_moves_back_when_its_reading_is_refused() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    // What is stored is still enough, and what is read is another amount.
+    world.change("UPDATE payment SET value_zat = value_zat + 1");
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Seen);
+    assert_eq!(world.reported(), ["other_amount transaction -1 - 1"]);
+}
+
+#[tokio::test]
+async fn a_step_ends_when_its_time_is_over() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (paid, later) = (pay(&invoice, 1), pay(&invoice, AMOUNT));
+    world.mine(&paid, HEIGHT + 1);
+    world.mine(&later, HEIGHT + 2);
+    *world.source.silent.lock().unwrap() = Some(paid.txid);
+    // Long enough for the step to reach its first question while every other test runs.
+    world.limit = Duration::from_secs(2);
+    let begun = Instant::now();
+    let done = world.step_at(HEIGHT + 9).await;
+    // One question may take longer than this step has.
+    assert!(begun.elapsed() < QUESTION_LIMIT);
+    assert_eq!(world.source.take_asked(), [paid.txid]);
+    let whys = done.left.iter();
+    assert!(whys
+        .map(|left| &left.why)
+        .all(|why| matches!(why, Why::OutOfTime)));
+    assert_eq!((done.left.len(), done.decided), (2, Some(HEIGHT)));
+
+    *world.source.silent.lock().unwrap() = None;
+    world.limit = Duration::from_secs(60);
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn an_answer_that_never_comes_takes_no_time_from_the_others() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let (silent, paid) = (pay(&one, AMOUNT), pay(&two, AMOUNT));
+    world.mine(&silent, HEIGHT + 1);
+    world.mine(&paid, HEIGHT + 2);
+    *world.source.silent.lock().unwrap() = Some(silent.txid);
+    // The step has all its time: only the question that gets no answer ends early.
+    world.question = Duration::from_millis(500);
+    let done = world.step_at(HEIGHT + 4).await;
+    assert_eq!(world.source.take_asked(), [silent.txid, paid.txid]);
+    assert!(matches!(
+        &done.left[..],
+        [Left {
+            why: Why::Read(ReadError::Source(SourceError::Deadline)),
+            ..
+        }]
+    ));
+    assert_eq!((done.applied, done.decided), (1, Some(HEIGHT)));
+    assert_eq!(world.state(&two), State::Confirmed);
+}
+
+#[tokio::test]
+async fn an_invoice_that_used_the_time_of_a_step_goes_behind_the_others() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let (silent, paid) = (pay(&one, AMOUNT), pay(&two, AMOUNT));
+    world.mine(&silent, HEIGHT + 1);
+    world.mine(&paid, HEIGHT + 2);
+    world.step_at(HEIGHT + 4).await;
+    *world.source.silent.lock().unwrap() = Some(silent.txid);
+    // Long enough for the step to reach its first question while every other test runs.
+    world.limit = Duration::from_secs(2);
+    world.source.take_asked();
+    world.step().await.unwrap();
+    assert_eq!(world.source.take_asked(), [silent.txid]);
+    world.step().await.unwrap();
+    assert_eq!(world.source.take_asked(), [paid.txid, silent.txid]);
+}
+
+#[tokio::test]
+async fn another_amount_for_a_known_transaction_is_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 1).await;
+    // Bytes with this id cannot pay another amount, so the row is what differs.
+    world.change("UPDATE payment SET value_zat = value_zat - 1");
+    let done = world.step_at(HEIGHT + 9).await;
+    assert!(matches!(
+        &done.left[..],
+        [Left {
+            why: Why::Check(CheckError::OtherAmount { .. }),
+            listed: None,
+            ..
+        }]
+    ));
+    assert_eq!(world.state(&invoice), State::Seen);
+    assert_eq!(world.reported(), ["other_amount transaction -1 - 1"]);
+}
+
+#[tokio::test]
+async fn another_amount_is_reported_for_the_transaction_that_has_it() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = [pay(&invoice, 1), pay(&invoice, 2), pay(&invoice, 3)];
+    for one in &paid {
+        world.mine(one, HEIGHT + 1);
+    }
+    world.step_at(HEIGHT + 1).await;
+    world.change("UPDATE payment SET value_zat = 9 WHERE value_zat = 2");
+    let done = world.step().await.unwrap();
+    let left: Vec<_> = done.left.iter().map(|left| left.txid).collect();
+    assert_eq!(left, [paid[1].txid]);
+    assert_eq!(world.reported(), ["other_amount transaction -1 - 1"]);
+    let missed = "SELECT value_zat || ' ' || missed FROM payment ORDER BY value_zat";
+    assert_eq!(world.texts(missed), ["1 0", "3 0", "9 1"]);
+}
+
+#[tokio::test]
+async fn payments_that_add_up_to_more_than_a_number_holds_are_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    for n in 1..=3 {
+        world.mine(&pay(&invoice, n), HEIGHT + 1);
+    }
+    world.step_at(HEIGHT + 1).await;
+    // Three of the largest amount that a row holds.
+    world.change("UPDATE payment SET value_zat = 9223372036854775807");
+    let more = pay(&invoice, AMOUNT);
+    world.mine(&more, HEIGHT + 2);
+    let done = world.step_at(HEIGHT + 9).await;
+    let listed = done.left.iter().find(|left| left.listed.is_some());
+    let Some(Left { txid, why, .. }) = listed else {
+        panic!("{:?}", done.left);
+    };
+    assert_eq!(*txid, more.txid);
+    assert!(matches!(why, Why::Check(CheckError::Sum(_))));
+    // It is not lost: the decided height waits below it.
+    assert_eq!(done.decided, Some(HEIGHT + 1));
+    assert_eq!(world.state(&invoice), State::Underpaid);
+    let reported = world.reported();
+    assert!(reported.contains(&"sum transaction -1 - -".to_owned()));
+}
+
+#[tokio::test]
+async fn an_amount_that_no_row_holds_is_reported_and_the_others_go_on() {
+    let mut world = world();
+    let (invoice, other) = (world.issue(0, HEIGHT), world.issue(1, HEIGHT));
+    // Together one over the largest amount that a row holds.
+    let half = || to(&invoice, 0, 0, 1 << 62);
+    let large = transaction(Pool::Paid, &[half(), half()]);
+    let paid = transaction(Pool::Paid, &[to(&other, 0, 1, AMOUNT)]);
+    world.mine(&large, HEIGHT + 1);
+    world.mine(&paid, HEIGHT + 2);
+    world.scan(HEIGHT + 10);
+    for _ in 0..2 {
+        let done = world.step().await.map_err(|error| error.to_string());
+        assert_eq!(done.map(|done| done.decided), Ok(Some(HEIGHT)));
+        assert_eq!(world.state(&other), State::Confirmed);
+        assert_eq!(world.state(&invoice), State::Created);
+        assert_eq!(world.reported(), ["sum transaction -1 - -"]);
+    }
+}
+
+#[tokio::test]
+async fn many_small_payments_do_not_keep_out_one_that_reaches_the_amount() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let most = u64::try_from(MAX_TRANSACTIONS).unwrap();
+    for n in 1..=most {
+        world.mine(&pay(&invoice, n), HEIGHT + 1);
+    }
+    world.step_at(HEIGHT + 1).await;
+    assert_eq!(world.payments().len(), MAX_TRANSACTIONS);
+    assert_eq!(world.state(&invoice), State::Underpaid);
+    let reported = world.reported();
+    assert!(matches!(&reported[..], [one] if one.starts_with("bound_reached transaction -1 ")));
+
+    world.mine(&pay(&invoice, most + 1), HEIGHT + 2);
+    world.mine(&pay(&invoice, AMOUNT), HEIGHT + 3);
+    let done = world.step_at(deep(HEIGHT + 3)).await;
+    assert!(done.left.is_empty());
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    assert_eq!(world.payments().len(), MAX_TRANSACTIONS + 1);
+    let over = format!("over_bound transaction -1 {} 1", most + 1);
+    assert_eq!(world.reported()[1..], [over]);
+}
+
+#[tokio::test]
+async fn a_transaction_is_read_again_when_the_wallet_gets_a_missing_account() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(2, HEIGHT));
+    let paid = [to(&one, 0, 0, AMOUNT), to(&two, 1, 0, AMOUNT)];
+    let paid = transaction(Pool::Paid, &paid);
+    world.mine(&paid, HEIGHT + 1);
+    let account = world.said.accounts.remove(&1).unwrap();
+    world.step_at(HEIGHT + 9).await;
+    assert_eq!(world.state(&one), State::Confirmed);
+    assert_eq!(world.state(&two), State::Created);
+    world.said.accounts.insert(1, account);
+    for applied in [1, 0] {
+        assert_eq!(world.step().await.unwrap().applied, applied);
+        assert_eq!(world.state(&two), State::Confirmed);
+    }
+}
+
+/// The service runs a step in a task.
+#[test]
+fn a_step_can_run_in_a_task() {
+    fn moves<T: Send>(_: &T) {}
+    let mut world: World = world();
+    let seen = look(&world.db, &TESTNET, &world.said).unwrap();
+    let round = Round {
+        now_ms: NOW_MS,
+        at_tip: true,
+        until: Instant::now(),
+        question: QUESTION_LIMIT,
+    };
+    moves(&step(&mut world.db, &TESTNET, &world.source, &seen, round));
+}

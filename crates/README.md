@@ -2,13 +2,32 @@
 
 | Directory | What it is for | State |
 |---|---|---|
-| `core` (`pay-core`) | what more than one crate needs: chain parameters, the invoice states, the settlement trait, the secret file loader and writer, the TLS provider, the checked data directory, the rate | written |
+| `core` (`pay-core`) | what more than one crate needs: chain parameters, the invoice states, the settlement trait, the secret file loader and writer, the TLS provider, the checked data directory, the rate, the memo of a payment | written |
 | `bsc-settle` | the settlement adapter for BNB Smart Chain; the only crate that may use EVM code | written |
-| `facilitator` | the service: invoices, verification, serve once, the payout queue | the command `check`, for the settler key, the BSC node and the contract; the database, merchants and issuing an invoice as a library, with no command or API yet |
-| `zcash-watch` | view-only Zcash scanning and memo reading | a library: the wallet database, the lightwalletd client, a sync step that checks blocks before they are scanned, viewing key files and reading what one transaction pays; nothing in the service calls it yet. See [`zcash-watch/README.md`](zcash-watch/README.md) |
+| `facilitator` | the service: invoices, verification, serve once, the payout queue | the command `check`, for the settler key, the BSC node and the contract; the database, merchants, issuing an invoice, and the watcher that syncs the wallet and moves invoices by what it found, as a library, with no command or API yet |
+| `zcash-watch` | view-only Zcash scanning and memo reading | a library: the wallet database, the lightwalletd client, a sync step that checks blocks before they are scanned, viewing key files and reading what one transaction pays; the watcher of `facilitator` calls it, and no command runs that yet. See [`zcash-watch/README.md`](zcash-watch/README.md) |
 | `merchant-client` | canonical bytes of the request digest and of the API MAC, and the decoder of the API key file | written; `merchant init` decodes the key with it |
 | `merchant` | the merchant command, with the reverse proxy `merchant serve` | `merchant init` writes the configuration and the key file (mode 0600; the key is read from standard input and never printed from there, and `merchant --help` names the arguments an error prints); `serve` is not written yet |
 | `verify-evidence` | checks a published payment against its settlement | prints "not implemented yet" |
+
+Known limits of the watcher in `facilitator`:
+
+- Only one watcher may run on a database at a time. The lock on the data directory refuses a second
+  process. Inside one process nothing refuses a second watcher: the command that starts it has to.
+- `CONFIRMED` rests on what one chain source answers. A payout needs a second source that says the same first.
+- While the source does not answer, the transactions the wallet lists can use the whole time of every step, and the
+  known payments are not read again. Before a loop runs the steps, a step has to ask first for what was asked for
+  longest ago, and to keep a part of its time for the known payments.
+- A review is read a last time in the step that ends its watch. When that step stops after it wrote the heights and
+  before this reading, no later step makes it and nothing is reported. The invoice stays `UNDER_REVIEW`. The loop
+  has to let a step end before it stops, and a crash there needs the operator.
+- A step that gets no usable chain tip changes nothing, so a stored `CONFIRMED` can be old. A payout may take an
+  invoice only from a step that ran to its end a short time ago.
+- When a step stops before it read the payments again, a payment that moved to a higher block, or left the chain,
+  still counts from where it was, and its invoice can stay `CONFIRMED`, until a step runs to its end. The same
+  condition for a payout covers it.
+- One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
+  Before a loop runs the steps, the operator needs a way to set such a transaction aside.
 
 `bsc-settle` is EVM-generic: its encoding, signing and calls hold nothing that only BSC has. Another EVM test
 network that takes legacy transactions and supports the `cancun` EVM version needs a new decision record and:

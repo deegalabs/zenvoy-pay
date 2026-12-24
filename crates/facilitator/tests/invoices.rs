@@ -378,8 +378,6 @@ fn the_terms_of_an_issued_invoice_cannot_be_changed() {
         let changed = raw.execute(&format!("UPDATE invoice SET {column} = {other}"), []);
         if column == "state" {
             assert_eq!(changed, Ok(1));
-            raw.execute("UPDATE invoice SET state = 'CREATED'", [])
-                .unwrap();
         } else {
             let refused = changed.unwrap_err().to_string();
             assert!(refused.contains("never change"), "{column}: {refused}");
@@ -388,9 +386,13 @@ fn the_terms_of_an_issued_invoice_cannot_be_changed() {
     let refused = raw.execute("DELETE FROM invoice", []).unwrap_err();
     assert!(refused.to_string().contains("never deleted"), "{refused}");
     drop(raw);
+    let moved = Invoice {
+        state: State::Expired,
+        ..issued
+    };
     assert_eq!(
-        invoice::by_nonce(&shop.db, &issued.nonce).unwrap(),
-        Some(issued)
+        invoice::by_nonce(&shop.db, &moved.nonce).unwrap(),
+        Some(moved)
     );
 }
 
@@ -726,8 +728,10 @@ fn a_row_that_was_damaged_is_not_read_as_an_invoice() {
         let mut shop = shop();
         let issued = shop.issue(1_000);
         let raw = shop.raw();
-        raw.execute_batch("DROP TRIGGER invoice_terms_are_fixed")
-            .unwrap();
+        raw.execute_batch(
+            "DROP TRIGGER invoice_terms_are_fixed; DROP TRIGGER invoice_state_moves_forward",
+        )
+        .unwrap();
         assert_eq!(raw.execute(damage, []), Ok(1), "{damage}");
         drop(raw);
         let read = invoice::by_nonce(&shop.db, &issued.nonce);
@@ -740,8 +744,7 @@ fn a_row_that_was_damaged_is_not_read_as_an_invoice() {
 
 /// The rules the schema itself keeps, for a connection with the settings of the service. (One that
 /// leaves recursive triggers off can still replace a row: the schema cannot refuse that.)
-/// The names of the states are not among them: they have one owner, `pay_core::invoice::State`, and a
-/// row with another name is refused when it is read.
+/// The states and their moves are tested in `db.rs`, against `pay_core::invoice::State`.
 #[test]
 fn the_schema_refuses_rows_that_break_its_rules() {
     let mut shop = shop();
@@ -808,6 +811,7 @@ fn the_schema_refuses_rows_that_break_its_rules() {
         ("amount_zat = 'ten'", "cannot store"),
         ("nonce = 5", "CHECK"),
         ("payout_amount = NULL", "NOT NULL"),
+        ("state = 'SEEN'", "starts as CREATED"),
     ];
     for (change, why) in refused {
         let Err(error) = copy(change) else {

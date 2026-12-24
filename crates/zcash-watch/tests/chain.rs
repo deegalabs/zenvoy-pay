@@ -18,7 +18,7 @@ use zcash_client_sqlite::{util::SystemClock, WalletDb};
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters, TEST_NETWORK};
 use zcash_watch::{
-    check, AccountKeys, Detected, Flaw, Wallet, WalletError, WalletScan, MAX_REWIND,
+    check, AccountKeys, Detected, Flaw, Wallet, WalletError, WalletScan, MAX_REWIND, WALLET_FILE,
 };
 
 fn pay(seed: u8) -> TestTransaction {
@@ -593,6 +593,75 @@ fn an_import_that_differs_from_a_held_block_is_refused() {
     }
     let start = born(&chain, low + 1);
     wallet.import(1, &key(2), &start).unwrap();
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(chain.last()));
+}
+
+/// The older trees are compared as the payment tree is. Each state here differs in one thing: in
+/// the size of one tree at a block whose roots are not kept any more, or in the root of one tree of
+/// the same size.
+#[test]
+fn an_import_with_one_other_older_tree_is_refused() {
+    let older = transaction(
+        Pool::Older,
+        &[Transfer {
+            owner: 9,
+            sender: None,
+            receiver: key(9).address(0).unwrap().receiver,
+            value_zat: 1_000,
+            memo: memo("test"),
+        }],
+    );
+    let each = [&older];
+    let contents: Vec<&[&TestTransaction]> = vec![&each; 130];
+    let bare = blocks(HEIGHT, &contents).apart();
+    let chain = bare.clone().with_oldest(1);
+    let (_tmp, _dir, mut wallet) = wallet();
+    scan(&mut wallet, &chain);
+    let (low, high) = (HEIGHT + 9, HEIGHT + 99);
+
+    let less = chain.state_at(low - 1);
+    let mut sapling_size = chain.state_at(low);
+    sapling_size.sapling_tree = less.sapling_tree;
+    let mut orchard_size = chain.state_at(low);
+    orchard_size.orchard_tree = less.orchard_tree;
+    let mut sapling_root = chain.state_at(high);
+    sapling_root.sapling_tree = bare.with_oldest(2).state_at(high).sapling_tree;
+    for (what, at, state) in [
+        ("sapling size", low, sapling_size),
+        ("orchard size", low, orchard_size),
+        ("sapling root", high, sapling_root),
+    ] {
+        let start = AccountBirthday::from_parts(state.to_chain_state().unwrap(), None);
+        let refused = wallet.import(1, &key(2), &start);
+        assert!(
+            matches!(refused, Err(WalletError::NoteTree(height)) if height == at),
+            "{what}: {refused:?}"
+        );
+    }
+    // The states without a difference are taken.
+    for (account, seed, at) in [(1, 2, high), (2, 3, low)] {
+        let start = born(&chain, at + 1);
+        wallet.import(account, &key(seed), &start).unwrap();
+    }
+}
+
+/// Only blocks that do not agree with what the wallet keeps are a conflict. A database that another
+/// connection holds is not: the same blocks are scanned when it is free again.
+#[test]
+fn a_database_that_is_held_is_not_a_conflict() {
+    let chain = blocks(HEIGHT, &[&[&pay(1)], &[&pay(1)]]).apart();
+    let (_tmp, dir, mut wallet) = wallet();
+    let next = next(&mut wallet, &chain, 1);
+    let holder = rusqlite::Connection::open(dir.file(WALLET_FILE).unwrap()).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let refused = wallet.scan(&next);
+    assert!(
+        matches!(refused, Err(WalletError::Library("scan"))),
+        "{refused:?}"
+    );
+    assert_eq!(wallet.fully_scanned().unwrap(), None);
+    holder.execute_batch("ROLLBACK").unwrap();
     scan(&mut wallet, &chain);
     assert_eq!(wallet.fully_scanned().unwrap(), Some(chain.last()));
 }

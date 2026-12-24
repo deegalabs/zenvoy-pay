@@ -9,5 +9,5 @@
   `digest.json` holds the request digest of section 2.7 and `mac.json` the MAC of a merchant request of
   section 2.8.
   `memo.json` holds the memo of section 2.3 of
-  `v1.md` and the nonces that a client accepts (section 2.2). Until the facilitator reads memos, only the pay page's tests read it.
+  `v1.md` and the nonces that a client accepts (section 2.2).
 - `abi/`: ABI of the settlement contract, the single source for the Rust side.

@@ -2,6 +2,7 @@
 
 pub mod datadir;
 pub mod invoice;
+pub mod memo;
 pub mod params;
 pub mod rate;
 pub mod secrets;

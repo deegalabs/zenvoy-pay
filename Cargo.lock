@@ -811,13 +811,21 @@ dependencies = [
  "bsc-settle",
  "clap",
  "hex",
+ "orchard",
  "pay-core",
+ "prost",
  "rand 0.10.5",
  "rusqlite",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
+ "zcash-watch",
+ "zcash_client_backend",
+ "zcash_keys",
+ "zcash_primitives",
+ "zcash_protocol",
+ "zip32",
 ]
 
 [[package]]

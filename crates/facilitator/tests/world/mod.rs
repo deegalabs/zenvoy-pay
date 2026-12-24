@@ -1,0 +1,385 @@
+//! Merchants with real addresses, a wallet that says what a test sets, and a source that answers as
+//! a test sets. No network, and every key is made in the test.
+
+#![allow(dead_code, clippy::unwrap_used)]
+
+#[path = "../../../zcash-watch/tests/support/mod.rs"]
+pub mod support;
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bsc_settle::fake::FakeSettlement;
+use bsc_settle::ChainId;
+use facilitator::db::{Db, FILE};
+use facilitator::invoice::{self, Invoice, IssuedAt, NewInvoice};
+use facilitator::merchant::{self, MerchantId, NewMerchant};
+use facilitator::sync::QUESTION_LIMIT;
+use facilitator::watch::{look, step, Birthdays, Outcome, Round, StepError};
+use pay_core::datadir::DataDir;
+use pay_core::invoice::State;
+use pay_core::memo;
+use pay_core::params::TESTNET;
+use rand::rngs::SysRng;
+use rusqlite::Connection;
+use support::{blocks, data_dir, key, transaction, Feed, Pool, TestTransaction, Transfer, HEIGHT};
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+use zcash_client_backend::proto::compact_formats::CompactBlock;
+use zcash_client_backend::proto::service::TreeState;
+use zcash_watch::{
+    AccountKeys, BlockFeed, ChainSource, Detected, Found, Place, SourceError, ViewingKey,
+    WalletError, WalletScan,
+};
+
+pub const AMOUNT: u64 = 1_000_000;
+pub const NOW_MS: i64 = 1_800_000_000_000;
+
+type Answer = Result<Option<Found>, SourceError>;
+
+/// A server: the blocks of a [`Feed`], and one answer for each transaction.
+pub struct Source {
+    pub feed: Feed,
+    /// Another server, once a test sets it.
+    pub next: Mutex<Option<Arc<Feed>>>,
+    pub answers: Mutex<HashMap<[u8; 32], Answer>>,
+    /// The transactions that were asked for.
+    pub asked: Mutex<Vec<[u8; 32]>>,
+    /// A transaction that is never answered.
+    pub silent: Mutex<Option<[u8; 32]>>,
+    /// A block that is in no answer.
+    pub missing: Option<u32>,
+    /// Each question for the tip takes one of these.
+    pub open: Semaphore,
+    /// Whether the next question for the tip ends in a panic.
+    pub panics: Mutex<bool>,
+}
+
+impl Source {
+    pub fn of(feed: Feed) -> Self {
+        Self {
+            feed,
+            next: Mutex::default(),
+            answers: Mutex::default(),
+            asked: Mutex::default(),
+            silent: Mutex::default(),
+            missing: None,
+            open: Semaphore::new(1_000_000),
+            panics: Mutex::new(false),
+        }
+    }
+
+    fn next(&self) -> Option<Arc<Feed>> {
+        self.next.lock().unwrap().clone()
+    }
+
+    pub fn answer(&self, txid: [u8; 32], answer: Answer) {
+        self.answers.lock().unwrap().insert(txid, answer);
+    }
+
+    pub fn place(&self, transaction: &TestTransaction, place: Place) {
+        let bytes = transaction.bytes.clone();
+        self.answer(transaction.txid, Ok(Some(Found { bytes, place })));
+    }
+
+    /// What was asked since the last call.
+    pub fn take_asked(&self) -> Vec<[u8; 32]> {
+        std::mem::take(&mut self.asked.lock().unwrap())
+    }
+}
+
+impl ChainSource for Source {
+    async fn tip(&self) -> Result<u32, SourceError> {
+        self.open.acquire().await.unwrap().forget();
+        assert!(!std::mem::take(&mut *self.panics.lock().unwrap()));
+        match self.next() {
+            Some(feed) => feed.tip().await,
+            None => self.feed.tip().await,
+        }
+    }
+
+    async fn transaction(&self, txid: &[u8; 32]) -> Answer {
+        self.asked.lock().unwrap().push(*txid);
+        let silent = *self.silent.lock().unwrap() == Some(*txid);
+        if silent {
+            std::future::pending::<()>().await;
+        }
+        let answer = self.answers.lock().unwrap().get(txid).cloned();
+        answer.unwrap_or(Ok(None))
+    }
+
+    async fn mempool(&self) -> Result<Vec<[u8; 32]>, SourceError> {
+        Ok(Vec::new())
+    }
+}
+
+impl BlockFeed for Source {
+    async fn blocks(&self, heights: RangeInclusive<u32>) -> Result<Vec<CompactBlock>, SourceError> {
+        if self.missing.is_some_and(|height| heights.contains(&height)) {
+            return Err(SourceError::Unavailable);
+        }
+        match self.next() {
+            Some(feed) => feed.blocks(heights).await,
+            None => self.feed.blocks(heights).await,
+        }
+    }
+
+    async fn tree_state(&self, height: u32) -> Result<TreeState, SourceError> {
+        match self.next() {
+            Some(feed) => feed.tree_state(height).await,
+            None => self.feed.tree_state(height).await,
+        }
+    }
+
+    async fn hashes(
+        &self,
+        heights: RangeInclusive<u32>,
+    ) -> Result<Vec<(u32, [u8; 32])>, SourceError> {
+        match self.next() {
+            Some(feed) => feed.hashes(heights).await,
+            None => self.feed.hashes(heights).await,
+        }
+    }
+}
+
+/// A wallet that says what the test sets.
+#[derive(Default)]
+pub struct Said {
+    pub scanned: Option<u32>,
+    pub listed: Vec<Detected>,
+    /// The seed of the key and the birthday of each account.
+    pub accounts: BTreeMap<u32, (u8, u32)>,
+}
+
+impl WalletScan for Said {
+    fn fully_scanned(&self) -> Result<Option<u32>, WalletError> {
+        Ok(self.scanned)
+    }
+
+    fn detected_since(&self, cursor: u32) -> Result<Vec<Detected>, WalletError> {
+        let mut listed = self.listed.clone();
+        listed.retain(|item| item.height > cursor);
+        listed.sort_by_key(|item| (item.height, item.txid));
+        Ok(listed)
+    }
+}
+
+impl AccountKeys for Said {
+    fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError> {
+        Ok(self.accounts.get(&account).map(|(seed, _)| key(*seed)))
+    }
+}
+
+impl Birthdays for Said {
+    fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError> {
+        Ok(self.accounts.get(&account).map(|(_, birthday)| *birthday))
+    }
+}
+
+/// The seed of the key of `account`, and the receiver of the merchant at `position` of it.
+pub fn receiver(account: u32, position: u32) -> [u8; 43] {
+    key(seed(account)).address(position).unwrap().receiver
+}
+
+pub fn seed(account: u32) -> u8 {
+    u8::try_from(account).unwrap() + 1
+}
+
+pub struct World {
+    pub tmp: tempfile::TempDir,
+    pub dir: Arc<DataDir>,
+    pub db: Db,
+    pub said: Said,
+    pub source: Source,
+    /// Two of the account 0, and one of the account 1.
+    pub merchants: [MerchantId; 3],
+    pub at_tip: bool,
+    pub limit: Duration,
+    /// How long one answer may take.
+    pub question: Duration,
+}
+
+/// Three merchants of two accounts that are scanned from [`HEIGHT`] on, with nothing found yet.
+pub fn world() -> World {
+    let (tmp, dir) = data_dir();
+    let db = Db::open(&dir).unwrap();
+    let register = |n: u8, account: u32, position: u32| {
+        let address = key(seed(account)).address(position).unwrap();
+        let new = NewMerchant {
+            key_id: format!("shop-{n}"),
+            account,
+            diversifier_index: position,
+            address: address.text,
+            receiver: address.receiver,
+            payee: "0x00000000000000000000000000000000000A11cE".to_owned(),
+            open_cap: 10,
+            daily_count_cap: 100,
+            daily_value_cap_zat: 50_000_000,
+        };
+        merchant::register::<FakeSettlement>(&db, &TESTNET, &new, 0).unwrap()
+    };
+    let merchants = [register(1, 0, 0), register(2, 0, 1), register(3, 1, 0)];
+    let source = Source::of(Feed::of(&blocks(HEIGHT, &[&[]])));
+    let accounts = BTreeMap::from([(0, (seed(0), HEIGHT)), (1, (seed(1), HEIGHT))]);
+    World {
+        tmp,
+        dir,
+        db,
+        said: Said {
+            scanned: Some(HEIGHT),
+            listed: Vec::new(),
+            accounts,
+        },
+        source,
+        merchants,
+        at_tip: true,
+        limit: Duration::from_secs(60),
+        question: QUESTION_LIMIT,
+    }
+}
+
+impl World {
+    /// An invoice of merchant `index`, issued at `height`.
+    pub fn issue(&mut self, index: usize, height: u32) -> Invoice {
+        let id = ChainId::new(TESTNET.settlement.chain_id).unwrap();
+        let contract = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
+        let chain = FakeSettlement::new(id, contract.parse().unwrap(), 100);
+        let at = IssuedAt { height, now_ms: 0 };
+        let new = NewInvoice {
+            merchant: self.merchants[index],
+            request_digest: [7; 32],
+            amount_zat: AMOUNT,
+        };
+        invoice::issue(&mut self.db, &TESTNET, &chain, &mut SysRng, at, &new).unwrap()
+    }
+
+    /// The wallet lists the transaction in the block `height`, and the source says the same.
+    pub fn mine(&mut self, transaction: &TestTransaction, height: u32) {
+        self.list(transaction, height);
+        self.source.place(transaction, Place::Mined(height));
+    }
+
+    pub fn list(&mut self, transaction: &TestTransaction, height: u32) {
+        let txid = transaction.txid;
+        self.said.listed.retain(|item| item.txid != txid);
+        self.said.listed.push(Detected { txid, height });
+    }
+
+    /// The wallet scanned up to `height`, which is the tip.
+    pub fn scan(&mut self, height: u32) {
+        self.said.scanned = Some(height);
+        self.source.feed.tip = height;
+    }
+
+    fn round(&self) -> Round {
+        Round {
+            now_ms: NOW_MS,
+            at_tip: self.at_tip,
+            until: Instant::now() + self.limit,
+            question: self.question,
+        }
+    }
+
+    pub async fn step(&mut self) -> Result<Outcome, StepError> {
+        let seen = look(&self.db, &TESTNET, &self.said)?;
+        let round = self.round();
+        step(&mut self.db, &TESTNET, &self.source, &seen, round).await
+    }
+
+    /// A step that is dropped while it waits for the answer about `txid`, which never comes.
+    pub async fn cut_step(&mut self, txid: [u8; 32]) {
+        *self.source.silent.lock().unwrap() = Some(txid);
+        self.source.take_asked();
+        let seen = look(&self.db, &TESTNET, &self.said).unwrap();
+        let round = self.round();
+        let source = &self.source;
+        let asked = async {
+            while !source.asked.lock().unwrap().contains(&txid) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            done = step(&mut self.db, &TESTNET, source, &seen, round) => panic!("{done:?}"),
+            () = asked => {}
+        }
+        *source.silent.lock().unwrap() = None;
+    }
+
+    /// [`World::scan`] to `height` and one step.
+    pub async fn step_at(&mut self, height: u32) -> Outcome {
+        self.scan(height);
+        self.step().await.unwrap()
+    }
+
+    pub fn state(&self, invoice: &Invoice) -> State {
+        let stored = invoice::by_nonce(&self.db, &invoice.nonce).unwrap();
+        stored.unwrap().state
+    }
+
+    /// The id of the row of the invoice.
+    pub fn id(&self, invoice: &Invoice) -> i64 {
+        let raw = Connection::open(self.tmp.path().join(FILE)).unwrap();
+        let sql = "SELECT id FROM invoice WHERE nonce = ?1";
+        let id = raw.query_row(sql, [&invoice.nonce], |row| row.get(0));
+        id.unwrap()
+    }
+
+    pub fn change(&self, sql: &str) {
+        let raw = Connection::open(self.tmp.path().join(FILE)).unwrap();
+        raw.execute(sql, []).unwrap();
+    }
+
+    pub fn texts(&self, sql: &str) -> Vec<String> {
+        let raw = Connection::open(self.tmp.path().join(FILE)).unwrap();
+        let mut statement = raw.prepare(sql).unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// Reason, pool, position, amount and merchant of each report.
+    pub fn reported(&self) -> Vec<String> {
+        self.texts(
+            "SELECT reason || ' ' || pool || ' ' || action || ' ' || ifnull(value_zat, '-') || ' ' \
+            || ifnull(merchant_id, '-') FROM reported LEFT JOIN invoice i ON i.id = invoice_id \
+            ORDER BY reported.id",
+        )
+    }
+
+    /// Place and height of each stored payment.
+    pub fn payments(&self) -> Vec<String> {
+        self.texts(
+            "SELECT place || ' ' || ifnull(mined_height, '-') || ' ' || value_zat \
+            FROM payment ORDER BY id",
+        )
+    }
+
+    /// The scanned height, the decided height and the tip, as they are stored.
+    pub fn stored(&self) -> String {
+        let sql = "SELECT ifnull(scanned_height, '-') || ' ' || ifnull(decided_height, '-') \
+            || ' ' || ifnull(tip, '-') FROM scan";
+        self.texts(sql).remove(0)
+    }
+}
+
+/// An output with the memo of `invoice` to the merchant at `position` of `account`.
+pub fn to(invoice: &Invoice, account: u32, position: u32, value_zat: u64) -> Transfer {
+    let text = memo::for_nonce(&invoice.nonce).unwrap();
+    transfer(&text, account, position, value_zat)
+}
+
+pub fn transfer(text: &str, account: u32, position: u32, value_zat: u64) -> Transfer {
+    Transfer {
+        owner: seed(account),
+        sender: None,
+        receiver: receiver(account, position),
+        value_zat,
+        memo: support::memo(text),
+    }
+}
+
+/// A transaction that pays `value_zat` to an invoice of the first merchant.
+pub fn pay(invoice: &Invoice, value_zat: u64) -> TestTransaction {
+    transaction(Pool::Paid, &[to(invoice, 0, 0, value_zat)])
+}
