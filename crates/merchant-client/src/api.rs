@@ -46,7 +46,8 @@ pub struct Unreadable;
 
 /// Reads a body of the API from the bytes that arrived, once. Both sides read through here,
 /// and from the bytes: read through a generic JSON value first, the last of two equal fields
-/// would win where here both are refused.
+/// that this section names would win where here both are refused. A field that is passed over is
+/// passed over as often as it comes.
 ///
 /// No body of the API holds a list, and one that does is refused. Without that, a list of the
 /// values in order would be read as the body they belong to: a second spelling of the same
