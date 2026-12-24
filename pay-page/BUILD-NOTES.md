@@ -8,6 +8,7 @@ This section replaces what the older rounds below say about eight states, a tran
 - At the cutoff the page withdraws payment and keeps polling. Only the facilitator reports a final state.
 - UNDER_REVIEW and PAYOUT_MISMATCH have views. The first shows the reason, the transaction ids and the amount received.
 - `test/vectors.test.ts` reads the deadline, memo and invoice key vectors that the Rust and contract tests use.
+- `npm test` checks locked dependencies for MIT or Apache-2.0 licences offline. `npm run audit:deps` runs `npm audit --audit-level=high` and requires registry access.
 
 ## Production bundle size
 

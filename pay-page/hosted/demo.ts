@@ -2,9 +2,8 @@ import { states, type InvoiceSource } from "../core/invoice-source.ts";
 import type { CheckoutOptions, ZenvoyCheckout } from "../ui/checkout.ts";
 import { recovery } from "../ui/recovery.ts";
 import { encodeQr } from "../ui/qr.ts";
-import { noirWallet } from "../wallets/noir.ts";
+import { noirWallet, paymentUri, zip321Wallet } from "../wallets/index.ts";
 import { WalletError } from "../wallets/types.ts";
-import { paymentUri, zip321Wallet } from "../wallets/zip321.ts";
 import { FakeInvoiceSource, sampleAddress, sampleNonce } from "./fake-source.ts";
 
 const exceptions = ["DECLINED", "UNKNOWN", "MISSING_WALLET", "WRONG_NETWORK", "NO_HANDLER"] as const;

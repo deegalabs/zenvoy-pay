@@ -17,6 +17,8 @@ npm run test:qr
 python3 -m http.server 8080 --bind 127.0.0.1 --directory hosted
 ```
 
+`npm test` checks dependency licences offline. With registry access, run `npm run audit:deps` to check for vulnerabilities. High and critical findings fail the audit.
+
 The build writes `assets/main.js` for `hosted/demo.html` and `assets/production.js` for both disabled entry pages. Only named demo scenarios affect the simulation. Query parameters cannot override the recipient, nonce, amount, network or explorer.
 
 - Open `/demo.html?state=UNDERPAID` for the balance or `/demo.html?state=SETTLED` for the sample receipt. Other invoice states are `CREATED`, `SEEN`, `CONFIRMED`, `UNDER_REVIEW`, `SETTLING`, `FAILED_PAYOUT`, `PAYOUT_MISMATCH` and `EXPIRED`.
