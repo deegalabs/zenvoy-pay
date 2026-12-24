@@ -315,13 +315,10 @@ macro_rules! reasons {
 }
 
 reasons! {
-    /// No invoice of this merchant has this nonce. A nonce of another merchant gets this answer
-    /// too (rule F5).
-    UnknownNonce = "unknown-nonce",
-    /// The nonce is past its lifetime (rule V1).
-    Expired = "expired",
-    /// The invoice was issued for another request (rule V2).
-    AnotherRequest = "another-request",
+    /// The caller has no valid nonce for this request: the nonce is not one of this merchant's
+    /// invoices, is past its lifetime, or was issued for another request (rules V1, V2 and F5).
+    /// One answer for all of them, so that it tells nobody which of them is true.
+    NoValidNonce = "no-valid-nonce",
     /// A payment was found that cannot settle the invoice as it is. The payer contacts the
     /// merchant.
     UnderReview = "under-review",

@@ -133,9 +133,9 @@ fn each_body_of_the_api_is_written_as_the_spec_shows_it() {
         ),
         (
             VerifyAnswer::Refused {
-                reason: Reason::AnotherRequest,
+                reason: Reason::NoValidNonce,
             },
-            json!({ "result": "refused", "reason": "another-request" }),
+            json!({ "result": "refused", "reason": "no-valid-nonce" }),
         ),
     ];
     for (answer, text) in answers {
