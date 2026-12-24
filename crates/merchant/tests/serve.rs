@@ -931,6 +931,39 @@ fn a_connection_past_its_time_still_gets_the_answer_in_progress() {
 }
 
 #[test]
+fn a_paid_answer_arrives_whole_on_a_connection_past_its_time() {
+    // A large answer taken at once, and a smaller one, which the system holds whole, taken only
+    // after the proxy has stopped reading.
+    for (size, wait) in [(4 * 1024 * 1024, 0), (1024 * 1024, 4)] {
+        let proxy = Proxy::with("connection_timeout_ms = 300", ROUTES);
+        *proxy.upstream.reply.lock().unwrap() = Reply::of(200, &vec![b'a'; size]);
+        slow_verify(&proxy, 1000);
+        let proof = support::proof();
+        let request = format!("GET /paid HTTP/1.1\r\nHost: {HOST}\r\n{proof}\r\n\r\n");
+        let mut stream = connect(proxy.address, request.as_bytes());
+        proxy.facilitator.wait(1);
+        // A request more, sent while the first is in progress.
+        let second = format!("GET /nothing HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+        stream.write_all(second.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_secs(wait));
+        let answer = read_all(stream);
+        assert_eq!(status_of(&answer), "HTTP/1.1 200");
+        let head = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert_eq!(answer.len() - head - 4, size, "read after {wait}s");
+    }
+}
+
+#[test]
+fn a_client_that_never_closes_gives_its_place_back() {
+    let proxy = Proxy::with("max_connections = 1", ROUTES);
+    // Answered and closed by the proxy, and kept open by the client.
+    let _first = connect(proxy.address, &raw("GET", "/paid", &[], b""));
+    let started = Instant::now();
+    assert_eq!(proxy.get("/paid", &[]).status, 402);
+    assert!(started.elapsed() < Duration::from_secs(6));
+}
+
+#[test]
 fn a_start_with_too_few_open_files_is_refused() {
     let text = config_text(FACILITATOR, UPSTREAM, "", ROUTES);
     let (_dir, config) = configured(&text);

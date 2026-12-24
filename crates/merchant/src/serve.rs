@@ -31,6 +31,7 @@ use pay_core::{folders, params};
 use rustix::process::getrlimit;
 use rustix::process::Resource;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -46,6 +47,8 @@ const MAX_PROOF: usize = 4096;
 /// The files the process needs beside its connections: standard streams, the listener, the
 /// runtime, the connections kept to the facilitator and name lookups.
 const SPARE_FILES: u64 = 32;
+/// How long what a client still sends is read, once its connection is closed.
+const LINGER: Duration = Duration::from_secs(2);
 
 const PAYMENT_SIGNATURE: &str = "payment-signature";
 const PAYMENT_REQUIRED: &str = "payment-required";
@@ -239,32 +242,48 @@ async fn accept(proxy: Arc<Proxy>) -> Result<()> {
         let proxy = proxy.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            let stream = Deadlined::new(stream, proxy.config.write_timeout);
+            let mut stream = Deadlined::new(stream, proxy.config.write_timeout);
             let header_timeout = proxy.config.header_timeout;
             let life = proxy.config.connection_timeout;
             let service = service_fn(move |request| {
                 let proxy = proxy.clone();
                 async move { Ok::<_, Infallible>(proxy.handle(request).await) }
             });
-            let connection = hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(header_timeout)
-                .max_buf_size(MAX_HEAD)
-                // A client may close its write side and still wait for what it paid for.
-                .half_close(true)
-                .serve_connection(TokioIo::new(stream), service);
-            let mut connection = std::pin::pin!(connection);
-            // What goes wrong on a client's connection is the client's to see.
-            if tokio::time::timeout(life, connection.as_mut())
-                .await
-                .is_err()
             {
-                // The request in progress is answered, and no other is read.
-                connection.as_mut().graceful_shutdown();
-                let _ = connection.await;
+                let connection = hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_timeout)
+                    .max_buf_size(MAX_HEAD)
+                    // A client may close its write side and still wait for what it paid for.
+                    .half_close(true)
+                    // Lent, so that it is still open when the connection is done with.
+                    .serve_connection(TokioIo::new(&mut stream), service);
+                let mut connection = std::pin::pin!(connection);
+                // What goes wrong on a client's connection is the client's to see.
+                if tokio::time::timeout(life, connection.as_mut())
+                    .await
+                    .is_err()
+                {
+                    // The request in progress is answered, and no other is read.
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
             }
+            close(stream).await;
         });
     }
+}
+
+/// Closes a connection in two steps, so that the answer sent on it arrives whole: the client is
+/// told that it is over, and what it still sends is read before the socket is let go.
+async fn close<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
+    let rest = async {
+        // Done already, as a rule, by the server of the connection.
+        let _ = stream.shutdown().await;
+        let mut unread = [0; 1024];
+        while stream.read(&mut unread).await.is_ok_and(|n| n > 0) {}
+    };
+    let _ = tokio::time::timeout(LINGER, rest).await;
 }
 
 /// How many clients to hold at once: what is configured, or as many as the limit of open files

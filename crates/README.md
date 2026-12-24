@@ -72,6 +72,10 @@ Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight 
 - `connection_timeout_ms` is how long a connection takes new requests. After it, the request in progress is
   answered and the connection closed, so a client that keeps asking does not keep its place among
   `max_connections`. A client can still open new ones: limit connections per client in front of the proxy.
+- After the proxy has closed a connection it reads and discards what the client still sends, for 2 s, and the
+  connection keeps its place until then or until the client closes it. A paid answer is cut short, with the
+  payment spent, if the client does not take it within `write_timeout_ms`, or if it sends more on that
+  connection after those 2 s and before it has the whole answer.
 
 Who can change the configuration or the key file decides where your money goes. Neither group nor others may
 write the configuration, it must belong to root or to the user running the proxy, and every folder on the way
