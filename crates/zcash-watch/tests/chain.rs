@@ -18,7 +18,7 @@ use zcash_client_sqlite::{util::SystemClock, WalletDb};
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters, TEST_NETWORK};
 use zcash_watch::{
-    check, AccountKeys, Detected, Flaw, Wallet, WalletError, WalletScan, MAX_REWIND,
+    check, AccountKeys, Detected, Flaw, Wallet, WalletError, WalletScan, MAX_REWIND, WALLET_FILE,
 };
 
 fn pay(seed: u8) -> TestTransaction {
@@ -593,6 +593,26 @@ fn an_import_that_differs_from_a_held_block_is_refused() {
     }
     let start = born(&chain, low + 1);
     wallet.import(1, &key(2), &start).unwrap();
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(chain.last()));
+}
+
+/// Only blocks that do not agree with what the wallet keeps are a conflict. A database that another
+/// connection holds is not: the same blocks are scanned when it is free again.
+#[test]
+fn a_database_that_is_held_is_not_a_conflict() {
+    let chain = blocks(HEIGHT, &[&[&pay(1)], &[&pay(1)]]).apart();
+    let (_tmp, dir, mut wallet) = wallet();
+    let next = next(&mut wallet, &chain, 1);
+    let holder = rusqlite::Connection::open(dir.file(WALLET_FILE).unwrap()).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let refused = wallet.scan(&next);
+    assert!(
+        matches!(refused, Err(WalletError::Library("scan"))),
+        "{refused:?}"
+    );
+    assert_eq!(wallet.fully_scanned().unwrap(), None);
+    holder.execute_batch("ROLLBACK").unwrap();
     scan(&mut wallet, &chain);
     assert_eq!(wallet.fully_scanned().unwrap(), Some(chain.last()));
 }
