@@ -85,6 +85,9 @@ What you must know before you run it:
   invoice, and the facilitator limits how many invoices a merchant has open and issues in a day. Anyone who
   sends such requests can use them up, and then no buyer gets one until invoices close or the day ends.
   `max_invoices_per_second` slows this down and does not prevent it: limit clients in front of the proxy.
+- **The cap on payment checks is shared by everyone.** `max_verifies_per_second` counts every request with a
+  proof, made up or not, so anyone who sends enough of them makes buyers get 503. Nothing is spent and a buyer
+  can try again. Limit clients in front of the proxy.
 - **Your server takes the method and the path from the request line only.** A server or framework that lets a
   header, a query parameter or a body field replace them (method override, URL rewrite) serves another route
   than the one that was paid for.
