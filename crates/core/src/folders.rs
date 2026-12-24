@@ -188,6 +188,30 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_reached_through_a_link_is_checked_as_any_other() {
+        let top = tempfile::tempdir().unwrap();
+        let top = top.path().canonicalize().unwrap();
+        let private = folder(&top, "private", 0o700);
+        let open = folder(&top, "open", 0o777);
+        std::os::unix::fs::symlink(&open, private.join("keys")).unwrap();
+        let through = private.join("keys").join("file");
+        let created = crate::secrets::create(&through, b"x");
+        for found in [checked(&through), followed(&through)] {
+            match found {
+                Err(FolderError::Writable(at, _)) => assert_eq!(at, open),
+                other => panic!("{other:?}"),
+            }
+        }
+        match created {
+            Err(crate::secrets::SecretError::Folder(FolderError::Writable(at, _))) => {
+                assert_eq!(at, open);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!open.join("file").exists());
+    }
+
+    #[test]
     fn a_link_of_another_user_is_refused_even_where_only_its_owner_can_move_it() {
         // Directly in /tmp, which root owns and is sticky.
         let at = tempfile::Builder::new()

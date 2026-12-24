@@ -981,6 +981,11 @@ fn serve_refuses_a_configuration_others_may_change() {
     let linked = moved.replace("/open/api.key", "/shared/keys/api.key");
     std::fs::write(&config, linked).unwrap();
     refused_file(&config, "others may rename");
+
+    // The reverse: a link in a private folder into a folder others may change.
+    set_mode(&shared, 0o700);
+    set_mode(&open, 0o777);
+    refused_file(&config, "others may rename");
 }
 
 #[test]
