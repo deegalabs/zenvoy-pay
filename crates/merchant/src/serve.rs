@@ -32,7 +32,7 @@ use rustix::process::getrlimit;
 use rustix::process::Resource;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use self::config::{Config, Route};
 use self::deadline::Deadlined;
@@ -67,6 +67,8 @@ struct Proxy {
     facilitator: Facilitator,
     upstream: Upstream,
     in_flight: Arc<Semaphore>,
+    /// One permit for each byte of body held, from its arrival until its request is done with.
+    body_bytes: Arc<Semaphore>,
     invoices: PerSecond,
     verifies: PerSecond,
 }
@@ -127,7 +129,12 @@ struct Received {
     target: String,
     headers: HeaderMap,
     body: Bytes,
+    /// The share of `Proxy::body_bytes` the body holds, given back with it.
+    _held: OwnedSemaphorePermit,
 }
+
+/// Why a body was not taken: the status and the text of the answer.
+type Refused = (StatusCode, &'static str);
 
 /// Serves until the process is stopped.
 pub fn run(config: &Path) -> Result<()> {
@@ -162,7 +169,11 @@ pub fn run(config: &Path) -> Result<()> {
         .enable_all()
         .build()
         .context("the runtime")?;
+    // As many bytes as the requests in flight could hold if each took the largest body.
+    let largest = config.routes.iter().map(|r| r.max_body_bytes).max();
+    let budget = largest.unwrap_or(0).saturating_mul(config.max_in_flight);
     let proxy = Arc::new(Proxy {
+        body_bytes: Arc::new(Semaphore::new(budget.min(Semaphore::MAX_PERMITS))),
         in_flight: Arc::new(Semaphore::new(config.max_in_flight)),
         invoices: PerSecond::new(config.max_invoices_per_second),
         verifies: PerSecond::new(config.max_verifies_per_second),
@@ -247,9 +258,9 @@ impl Proxy {
         };
         line.route = Some(index);
         let route = &self.config.routes[index];
-        let body = match self.read(body, route.max_body_bytes).await {
-            Ok(body) => body,
-            Err(status) => return self.finish(line, text(status, "the body is refused\n")),
+        let (body, held) = match self.read(body, route.max_body_bytes).await {
+            Ok(read) => read,
+            Err((status, why)) => return self.finish(line, text(status, why)),
         };
         let received = Received {
             method: head.method,
@@ -257,6 +268,7 @@ impl Proxy {
             target,
             headers: head.headers,
             body,
+            _held: held,
         };
         let Ok(request_digest) = digest(&received, route.body_in_digest) else {
             return self.finish(
@@ -353,17 +365,41 @@ impl Proxy {
         Ok((host, target.to_owned()))
     }
 
-    /// The whole body, up to the limit of the route.
-    async fn read(&self, body: Incoming, limit: usize) -> Result<Bytes, StatusCode> {
-        let read = Limited::new(body, limit).collect();
-        match tokio::time::timeout(self.config.body_timeout, read).await {
-            Ok(Ok(body)) => Ok(body.to_bytes()),
-            // A route that takes no body: the request is not one of its kind.
-            Ok(Err(e)) if e.is::<LengthLimitError>() && limit == 0 => Err(StatusCode::BAD_REQUEST),
-            Ok(Err(e)) if e.is::<LengthLimitError>() => Err(StatusCode::PAYLOAD_TOO_LARGE),
-            Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
-            Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
-        }
+    /// The whole body, up to the limit of the route, and its share of the bytes held at once.
+    async fn read(
+        &self,
+        body: Incoming,
+        limit: usize,
+    ) -> Result<(Bytes, OwnedSemaphorePermit), Refused> {
+        let refused = |status| (status, "the body is refused\n");
+        let full = (StatusCode::SERVICE_UNAVAILABLE, "too many requests\n");
+        let read = async {
+            let mut body = Limited::new(body, limit);
+            let share = |bytes| self.body_bytes.clone().try_acquire_many_owned(bytes).ok();
+            let mut held = share(0).ok_or(full)?;
+            let mut all = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|e| {
+                    refused(match e.is::<LengthLimitError>() {
+                        // A route that takes no body: the request is not one of its kind.
+                        true if limit == 0 => StatusCode::BAD_REQUEST,
+                        true => StatusCode::PAYLOAD_TOO_LARGE,
+                        false => StatusCode::BAD_REQUEST,
+                    })
+                })?;
+                // Trailers are not passed on.
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                // Taken as the bytes arrive, so a length that is only announced holds none.
+                let bytes = u32::try_from(data.len()).ok();
+                held.merge(bytes.and_then(share).ok_or(full)?);
+                all.extend_from_slice(&data);
+            }
+            Ok((Bytes::from(all), held))
+        };
+        let in_time = tokio::time::timeout(self.config.body_timeout, read).await;
+        in_time.unwrap_or_else(|_| Err(refused(StatusCode::REQUEST_TIMEOUT)))
     }
 
     async fn invoice(&self, route: &Route, request_digest: String) -> Outcome {

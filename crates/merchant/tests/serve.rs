@@ -916,6 +916,48 @@ fn a_request_still_arriving_is_not_counted_in_flight() {
     drop(slow);
 }
 
+/// A paid `POST` of `length` bytes of which all but the last have arrived.
+fn stalled_post(address: SocketAddr, length: usize) -> TcpStream {
+    let mut head = raw("POST", "/paid", &[&support::proof()], b"");
+    head.truncate(head.len() - 2);
+    head.extend(format!("Content-Length: {length}\r\n\r\n").bytes());
+    head.extend(vec![b'a'; length - 1]);
+    connect(address, &head)
+}
+
+#[test]
+fn bodies_still_arriving_hold_at_most_their_budget() {
+    // Two requests in flight and a route of 64 bytes: 128 bytes of bodies are held at most.
+    let proxy = Proxy::with("max_in_flight = 2", ROUTES);
+    let body = [b'a'; 64];
+    let slow: Vec<_> = (0..2).map(|_| stalled_post(proxy.address, 64)).collect();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(proxy.pay("POST", "/paid", &body).status, 503);
+    assert!(proxy.facilitator.calls().is_empty());
+    // A request with no body holds none of it.
+    assert_eq!(proxy.get("/paid", &[]).status, 402);
+    // What a client that left had sent is given back.
+    drop(slow);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(proxy.pay("POST", "/paid", &body).status, 200);
+}
+
+#[test]
+fn a_body_is_held_until_its_request_is_answered() {
+    let proxy = Proxy::with("max_in_flight = 2", ROUTES);
+    let body = [b'a'; 64];
+    slow_verify(&proxy, 1500);
+    let paid = raw("POST", "/paid", &[&support::proof()], &body);
+    let checked = connect(proxy.address, &paid);
+    proxy.facilitator.wait(1);
+    let _slow = stalled_post(proxy.address, 64);
+    std::thread::sleep(Duration::from_millis(300));
+    // 64 bytes being checked and 63 arriving leave one byte of the 128.
+    assert_eq!(proxy.pay("POST", "/paid", b"ab").status, 503);
+    assert_eq!(status_of(&read_all(checked)), "HTTP/1.1 200");
+    assert_eq!(proxy.pay("POST", "/paid", &body).status, 200);
+}
+
 #[test]
 fn get_head_options_and_delete_take_no_body_unless_the_route_says_so() {
     let routes: String = ["GET", "HEAD", "OPTIONS", "DELETE"]
