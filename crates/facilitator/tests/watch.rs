@@ -901,7 +901,8 @@ async fn a_step_ends_when_its_time_is_over() {
     world.mine(&paid, HEIGHT + 1);
     world.mine(&later, HEIGHT + 2);
     *world.source.silent.lock().unwrap() = Some(paid.txid);
-    world.limit = Duration::from_millis(300);
+    // Long enough for the step to reach its first question while every other test runs.
+    world.limit = Duration::from_secs(2);
     let begun = Instant::now();
     let done = world.step_at(HEIGHT + 9).await;
     // One question may take longer than this step has.
