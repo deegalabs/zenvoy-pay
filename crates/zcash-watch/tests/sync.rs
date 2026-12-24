@@ -341,6 +341,42 @@ async fn the_search_asks_for_fewer_hashes_after_a_late_or_a_large_answer() {
     }
 }
 
+/// The most questions of one step: the longest search, one hash at a time, that still finds a block.
+#[tokio::test]
+async fn a_step_asks_at_most_107_questions() {
+    let (chain, _) = long_chain(120);
+    let (_tmp, _dir, mut wallet) = wallet();
+    scan(&mut wallet, &chain);
+    let mut feed = Feed::of(&replaced(&chain, MAX_REWIND).0);
+    feed.most_hashes = Some((1, SourceError::Deadline));
+    let (_, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let done = done.unwrap();
+    assert_eq!(done.rewound_to, Some(chain.last() - MAX_REWIND));
+    assert!(done.scanned.is_some());
+    // Four questions were for more than one hash.
+    assert_eq!(searched(&feed).len(), 4 + 99);
+    assert_eq!(feed.asked().len(), 107);
+}
+
+/// Block 0 is not asked for: every chain of a network has it.
+#[tokio::test]
+async fn the_search_ends_above_the_first_block_of_the_network() {
+    let chain = blocks(5, &[&[], &[], &[]]);
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    wallet.import(0, &key(1), &birthday(5)).unwrap();
+    scan(&mut wallet, &chain);
+    let feed = Feed::of(&chain.fork(1, 5, &[&[], &[], &[]]));
+    let (_, done) = step(wallet, &feed, MAX_BLOCKS).await;
+    let refused = done.unwrap_err();
+    assert!(
+        matches!(refused.cause, SyncCause::DeepReorg { scanned: 7 }),
+        "{refused:?}"
+    );
+    assert_eq!(searched(&feed).first(), Some(&(1..=6)));
+    assert_eq!(searched(&feed).len(), 1);
+}
+
 /// Hashes that are missing say nothing about the chain of the server: the answer is refused, and
 /// the wallet can go on with the next one.
 #[tokio::test]

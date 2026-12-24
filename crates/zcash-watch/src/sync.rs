@@ -99,6 +99,11 @@ pub fn next_size(size: u32, done: &Result<Progress, SyncError>) -> u32 {
 /// the highest block it has in common with the server, at most [`MAX_REWIND`] below. No other error
 /// takes it back.
 ///
+/// One step asks at most 107 questions: the tip, two states, the blocks, and 103 for hashes, when
+/// the server answers for one hash at a time and the common block is the lowest one that is looked
+/// at. `feed` bounds the time of each question. The time of the whole step is not bounded here: a
+/// limit for it is the caller's.
+///
 /// The wallet is used on a thread that may block, and is handed back with the answer. It is not
 /// handed back when that thread ended in a panic; a caller that drops the future before its end has
 /// no wallet either. In both cases the wallet is opened again from its file, where a scan and a
