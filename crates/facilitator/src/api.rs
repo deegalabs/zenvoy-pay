@@ -29,13 +29,17 @@ use rusqlite::{params, ErrorCode, Transaction};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::time::{timeout_at, Instant};
+use zcash_watch::{AccountKeys, ChainSource};
 
 use crate::db::{Db, DbError};
 use crate::invoice::{self, Invoice, InvoiceError, IssuedAt, NewInvoice};
 use crate::merchant::MerchantId;
+use crate::watch::Birthdays;
 
 mod keys;
 mod limits;
+mod txid;
+mod verify;
 
 pub use keys::{Keys, KeysError};
 use limits::Buckets;
@@ -55,9 +59,13 @@ const ASSET: &str = "ZEC";
 const MEMO_VERSION: u8 = 1;
 
 /// What a server is started with.
-pub struct Config<S> {
+pub struct Config<S, C, W> {
     pub params: ChainParams,
     pub settlement: S,
+    /// Where the transactions of payments are read.
+    pub chain: C,
+    /// The viewing keys, and the height from which the wallet scans each account.
+    pub wallet: W,
     pub keys: Keys,
     /// The server's clock, in milliseconds since the Unix epoch.
     pub clock: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -73,6 +81,10 @@ pub struct Timing {
     /// For each address a connection comes from, and for every call from there, also one that is
     /// refused. A header that names another address changes nothing.
     pub per_peer: Limit,
+    /// Transactions that are read because a proof names them. Over one of these two limits a proof is
+    /// taken as one that names none: what the wallet finds is read all the same.
+    pub named_per_merchant: Limit,
+    pub named_per_invoice: Limit,
 }
 
 impl Default for Timing {
@@ -86,6 +98,14 @@ impl Default for Timing {
             per_peer: Limit {
                 burst: 120,
                 every_ms: 250,
+            },
+            named_per_merchant: Limit {
+                burst: 15,
+                every_ms: 2_000,
+            },
+            named_per_invoice: Limit {
+                burst: 5,
+                every_ms: 10_000,
             },
         }
     }
@@ -203,13 +223,15 @@ pub struct Server {
 impl Server {
     /// Listens at `address`, which only programs of this machine reach. HTTPS, and everybody else,
     /// is the part of a proxy in front.
-    pub async fn bind<S>(
+    pub async fn bind<S, C, W>(
         address: SocketAddr,
         db: Db,
-        config: Config<S>,
+        config: Config<S, C, W>,
     ) -> Result<Self, ServerError>
     where
         S: Settlement + Send + Sync + 'static,
+        C: ChainSource + Send + Sync + 'static,
+        W: AccountKeys + Birthdays + Send + Sync + 'static,
     {
         if !address.ip().is_loopback() {
             return Err(ServerError::NotLoopback(address));
@@ -218,11 +240,15 @@ impl Server {
         let service = Arc::new(Service {
             held: Arc::new(Mutex::new(Held { db, merchants })),
             peers: std::sync::Mutex::new(Buckets::new(config.timing.per_peer)),
+            named: std::sync::Mutex::new(Named {
+                merchants: Buckets::new(config.timing.named_per_merchant),
+                invoices: Buckets::new(config.timing.named_per_invoice),
+            }),
             config,
         });
         Ok(Self {
             listener: TcpListener::bind(address).await?,
-            router: Router::new().fallback(front::<S>).with_state(service),
+            router: Router::new().fallback(front::<S, C, W>).with_state(service),
         })
     }
 
@@ -241,17 +267,31 @@ impl Server {
     }
 }
 
-struct Service<S> {
-    config: Config<S>,
+struct Service<S, C, W> {
+    config: Config<S, C, W>,
     held: Arc<Mutex<Held>>,
     /// Apart from `held`, for which a call waits.
     peers: std::sync::Mutex<Buckets<IpAddr>>,
+    named: std::sync::Mutex<Named>,
 }
 
-impl<S> Service<S> {
+/// The transactions that proofs named.
+struct Named {
+    merchants: Buckets<MerchantId>,
+    /// By the row of the invoice.
+    invoices: Buckets<i64>,
+}
+
+impl<S, C, W> Service<S, C, W> {
     fn peers(&self) -> MutexGuard<'_, Buckets<IpAddr>> {
         // A call that panicked while it had this changed at most one bucket.
         self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether one more transaction that a proof names may be read for this invoice of the merchant.
+    fn may_look(&self, merchant: MerchantId, invoice: i64, now_ms: u64) -> bool {
+        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        named.invoices.take(invoice, now_ms) && named.merchants.take(merchant, now_ms)
     }
 }
 
@@ -269,13 +309,15 @@ struct Signed {
 }
 
 /// The one way in, for every method and path.
-async fn front<S>(
-    State(service): State<Arc<Service<S>>>,
+async fn front<S, C, W>(
+    State(service): State<Arc<Service<S, C, W>>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Response
 where
     S: Settlement + Send + Sync + 'static,
+    C: ChainSource + Send + Sync + 'static,
+    W: AccountKeys + Birthdays + Send + Sync + 'static,
 {
     match call(service, peer, request).await {
         Ok(body) => respond(StatusCode::OK, Body::from(body)),
@@ -301,13 +343,15 @@ fn respond(status: StatusCode, body: Body) -> Response {
     response
 }
 
-async fn call<S>(
-    service: Arc<Service<S>>,
+async fn call<S, C, W>(
+    service: Arc<Service<S, C, W>>,
     peer: SocketAddr,
     request: Request,
 ) -> Result<Vec<u8>, Stop>
 where
     S: Settlement + Send + Sync + 'static,
+    C: ChainSource + Send + Sync + 'static,
+    W: AccountKeys + Birthdays + Send + Sync + 'static,
 {
     let deadline = Instant::now() + service.config.timing.deadline;
     let now_ms = (service.config.clock)();
@@ -328,13 +372,25 @@ where
         .await
         .map_err(|_| Refusal::Busy)?;
     // Not under the deadline: what is written is committed or not, and the answer says which.
+    let of_call = Arc::clone(&service);
     let written = tokio::task::spawn_blocking(move || {
         let held = &mut *held;
-        once(&service.config, held, &signed, deadline, |tx, now_ms| {
-            handle(&service.config, tx, &signed, now_ms, &head, &body)
+        once(&of_call.config, held, &signed, deadline, |tx, now_ms| {
+            handle(&of_call, tx, &signed, now_ms, &head, &body)
         })
     });
-    written.await.map_err(|_| Stop::Failed("task"))?
+    match written.await.map_err(|_| Stop::Failed("task"))?? {
+        Next::Answer(body) => Ok(body),
+        Next::Look(look) => look.finish(service, deadline).await,
+    }
+}
+
+/// What the transaction that accepted a call leaves to do.
+enum Next {
+    /// Nothing: this is the answer.
+    Answer(Vec<u8>),
+    /// To ask the chain.
+    Look(Box<verify::Look>),
 }
 
 /// The merchant whose key signed this call, over these bytes. `None` for every reason there can be
@@ -386,8 +442,8 @@ fn in_time(stamp_ms: u64, now_ms: u64) -> bool {
 
 /// Runs `work` for a call that was not accepted before, and remembers the call with what `work`
 /// wrote.
-fn once<S, T>(
-    config: &Config<S>,
+fn once<S, C, W, T>(
+    config: &Config<S, C, W>,
     held: &mut Held,
     signed: &Signed,
     deadline: Instant,
@@ -440,39 +496,52 @@ fn remember(tx: &Transaction<'_>, signed: &Signed, now_ms: u64) -> Result<(), St
 }
 
 /// What a call of a merchant does, by its method and path.
-fn handle<S: Settlement>(
-    config: &Config<S>,
+fn handle<S: Settlement, C, W>(
+    service: &Service<S, C, W>,
     tx: &Transaction<'_>,
     signed: &Signed,
     now_ms: u64,
     head: &Parts,
     body: &Bytes,
-) -> Result<Vec<u8>, Stop> {
+) -> Result<Next, Stop> {
+    let config = &service.config;
     let target = head.uri.path_and_query().map(|target| target.as_str());
     match (&head.method, target) {
         (&Method::POST, Some(api::INVOICES)) => {
             let answer = invoices(config, tx, signed.merchant, now_ms, body)?;
-            serde_json::to_vec(&answer).map_err(|_| Stop::Failed("answer"))
+            let body = serde_json::to_vec(&answer);
+            Ok(Next::Answer(body.map_err(|_| Stop::Failed("answer"))?))
+        }
+        (&Method::POST, Some(api::VERIFY)) => {
+            verify::look(tx, signed.merchant, body, |merchant, invoice| {
+                service.may_look(merchant, invoice, now_ms)
+            })
         }
         _ => Err(Refusal::NoSuchCall.into()),
     }
 }
 
+/// The chain tip that was read last, and when that was.
+fn tip(tx: &Transaction<'_>) -> Result<(u32, u64), Stop> {
+    let sql = "SELECT tip, tip_read_at_ms FROM scan";
+    let tip: (Option<u32>, Option<u64>) =
+        tx.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    match tip {
+        (Some(height), Some(read_ms)) => Ok((height, read_ms)),
+        _ => Err(Refusal::ChainTip.into()),
+    }
+}
+
 /// `POST /v1/invoices`.
-fn invoices<S: Settlement>(
-    config: &Config<S>,
+fn invoices<S: Settlement, C, W>(
+    config: &Config<S, C, W>,
     tx: &Transaction<'_>,
     merchant: MerchantId,
     now_ms: u64,
     body: &[u8],
 ) -> Result<InvoiceAnswer, Stop> {
     let asked: InvoiceRequest = api::read(body).map_err(|_| Refusal::Body)?;
-    let sql = "SELECT tip, tip_read_at_ms FROM scan";
-    let tip: (Option<u32>, Option<u64>) =
-        tx.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    let (Some(height), Some(read_ms)) = tip else {
-        return Err(Refusal::ChainTip.into());
-    };
+    let (height, read_ms) = tip(tx)?;
     if !config.params.tip_is_recent(read_ms, now_ms) {
         return Err(Refusal::ChainTip.into());
     }
@@ -490,11 +559,16 @@ fn invoices<S: Settlement>(
         at,
         &new,
     )?;
-    answer(&config.params, issued)
+    let issued_at_ms = issued.issued_at_ms;
+    answer(&config.params, issued, issued_at_ms)
 }
 
-/// The answer for an invoice, from its row.
-fn answer(params: &ChainParams, invoice: Invoice) -> Result<InvoiceAnswer, Stop> {
+/// The answer for an invoice, from its row, at `server_time_ms`.
+fn answer(
+    params: &ChainParams,
+    invoice: Invoice,
+    server_time_ms: u64,
+) -> Result<InvoiceAnswer, Stop> {
     let corrupt = |_| Stop::Failed("invoice");
     Ok(InvoiceAnswer {
         challenge: Challenge {
@@ -512,7 +586,7 @@ fn answer(params: &ChainParams, invoice: Invoice) -> Result<InvoiceAnswer, Stop>
             },
         },
         closes_at_ms: invoice.closes_at_ms,
-        server_time_ms: invoice.issued_at_ms,
+        server_time_ms,
     })
 }
 

@@ -4,13 +4,10 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::fmt::Write as _;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bsc_settle::fake::FakeSettlement;
@@ -23,7 +20,10 @@ use merchant_client::mac::{self, Call};
 use pay_core::datadir::DataDir;
 use pay_core::params::TESTNET;
 use rusqlite::Connection;
-use tokio::sync::oneshot;
+
+mod http;
+
+use http::{ask_with, fresh_id, key, serve, Answer, Ask, NoChain, Running, LOG, MANY};
 
 const CONTRACT: &str = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 const PAYEE: &str = "0x00000000000000000000000000000000000A11cE";
@@ -45,11 +45,6 @@ const TOO_LARGE: (u16, &str) = (413, r#"{"error":"body-too-large"}"#);
 const TOO_SLOW: (u16, &str) = (408, r#"{"error":"body-too-slow"}"#);
 const INTERNAL: (u16, &str) = (500, r#"{"error":"internal"}"#);
 
-/// More calls than any test makes.
-const MANY: Limit = Limit {
-    burst: 1_000_000,
-    every_ms: 1,
-};
 const TWO: Limit = Limit {
     burst: 2,
     every_ms: 60_000,
@@ -58,29 +53,9 @@ const TIMING: Timing = Timing {
     deadline: Duration::from_secs(60),
     per_merchant: MANY,
     per_peer: MANY,
+    named_per_merchant: MANY,
+    named_per_invoice: MANY,
 };
-
-/// The key of the test merchant `n`, as its file holds it.
-fn key(n: u32) -> String {
-    format!("{:02x}", 0xa0 + n).repeat(32)
-}
-
-/// A server that runs until it is dropped or stopped.
-struct Running {
-    address: SocketAddr,
-    stop: Option<oneshot::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        drop(self.stop.take());
-        if let Some(thread) = self.thread.take() {
-            // The thread's own message is printed already.
-            let _ = thread.join();
-        }
-    }
-}
 
 struct Shop {
     running: Option<Running>,
@@ -151,35 +126,19 @@ impl Shop {
 
     /// Starts the server on the database as it is on disk.
     fn start(&mut self) {
-        collect_the_log();
         let db = self.open();
         let clock = Arc::clone(&self.clock);
         let id = ChainId::new(TESTNET.settlement.chain_id).unwrap();
         let config = Config {
             params: TESTNET,
             settlement: FakeSettlement::new(id, CONTRACT.parse().unwrap(), 100),
+            chain: NoChain,
+            wallet: NoChain,
             keys: Keys::load(&db, &self.keys()).unwrap(),
             clock: Box::new(move || clock.load(Ordering::SeqCst)),
             timing: self.timing,
         };
-        let (stop, stopped) = oneshot::channel::<()>();
-        let (tell, told) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread();
-            let runtime = { runtime }.worker_threads(2).enable_all().build().unwrap();
-            runtime.block_on(async {
-                let any_port = "127.0.0.1:0".parse().unwrap();
-                let server = Server::bind(any_port, db, config).await.unwrap();
-                tell.send(server.address().unwrap()).unwrap();
-                let stopped = async move { drop(stopped.await) };
-                server.run(stopped).await.unwrap();
-            });
-        });
-        self.running = Some(Running {
-            address: told.recv().unwrap(),
-            stop: Some(stop),
-            thread: Some(thread),
-        });
+        self.running = Some(serve(db, config));
     }
 
     fn restart(&mut self) {
@@ -210,31 +169,12 @@ impl Shop {
             .unwrap()
     }
 
-    fn send(&self, ask: &Ask) -> Answer {
-        self.send_raw(&ask.head(), &ask.body)
+    fn server(&self) -> &Running {
+        self.running.as_ref().unwrap()
     }
 
-    fn send_raw(&self, head: &str, body: &[u8]) -> Answer {
-        let address = self.running.as_ref().unwrap().address;
-        let mut stream = TcpStream::connect(address).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .unwrap();
-        stream.write_all(head.as_bytes()).unwrap();
-        // The server may answer and close before it took a body that is too large.
-        let _ = stream.write_all(body);
-        let mut text = Vec::new();
-        let _ = stream.read_to_end(&mut text);
-        let text = String::from_utf8(text).unwrap();
-        let (head, body) = text.split_once("\r\n\r\n").unwrap_or_else(|| {
-            panic!("no answer: {text:?}");
-        });
-        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-        Answer {
-            status,
-            head: head.to_ascii_lowercase(),
-            body: body.to_owned(),
-        }
+    fn send(&self, ask: &Ask) -> Answer {
+        self.server().send(ask)
     }
 
     /// The call is refused with exactly this, and nothing was written for it.
@@ -257,44 +197,6 @@ impl Shop {
     }
 }
 
-struct Answer {
-    status: u16,
-    /// In lower case.
-    head: String,
-    body: String,
-}
-
-impl Answer {
-    #[track_caller]
-    fn is(&self, refusal: (u16, &str)) {
-        assert_eq!((self.status, self.body.as_str()), refusal);
-        self.has_the_headers_of_every_answer();
-    }
-
-    #[track_caller]
-    fn has_the_headers_of_every_answer(&self) {
-        for line in ["cache-control: no-store", "content-type: application/json"] {
-            assert_eq!(self.head.matches(line).count(), 1, "{}", self.head);
-        }
-    }
-}
-
-/// A call as a proxy makes it. A test changes one part of it before or after it is signed.
-#[derive(Clone)]
-struct Ask {
-    method: &'static str,
-    target: String,
-    /// The four, and what a test adds.
-    headers: Vec<(&'static str, String)>,
-    body: Vec<u8>,
-}
-
-/// A request id that no other call of the tests has.
-fn fresh_id() -> String {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    format!("id-{:019}", NEXT.fetch_add(1, Ordering::SeqCst))
-}
-
 fn invoice_body(amount: &str) -> Vec<u8> {
     format!(r#"{{"request_digest":"{DIGEST}","amount":"{amount}"}}"#).into_bytes()
 }
@@ -302,57 +204,6 @@ fn invoice_body(amount: &str) -> Vec<u8> {
 /// A call of merchant `n`, signed for this moment.
 fn ask(n: u32, stamp_ms: u64) -> Ask {
     ask_with(n, stamp_ms, "POST", INVOICES, invoice_body("1000000"))
-}
-
-fn ask_with(n: u32, stamp_ms: u64, method: &'static str, target: &str, body: Vec<u8>) -> Ask {
-    let mut ask = Ask {
-        method,
-        target: target.to_owned(),
-        headers: vec![
-            ("Zenvoy-Key-Id", format!("shop-{n}")),
-            ("Zenvoy-Timestamp", stamp_ms.to_string()),
-            ("Zenvoy-Request-Id", fresh_id()),
-            ("Zenvoy-Mac", String::new()),
-        ],
-        body,
-    };
-    ask.sign(n);
-    ask
-}
-
-impl Ask {
-    fn header(&mut self, name: &str) -> &mut String {
-        let mut headers = self.headers.iter_mut();
-        &mut headers.find(|(n, _)| *n == name).unwrap().1
-    }
-
-    fn sign(&mut self, n: u32) {
-        let mut of = |name| self.header(name).clone();
-        let (timestamp_ms, request_id) = (of("Zenvoy-Timestamp"), of("Zenvoy-Request-Id"));
-        let call = Call {
-            method: self.method,
-            target: self.target.as_bytes(),
-            timestamp_ms: &timestamp_ms,
-            request_id: &request_id,
-            body: &self.body,
-        };
-        let key = mac::Key::from_hex(key(n).as_bytes()).unwrap();
-        let mut text = String::new();
-        for byte in mac::tag(key.bytes(), &call).unwrap() {
-            write!(text, "{byte:02x}").unwrap();
-        }
-        *self.header("Zenvoy-Mac") = text;
-    }
-
-    fn head(&self) -> String {
-        let mut head = format!("{} {} HTTP/1.1\r\n", self.method, self.target);
-        write!(head, "Host: localhost\r\nConnection: close\r\n").unwrap();
-        write!(head, "Content-Length: {}\r\n", self.body.len()).unwrap();
-        for (name, value) in &self.headers {
-            write!(head, "{name}: {value}\r\n").unwrap();
-        }
-        head + "\r\n"
-    }
 }
 
 #[test]
@@ -626,7 +477,9 @@ fn a_body_above_16_kib_is_refused_before_anything_is_read() {
     let head = "POST /v1/invoices HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
                 Transfer-Encoding: chunked\r\n\r\n";
     let chunks = format!("1000\r\n{}\r\n", " ".repeat(0x1000)).repeat(5) + "0\r\n\r\n";
-    shop.send_raw(head, chunks.as_bytes()).is(TOO_LARGE);
+    shop.server()
+        .send_raw(head, chunks.as_bytes())
+        .is(TOO_LARGE);
     assert_eq!(shop.rows(), (0, 0));
 }
 
@@ -638,7 +491,7 @@ fn a_call_that_takes_too_long_is_refused_and_writes_nothing() {
     });
     // A body that never comes.
     let call = ask(1, NOW);
-    shop.send_raw(&call.head(), b"").is(TOO_SLOW);
+    shop.server().send_raw(&call.head(), b"").is(TOO_SLOW);
     assert_eq!(shop.rows(), (0, 0));
 
     // Another writer has the database until after the deadline.
@@ -691,7 +544,6 @@ fn a_call_the_api_does_not_have_is_named_only_to_a_merchant() {
         ("POST", "/V1/invoices"),
         ("POST", "//v1/invoices"),
         ("POST", "/v1/%69nvoices"),
-        ("POST", "/v1/verify"),
     ] {
         shop.refuses(&ask_with(1, NOW, method, target, body()), NO_SUCH_CALL);
         let mut unsigned = ask_with(1, NOW, method, target, body());
@@ -774,6 +626,8 @@ async fn the_server_listens_on_a_loopback_address_only() {
         let config = Config {
             params: TESTNET,
             settlement: FakeSettlement::new(id, CONTRACT.parse().unwrap(), 100),
+            chain: NoChain,
+            wallet: NoChain,
             keys: Keys::load(&db, &shop.keys()).unwrap(),
             clock: Box::new(|| NOW),
             timing: TIMING,
@@ -817,40 +671,6 @@ fn the_keys_of_all_merchants_are_read_or_the_start_fails() {
 }
 
 /// Everything the process logs, at every level, as text.
-static LOG: Mutex<String> = Mutex::new(String::new());
-
-struct Collect;
-
-impl tracing::field::Visit for Collect {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        writeln!(LOG.lock().unwrap(), "{field}={value:?}").unwrap();
-    }
-}
-
-impl tracing::Subscriber for Collect {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        span.record(&mut Self);
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
-        values.record(&mut Self);
-    }
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        event.record(&mut Self);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
-fn collect_the_log() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| tracing::subscriber::set_global_default(Collect).unwrap());
-}
-
 #[test]
 fn a_failure_is_logged_without_what_the_call_carried() {
     let shop = shop();

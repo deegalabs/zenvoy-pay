@@ -1,14 +1,19 @@
-//! Which outputs of a transaction pay an invoice, and what that makes of it (`spec/v1.md` rules V3
-//! and V4).
+//! What a merchant's request is checked against (`spec/v1.md` section 1): the invoice of its nonce,
+//! the digest of the request, the payments of the invoice, and whether it was served.
 //!
-//! The one place that compares the memo and the receiver of an output with an invoice. Nothing here
-//! asks a network or a database: [`crate::invoice::apply`] is the only caller.
+//! [`check_payment`] is the one place that compares the memo and the receiver of an output with an
+//! invoice. It asks no network and no database, and [`crate::invoice::apply`] is its only caller.
 
 use std::num::NonZeroU64;
 
 use pay_core::invoice::{decide, Decision, Facts, Paid, Place, ReviewReason, SumTooLarge, View};
 use pay_core::memo;
 use pay_core::params::{ChainParams, InvoiceHeights};
+use rusqlite::{params, OptionalExtension, Transaction};
+
+use crate::db::DbError;
+use crate::invoice::{self, Invoice};
+use crate::merchant::MerchantId;
 
 /// The bytes of the memo field of an output.
 pub const MEMO_BYTES: usize = 512;
@@ -189,6 +194,57 @@ pub enum CheckError {
     OtherAmount { txid: [u8; 32] },
 }
 
+/// An invoice whose nonce a merchant may still use, as its rows are now.
+#[derive(Debug, Clone)]
+pub(crate) struct Loaded {
+    pub(crate) id: i64,
+    /// The account the merchant is paid in.
+    pub(crate) account: u32,
+    pub(crate) is_served: bool,
+    pub(crate) invoice: Invoice,
+}
+
+/// The invoice of `nonce`, when it is one of `merchant` and a proof for it is still accepted while the
+/// chain tip is at `tip` (rules V1 and F5). `merchant` is the one whose key signed the call.
+///
+/// The row of another merchant's invoice is not read: whatever is in it, the answer is the one for a
+/// nonce that nobody has.
+pub(crate) fn load_invoice(
+    tx: &Transaction<'_>,
+    merchant: MerchantId,
+    nonce: &str,
+    tip: u32,
+) -> Result<Option<Loaded>, DbError> {
+    let sql = "SELECT i.id, m.account, i.served_at_ms IS NOT NULL FROM invoice i \
+        JOIN merchant m ON m.id = i.merchant_id WHERE i.nonce = ?1 AND i.merchant_id = ?2";
+    let found = tx.query_row(sql, params![nonce, merchant.row_id()], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    });
+    let Some((id, account, is_served)) = found.optional()? else {
+        return Ok(None);
+    };
+    let invoice = invoice::find(tx, nonce)?.ok_or(DbError::Corrupt("invoice"))?;
+    let loaded = Loaded {
+        id,
+        account,
+        is_served,
+        invoice,
+    };
+    Ok(Some(loaded).filter(|loaded| loaded.invoice.heights.accepts_proof_at(tip)))
+}
+
+/// Whether the request with this digest is the one the invoice was issued for (rule V2).
+pub(crate) fn check_digest(invoice: &Invoice, request_digest: &[u8; 32]) -> bool {
+    invoice.request_digest == *request_digest
+}
+
+/// Marks the invoice in the row `id` as served (rule V6), and says whether it was not served before.
+/// Only then may the caller answer `serve`, and only after `tx` is committed.
+pub(crate) fn serve_once(tx: &Transaction<'_>, id: i64, now_ms: i64) -> Result<bool, DbError> {
+    let sql = "UPDATE invoice SET served_at_ms = ?2 WHERE id = ?1 AND served_at_ms IS NULL";
+    Ok(tx.execute(sql, params![id, now_ms])? == 1)
+}
+
 /// Puts `readings` into the stored payments of an invoice and decides what they say together.
 ///
 /// An output counts when its memo is the invoice's and its receiver is the merchant's (V3). What
@@ -297,4 +353,25 @@ pub fn check_payment(
         current: current.view,
         reports,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On a table with nothing but the column, so that the update alone is what refuses.
+    #[test]
+    fn an_invoice_is_marked_as_served_by_one_update_only() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let table = "CREATE TABLE invoice (id INTEGER PRIMARY KEY, served_at_ms INTEGER); \
+            INSERT INTO invoice (id) VALUES (1), (2)";
+        db.execute_batch(table).unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(serve_once(&tx, 1, 5).unwrap());
+        assert!(!serve_once(&tx, 1, 6).unwrap());
+        assert!(!serve_once(&tx, 3, 6).unwrap());
+        let sql = "SELECT group_concat(ifnull(served_at_ms, '-')) FROM invoice";
+        let marks: String = tx.query_row(sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(marks, "5,-");
+    }
 }

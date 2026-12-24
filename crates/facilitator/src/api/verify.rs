@@ -1,0 +1,264 @@
+//! `POST /v1/verify`: whether a request may be served, answered in the order of `spec/v1.md`
+//! section 4.
+//!
+//! In three parts. [`look`] finds the invoice, in the transaction that accepts the call. Then the
+//! chain is asked, while nothing is held. [`Look::finish`] puts what was read into the rows, decides
+//! and marks the invoice as served, in one more transaction.
+//!
+//! Everything that is decided about payments is decided by [`invoice::apply`]. That the transaction a
+//! proof names was not found, or could not be read, is neither an answer nor a line in the log: the
+//! call goes on as if none had been named.
+
+use std::sync::Arc;
+
+use merchant_client::api::{Reason, VerifyAnswer, VerifyRequest};
+use pay_core::invoice::State;
+use zcash_watch::TXID_BYTES;
+
+use super::*;
+use crate::invoice::{Applied, ApplyError};
+use crate::verify::{check_digest, load_invoice, serve_once, Loaded, Reading, ReadingNumber};
+use crate::watch::covers;
+
+/// The one answer for a caller that has no valid nonce for its request, whatever it lacks.
+const NO_VALID_NONCE: VerifyAnswer = VerifyAnswer::Refused {
+    reason: Reason::NoValidNonce,
+};
+
+/// A transaction to be read, with the number of that reading.
+type Question = ([u8; TXID_BYTES], ReadingNumber);
+
+/// An invoice of the caller, for the request it sent, that was not served, and what to ask the chain
+/// for it.
+pub(super) struct Look {
+    merchant: MerchantId,
+    loaded: Loaded,
+    tip: u32,
+    since: ReadingNumber,
+    stored: Vec<Question>,
+    /// The transaction the proof names, when it is not one of `stored`.
+    named: Option<Question>,
+}
+
+/// What the chain said.
+struct Read {
+    covered: bool,
+    /// Of the payments that were stored, those that could be read.
+    stored: Vec<Reading>,
+    /// Whether that is all of them.
+    every: bool,
+    named: Option<Reading>,
+}
+
+fn written(answer: &VerifyAnswer) -> Result<Vec<u8>, Stop> {
+    serde_json::to_vec(answer).map_err(|_| Stop::Failed("answer"))
+}
+
+/// The first part. `may_look` says whether one more transaction that a proof names may be read, for
+/// this merchant and the row of this invoice.
+pub(super) fn look(
+    tx: &Transaction<'_>,
+    merchant: MerchantId,
+    body: &[u8],
+    may_look: impl FnOnce(MerchantId, i64) -> bool,
+) -> Result<Next, Stop> {
+    let asked: VerifyRequest = api::read(body).map_err(|_| Refusal::Body)?;
+    // Before the nonce is looked for, so that no answer for want of a tip says anything of it.
+    let (tip, _) = tip(tx)?;
+    let loaded = load_invoice(tx, merchant, asked.nonce.as_str(), tip)?
+        .filter(|loaded| check_digest(&loaded.invoice, asked.request_digest.bytes()));
+    let Some(loaded) = loaded else {
+        return Ok(Next::Answer(written(&NO_VALID_NONCE)?));
+    };
+    if loaded.is_served {
+        return Ok(Next::Answer(written(&VerifyAnswer::AlreadyServed)?));
+    }
+
+    let since = invoice::next_reading(tx)?;
+    let mut stored = Vec::new();
+    for payment in invoice::stored_payments(tx, loaded.id)? {
+        stored.push((payment.txid, invoice::next_reading(tx)?));
+    }
+    let named = asked.txid.as_ref().and_then(txid::stored);
+    let named = named.filter(|txid| !stored.iter().any(|(known, _)| known == txid));
+    let named = match named {
+        Some(txid) if may_look(merchant, loaded.id) => Some((txid, invoice::next_reading(tx)?)),
+        _ => None,
+    };
+    Ok(Next::Look(Box::new(Look {
+        merchant,
+        loaded,
+        tip,
+        since,
+        stored,
+        named,
+    })))
+}
+
+impl Look {
+    /// The rest of the call. `deadline` is the one of the whole call.
+    pub(super) async fn finish<S, C, W>(
+        self,
+        service: Arc<Service<S, C, W>>,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, Stop>
+    where
+        S: Settlement + Send + Sync + 'static,
+        C: ChainSource + Send + Sync + 'static,
+        W: AccountKeys + Birthdays + Send + Sync + 'static,
+    {
+        // Half of what is left, so that a source that does not answer leaves the time to decide
+        // without it.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let read = self
+            .read(&service.config, Instant::now() + left / 2)
+            .await?;
+        let held = timeout_at(deadline, Arc::clone(&service.held).lock_owned()).await;
+        let Ok(mut held) = held else {
+            return self.not_yet(&service.config);
+        };
+        // As in `call`: not under the deadline.
+        let decided = tokio::task::spawn_blocking(move || {
+            let decided = held
+                .db
+                .write(|tx| self.decide(tx, &service.config, deadline, &read));
+            match decided {
+                // The caller has a valid nonce, and is told to come again as in any other case in
+                // which nothing can be said yet.
+                Err(Stop::Refused(Refusal::Busy)) => self.not_yet(&service.config),
+                decided => decided,
+            }
+        });
+        decided.await.map_err(|_| Stop::Failed("task"))?
+    }
+
+    /// The payments that are stored first, and then the one the proof names. All with the key of the
+    /// account that the calling merchant is paid in.
+    async fn read<S, C, W>(&self, config: &Config<S, C, W>, until: Instant) -> Result<Read, Stop>
+    where
+        S: Sync,
+        C: ChainSource + Sync,
+        W: AccountKeys + Birthdays + Sync,
+    {
+        let account = self.loaded.account;
+        let birthday = config.wallet.birthday(account);
+        let birthday = birthday.map_err(|_| Stop::Failed("wallet"))?;
+        let mut stored = Vec::new();
+        let mut named = None;
+        for (txid, number) in self.stored.iter().chain(&self.named) {
+            let (chain, wallet) = (&config.chain, &config.wallet);
+            let answer = invoice::read(chain, wallet, account, txid, *number, self.tip);
+            // Why there is none is told to nobody.
+            let Ok(Ok(reading)) = timeout_at(until, answer).await else {
+                continue;
+            };
+            if self.named.is_some_and(|(_, of_named)| of_named == *number) {
+                named = Some(reading);
+            } else {
+                stored.push(reading);
+            }
+        }
+        Ok(Read {
+            covered: covers(birthday, self.loaded.invoice.issued_height),
+            every: stored.len() == self.stored.len(),
+            stored,
+            named,
+        })
+    }
+
+    /// The last part. Nothing before it counts: whether the nonce is still valid and was not served
+    /// is asked again here, in the transaction that marks it.
+    fn decide<S, C, W>(
+        &self,
+        tx: &Transaction<'_>,
+        config: &Config<S, C, W>,
+        deadline: Instant,
+        read: &Read,
+    ) -> Result<Vec<u8>, Stop> {
+        // The wait for another writer of the database is over here.
+        if Instant::now() >= deadline {
+            return Err(Refusal::Busy.into());
+        }
+        let now_ms = (config.clock)();
+        let (tip, tip_read_ms) = tip(tx)?;
+        let nonce = &self.loaded.invoice.nonce;
+        let Some(loaded) = load_invoice(tx, self.merchant, nonce, tip)? else {
+            return written(&NO_VALID_NONCE);
+        };
+        if loaded.is_served {
+            return written(&VerifyAnswer::AlreadyServed);
+        }
+
+        let applied = self.apply(tx, &config.params, read)?;
+        if applied.state == State::UnderReview {
+            let reason = Reason::UnderReview;
+            return written(&VerifyAnswer::Refused { reason });
+        }
+        let served_by = applied.served_by.filter(|_| {
+            applied.state.is_servable() && config.params.tip_is_recent(tip_read_ms, now_ms)
+        });
+        let Some(txid) = served_by else {
+            return self.not_yet(config);
+        };
+        // Written down first: once the mark is there, nothing may keep this answer from being sent.
+        let serve = written(&VerifyAnswer::Serve {
+            txid: txid::wire(&txid).ok_or(Stop::Failed("txid"))?,
+            network: loaded.invoice.network,
+        })?;
+        let now_ms = i64::try_from(now_ms).map_err(|_| Stop::Failed("clock"))?;
+        if !serve_once(tx, loaded.id, now_ms)? {
+            return written(&VerifyAnswer::AlreadyServed);
+        }
+        Ok(serve)
+    }
+
+    /// Puts what was read into the payments of the invoice, as a step of the watcher does. What there
+    /// is to tell the operator is left to the watcher, which finds the same transactions.
+    fn apply(
+        &self,
+        tx: &Transaction<'_>,
+        params: &ChainParams,
+        read: &Read,
+    ) -> Result<Applied, Stop> {
+        let nonce = &self.loaded.invoice.nonce;
+        let all = |readings: &[Reading]| {
+            invoice::apply(tx, params, nonce, read.covered, self.since, readings)
+        };
+        let back =
+            |readings: &[Reading]| invoice::step_back(tx, params, nonce, self.since, readings);
+        let known = match &read.named {
+            // Without all of the others nothing moves up, and what the proof names waits as well.
+            _ if !read.every => back(&read.stored),
+            None => all(&read.stored),
+            Some(named) => match all(&[&read.stored[..], std::slice::from_ref(named)].concat()) {
+                // As if it had not been named.
+                Err(ApplyError::Check(_)) => all(&read.stored),
+                applied => applied,
+            },
+        };
+        match known {
+            Err(ApplyError::Check(_)) => Ok(back(&[])?),
+            applied => Ok(applied?),
+        }
+    }
+
+    fn not_yet<S, C, W>(&self, config: &Config<S, C, W>) -> Result<Vec<u8>, Stop> {
+        let now_ms = (config.clock)();
+        let offer = answer(&config.params, self.loaded.invoice.clone(), now_ms)?;
+        written(&VerifyAnswer::NotYet {
+            challenge: offer.challenge,
+            closes_at_ms: offer.closes_at_ms,
+            server_time_ms: offer.server_time_ms,
+        })
+    }
+}
+
+impl From<ApplyError> for Stop {
+    fn from(error: ApplyError) -> Self {
+        match error {
+            ApplyError::Db(error) => error.into(),
+            ApplyError::NoInvoice => Self::Failed("invoice"),
+            ApplyError::Check(_) => Self::Failed("payments"),
+        }
+    }
+}

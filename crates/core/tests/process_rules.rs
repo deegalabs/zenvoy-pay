@@ -425,7 +425,8 @@ fn a_body_of_the_api_has_one_reader() {
             assert!(!src.contains("axum"), "{path}: the server is {API}");
         }
     }
-    assert_eq!(reads, 1);
+    // One for each call that has a body.
+    assert_eq!(reads, 2);
 
     for src in [
         "async fn invoices(Json(body): Json<InvoiceRequest>)",
