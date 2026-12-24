@@ -805,6 +805,26 @@ async fn payments_that_add_up_to_more_than_a_number_holds_are_reported() {
 }
 
 #[tokio::test]
+async fn an_amount_that_no_row_holds_is_reported_and_the_others_go_on() {
+    let mut world = world();
+    let (invoice, other) = (world.issue(0, HEIGHT), world.issue(1, HEIGHT));
+    // Together one over the largest amount that a row holds.
+    let half = || to(&invoice, 0, 0, 1 << 62);
+    let large = transaction(Pool::Paid, &[half(), half()]);
+    let paid = transaction(Pool::Paid, &[to(&other, 0, 1, AMOUNT)]);
+    world.mine(&large, HEIGHT + 1);
+    world.mine(&paid, HEIGHT + 2);
+    world.scan(HEIGHT + 10);
+    for _ in 0..2 {
+        let done = world.step().await.map_err(|error| error.to_string());
+        assert_eq!(done.map(|done| done.decided), Ok(Some(HEIGHT)));
+        assert_eq!(world.state(&other), State::Confirmed);
+        assert_eq!(world.state(&invoice), State::Created);
+        assert_eq!(world.reported(), ["sum transaction -1 - -"]);
+    }
+}
+
+#[tokio::test]
 async fn many_small_payments_do_not_keep_out_one_that_reaches_the_amount() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);

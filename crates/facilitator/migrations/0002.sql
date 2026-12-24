@@ -56,7 +56,8 @@ CREATE TABLE reported (
     -- A report about a whole transaction has the pool 'transaction' and the action -1.
     pool TEXT NOT NULL,
     action INTEGER NOT NULL CHECK (action >= -1),
-    -- Empty for a pool of which only the number of outputs is known.
+    -- Empty for a pool of which only the number of outputs is known, and for an amount that no row
+    -- holds.
     value_zat INTEGER CHECK (value_zat >= 0),
     mined_height INTEGER CHECK (mined_height >= 0),
     reason TEXT NOT NULL,

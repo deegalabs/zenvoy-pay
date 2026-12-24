@@ -20,6 +20,10 @@ pub const MAX_TRANSACTIONS: usize = 16;
 /// Transactions stored for one invoice at the very most, whatever each of them pays.
 pub const MOST_TRANSACTIONS: usize = 32;
 
+/// The largest amount that a row holds, as a number of the database has a sign. It is far above every
+/// amount that is possible on the chain.
+pub(crate) const MAX_STORED: u64 = i64::MAX as u64;
+
 /// One shielded output that was made for an account of the facilitator.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Output {
@@ -99,7 +103,7 @@ pub enum ReportReason {
     OtherBytes,
     /// [`CheckError::OtherAmount`].
     OtherAmount,
-    /// [`CheckError::Sum`].
+    /// [`CheckError::Sum`]. What one transaction pays can be over the largest amount a row holds, too.
     Sum,
 }
 
@@ -209,7 +213,8 @@ pub fn check_payment(
                 continue;
             }
             if output.receiver == *terms.receiver {
-                value = value.checked_add(output.value_zat).ok_or(SumTooLarge)?;
+                let sum = value.checked_add(output.value_zat);
+                value = sum.filter(|sum| *sum <= MAX_STORED).ok_or(SumTooLarge)?;
             } else if output.value_zat > 0 {
                 reports.push(Report {
                     txid: reading.txid,

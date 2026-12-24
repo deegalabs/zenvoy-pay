@@ -30,7 +30,9 @@ use zcash_watch::{
 
 use crate::db::{Db, DbError};
 use crate::invoice::{self, Applied, ApplyError, ReadError};
-use crate::verify::{mined_height, CheckError, Reading, ReadingNumber, Report, ReportReason};
+use crate::verify::{
+    mined_height, CheckError, Reading, ReadingNumber, Report, ReportReason, MAX_STORED,
+};
 
 /// The pool of a report about one output that a payment could be made with.
 const PAYMENT_POOL: &str = "payment";
@@ -589,6 +591,7 @@ struct Row {
     txid: [u8; TXID_BYTES],
     /// The pool and the position of the output.
     pool: (&'static str, i64),
+    /// The row has no amount for one that is over [`MAX_STORED`].
     value_zat: Option<u64>,
     mined_height: Option<u32>,
     reason: ReportReason,
@@ -633,7 +636,7 @@ impl Row {
                 ":txid": self.txid,
                 ":pool": self.pool.0,
                 ":action": self.pool.1,
-                ":value_zat": self.value_zat,
+                ":value_zat": self.value_zat.filter(|value| *value <= MAX_STORED),
                 ":mined_height": self.mined_height,
                 ":reason": self.reason.name(),
                 ":invoice_id": invoice,
@@ -767,7 +770,36 @@ fn watched(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use pay_core::datadir::DataDir;
+
     use super::*;
+
+    #[test]
+    fn a_report_is_stored_whatever_its_amount_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut db = Db::open(&Arc::new(DataDir::open(tmp.path()).unwrap())).unwrap();
+        let most = u64::try_from(i64::MAX).unwrap();
+        for (action, value_zat) in [(0, most), (1, most + 1), (2, u64::MAX)] {
+            let row = Row::of(&Report {
+                txid: [7; TXID_BYTES],
+                action: Some(action),
+                value_zat,
+                mined_height: None,
+                reason: ReportReason::NoInvoice,
+            });
+            let added = db.write(|tx| row.store(tx, None, 0));
+            assert_eq!(added.map_err(|error| error.to_string()), Ok(1));
+        }
+        let sql = "SELECT value_zat FROM reported ORDER BY action";
+        let mut statement = db.conn().prepare(sql).unwrap();
+        let stored = statement.query_map([], |row| row.get(0)).unwrap();
+        let stored: Vec<Option<u64>> = stored.map(Result::unwrap).collect();
+        assert_eq!(stored, [Some(most), None, None]);
+    }
 
     #[test]
     fn the_wallet_is_asked_from_below_what_can_still_change() {

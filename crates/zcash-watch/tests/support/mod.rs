@@ -141,10 +141,13 @@ pub fn transaction(pool: Pool, transfers: &[Transfer]) -> TestTransaction {
                 .unwrap(),
         }
     }
-    let (bundle, _) = builder
-        .build::<ZatBalance>(UnwrapErr(SysRng))
-        .unwrap()
-        .unwrap();
+    let (bundle, _) = builder.build::<i64>(UnwrapErr(SysRng)).unwrap().unwrap();
+    // The outputs of a test can add up to more than a balance holds. It then says zero.
+    let in_range = |balance| {
+        let balance = ZatBalance::from_i64(balance);
+        Ok::<_, Infallible>(balance.unwrap_or(ZatBalance::zero()))
+    };
+    let bundle = bundle.try_map_value_balance(in_range).unwrap();
     let actions = bundle.actions().len();
     let bundle = bundle.map_authorization(
         &mut (),
