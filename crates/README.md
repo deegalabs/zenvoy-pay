@@ -63,12 +63,13 @@ Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight 
   flight, and the proxy does not start when that leaves none.
 - `max_in_flight` counts requests that have arrived whole: an invoice or a payment being checked and
   forwarded.
-- Request bodies, those still arriving included, hold at most `max_in_flight` times the largest
-  `max_body_bytes` of your routes (64 MiB at the defaults); over that, a request with a body gets 503. The
-  memory of the process runs above that figure: each connection also reads through a buffer of up to 16 KiB,
-  and a body may be kept in more room than its length. With the defaults and 511 connections whose bodies
-  never end, the whole process was measured at 90 to 144 MiB, up to 2.3 times that figure. Answers that buyers
-  have not taken yet come on top: up to 10 MiB each, for up to `write_timeout_ms`.
+- Request bodies, those still arriving included, hold at most `max_in_flight` times the largest `max_body_bytes`
+  of your routes (64 MiB at the defaults); over that, a request with a body gets 503. The memory of the process
+  runs above that figure: each connection also reads through a buffer of up to 16 KiB, and a body may be kept in
+  more room than its length. With the defaults and 511 connections whose bodies never end, the whole process was
+  measured at 83 to 144 MiB, up to 2.3 times that figure ([debug
+  build](../docs/spikes/2026-12-24-merchant-serve-memory.md)). Answers that buyers have not taken yet come on
+  top: up to 10 MiB each, for up to `write_timeout_ms`.
 - Over `max_verifies_per_second`, a request with a proof gets 503 and nothing is asked of the facilitator.
 - `write_timeout_ms` is the time a client has to take an answer.
 - `connection_timeout_ms` is how long a connection takes new requests. After it, the request in progress is
