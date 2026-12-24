@@ -201,6 +201,12 @@ impl ChainParams {
         scanned >= heights.lifetime.saturating_add(self.zcash.confirmations)
     }
 
+    /// [`ChainParams::is_deep_enough`], counted to the lower of the reported tip and the last block
+    /// read. Without a block read nothing is deep.
+    pub fn is_deep_in_the_scan(&self, mined: u32, tip: u32, scanned: Option<u32>) -> bool {
+        scanned.is_some_and(|scanned| self.is_deep_enough(mined, tip.min(scanned)))
+    }
+
     /// When the page stops asking for a payment, in Unix milliseconds. The heights above, not this
     /// clock, decide whether a payment settles.
     pub fn payment_closes_at_ms(&self, issued_ms: u64) -> u64 {
