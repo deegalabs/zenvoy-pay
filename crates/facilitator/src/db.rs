@@ -36,6 +36,7 @@ const APPLICATION_ID: i32 = 0x7a70_6179;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001.sql"),
     include_str!("../migrations/0002.sql"),
+    include_str!("../migrations/0003.sql"),
 ];
 
 /// How long a statement waits for another connection of this process before it fails.
@@ -406,7 +407,7 @@ mod tests {
     }
 
     /// The tables of the version of this program.
-    const TABLES: [&str; 8] = [
+    const TABLES: [&str; 9] = [
         "detection",
         "invoice",
         "merchant",
@@ -415,6 +416,7 @@ mod tests {
         "review",
         "review_tx",
         "scan",
+        "seen_request",
     ];
 
     /// The version after the one of this program.
@@ -504,6 +506,32 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
         assert_eq!(tables(&db), TABLES);
+    }
+
+    #[test]
+    fn a_request_id_is_kept_once_for_each_merchant() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        for id in [1, 2] {
+            db.conn().execute(MERCHANT, [id]).unwrap();
+        }
+        let seen = |merchant: i64, id: &str| {
+            let sql =
+                "INSERT INTO seen_request (merchant_id, request_id, stamp_ms) VALUES (?1, ?2, 5)";
+            db.conn().execute(sql, (merchant, id))
+        };
+        let (one, other) = ("a".repeat(22), "b".repeat(64));
+        assert_eq!(seen(1, &one), Ok(1));
+        assert!(is_unique_violation(&seen(1, &one).unwrap_err()));
+        assert_eq!(seen(1, &other), Ok(1));
+        assert_eq!(seen(2, &one), Ok(1));
+        // The lengths of the canonical string, and a merchant that exists.
+        assert!(seen(1, &"a".repeat(21)).is_err());
+        assert!(seen(1, &"a".repeat(65)).is_err());
+        assert!(seen(3, &one).is_err());
+        // Forgetting one is a plain delete.
+        let forgotten = db.conn().execute("DELETE FROM seen_request", []);
+        assert_eq!(forgotten, Ok(3));
     }
 
     /// What is in a directory, by name and bytes.
