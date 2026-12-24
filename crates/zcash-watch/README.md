@@ -1,7 +1,7 @@
 # zcash-watch
 
 Reads Zcash testnet payments with viewing keys only. No seed and no key that spends is read, held or derived
-here. It is a library: the service does not call it yet, and no command runs it.
+here. It is a library: the watcher of `facilitator` calls it, and no command runs that yet.
 
 ## The parts
 
