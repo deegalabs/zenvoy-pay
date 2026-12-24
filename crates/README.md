@@ -66,7 +66,9 @@ Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight 
 - Request bodies, those still arriving included, hold at most `max_in_flight` times the largest
   `max_body_bytes` of your routes (64 MiB at the defaults); over that, a request with a body gets 503. The
   memory of the process runs above that figure: each connection also reads through a buffer of up to 16 KiB,
-  and a body may be kept in more room than its length.
+  and a body may be kept in more room than its length. With the defaults and 511 connections whose bodies
+  never end, the whole process was measured at 90 to 144 MiB, up to 2.3 times that figure. Answers that buyers
+  have not taken yet come on top: up to 10 MiB each, for up to `write_timeout_ms`.
 - Over `max_verifies_per_second`, a request with a proof gets 503 and nothing is asked of the facilitator.
 - `write_timeout_ms` is the time a client has to take an answer.
 - `connection_timeout_ms` is how long a connection takes new requests. After it, the request in progress is
@@ -84,8 +86,9 @@ to either file, through links too, must be one that only those two can rename th
 What you must know before you run it:
 
 - **Request bodies share one budget.** A client that pays nothing can fill it with bodies it never finishes,
-  and then requests with a body get 503 until `body_timeout_ms` ends them. Requests with no body are not
-  affected. Limit clients in front of the proxy.
+  and then requests with a body get 503 for as long as it keeps sending them; each is ended after
+  `body_timeout_ms`, and it can open new ones. Requests with no body are not affected. Limit clients, or the
+  rate of their uploads, in front of the proxy.
 - **A request that pays nothing still costs you.** Each request to a priced route without a proof issues an
   invoice, and the facilitator limits how many invoices a merchant has open and issues in a day. Anyone who
   sends such requests can use them up, and then no buyer gets one until invoices close or the day ends.
