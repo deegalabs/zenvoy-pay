@@ -181,11 +181,24 @@ fn the_tls_check_sees_each_way_to_change_a_client() {
 }
 
 const RPC: &str = "crates/bsc-settle/src/rpc.rs";
+const API: &str = "crates/facilitator/src/api.rs";
 const LIGHTWALLETD: &str = "crates/zcash-watch/src/lightwalletd.rs";
 
-/// The only files that may name something that opens a connection, and each use they make of it,
+/// The only files that may name something that opens a connection or takes one, and each use they
+/// make of it,
 /// which appears once.
 const NETWORK_USES: &[(&str, &[&str])] = &[
+    (
+        API,
+        &[
+            "use tokio::net::TcpListener;",
+            "    listener: TcpListener,",
+            "if !address.ip().is_loopback() {
+            return Err(ServerError::NotLoopback(address));
+        }",
+            "listener: TcpListener::bind(address).await?,",
+        ],
+    ),
     (
         LIGHTWALLETD,
         &[
@@ -222,6 +235,7 @@ const NETWORK_USES: &[(&str, &[&str])] = &[
 /// if it can open a connection, its name goes into `NETWORK_NAMES` too.
 const DEPENDENCIES: &[&str] = &[
     "anyhow",
+    "axum",
     "base64",
     "bsc_settle",
     "clap",
@@ -244,6 +258,7 @@ const DEPENDENCIES: &[&str] = &[
     "tokio",
     "toml",
     "tonic",
+    "tracing",
     "zcash_client_backend",
     "zcash_client_sqlite",
     "zcash_keys",
@@ -253,9 +268,12 @@ const DEPENDENCIES: &[&str] = &[
     "zeroize",
 ];
 
-/// The features of the dependencies whose features decide how a client connects or whom it trusts;
+/// The features of the dependencies whose features decide how a client connects, whom it trusts or
+/// what reads a body;
 /// `default` stands for the default ones.
 const FEATURES: &[(&str, &[&str])] = &[
+    // Without `json`, `form`, `query` and `multipart` it has no reader of bodies of its own.
+    ("axum", &["http1", "tokio"]),
     ("reqwest", &["rustls-tls-webpki-roots-no-provider"]),
     ("rustix", &["default", "fs", "process"]),
     (
@@ -263,6 +281,7 @@ const FEATURES: &[(&str, &[&str])] = &[
         &["aws_lc_rs", "prefer-post-quantum", "std", "tls12"],
     ),
     ("tonic", &["tls-webpki-roots"]),
+    ("tracing", &["std"]),
     (
         "zcash_client_backend",
         &[
@@ -274,13 +293,15 @@ const FEATURES: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Crates, types and functions that open a connection, do TLS or resolve a name.
+/// Crates, types and functions that open or take a connection, do TLS or resolve a name.
 const NETWORK_NAMES: &[&str] = &[
     "CompactTxStreamerClient",
+    "TcpListener",
     "TcpSocket",
     "TcpStream",
     "UdpSocket",
     "UnixDatagram",
+    "UnixListener",
     "UnixSocket",
     "UnixStream",
     "lookup_host",
@@ -336,6 +357,8 @@ fn the_network_check_refuses_a_client_that_is_not_listed() {
         "TcpSocket::new_v4()",
         "UdpSocket::bind(address)",
         "UnixDatagram::unbound()",
+        "UnixListener::bind(path)",
+        "tokio::net::TcpListener::bind(address)",
         "UnixSocket::new_stream()",
         "UnixStream::connect(path)",
         "tokio::net::lookup_host(name)",
@@ -347,7 +370,6 @@ fn the_network_check_refuses_a_client_that_is_not_listed() {
         assert!(!network_names_in(elsewhere, src).is_empty(), "{src}");
     }
     for src in [
-        "tokio::net::TcpListener::bind(address)",
         "use std::net::SocketAddr;",
         "tonics",
         "use std::process::ExitCode;",
@@ -361,6 +383,64 @@ fn the_network_check_refuses_a_client_that_is_not_listed() {
     assert_eq!(network_names_in(RPC, &one.repeat(2)), ["reqwest"]);
     assert_eq!(network_names_in(RPC, "reqwest::get(url)"), ["reqwest"]);
     assert_eq!(network_names_in(TLS, one), ["reqwest"]);
+}
+
+/// How the source of a server names a body that something else than `merchant_client::api::read` has
+/// read: the extractors of axum and of axum-extra, and the readers of serde_json.
+const BODY_READERS: &[&str] = &[
+    "Json",
+    "JsonDeserializer",
+    "JsonLines",
+    "Form",
+    "RawForm",
+    "Query",
+    "Multipart",
+    "Protobuf",
+    "Cbor",
+    "Msgpack",
+    "axum_extra",
+    "from_slice",
+    "from_str",
+    "from_reader",
+    "Deserialize",
+    "DeserializeOwned",
+    "Deserializer",
+    "StreamDeserializer",
+];
+
+fn body_readers_in(src: &str) -> Vec<&str> {
+    let words = src.split(|c: char| !c.is_alphanumeric() && c != '_');
+    words.filter(|w| BODY_READERS.contains(w)).collect()
+}
+
+#[test]
+fn a_body_of_the_api_has_one_reader() {
+    let mut reads = 0;
+    for (path, src) in common::product_sources() {
+        if path.starts_with("crates/facilitator/src/api") {
+            let found = body_readers_in(&src);
+            assert!(found.is_empty(), "{path} reads a body with {found:?}");
+            reads += src.matches("api::read(").count();
+        } else if path.starts_with("crates/facilitator/") {
+            assert!(!src.contains("axum"), "{path}: the server is {API}");
+        }
+    }
+    assert_eq!(reads, 1);
+
+    for src in [
+        "async fn invoices(Json(body): Json<InvoiceRequest>)",
+        "use axum::{Json, Router};",
+        "axum::Json::from_bytes(&body)",
+        "body: axum::extract::Json<Value>",
+        "Form(body): Form<InvoiceRequest>",
+        "serde_json::from_slice(&body)",
+        "serde_json::from_str::<InvoiceRequest>(text)",
+        "InvoiceRequest::deserialize(&mut serde_json::Deserializer::from_reader(body))",
+    ] {
+        assert!(!body_readers_in(src).is_empty(), "{src}");
+    }
+    let own = "let asked: InvoiceRequest = api::read(body).map_err(|_| Refusal::Body)?;";
+    assert!(body_readers_in(own).is_empty());
 }
 
 /// How a transaction, or what authorizes one, is put together from parts. The tests of the watcher

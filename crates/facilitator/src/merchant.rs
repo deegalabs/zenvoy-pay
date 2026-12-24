@@ -148,6 +148,21 @@ pub fn by_id(db: &Db, id: MerchantId) -> Result<Option<Merchant>, DbError> {
     Ok(db.conn().query_row(sql, [id.0], read).optional()?)
 }
 
+/// The key id of every merchant. A key id names a file, so one that is not written by the rule is not
+/// given out.
+pub(crate) fn key_ids(db: &Db) -> Result<Vec<(MerchantId, String)>, DbError> {
+    let sql = "SELECT id, key_id FROM merchant ORDER BY id";
+    let mut statement = db.conn().prepare(sql)?;
+    let rows = statement.query_map([], |row| Ok((MerchantId(row.get(0)?), row.get(1)?)))?;
+    let mut all = Vec::new();
+    for row in rows {
+        let (id, key_id): (_, String) = row?;
+        merchant_client::key_id(&key_id).map_err(|_| DbError::Corrupt("key id"))?;
+        all.push((id, key_id));
+    }
+    Ok(all)
+}
+
 fn read(row: &Row<'_>) -> rusqlite::Result<Merchant> {
     Ok(Merchant {
         id: MerchantId(row.get("id")?),

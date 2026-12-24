@@ -1,0 +1,539 @@
+//! The API for the proxies of merchants (`spec/v1.md` section 4).
+//!
+//! Every call goes through `front`, whatever its method and path: who asks is known before
+//! anything else is, and a path that exists is told from one that does not only to a merchant. What
+//! a call does, and that it was made, are written in one transaction. A call that is refused leaves
+//! no row.
+//!
+//! An answer to a refused call is one fixed text for each kind. Neither an answer nor a log line
+//! holds a key, a MAC, a nonce or what a decoder said about a body.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body, Bytes};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::header::{HeaderMap, HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::request::Parts;
+use axum::http::{Method, StatusCode};
+use axum::response::Response;
+use axum::Router;
+use merchant_client::api::{self, Challenge, Extra, InvoiceAnswer, InvoiceRequest, MemoBinding};
+use merchant_client::mac::{self, Call};
+use pay_core::params::ChainParams;
+use pay_core::settlement::Settlement;
+use rand::rngs::SysRng;
+use rusqlite::{params, ErrorCode, Transaction};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tokio::time::{timeout_at, Instant};
+
+use crate::db::{Db, DbError};
+use crate::invoice::{self, Invoice, InvoiceError, IssuedAt, NewInvoice};
+use crate::merchant::MerchantId;
+
+mod keys;
+mod limits;
+
+pub use keys::{Keys, KeysError};
+pub use limits::Limit;
+use limits::Limits;
+
+/// The largest body that is read, for any call.
+const MAX_BODY: usize = 16 * 1024;
+
+/// How far the time of a call may be from the server's clock, before it or after it. For as long the
+/// id of an accepted call is remembered after its time.
+const WINDOW_MS: u64 = 60_000;
+
+/// The payment option of every invoice: an exact amount, in the coin of the network, tied to the
+/// invoice by the memo of `pay_core::memo`, which is version 1.
+const SCHEME: &str = "exact";
+const ASSET: &str = "ZEC";
+const MEMO_VERSION: u8 = 1;
+
+/// What a server is started with.
+pub struct Config<S> {
+    pub params: ChainParams,
+    pub settlement: S,
+    pub keys: Keys,
+    /// The server's clock, in milliseconds since the Unix epoch.
+    pub clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    pub timing: Timing,
+}
+
+/// How long a call may take and how many are taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// For the whole call up to the moment it holds the database. What it writes then is never cut.
+    pub deadline: Duration,
+    pub per_merchant: Limit,
+    /// For each address a connection comes from. A header that names another one changes nothing.
+    pub per_peer: Limit,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            deadline: Duration::from_secs(10),
+            per_merchant: Limit {
+                burst: 30,
+                every_ms: 1_000,
+            },
+            per_peer: Limit {
+                burst: 120,
+                every_ms: 250,
+            },
+        }
+    }
+}
+
+macro_rules! refusals {
+    ($($(#[$doc:meta])* $variant:ident = $status:ident $code:literal,)+) => {
+        /// Why a call is refused.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Refusal {
+            $($(#[$doc])* $variant,)+
+        }
+
+        impl Refusal {
+            #[cfg(test)]
+            const ALL: &[Self] = &[$(Self::$variant,)+];
+
+            const fn status(self) -> StatusCode {
+                match self {
+                    $(Self::$variant => StatusCode::$status,)+
+                }
+            }
+
+            /// The whole body.
+            const fn body(self) -> &'static str {
+                match self {
+                    $(Self::$variant => concat!("{\"error\":\"", $code, "\"}"),)+
+                }
+            }
+        }
+    };
+}
+
+refusals! {
+    BodyTooLarge = PAYLOAD_TOO_LARGE "body-too-large",
+    BodyTooSlow = REQUEST_TIMEOUT "body-too-slow",
+    /// The one answer for everything that keeps a call from being a registered merchant's.
+    NotSigned = UNAUTHORIZED "not-signed",
+    Time = UNAUTHORIZED "time",
+    Repeated = CONFLICT "repeated",
+    TooMany = TOO_MANY_REQUESTS "too-many-calls",
+    Busy = SERVICE_UNAVAILABLE "busy",
+    NoSuchCall = NOT_FOUND "no-such-call",
+    Body = BAD_REQUEST "body",
+    Amount = UNPROCESSABLE_ENTITY "amount",
+    OpenInvoices = SERVICE_UNAVAILABLE "open-invoices",
+    ChainTip = SERVICE_UNAVAILABLE "chain-tip",
+    Internal = INTERNAL_SERVER_ERROR "internal",
+}
+
+/// Why a call ends without its answer.
+#[derive(Debug)]
+enum Stop {
+    Refused(Refusal),
+    /// The service failed. The text is for the log, and is one of this program's own.
+    Failed(&'static str),
+}
+
+impl From<Refusal> for Stop {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<DbError> for Stop {
+    fn from(error: DbError) -> Self {
+        match error {
+            DbError::Sqlite(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) =>
+            {
+                Self::Refused(Refusal::Busy)
+            }
+            DbError::Corrupt(what) => Self::Failed(what),
+            _ => Self::Failed("database"),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for Stop {
+    fn from(error: rusqlite::Error) -> Self {
+        DbError::from(error).into()
+    }
+}
+
+impl From<InvoiceError> for Stop {
+    fn from(error: InvoiceError) -> Self {
+        match error {
+            InvoiceError::Amount(_)
+            | InvoiceError::AboveDailyValueCap
+            | InvoiceError::AboveContractDay => Self::Refused(Refusal::Amount),
+            InvoiceError::OpenCap => Self::Refused(Refusal::OpenInvoices),
+            InvoiceError::Db(error) => error.into(),
+            InvoiceError::NoMerchant => Self::Failed("merchant"),
+            InvoiceError::Time => Self::Failed("clock"),
+            InvoiceError::Payout(_) => Self::Failed("payout"),
+            InvoiceError::Generator | InvoiceError::NonceRepeated => Self::Failed("generator"),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    #[error("{0} is not an address of this machine alone")]
+    NotLoopback(SocketAddr),
+    #[error("cannot listen: {0}")]
+    Listen(#[from] std::io::Error),
+}
+
+/// The server, listening.
+pub struct Server {
+    listener: TcpListener,
+    router: Router,
+}
+
+impl Server {
+    /// Listens at `address`, which only programs of this machine reach. HTTPS, and everybody else,
+    /// is the part of a proxy in front.
+    pub async fn bind<S>(
+        address: SocketAddr,
+        db: Db,
+        config: Config<S>,
+    ) -> Result<Self, ServerError>
+    where
+        S: Settlement + Send + Sync + 'static,
+    {
+        if !address.ip().is_loopback() {
+            return Err(ServerError::NotLoopback(address));
+        }
+        let limits = Limits::new(config.timing.per_merchant, config.timing.per_peer);
+        let service = Arc::new(Service {
+            held: Arc::new(Mutex::new(Held { db, limits })),
+            config,
+        });
+        Ok(Self {
+            listener: TcpListener::bind(address).await?,
+            router: Router::new().fallback(front::<S>).with_state(service),
+        })
+    }
+
+    pub fn address(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Answers calls until `stop` ends, and then those that are under way.
+    pub async fn run(self, stop: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()> {
+        let service = self
+            .router
+            .into_make_service_with_connect_info::<SocketAddr>();
+        axum::serve(self.listener, service)
+            .with_graceful_shutdown(stop)
+            .await
+    }
+}
+
+struct Service<S> {
+    config: Config<S>,
+    held: Arc<Mutex<Held>>,
+}
+
+/// What one call at a time has.
+struct Held {
+    db: Db,
+    limits: Limits,
+}
+
+/// A call whose MAC was checked, with the merchant its key belongs to.
+struct Signed {
+    merchant: MerchantId,
+    stamp_ms: u64,
+    request_id: String,
+}
+
+/// The one way in, for every method and path.
+async fn front<S>(
+    State(service): State<Arc<Service<S>>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response
+where
+    S: Settlement + Send + Sync + 'static,
+{
+    match call(service, peer, request).await {
+        Ok(body) => respond(StatusCode::OK, Body::from(body)),
+        Err(stop) => {
+            let refusal = match stop {
+                Stop::Refused(refusal) => refusal,
+                Stop::Failed(cause) => {
+                    tracing::error!(cause, "a call of a merchant failed");
+                    Refusal::Internal
+                }
+            };
+            respond(refusal.status(), Body::from(refusal.body()))
+        }
+    }
+}
+
+fn respond(status: StatusCode, body: Body) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+async fn call<S>(
+    service: Arc<Service<S>>,
+    peer: SocketAddr,
+    request: Request,
+) -> Result<Vec<u8>, Stop>
+where
+    S: Settlement + Send + Sync + 'static,
+{
+    let deadline = Instant::now() + service.config.timing.deadline;
+    let (head, body) = request.into_parts();
+    let body = timeout_at(deadline, to_bytes(body, MAX_BODY))
+        .await
+        .map_err(|_| Refusal::BodyTooSlow)?
+        .map_err(|_| Refusal::BodyTooLarge)?;
+    let signed = signed(&service.config.keys, &head, &body).ok_or(Refusal::NotSigned)?;
+    // Asked again once the database is held. Here it keeps an old call from waiting for that.
+    if !in_time(signed.stamp_ms, (service.config.clock)()) {
+        return Err(Refusal::Time.into());
+    }
+    let mut held = timeout_at(deadline, Arc::clone(&service.held).lock_owned())
+        .await
+        .map_err(|_| Refusal::Busy)?;
+    // Not under the deadline: what is written is committed or not, and the answer says which.
+    let written = tokio::task::spawn_blocking(move || {
+        let held = &mut *held;
+        once(
+            &service.config,
+            held,
+            &signed,
+            peer,
+            deadline,
+            |tx, now_ms| handle(&service.config, tx, &signed, now_ms, &head, &body),
+        )
+    });
+    written.await.map_err(|_| Stop::Failed("task"))?
+}
+
+/// The merchant whose key signed this call, over these bytes. `None` for every reason there can be
+/// not to know one.
+fn signed(keys: &Keys, head: &Parts, body: &Bytes) -> Option<Signed> {
+    let key_id = only(&head.headers, api::KEY_ID)?;
+    let timestamp_ms = only(&head.headers, api::TIMESTAMP)?;
+    let request_id = only(&head.headers, api::REQUEST_ID)?;
+    let tag = tag(only(&head.headers, api::MAC)?)?;
+    let call = Call {
+        method: head.method.as_str(),
+        target: head.uri.path_and_query()?.as_str().as_bytes(),
+        timestamp_ms,
+        request_id,
+        body,
+    };
+    let Some((merchant, key)) = keys.get(key_id) else {
+        // As much work as for a key id that is known, so the time taken does not name them.
+        let _ = mac::verify(&[0; mac::MIN_KEY], &call, &tag);
+        return None;
+    };
+    mac::verify(key.bytes(), &call, &tag).then(|| Signed {
+        merchant,
+        // A call that was verified has a time that can be read.
+        stamp_ms: timestamp_ms.parse().unwrap_or(0),
+        request_id: request_id.to_owned(),
+    })
+}
+
+/// The value of a header that is there once.
+fn only<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok(),
+        _ => None,
+    }
+}
+
+/// A MAC as the header carries it, in the one spelling it has.
+fn tag(text: &str) -> Option<[u8; 32]> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(text, &mut bytes).ok()?;
+    (hex::encode(bytes) == text).then_some(bytes)
+}
+
+fn in_time(stamp_ms: u64, now_ms: u64) -> bool {
+    now_ms.abs_diff(stamp_ms) <= WINDOW_MS
+}
+
+/// Runs `work` for a call that was not accepted before, and remembers the call with what `work`
+/// wrote.
+fn once<S, T>(
+    config: &Config<S>,
+    held: &mut Held,
+    signed: &Signed,
+    peer: SocketAddr,
+    deadline: Instant,
+    work: impl FnOnce(&Transaction<'_>, u64) -> Result<T, Stop>,
+) -> Result<T, Stop> {
+    let Held { db, limits } = held;
+    db.write(|tx| {
+        // The wait for another writer of the database is over here.
+        if Instant::now() >= deadline {
+            return Err(Refusal::Busy.into());
+        }
+        // Read under the lock: while this call waited, a later one may have forgotten its id.
+        let now_ms = (config.clock)();
+        if !in_time(signed.stamp_ms, now_ms) {
+            return Err(Refusal::Time.into());
+        }
+        if is_remembered(tx, signed)? {
+            return Err(Refusal::Repeated.into());
+        }
+        if !limits.take(signed.merchant, peer.ip(), now_ms) {
+            return Err(Refusal::TooMany.into());
+        }
+        let done = work(tx, now_ms)?;
+        remember(tx, signed, now_ms)?;
+        Ok(done)
+    })
+}
+
+fn is_remembered(tx: &Transaction<'_>, signed: &Signed) -> Result<bool, DbError> {
+    let sql =
+        "SELECT EXISTS (SELECT 1 FROM seen_request WHERE merchant_id = ?1 AND request_id = ?2)";
+    let of_call = params![signed.merchant.row_id(), signed.request_id];
+    Ok(tx.query_row(sql, of_call, |row| row.get(0))?)
+}
+
+/// Keeps the id of this call, and lets go of those whose time is no longer accepted.
+fn remember(tx: &Transaction<'_>, signed: &Signed, now_ms: u64) -> Result<(), Stop> {
+    let ms = |time: u64| i64::try_from(time).map_err(|_| Stop::Failed("clock"));
+    let oldest = ms(now_ms.saturating_sub(WINDOW_MS))?;
+    tx.execute("DELETE FROM seen_request WHERE stamp_ms < ?1", [oldest])?;
+    tx.execute(
+        "INSERT INTO seen_request (merchant_id, request_id, stamp_ms) VALUES (?1, ?2, ?3)",
+        params![
+            signed.merchant.row_id(),
+            signed.request_id,
+            ms(signed.stamp_ms)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// What a call of a merchant does, by its method and path.
+fn handle<S: Settlement>(
+    config: &Config<S>,
+    tx: &Transaction<'_>,
+    signed: &Signed,
+    now_ms: u64,
+    head: &Parts,
+    body: &Bytes,
+) -> Result<Vec<u8>, Stop> {
+    let target = head.uri.path_and_query().map(|target| target.as_str());
+    match (&head.method, target) {
+        (&Method::POST, Some(api::INVOICES)) => {
+            let answer = invoices(config, tx, signed.merchant, now_ms, body)?;
+            serde_json::to_vec(&answer).map_err(|_| Stop::Failed("answer"))
+        }
+        _ => Err(Refusal::NoSuchCall.into()),
+    }
+}
+
+/// `POST /v1/invoices`.
+fn invoices<S: Settlement>(
+    config: &Config<S>,
+    tx: &Transaction<'_>,
+    merchant: MerchantId,
+    now_ms: u64,
+    body: &[u8],
+) -> Result<InvoiceAnswer, Stop> {
+    let asked: InvoiceRequest = api::read(body).map_err(|_| Refusal::Body)?;
+    let sql = "SELECT tip, tip_read_at_ms FROM scan";
+    let tip: (Option<u32>, Option<u64>) =
+        tx.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let (Some(height), Some(read_ms)) = tip else {
+        return Err(Refusal::ChainTip.into());
+    };
+    if !config.params.tip_is_recent(read_ms, now_ms) {
+        return Err(Refusal::ChainTip.into());
+    }
+    let new = NewInvoice {
+        merchant,
+        request_digest: *asked.request_digest.bytes(),
+        amount_zat: asked.amount.zatoshis(),
+    };
+    let at = IssuedAt { height, now_ms };
+    let issued = invoice::issue_in(
+        tx,
+        &config.params,
+        &config.settlement,
+        &mut SysRng,
+        at,
+        &new,
+    )?;
+    answer(&config.params, issued)
+}
+
+/// The answer for an invoice, from its row.
+fn answer(params: &ChainParams, invoice: Invoice) -> Result<InvoiceAnswer, Stop> {
+    let corrupt = |_| Stop::Failed("invoice");
+    Ok(InvoiceAnswer {
+        challenge: Challenge {
+            scheme: SCHEME.to_owned(),
+            network: invoice.network,
+            asset: ASSET.to_owned(),
+            amount: invoice.amount_zat.try_into().map_err(corrupt)?,
+            pay_to: invoice.address,
+            max_timeout_seconds: params.invoice.max_timeout_secs.into(),
+            extra: Extra {
+                memo_binding: MemoBinding {
+                    version: MEMO_VERSION,
+                    nonce: invoice.nonce.try_into().map_err(corrupt)?,
+                },
+            },
+        },
+        closes_at_ms: invoice.closes_at_ms,
+        server_time_ms: invoice.issued_at_ms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The list of the spec has each refusal as it is sent and no other.
+    #[test]
+    fn the_refusals_of_the_api_are_those_of_the_spec() {
+        let spec = include_str!("../../../spec/v1.md");
+        let (_, list) = spec.split_once("A refused call gets").unwrap();
+        let (list, _) = list.split_once("- Test").unwrap();
+        let mut listed: Vec<_> = list
+            .lines()
+            .filter_map(|line| line.strip_prefix("- `"))
+            .map(|line| line.split_once('`').unwrap())
+            .map(|(code, rest)| (code.to_owned(), rest[2..5].parse().unwrap()))
+            .collect();
+        let mut sent = Vec::new();
+        for refusal in Refusal::ALL {
+            let body: serde_json::Value = serde_json::from_str(refusal.body()).unwrap();
+            assert_eq!(body.as_object().unwrap().len(), 1);
+            let code = body["error"].as_str().unwrap().to_owned();
+            sent.push((code, refusal.status().as_u16()));
+        }
+        listed.sort_unstable();
+        sent.sort_unstable();
+        assert_eq!(sent, listed);
+        sent.dedup_by(|a, b| a.0 == b.0);
+        assert_eq!(sent.len(), Refusal::ALL.len());
+    }
+}
