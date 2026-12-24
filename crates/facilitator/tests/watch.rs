@@ -405,6 +405,75 @@ async fn a_payment_that_cannot_be_read_again_leaves_its_invoice_as_it_was() {
 }
 
 #[tokio::test]
+async fn an_invoice_is_paid_only_by_payments_that_were_read_in_the_step() {
+    let old_block = Place::Mined(HEIGHT + 2);
+    for answers in [false, true] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+        world.mine(&first, HEIGHT + 2);
+        world.step_at(HEIGHT + 9).await;
+        assert_eq!(world.state(&invoice), State::Underpaid);
+
+        world.said.listed.clear();
+        if answers {
+            world.source.place(&first, old_block);
+        } else {
+            let answer = Err(SourceError::Unavailable);
+            world.source.answer(first.txid, answer);
+        }
+        world.mine(&second, HEIGHT + 8);
+        let done = world.step_at(HEIGHT + 20).await;
+        assert_eq!((done.applied, done.left.len()), (1, 1));
+        assert_eq!(world.payments().len(), 2);
+        assert_eq!(world.state(&invoice), State::Underpaid, "{answers}");
+
+        world.source.answer(first.txid, Ok(None));
+        world.step().await.unwrap();
+        assert_eq!(world.state(&invoice), State::UnderReview);
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_stops_before_it_read_every_payment_pays_nothing() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+    world.mine(&first, HEIGHT + 2);
+    world.step_at(HEIGHT + 9).await;
+    world.mine(&second, HEIGHT + 8);
+    world.scan(HEIGHT + 20);
+    *world.source.silent.lock().unwrap() = Some(first.txid);
+    let stopped = tokio::time::timeout(Duration::from_millis(300), world.step());
+    assert!(stopped.await.is_err());
+    assert_eq!(world.payments().len(), 2);
+    assert_eq!(world.state(&invoice), State::Underpaid);
+
+    *world.source.silent.lock().unwrap() = None;
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_payment_found_after_the_last_reading_brings_the_others_with_it() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+    world.mine(&first, HEIGHT + 100);
+    let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+    world.step_at(last).await;
+    assert_eq!(world.state(&invoice), State::UnderReview);
+    world.source.take_asked();
+    world.step().await.unwrap();
+    assert!(world.source.take_asked().is_empty());
+
+    world.mine(&second, invoice.heights.deadline);
+    world.step().await.unwrap();
+    assert_eq!(world.source.take_asked(), [second.txid, first.txid]);
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
 async fn a_step_ends_when_its_time_is_over() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);

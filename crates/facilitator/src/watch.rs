@@ -24,7 +24,7 @@ use zcash_watch::{
 
 use crate::db::{Db, DbError};
 use crate::invoice::{self, Applied, ApplyError, ReadError};
-use crate::verify::{mined_height, CheckError, Reading, Report, ReportReason};
+use crate::verify::{mined_height, CheckError, Reading, ReadingNumber, Report, ReportReason};
 
 /// The pool of a report about one output that a payment could be made with.
 const PAYMENT_POOL: &str = "payment";
@@ -150,7 +150,7 @@ pub fn look<W: WalletScan + AccountKeys + Birthdays>(
 ) -> Result<Seen, StepError> {
     let scanned = wallet.fully_scanned()?;
     let (stored, decided) = heights(db)?;
-    let watched = watched(db, params, decided)?;
+    let watched = watched(db, params, decided, None)?;
     let issued = watched.iter().map(|invoice| invoice.issued_height).min();
     let mut accounts = Accounts::default();
     let mut every_account = true;
@@ -203,7 +203,9 @@ pub async fn step<S: ChainSource + Sync>(
             return Err(StepError::TipAbove { tip, scanned });
         }
     }
+    let since = invoice::begin_reading(db)?;
     let mut step = Step {
+        since,
         db,
         params,
         source,
@@ -224,6 +226,8 @@ pub async fn step<S: ChainSource + Sync>(
 }
 
 struct Step<'a, S> {
+    /// Every reading of this step has a higher number.
+    since: ReadingNumber,
     db: &'a mut Db,
     params: &'a ChainParams,
     source: &'a S,
@@ -333,7 +337,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         readings: &[(u32, Reading)],
         elsewhere: usize,
     ) -> Result<(), Failure> {
-        let (params, now_ms) = (self.params, self.round.now_ms);
+        let (params, now_ms, since) = (self.params, self.round.now_ms, self.since);
         let (accounts, every_account) = (&self.seen.accounts, self.seen.every_account);
         let added = self.db.write(|tx| {
             let mut added = 0;
@@ -367,7 +371,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
                 for (nonce, payee) in paid {
                     let covered = accounts.cover(payee.account, payee.issued_height);
                     let reading = std::slice::from_ref(reading);
-                    let applied = invoice::apply(tx, params, nonce, covered, reading)?;
+                    let applied = invoice::apply(tx, params, nonce, covered, since, reading)?;
                     added += store_reports(tx, &applied, payee.id, now_ms)?;
                 }
             }
@@ -437,7 +441,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     }
 
     async fn refresh_all(&mut self) -> Result<(), StepError> {
-        for invoice in watched(self.db, self.params, self.outcome.decided)? {
+        for invoice in watched(self.db, self.params, self.outcome.decided, Some(self.since))? {
             match self.refresh(&invoice).await {
                 Ok(()) => {}
                 Err((_, Failure::Step(error))) => return Err(error),
@@ -468,9 +472,10 @@ impl<S: ChainSource + Sync> Step<'_, S> {
                 readings.push(read.map_err(|why| (*txid, why))?);
             }
         }
-        let (params, now_ms) = (self.params, self.round.now_ms);
+        let (params, now_ms, since) = (self.params, self.round.now_ms, self.since);
         let added = self.db.write(|tx| {
-            let applied = invoice::apply(tx, params, &invoice.nonce, covered, &readings)?;
+            let nonce = &invoice.nonce;
+            let applied = invoice::apply(tx, params, nonce, covered, since, &readings)?;
             Ok::<_, Failure>(store_reports(tx, &applied, invoice.id, now_ms)?)
         });
         let first = invoice.payments.first().copied().unwrap_or_default();
@@ -640,7 +645,15 @@ struct Watched {
 
 /// The invoices whose payments are still read. Those without a payment come first, then the one that
 /// was read longest ago: a step that ends early does not leave out the same ones again.
-fn watched(db: &Db, params: &ChainParams, decided: Option<u32>) -> Result<Vec<Watched>, DbError> {
+///
+/// One with a payment that was read after `since` is there whatever its heights say, because its
+/// other payments have to be read too before it moves.
+fn watched(
+    db: &Db,
+    params: &ChainParams,
+    decided: Option<u32>,
+    since: Option<ReadingNumber>,
+) -> Result<Vec<Watched>, DbError> {
     // The states that can be watched at all. The heights of the row decide after it.
     let never_decided = InvoiceHeights {
         deadline: u32::MAX,
@@ -651,7 +664,8 @@ fn watched(db: &Db, params: &ChainParams, decided: Option<u32>) -> Result<Vec<Wa
     let states: Vec<&str> = states.map(|state| state.name()).collect();
     let marks = vec!["?"; states.len()].join(", ");
     let sql = format!(
-        "SELECT i.id, i.nonce, i.state, i.issued_height, i.deadline, i.lifetime, m.account \
+        "SELECT i.id, i.nonce, i.state, i.issued_height, i.deadline, i.lifetime, m.account, \
+        (SELECT max(reading) FROM payment WHERE invoice_id = i.id) AS last_reading \
         FROM invoice i JOIN merchant m ON m.id = i.merchant_id WHERE i.state IN ({marks}) \
         ORDER BY (SELECT ifnull(min(reading), 0) FROM payment WHERE invoice_id = i.id), i.id"
     );
@@ -668,7 +682,9 @@ fn watched(db: &Db, params: &ChainParams, decided: Option<u32>) -> Result<Vec<Wa
             deadline: row.get("deadline")?,
             lifetime: row.get("lifetime")?,
         };
-        if !state.is_watched(params, &heights, decided) {
+        let last: Option<i64> = row.get("last_reading")?;
+        let read_now = since.is_some_and(|since| last.is_some_and(|last| last > since.0));
+        if !read_now && !state.is_watched(params, &heights, decided) {
             continue;
         }
         let id = row.get("id")?;

@@ -32,6 +32,8 @@ struct Shop {
     db: Db,
     merchant: MerchantId,
     other: MerchantId,
+    /// The first reading of the step that the tests play.
+    since: ReadingNumber,
 }
 
 /// Two merchants of one account.
@@ -55,7 +57,9 @@ fn shop() -> Shop {
         merchant::register::<FakeSettlement>(&db, &TESTNET, &new, AT.now_ms).unwrap()
     };
     let (merchant, other) = (register(1, RECEIVER), register(2, OTHER_RECEIVER));
+    let since = invoice::begin_reading(&db).unwrap();
     Shop {
+        since,
         tmp,
         db,
         merchant,
@@ -111,8 +115,9 @@ impl Shop {
     }
 
     fn apply(&mut self, invoice: &Invoice, readings: &[Reading]) -> Result<Applied, ApplyError> {
+        let since = self.since;
         self.db
-            .write(|tx| invoice::apply(tx, &TESTNET, &invoice.nonce, true, readings))
+            .write(|tx| invoice::apply(tx, &TESTNET, &invoice.nonce, true, since, readings))
     }
 
     /// Reads that transaction `tx` pays `value` to the invoice, and gives the state after it.
@@ -301,6 +306,35 @@ fn a_payment_is_confirmed_through_seen_and_returns_to_seen() {
 }
 
 #[test]
+fn an_invoice_is_paid_and_served_only_by_present_readings() {
+    let mut shop = shop();
+    let invoice = shop.issue();
+    let place = Place::Mined(AT.height + 1);
+    shop.scan(AT.height + 10);
+    shop.pay(&invoice, 1, place, AMOUNT / 2);
+    let says = |applied: &Applied| (applied.state, applied.may_serve);
+
+    shop.since = shop.number();
+    let applied = shop.pay(&invoice, 2, place, AMOUNT / 2);
+    assert_eq!(says(&applied), (State::Underpaid, false));
+    assert_eq!(shop.rows().len(), 2);
+    let applied = shop.pay(&invoice, 1, place, AMOUNT / 2);
+    assert_eq!(says(&applied), (State::Confirmed, true));
+
+    // A state that was reached stays, and says nothing of serving.
+    shop.since = shop.number();
+    let applied = shop.apply(&invoice, &[]).unwrap();
+    assert_eq!(says(&applied), (State::Confirmed, false));
+
+    // One that reaches the amount alone needs no other.
+    let invoice = shop.issue();
+    shop.pay(&invoice, 3, place, 1);
+    shop.since = shop.number();
+    let applied = shop.pay(&invoice, 4, place, AMOUNT);
+    assert_eq!(says(&applied), (State::Confirmed, true));
+}
+
+#[test]
 fn a_payment_in_the_mempool_is_not_confirmed() {
     let mut shop = shop();
     let invoice = shop.issue();
@@ -357,7 +391,7 @@ fn an_earlier_reading_never_replaces_a_later_one() {
         seen.push(shop.rows());
     }
     assert_eq!(seen[0], seen[1]);
-    let row = format!("mempool - 1 {} 2", AT.height + 5);
+    let row = format!("mempool - 1 {} 3", AT.height + 5);
     assert!(seen[0][0].ends_with(&row), "{:?}", seen[0]);
 }
 
@@ -422,9 +456,10 @@ fn one_transaction_pays_the_invoices_of_two_merchants_together_or_not_at_all() {
     ];
     let reading = [shop.reading(1, Place::Mempool, outputs)];
 
+    let since = shop.since;
     let stopped: Result<(), ApplyError> = shop.db.write(|tx| {
         for invoice in [&one, &two] {
-            let applied = invoice::apply(tx, &TESTNET, &invoice.nonce, true, &reading)?;
+            let applied = invoice::apply(tx, &TESTNET, &invoice.nonce, true, since, &reading)?;
             assert_eq!(applied.state, State::Seen);
         }
         Err(DbError::Corrupt("a stop before the commit").into())
@@ -435,7 +470,7 @@ fn one_transaction_pays_the_invoices_of_two_merchants_together_or_not_at_all() {
 
     let done: Result<(), ApplyError> = shop.db.write(|tx| {
         for invoice in [&one, &two] {
-            let applied = invoice::apply(tx, &TESTNET, &invoice.nonce, true, &reading)?;
+            let applied = invoice::apply(tx, &TESTNET, &invoice.nonce, true, since, &reading)?;
             assert!(applied.reports.is_empty(), "{:?}", applied.reports);
         }
         Ok(())
@@ -608,9 +643,10 @@ fn a_payment_never_moves_an_invoice_whose_payout_is_queued() {
 #[test]
 fn an_unknown_nonce_and_a_review_without_a_reason_are_errors() {
     let mut shop = shop();
+    let since = shop.since;
     let unknown = shop
         .db
-        .write(|tx| invoice::apply(tx, &TESTNET, "unknown", true, &[]));
+        .write(|tx| invoice::apply(tx, &TESTNET, "unknown", true, since, &[]));
     assert!(matches!(unknown, Err(ApplyError::NoInvoice)), "{unknown:?}");
     let invoice = shop.issue();
     let review = "UPDATE invoice SET state = 'UNDER_REVIEW'";

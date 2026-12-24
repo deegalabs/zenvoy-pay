@@ -395,11 +395,17 @@ pub(crate) fn reading_of(
 /// `covered` says whether the wallet scans the merchant's account from the height of issue on. When
 /// it does not, no block counts as read for this invoice: a payment can be in one that never will be,
 /// so the invoice is not closed.
+///
+/// `since` is the number of a reading that the caller began before it read any payment. An invoice
+/// becomes `SEEN` or `CONFIRMED`, and may be served, only by payments that were read since then. When
+/// it needs an earlier reading for that, the readings are stored and the state stays: the caller
+/// reads the other payments and applies them.
 pub fn apply(
     tx: &Transaction<'_>,
     params: &ChainParams,
     nonce: &str,
     covered: bool,
+    since: ReadingNumber,
     readings: &[Reading],
 ) -> Result<Applied, ApplyError> {
     let invoice = tx
@@ -438,7 +444,8 @@ pub fn apply(
         heights: invoice.heights,
         last_reason,
     };
-    let checked = check_payment(params, &terms, &scan, stored_payments(tx, id)?, readings)?;
+    let stored = stored_payments(tx, id)?;
+    let checked = check_payment(params, &terms, &scan, stored, since, readings)?;
     for payment in &checked.payments {
         if readings.iter().any(|reading| reading.txid == payment.txid) {
             store_payment(tx, id, payment)?;
@@ -519,13 +526,20 @@ fn transition(
     let Checked {
         payments,
         decision,
+        is_current,
         mut reports,
     } = checked;
     let found = || {
         let heights = &invoice.heights;
         payments.iter().filter(|p| p.paid.is_found(heights))
     };
-    let step = step(invoice.state, decision.view);
+    // From CONFIRMED to SEEN is a step back.
+    let rises =
+        invoice.state != State::Confirmed && matches!(decision.view, View::Seen | View::Confirmed);
+    let step = match step(invoice.state, decision.view) {
+        Step::Move(_) if rises && !is_current => Step::Stay,
+        step => step,
+    };
     let mut state = invoice.state;
     match step {
         Step::Stay | Step::Evidence => {}

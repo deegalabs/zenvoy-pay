@@ -169,6 +169,8 @@ pub struct Checked {
     /// The payments of the invoice, with the readings in them.
     pub payments: Vec<Payment>,
     pub decision: Decision,
+    /// Whether the payments of the present readings alone say the same as all of them together.
+    pub is_current: bool,
     pub reports: Vec<Report>,
 }
 
@@ -185,11 +187,15 @@ pub enum CheckError {
 /// An output counts when its memo is the invoice's and its receiver is the merchant's (V3). What
 /// counts of one transaction is one payment, and the payments together are compared with the amount
 /// (V4). An output has one memo, so it counts for one invoice.
+///
+/// `since` is the number of the first present reading. An earlier one may be out of date: the request
+/// is not served by it, and [`Checked::is_current`] says whether the view needs it.
 pub fn check_payment(
     params: &ChainParams,
     terms: &Terms<'_>,
     scan: &Scan,
     stored: Vec<Payment>,
+    since: ReadingNumber,
     readings: &[Reading],
 ) -> Result<Checked, CheckError> {
     let mut payments = stored;
@@ -251,22 +257,31 @@ pub fn check_payment(
         }
     }
 
-    let paid: Vec<Paid> = payments.iter().map(|payment| payment.paid).collect();
-    let decision = decide(
-        params,
-        &Facts {
-            amount_zat: terms.amount_zat,
-            heights: terms.heights,
-            decided: scan.decided,
-            scanned: scan.scanned,
-            tip: scan.tip,
-            payments: &paid,
-            last_reason: terms.last_reason,
-        },
-    )?;
+    let decide_from = |first: Option<ReadingNumber>| {
+        let used = payments.iter().filter(|p| Some(p.reading) >= first);
+        let paid: Vec<Paid> = used.map(|payment| payment.paid).collect();
+        decide(
+            params,
+            &Facts {
+                amount_zat: terms.amount_zat,
+                heights: terms.heights,
+                decided: scan.decided,
+                scanned: scan.scanned,
+                tip: scan.tip,
+                payments: &paid,
+                last_reason: terms.last_reason,
+            },
+        )
+    };
+    let all = decide_from(None)?;
+    let current = decide_from(Some(since))?;
     Ok(Checked {
         payments,
-        decision,
+        decision: Decision {
+            may_serve: current.may_serve,
+            ..all
+        },
+        is_current: current.view == all.view,
         reports,
     })
 }
