@@ -1300,6 +1300,40 @@ fn the_log_names_why_a_facilitator_call_failed() {
 }
 
 #[test]
+fn the_log_names_the_cause_of_each_503_of_the_proxy() {
+    // Each cap at its lowest, one at a time.
+    let top = "max_invoices_per_second = 1\nmax_verifies_per_second = 1";
+    let proxy = Proxy::with(top, ROUTES);
+    proxy.get("/paid", &[]);
+    assert_eq!(proxy.get("/paid", &[]).status, 503);
+    proxy.pay("GET", "/paid", b"");
+    assert_eq!(proxy.pay("GET", "/paid", b"").status, 503);
+    let log = proxy.stop();
+    for why in ["cap=max_invoices_per_second", "cap=max_verifies_per_second"] {
+        assert!(log.contains(&format!("ms {why}\n")), "{why}: {log}");
+    }
+
+    let proxy = Proxy::with("max_in_flight = 1", ROUTES);
+    slow_verify(&proxy, 1000);
+    let first = connect(proxy.address, &paid_get());
+    proxy.facilitator.wait(1);
+    assert_eq!(proxy.get("/paid", &[]).status, 503);
+    read_all(first);
+    let _slow = stalled_post(proxy.address, 64);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(proxy.pay("POST", "/paid", b"ab").status, 503);
+    let log = proxy.stop();
+    for why in ["cap=max_in_flight", "cap=body-bytes"] {
+        assert!(log.contains(&format!("ms {why}\n")), "{why}: {log}");
+    }
+
+    let proxy = Proxy::spawn(&[], Some(closed_address()), "", ROUTES);
+    assert_eq!(proxy.pay("GET", "/paid", b"").status, 503);
+    let log = proxy.stop();
+    assert!(log.contains("ms upstream=unreachable\n"), "{log}");
+}
+
+#[test]
 fn the_headers_of_one_connection_do_not_come_back_from_the_upstream() {
     let proxy = Proxy::start();
     let dropped = [

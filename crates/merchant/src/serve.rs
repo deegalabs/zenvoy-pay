@@ -127,21 +127,26 @@ impl PerSecond {
     }
 }
 
-/// Why no answer of the facilitator was acted on, for the log.
+/// Why the proxy gave up on a request, for the log: a fixed text, with nothing a peer sent.
 #[derive(Clone, Copy)]
 enum Why {
     Call(Failed),
     UnknownAnswer,
     /// Its amount or network is not the route's.
     WrongPrice,
+    UpstreamUnreachable,
+    /// The setting, or the budget, that is used up.
+    Cap(&'static str),
 }
 
 impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Call(failed) => failed.fmt(f),
-            Self::UnknownAnswer => f.write_str("unknown-answer"),
-            Self::WrongPrice => f.write_str("wrong-price"),
+            Self::Call(failed) => write!(f, "facilitator={failed}"),
+            Self::UnknownAnswer => f.write_str("facilitator=unknown-answer"),
+            Self::WrongPrice => f.write_str("facilitator=wrong-price"),
+            Self::UpstreamUnreachable => f.write_str("upstream=unreachable"),
+            Self::Cap(cap) => write!(f, "cap={cap}"),
         }
     }
 }
@@ -162,8 +167,8 @@ struct Received {
     _held: OwnedSemaphorePermit,
 }
 
-/// Why a body was not taken: the status and the text of the answer.
-type Refused = (StatusCode, &'static str);
+/// Why a body was not taken: the status and the text of the answer, and what the log says.
+type Refused = (StatusCode, &'static str, Option<Why>);
 
 /// Serves until the process is stopped.
 pub fn run(config: &Path) -> Result<()> {
@@ -298,7 +303,9 @@ impl Proxy {
         let route = &self.config.routes[index];
         let (body, held) = match self.read(body, route.max_body_bytes).await {
             Ok(read) => read,
-            Err((status, why)) => return self.finish(line, text(status, why)),
+            Err((status, said, why)) => {
+                return self.finish(Line { why, ..line }, text(status, said))
+            }
         };
         let received = Received {
             method: head.method,
@@ -317,8 +324,9 @@ impl Proxy {
         // Taken once the request is here whole, so a slow client holds none, and held until the
         // answer is made, by the forward too when the client has left.
         let Ok(permit) = self.in_flight.clone().try_acquire_owned() else {
+            let why = Some(Why::Cap("max_in_flight"));
             return self.finish(
-                line,
+                Line { why, ..line },
                 text(StatusCode::SERVICE_UNAVAILABLE, "too many requests\n"),
             );
         };
@@ -358,7 +366,7 @@ impl Proxy {
         let number = line.route.map_or("-".to_owned(), |i| (i + 1).to_string());
         let status = answer.status().as_u16();
         let millis = line.started.elapsed().as_millis();
-        let why = line.why.map(|why| format!(" facilitator={why}"));
+        let why = line.why.map(|why| format!(" {why}"));
         let why = why.unwrap_or_default();
         // A log that cannot be written stops no request.
         let _ = writeln!(
@@ -409,8 +417,12 @@ impl Proxy {
         body: Incoming,
         limit: usize,
     ) -> Result<(Bytes, OwnedSemaphorePermit), Refused> {
-        let refused = |status| (status, "the body is refused\n");
-        let full = (StatusCode::SERVICE_UNAVAILABLE, "too many requests\n");
+        let refused = |status| (status, "the body is refused\n", None);
+        let full = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many requests\n",
+            Some(Why::Cap("body-bytes")),
+        );
         let read = async {
             let mut body = Limited::new(body, limit);
             let share = |bytes| self.body_bytes.clone().try_acquire_many_owned(bytes).ok();
@@ -448,7 +460,7 @@ impl Proxy {
             )
         };
         if !self.invoices.take() {
-            return (none(), None);
+            return (none(), Some(Why::Cap("max_invoices_per_second")));
         }
         let request = api::InvoiceRequest {
             request_digest,
@@ -472,12 +484,13 @@ impl Proxy {
         verify: &api::VerifyRequest,
     ) -> Outcome {
         if !self.verifies.take() {
-            return (unchecked(), None);
+            return (unchecked(), Some(Why::Cap("max_verifies_per_second")));
         }
         // Before the call: once it says `serve`, the payment is spent.
         let Some(open) = self.upstream.connect().await else {
-            let why = "the shop cannot be reached\n";
-            return (text(StatusCode::SERVICE_UNAVAILABLE, why), None);
+            let said = "the shop cannot be reached\n";
+            let why = Some(Why::UpstreamUnreachable);
+            return (text(StatusCode::SERVICE_UNAVAILABLE, said), why);
         };
         let answer = match self.facilitator.call(api::VERIFY, verify).await {
             Ok(VerifyAnswer::Serve { txid, network }) => {
