@@ -312,4 +312,12 @@ mod tests {
         assert_eq!(in_runs(1), "1 run");
         assert_eq!(in_runs(3), "3 runs since it last went on");
     }
+
+    #[test]
+    fn a_wallet_that_cannot_go_back_far_enough_has_stopped() {
+        assert!(stops(&SyncCause::DeepReorg { scanned: 7 }));
+        let (tip, scanned) = (6, 7);
+        assert!(!stops(&SyncCause::TipBelow { tip, scanned }));
+        assert!(!stops(&SyncCause::Ended));
+    }
 }

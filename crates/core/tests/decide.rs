@@ -232,6 +232,15 @@ fn a_small_payment_beside_a_deep_one_takes_nothing_from_it() {
 }
 
 #[test]
+fn a_late_payment_makes_no_other_one_deep() {
+    let both = [paid(AMOUNT, Mempool), paid(AMOUNT, Mined(E + 1))];
+    // Blocks were scanned that are not decided yet.
+    let mut held = facts(E + 9, &both);
+    held.decided = Some(E - 1);
+    assert_eq!(answer(&held).view, View::Seen);
+}
+
+#[test]
 fn a_payment_may_be_served_from_the_mempool_while_the_tip_is_below_e() {
     let serves = |tip, place| {
         let payments = [paid(AMOUNT, place)];

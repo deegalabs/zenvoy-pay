@@ -357,6 +357,57 @@ async fn money_that_names_no_invoice_is_reported() {
 }
 
 #[tokio::test]
+async fn an_output_without_an_amount_is_not_reported() {
+    let mut world = world();
+    let empty = transaction(Pool::Paid, &[transfer("thank you", 0, 0, 0)]);
+    world.mine(&empty, HEIGHT + 1);
+    let done = world.step_at(HEIGHT + 1).await;
+    assert_eq!((done.applied, done.reported), (1, 0));
+    assert!(world.reported().is_empty());
+}
+
+#[tokio::test]
+async fn a_transaction_that_moved_is_applied_once_in_its_new_block() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    for height in [HEIGHT + 1, HEIGHT + 2] {
+        world.mine(&paid, height);
+        for applied in [1, 0] {
+            assert_eq!(world.step_at(HEIGHT + 2).await.applied, applied);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_payment_above_the_scan_is_in_no_block_the_wallet_knows() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 5);
+    world.step_at(HEIGHT + 9).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    // The wallet was taken back below it, and the source still has it.
+    world.said.listed.clear();
+    world.said.scanned = Some(HEIGHT + 4);
+    let done = world.step().await.unwrap();
+    assert!(done.left.is_empty(), "{:?}", done.left);
+    assert_eq!(world.state(&invoice), State::Seen);
+    assert!(world.reported().is_empty());
+}
+
+#[tokio::test]
+async fn the_decided_height_is_never_above_the_scan() {
+    let mut world = world();
+    let paid = transaction(Pool::Paid, &[transfer("thank you", 0, 0, 5)]);
+    // In a block above one that the wallet did not scan yet.
+    world.list(&paid, HEIGHT + 9);
+    let done = world.step_at(HEIGHT + 3).await;
+    assert_eq!(done.left.len(), 1);
+    assert_eq!(done.decided, Some(HEIGHT + 3));
+}
+
+#[tokio::test]
 async fn a_confirmed_payment_that_left_its_block_moves_the_invoice_back() {
     let mut world = world();
     let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
@@ -789,7 +840,10 @@ async fn a_step_ends_when_its_time_is_over() {
     world.mine(&later, HEIGHT + 2);
     *world.source.silent.lock().unwrap() = Some(paid.txid);
     world.limit = Duration::from_millis(300);
+    let begun = Instant::now();
     let done = world.step_at(HEIGHT + 9).await;
+    // One question may take longer than this step has.
+    assert!(begun.elapsed() < QUESTION_LIMIT);
     assert_eq!(world.source.take_asked(), [paid.txid]);
     let whys = done.left.iter();
     assert!(whys
