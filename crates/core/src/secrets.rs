@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::fs::OpenOptions;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -54,6 +54,10 @@ pub enum SecretError {
     Empty,
     #[error("the secret file is larger than {MAX_SECRET_BYTES} bytes")]
     TooLarge,
+    #[error("a file is already there; it is not overwritten")]
+    Exists,
+    #[error("cannot write the secret file: {0}")]
+    Write(io::Error),
 }
 
 /// Reads a secret file. One trailing line feed is dropped; everything else is kept as it is.
@@ -92,6 +96,45 @@ fn load_owned_by(path: &Path, uid: u32) -> Result<Secret, SecretError> {
         return Err(SecretError::Empty);
     }
     Ok(Secret(bytes))
+}
+
+/// Writes a new secret file that `load` reads back: mode 0600 from the moment it exists, never
+/// over a file or through a link at its name. Nothing checks the folders above it: they must be
+/// ones only the caller's user can change, since a failed write removes the entry at the path,
+/// which is the file this call made only while no one else can rename those folders.
+pub fn create(path: &Path, value: &[u8]) -> Result<(), SecretError> {
+    if value.is_empty() {
+        return Err(SecretError::Empty);
+    }
+    if value.len() as u64 > MAX_SECRET_BYTES {
+        return Err(SecretError::TooLarge);
+    }
+    // `create_new` refuses any entry at the path, a link to nothing included; `NOFOLLOW` repeats
+    // that for the name. No umask can widen the mode given here.
+    let opened = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(path);
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(SecretError::Exists),
+        Err(e) => return Err(SecretError::Write(e)),
+    };
+    let written = file.write_all(value).and_then(|()| file.sync_all());
+    let in_directory = written.and_then(|()| sync_directory_of(path));
+    in_directory.map_err(|e| {
+        // The file this call made; its content is not to be left half written.
+        let _ = std::fs::remove_file(path);
+        SecretError::Write(e)
+    })
+}
+
+/// So the new name survives a crash as well as the bytes.
+fn sync_directory_of(path: &Path) -> io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    std::fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()
 }
 
 #[cfg(test)]
@@ -179,6 +222,48 @@ mod tests {
         };
         assert_ne!(owner, rustix::process::geteuid().as_raw());
         assert!(matches!(load(&path), Err(SecretError::Owner(uid)) if uid == owner));
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_created_file_is_0600_and_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        create(&path, b"value\n").unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(load(&path).unwrap().expose(), b"value");
+    }
+
+    #[test]
+    fn create_overwrites_no_file_and_follows_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_dir, there) = file(b"old", 0o600);
+        assert!(matches!(create(&there, b"new"), Err(SecretError::Exists)));
+        assert_eq!(fs::read(&there).unwrap(), b"old");
+        // A link to a file that is not there yet would make the file at its target.
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(create(&link, b"new"), Err(SecretError::Exists)));
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn create_writes_no_empty_or_large_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        assert!(matches!(create(&path, b""), Err(SecretError::Empty)));
+        let large = [b'x'; MAX_SECRET_BYTES as usize + 1];
+        assert!(matches!(create(&path, &large), Err(SecretError::TooLarge)));
+        assert!(!path.exists());
+        let missing = dir.path().join("missing").join("key");
+        assert!(matches!(
+            create(&missing, b"value"),
+            Err(SecretError::Write(_))
+        ));
     }
 
     #[test]

@@ -67,6 +67,7 @@ http = "1"
 tokio-rustls = { version = "0.26", default-features = false }
 
 pay-core = { path = "crates/core" }
+merchant-client = { path = "crates/merchant-client" }
 bsc-settle = { path = "crates/bsc-settle" }
 zcash-watch = { path = "crates/zcash-watch" }
 

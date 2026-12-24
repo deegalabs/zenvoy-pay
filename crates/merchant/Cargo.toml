@@ -9,3 +9,17 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+merchant-client.workspace = true
+pay-core.workspace = true
+serde.workspace = true
+toml.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+tempfile.workspace = true
+toml.workspace = true

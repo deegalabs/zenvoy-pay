@@ -12,7 +12,7 @@ const TLS: &str = "crates/core/src/tls.rs";
 
 /// Binaries without a single dependency, so without a TLS client. A binary leaves this list, and
 /// installs the provider first, in the change that gives it its first dependency.
-const NO_TLS_YET: &[&str] = &["crates/merchant", "crates/verify-evidence"];
+const NO_TLS_YET: &[&str] = &["crates/verify-evidence"];
 
 /// How every other `main` starts: it installs the provider and does nothing else if that fails.
 const START: &str = "let tls = pay_core::tls::install_tls_provider();
@@ -227,6 +227,7 @@ const DEPENDENCIES: &[&str] = &[
     "clap",
     "hex",
     "hmac",
+    "merchant_client",
     "pay_core",
     "prost",
     "rand",
@@ -235,11 +236,13 @@ const DEPENDENCIES: &[&str] = &[
     "rustix",
     "rustls",
     "secp256k1",
+    "serde",
     "serde_json",
     "sha2",
     "sha3",
     "thiserror",
     "tokio",
+    "toml",
     "tonic",
     "zcash_client_backend",
     "zcash_client_sqlite",
