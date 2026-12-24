@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use crate::params::{ChainParams, InvoiceHeights};
 use crate::settlement::PayoutState;
 
 /// Writes an enum, the list of its variants and their names from one list, so that none can be left out.
@@ -88,6 +89,42 @@ impl State {
     /// [`ChainParams::takes_payment_at`](crate::params::ChainParams::takes_payment_at).
     pub const fn is_payable(self) -> bool {
         matches!(self, Self::Created | Self::Underpaid)
+    }
+
+    /// Whether the invoice counts for the most that its merchant may have open. `decided` is the last
+    /// block up to which payments were read and applied, `None` before the first one.
+    pub fn counts_for_cap(self, heights: &InvoiceHeights, decided: Option<u32>) -> bool {
+        match self {
+            Self::Created | Self::Underpaid | Self::Seen => true,
+            Self::UnderReview => !decided.is_some_and(|at| heights.scan_passed_lifetime(at)),
+            Self::Confirmed
+            | Self::Settling
+            | Self::FailedPayout
+            | Self::Settled
+            | Self::PayoutMismatch
+            | Self::Expired => false,
+        }
+    }
+
+    /// Whether the payments of the invoice are still read again. `decided` as in
+    /// [`State::counts_for_cap`].
+    pub fn is_watched(
+        self,
+        params: &ChainParams,
+        heights: &InvoiceHeights,
+        decided: Option<u32>,
+    ) -> bool {
+        match self {
+            Self::Created | Self::Underpaid | Self::Seen | Self::Confirmed => true,
+            Self::UnderReview => {
+                !decided.is_some_and(|at| params.scan_passed_depth_after_lifetime(heights, at))
+            }
+            Self::Settling
+            | Self::FailedPayout
+            | Self::Settled
+            | Self::PayoutMismatch
+            | Self::Expired => false,
+        }
     }
 
     /// The state that the contract's answer gives a SETTLING invoice. `None`: the contract holds

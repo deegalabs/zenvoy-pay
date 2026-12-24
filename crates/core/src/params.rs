@@ -195,6 +195,12 @@ impl ChainParams {
             .is_some_and(|above| above.saturating_add(1) >= self.zcash.confirmations)
     }
 
+    /// Whether every block was read in which a payment mined by L becomes deep enough, when `scanned`
+    /// is the last block read.
+    pub fn scan_passed_depth_after_lifetime(&self, heights: &InvoiceHeights, scanned: u32) -> bool {
+        scanned >= heights.lifetime.saturating_add(self.zcash.confirmations)
+    }
+
     /// When the page stops asking for a payment, in Unix milliseconds. The heights above, not this
     /// clock, decide whether a payment settles.
     pub fn payment_closes_at_ms(&self, issued_ms: u64) -> u64 {
