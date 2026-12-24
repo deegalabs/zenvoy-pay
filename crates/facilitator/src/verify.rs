@@ -184,7 +184,7 @@ pub enum CheckError {
     #[error(transparent)]
     Sum(#[from] SumTooLarge),
     #[error("a transaction pays another amount than it did when it was stored")]
-    OtherAmount,
+    OtherAmount { txid: [u8; 32] },
 }
 
 /// Puts `readings` into the stored payments of an invoice and decides what they say together.
@@ -229,7 +229,8 @@ pub fn check_payment(
         if let Some(known) = payments.iter_mut().find(|p| p.txid == reading.txid) {
             // The id of a transaction stands for all its outputs, so the sum cannot differ.
             if reading.place != Place::Gone && value != known.paid.value_zat.get() {
-                return Err(CheckError::OtherAmount);
+                let txid = reading.txid;
+                return Err(CheckError::OtherAmount { txid });
             }
             // This stays true whatever is read later, so the order of the readings does not matter.
             known.paid.seen_mined |= mined.is_some();

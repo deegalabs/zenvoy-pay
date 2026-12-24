@@ -418,7 +418,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     ) -> Result<(), StepError> {
         let reason = match &why {
             Why::Read(ReadError::Bytes(_)) => Some(ReportReason::OtherBytes),
-            Why::Check(CheckError::OtherAmount) => Some(ReportReason::OtherAmount),
+            Why::Check(CheckError::OtherAmount { .. }) => Some(ReportReason::OtherAmount),
             Why::Check(CheckError::Sum(_)) => Some(ReportReason::Sum),
             Why::OtherPlace => again.then_some(ReportReason::OtherPlace),
             Why::Read(_) | Why::OutOfTime => again.then_some(ReportReason::NotRead),
@@ -526,8 +526,12 @@ impl<S: ChainSource + Sync> Step<'_, S> {
                 if let Err(Failure::Step(error)) = self.db.write(back) {
                     return Err(error);
                 }
-                let first = invoice.payments.first().copied().unwrap_or_default();
-                unread.push((first, Some(invoice::begin_reading(self.db)?), why));
+                let named = match why {
+                    Why::Check(CheckError::OtherAmount { txid }) => txid,
+                    // A sum is of all of them.
+                    _ => invoice.payments.first().copied().unwrap_or_default(),
+                };
+                unread.push((named, Some(invoice::begin_reading(self.db)?), why));
             }
         }
         // One that no later step reads again has to be told now.

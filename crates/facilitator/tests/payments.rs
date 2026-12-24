@@ -431,7 +431,10 @@ fn a_transaction_that_pays_another_amount_than_before_is_an_error() {
         let reading = shop.reading(1, Place::Mempool, vec![pays(&invoice, value)]);
         let refused = shop.apply(&invoice, &[reading]);
         assert!(
-            matches!(refused, Err(ApplyError::Check(CheckError::OtherAmount))),
+            matches!(
+                refused,
+                Err(ApplyError::Check(CheckError::OtherAmount { .. }))
+            ),
             "{refused:?}"
         );
     }

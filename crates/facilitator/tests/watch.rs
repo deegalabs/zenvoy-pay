@@ -856,13 +856,31 @@ async fn another_amount_for_a_known_transaction_is_reported() {
     assert!(matches!(
         &done.left[..],
         [Left {
-            why: Why::Check(CheckError::OtherAmount),
+            why: Why::Check(CheckError::OtherAmount { .. }),
             listed: None,
             ..
         }]
     ));
     assert_eq!(world.state(&invoice), State::Seen);
     assert_eq!(world.reported(), ["other_amount transaction -1 - 1"]);
+}
+
+#[tokio::test]
+async fn another_amount_is_reported_for_the_transaction_that_has_it() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = [pay(&invoice, 1), pay(&invoice, 2), pay(&invoice, 3)];
+    for one in &paid {
+        world.mine(one, HEIGHT + 1);
+    }
+    world.step_at(HEIGHT + 1).await;
+    world.change("UPDATE payment SET value_zat = 9 WHERE value_zat = 2");
+    let done = world.step().await.unwrap();
+    let left: Vec<_> = done.left.iter().map(|left| left.txid).collect();
+    assert_eq!(left, [paid[1].txid]);
+    assert_eq!(world.reported(), ["other_amount transaction -1 - 1"]);
+    let missed = "SELECT value_zat || ' ' || missed FROM payment ORDER BY value_zat";
+    assert_eq!(world.texts(missed), ["1 0", "3 0", "9 1"]);
 }
 
 #[tokio::test]
