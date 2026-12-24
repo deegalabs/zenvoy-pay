@@ -67,3 +67,10 @@ test("the simulated decline happens during connection before a send", async () =
   const { browser } = demo("wallet=declined");
   await assert.rejects(browser.connect(), { reason: "DECLINED" });
 });
+
+test("the mainnet demo also refuses the phone handoff", async () => {
+  const { source, nonce, mobile } = demo("wallet=mainnet");
+  const invoice = (await source.get(nonce))!;
+  await assert.rejects(sendPayment(invoice, nonce, mobile, () => true), { reason: "WRONG_NETWORK" });
+  assert.equal((await source.get(nonce))?.state, "CREATED");
+});

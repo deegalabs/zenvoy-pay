@@ -22,8 +22,8 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory hosted
 The build writes `assets/main.js` for `hosted/demo.html` and `assets/production.js` for both disabled entry pages. Only named demo scenarios affect the simulation. Query parameters cannot override the recipient, nonce, amount, network or explorer.
 
 - Open `/demo.html?state=UNDERPAID` for the balance or `/demo.html?state=SETTLED` for the sample receipt. Other invoice states are `CREATED`, `SEEN`, `CONFIRMED`, `UNDER_REVIEW`, `SETTLING`, `FAILED_PAYOUT`, `PAYOUT_MISMATCH` and `EXPIRED`.
-- Preview recovery with `/demo.html?state=LOADING`, replacing the state with `EMPTY`, `INVALID_MEMO`, `OFFLINE`, `UNKNOWN`, `DECLINED`, `MISSING_WALLET`, `WRONG_NETWORK` or `NO_HANDLER`.
-- Try `/demo.html?wallet=mainnet` or `?wallet=missing` for the browser wallet, `?wallet=no-handler` for **Open in wallet**, or `?wallet=declined` or `?wallet=unknown` for either route.
+- Preview recovery with `/demo.html?state=LOADING`, replacing the state with `EMPTY`, `INVALID`, `INVALID_MEMO`, `OFFLINE`, `CLOSED`, `CHANGED`, `REGRESSED`, `PENDING`, `OPENED`, `UNKNOWN`, `DECLINED`, `MISSING_WALLET`, `WRONG_NETWORK` or `NO_HANDLER`.
+- Try `/demo.html?wallet=mainnet` or `?wallet=missing` for the browser wallet, `?wallet=no-handler` for **Open in wallet** or **Open in a wallet app**, or `?wallet=declined` or `?wallet=unknown` for either route.
 
 ## Invoice and retry rules
 
