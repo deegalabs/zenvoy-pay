@@ -9,6 +9,10 @@
 //! Two heights are kept. `scanned_height` is what the wallet says. `decided_height` stays below the
 //! lowest transaction of the wallet's list that was not applied, and it alone closes invoices. The
 //! list is asked for from below it, so such a transaction stays on the list until it is applied.
+//!
+//! A step writes the heights before it reads a payment, so that every payment is as deep as the wallet
+//! is now, and `decided_height` rises after that. An invoice whose payments are not deep at the new
+//! heights is not `CONFIRMED` any more once they are written, also when the step stops there.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -187,11 +191,12 @@ fn cursor(lowest_issue: Option<u32>, decided: Option<u32>, scanned: Option<u32>)
     lowest.saturating_sub(MAX_REWIND)
 }
 
-/// Applies what the wallet found, writes how far the chain was read, and reads the payments of every
+/// Writes how far the chain was read, applies what the wallet found, and reads the payments of every
 /// watched invoice again, in this order.
 ///
-/// Nothing is written when the tip cannot be true for this wallet. An invoice or a transaction that
-/// could not be read is left as it was, and the others go on.
+/// Nothing is written when the tip cannot be true for this wallet. A transaction that could not be read
+/// is left as it was, and the others go on. An invoice with such a payment stays where it is, but it is
+/// `CONFIRMED` only by payments that were read.
 pub async fn step<S: ChainSource + Sync>(
     db: &mut Db,
     params: &ChainParams,
@@ -225,10 +230,12 @@ pub async fn step<S: ChainSource + Sync>(
             ..Outcome::default()
         },
     };
-    step.detections().await?;
-    let (_, before) = heights(step.db)?;
-    step.write_scan()?;
-    step.refresh_all(before).await?;
+    let (scanned, decided) = heights(step.db)?;
+    // Both are empty, or lower, after the wallet was taken back or made again.
+    step.write_scan(decided.min(seen.scanned))?;
+    step.detections(scanned).await?;
+    step.write_scan(step.decided())?;
+    step.refresh_all(decided).await?;
     Ok(step.outcome)
 }
 
@@ -288,8 +295,8 @@ impl From<ApplyError> for Failure {
 }
 
 impl<S: ChainSource + Sync> Step<'_, S> {
-    async fn detections(&mut self) -> Result<(), StepError> {
-        let (before, _) = heights(self.db)?;
+    /// `before` is the scanned height of the step before.
+    async fn detections(&mut self, before: Option<u32>) -> Result<(), StepError> {
         let seen = self.seen;
         for item in &seen.listed {
             if handled(self.db, &item.txid)? == Some(item.height) {
@@ -429,19 +436,25 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         Ok(())
     }
 
-    fn write_scan(&mut self) -> Result<(), StepError> {
+    /// The block up to which every transaction of the list was applied.
+    fn decided(&self) -> Option<u32> {
         let left = self.outcome.left.iter().filter_map(|left| left.listed);
-        let (scanned, tip) = (self.outcome.scanned, self.outcome.tip);
         // Every block below the lowest transaction that is left was applied.
         let below = left.min().map(|height| height.saturating_sub(1));
-        let decided = scanned.map(|scanned| below.map_or(scanned, |below| below.min(scanned)));
-        let now_ms = self.round.now_ms;
+        let scanned = self.outcome.scanned;
+        scanned.map(|scanned| below.map_or(scanned, |below| below.min(scanned)))
+    }
+
+    fn write_scan(&mut self, decided: Option<u32>) -> Result<(), StepError> {
+        let (scanned, tip) = (self.outcome.scanned, self.outcome.tip);
+        let (params, now_ms) = (self.params, self.round.now_ms);
         self.db.write(|tx| {
             tx.execute(
                 "UPDATE scan SET scanned_height = ?1, decided_height = ?2, tip = ?3, \
                 tip_read_at_ms = ?4",
                 params![scanned, decided, tip, now_ms],
             )?;
+            invoice::step_back_all(tx, params)?;
             Ok::<_, StepError>(())
         })?;
         self.outcome.decided = decided;
@@ -454,29 +467,15 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         // Without a height every invoice that can be watched is, and `None` is below every height.
         let decided = before.min(self.outcome.decided);
         for invoice in watched(self.db, self.params, decided, Some(self.since))? {
-            let asked = Instant::now() < self.round.until;
-            match self.refresh(&invoice).await {
-                Ok(()) => {}
-                Err((_, Failure::Step(error))) => return Err(error),
-                Err((txid, Failure::Left(why))) => {
-                    // Without a question it keeps its place among the invoices.
-                    let tried = asked.then(|| invoice::begin_reading(self.db));
-                    let tried = tried.transpose()?;
-                    let miss = |tx: &Transaction<'_>| invoice::miss(tx, invoice.id, &txid, tried);
-                    let missed: Option<u32> = self.db.write(miss)?;
-                    // A place that differs is news the first time.
-                    let again =
-                        matches!(why, Why::OtherPlace) || missed.is_some_and(|steps| steps > 1);
-                    self.leave(txid, None, Some(invoice.id), again, why)?;
-                }
-            }
+            self.refresh(&invoice).await?;
         }
         Ok(())
     }
 
     /// Reads the payments of one invoice again and applies them together. When one of them cannot be
-    /// read nothing is applied: the depth of a payment is not counted on from an old answer.
-    async fn refresh(&mut self, invoice: &Watched) -> Result<(), ([u8; TXID_BYTES], Failure)> {
+    /// read the others only take a CONFIRMED invoice back: the depth of a payment is not counted on
+    /// from an old answer.
+    async fn refresh(&mut self, invoice: &Watched) -> Result<(), StepError> {
         let covered = self
             .seen
             .accounts
@@ -484,22 +483,57 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         if !covered {
             self.outcome.not_covered.push(invoice.id);
         }
-        let mut readings = Vec::new();
+        let (mut readings, mut unread) = (Vec::new(), Vec::new());
         for txid in &invoice.payments {
             // It was read in this step, and is stored.
-            if !self.fresh.contains(txid) {
-                let read = self.read_again(invoice.account, txid).await;
-                readings.push(read.map_err(|why| (*txid, why))?);
+            if self.fresh.contains(txid) {
+                continue;
+            }
+            let asked = Instant::now() < self.round.until;
+            match self.read_again(invoice.account, txid).await {
+                Ok(reading) => readings.push(reading),
+                Err(Failure::Step(error)) => return Err(error),
+                Err(Failure::Left(why)) => {
+                    // Without a question it keeps its place among the invoices.
+                    let tried = asked.then(|| invoice::begin_reading(self.db));
+                    unread.push((*txid, tried.transpose()?, why));
+                }
             }
         }
         let (params, now_ms, since) = (self.params, self.round.now_ms, self.since);
-        let added = self.db.write(|tx| {
-            let nonce = &invoice.nonce;
-            let applied = invoice::apply(tx, params, nonce, covered, since, &readings)?;
-            Ok::<_, Failure>(store_reports(tx, &applied, invoice.id, now_ms)?)
+        let (nonce, id) = (&invoice.nonce, invoice.id);
+        let every = unread.is_empty();
+        let applied = self.db.write(|tx| {
+            let applied = if every {
+                invoice::apply(tx, params, nonce, covered, since, &readings)?
+            } else {
+                invoice::step_back(tx, params, nonce, since, &readings)?
+            };
+            Ok::<_, Failure>(store_reports(tx, &applied, id, now_ms)?)
         });
-        let first = invoice.payments.first().copied().unwrap_or_default();
-        self.outcome.reported += added.map_err(|why| (first, why))?;
+        match applied {
+            Ok(added) => self.outcome.reported += added,
+            Err(Failure::Step(error)) => return Err(error),
+            Err(Failure::Left(why)) => {
+                // None of the readings is stored, so they do not count.
+                let back = |tx: &Transaction<'_>| {
+                    invoice::step_back(tx, params, nonce, since, &[])?;
+                    Ok::<_, Failure>(())
+                };
+                if let Err(Failure::Step(error)) = self.db.write(back) {
+                    return Err(error);
+                }
+                let first = invoice.payments.first().copied().unwrap_or_default();
+                unread.push((first, Some(invoice::begin_reading(self.db)?), why));
+            }
+        }
+        for (txid, tried, why) in unread {
+            let miss = |tx: &Transaction<'_>| invoice::miss(tx, id, &txid, tried);
+            let missed: Option<u32> = self.db.write(miss)?;
+            // A place that differs is news the first time.
+            let again = matches!(why, Why::OtherPlace) || missed.is_some_and(|steps| steps > 1);
+            self.leave(txid, None, Some(id), again, why)?;
+        }
         Ok(())
     }
 

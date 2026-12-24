@@ -168,11 +168,14 @@ async fn an_answer_with_another_transaction_changes_nothing() {
     world.mine(&paid, HEIGHT + 1);
     world.step().await.unwrap();
     assert_eq!(world.state(&invoice), State::Confirmed);
+    let stored = world.payments();
     for place in [Place::NotOnChain, Place::Mempool, Place::Mined(HEIGHT + 3)] {
         world.source.answer(paid.txid, wrong(place));
         let done = world.step().await.unwrap();
         assert_eq!(done.left.len(), 1);
-        assert_eq!(world.state(&invoice), State::Confirmed);
+        // It was not read, so nothing says that it is deep.
+        assert_eq!(world.state(&invoice), State::Seen);
+        assert_eq!(world.payments(), stored);
     }
 }
 
@@ -449,6 +452,101 @@ async fn a_wallet_that_was_taken_back_closes_nothing() {
 }
 
 #[tokio::test]
+async fn a_found_payment_is_as_deep_as_the_wallet_is_now() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (small, paid) = (pay(&invoice, 1), pay(&invoice, AMOUNT));
+    world.mine(&small, HEIGHT + 2);
+    world.step_at(HEIGHT + 20).await;
+
+    // The wallet was taken back, and the other payment is not read.
+    let unavailable = Err(SourceError::Unavailable);
+    world.source.answer(small.txid, unavailable);
+    world.mine(&paid, HEIGHT + 10);
+    for _ in 0..2 {
+        world.step_at(HEIGHT + 10).await;
+        assert_eq!(world.state(&invoice), State::Seen);
+    }
+    world.source.place(&small, Place::Mined(HEIGHT + 2));
+    world.step_at(deep(HEIGHT + 10)).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_confirmed_invoice_moves_back_while_another_payment_is_not_read() {
+    for silent in [false, true] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (small, paid) = (pay(&invoice, 1), pay(&invoice, AMOUNT));
+        world.mine(&small, HEIGHT + 2);
+        world.mine(&paid, HEIGHT + 3);
+        world.step_at(HEIGHT + 5).await;
+        assert_eq!(world.state(&invoice), State::Confirmed);
+
+        world.question = Duration::from_millis(50);
+        if silent {
+            *world.source.silent.lock().unwrap() = Some(small.txid);
+        } else {
+            let unavailable = Err(SourceError::Unavailable);
+            world.source.answer(small.txid, unavailable);
+        }
+        // What was read is deep and enough.
+        world.step_at(HEIGHT + 6).await;
+        assert_eq!(world.state(&invoice), State::Confirmed, "{silent}");
+
+        world.said.listed.retain(|item| item.txid != paid.txid);
+        world.source.answer(paid.txid, Ok(None));
+        for height in [7, 8, 200] {
+            world.step_at(HEIGHT + height).await;
+            assert_eq!(world.state(&invoice), State::Seen, "{silent} {height}");
+        }
+
+        *world.source.silent.lock().unwrap() = None;
+        world.source.place(&small, Place::Mined(HEIGHT + 2));
+        world.step().await.unwrap();
+        assert_eq!(world.state(&invoice), State::UnderReview);
+    }
+}
+
+#[tokio::test]
+async fn an_invoice_is_not_confirmed_while_its_payment_is_not_read() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 3);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    let unavailable = Err(SourceError::Unavailable);
+    world.source.answer(paid.txid, unavailable);
+    for height in [6, 400] {
+        world.step_at(HEIGHT + height).await;
+        assert_eq!(world.state(&invoice), State::Seen);
+    }
+    world.source.place(&paid, Place::Mined(HEIGHT + 3));
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_step_that_stops_leaves_nothing_confirmed_that_is_not_deep() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 3);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+
+    // The wallet was taken back by one block, and the step is dropped at its first question.
+    world.scan(HEIGHT + 4);
+    *world.source.silent.lock().unwrap() = Some(paid.txid);
+    let stopped = tokio::time::timeout(Duration::from_millis(300), world.step());
+    assert!(stopped.await.is_err());
+    let at = HEIGHT + 4;
+    assert_eq!(world.stored(), format!("{at} {at} {at}"));
+    assert_eq!(world.state(&invoice), State::Seen);
+}
+
+#[tokio::test]
 async fn a_payment_that_cannot_be_read_again_leaves_its_invoice_as_it_was() {
     let mut world = world();
     let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
@@ -486,6 +584,27 @@ async fn a_payment_that_was_read_between_two_failures_is_not_reported() {
         world.step().await.unwrap();
     }
     assert!(world.reported().is_empty());
+}
+
+#[tokio::test]
+async fn every_payment_of_an_invoice_that_is_not_read_is_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = [1, 2, 3].map(|value| pay(&invoice, value));
+    for one in &paid {
+        world.mine(one, HEIGHT + 1);
+    }
+    world.step_at(HEIGHT + 1).await;
+    for one in &paid[..2] {
+        let unavailable = Err(SourceError::Unavailable);
+        world.source.answer(one.txid, unavailable);
+    }
+    for _ in 0..2 {
+        let done = world.step().await.unwrap();
+        assert_eq!(done.left.len(), 2);
+    }
+    let twice = ["not_read transaction -1 - 1"; 2];
+    assert_eq!(world.reported(), twice);
 }
 
 #[tokio::test]

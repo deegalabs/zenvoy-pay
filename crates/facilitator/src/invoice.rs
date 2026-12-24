@@ -408,6 +408,57 @@ pub fn apply(
     since: ReadingNumber,
     readings: &[Reading],
 ) -> Result<Applied, ApplyError> {
+    judge(tx, params, nonce, covered, since, readings, Moves::All)
+}
+
+/// [`apply`] for a caller that could not read every payment of the invoice. The readings there are get
+/// stored, and the one move is from CONFIRMED to SEEN: when the payments read since `since` are not
+/// deep and enough without the others.
+pub fn step_back(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    nonce: &str,
+    since: ReadingNumber,
+    readings: &[Reading],
+) -> Result<Applied, ApplyError> {
+    // Whether the invoice may be closed is no question here.
+    judge(tx, params, nonce, false, since, readings, Moves::Back)
+}
+
+/// Takes every CONFIRMED invoice back whose payments, as they are stored, are not deep at the heights
+/// in `scan`. The one who writes these heights calls it in the same `tx`.
+pub(crate) fn step_back_all(tx: &Transaction<'_>, params: &ChainParams) -> Result<(), DbError> {
+    let mut statement = tx.prepare("SELECT nonce FROM invoice WHERE state = ?1")?;
+    let nonces = statement.query_map([State::Confirmed.name()], |row| row.get(0))?;
+    let nonces: Vec<String> = nonces.collect::<Result<_, _>>()?;
+    for nonce in nonces {
+        match step_back(tx, params, &nonce, ReadingNumber(0), &[]) {
+            // What a check refuses is told when the payments are read.
+            Ok(_) | Err(ApplyError::Check(_)) => {}
+            Err(ApplyError::Db(error)) => return Err(error),
+            Err(ApplyError::NoInvoice) => return Err(DbError::Corrupt("invoice")),
+        }
+    }
+    Ok(())
+}
+
+/// Which moves the readings are enough for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moves {
+    All,
+    /// From CONFIRMED to SEEN only.
+    Back,
+}
+
+fn judge(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    nonce: &str,
+    covered: bool,
+    since: ReadingNumber,
+    readings: &[Reading],
+    moves: Moves,
+) -> Result<Applied, ApplyError> {
     let invoice = tx
         .query_row(SELECT_BY_NONCE, [nonce], from_row)
         .optional()?
@@ -451,7 +502,7 @@ pub fn apply(
             store_payment(tx, id, payment)?;
         }
     }
-    transition(tx, id, &invoice, &scan, checked)
+    transition(tx, id, &invoice, &scan, checked, moves)
 }
 
 /// What a state does with a view.
@@ -522,22 +573,27 @@ fn transition(
     invoice: &Invoice,
     scan: &Scan,
     checked: Checked,
+    moves: Moves,
 ) -> Result<Applied, ApplyError> {
     let Checked {
         payments,
         decision,
-        is_current,
+        current,
         mut reports,
     } = checked;
     let found = || {
         let heights = &invoice.heights;
         payments.iter().filter(|p| p.paid.is_found(heights))
     };
+    let confirmed = invoice.state == State::Confirmed;
+    let view = match moves {
+        Moves::All => Some(decision.view),
+        Moves::Back => (confirmed && current != View::Confirmed).then_some(View::Seen),
+    };
     // From CONFIRMED to SEEN is a step back.
-    let rises =
-        invoice.state != State::Confirmed && matches!(decision.view, View::Seen | View::Confirmed);
-    let step = match step(invoice.state, decision.view) {
-        Step::Move(_) if rises && !is_current => Step::Stay,
+    let rises = !confirmed && matches!(view, Some(View::Seen | View::Confirmed));
+    let step = match view.map_or(Step::Stay, |view| step(invoice.state, view)) {
+        Step::Move(_) if rises && current != decision.view => Step::Stay,
         step => step,
     };
     let mut state = invoice.state;
@@ -560,7 +616,7 @@ fn transition(
             reports.extend(found().map(|payment| Report::of_payment(payment, reason)));
         }
     }
-    if let (Step::Move(_) | Step::Evidence, View::UnderReview(reason)) = (step, decision.view) {
+    if let (Step::Move(_) | Step::Evidence, Some(View::UnderReview(reason))) = (step, view) {
         tx.execute(
             "INSERT INTO review (invoice_id, reason, received_zat, at_tip) VALUES (?1, ?2, ?3, ?4) \
             ON CONFLICT (invoice_id) DO UPDATE SET reason = excluded.reason, \

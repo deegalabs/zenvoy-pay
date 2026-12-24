@@ -6,7 +6,7 @@
 
 use std::num::NonZeroU64;
 
-use pay_core::invoice::{decide, Decision, Facts, Paid, Place, ReviewReason, SumTooLarge};
+use pay_core::invoice::{decide, Decision, Facts, Paid, Place, ReviewReason, SumTooLarge, View};
 use pay_core::memo;
 use pay_core::params::{ChainParams, InvoiceHeights};
 
@@ -170,8 +170,8 @@ pub struct Checked {
     /// The payments of the invoice, with the readings in them.
     pub payments: Vec<Payment>,
     pub decision: Decision,
-    /// Whether the payments of the present readings alone say the same as all of them together.
-    pub is_current: bool,
+    /// What the payments of the present readings say alone.
+    pub current: View,
     pub reports: Vec<Report>,
 }
 
@@ -190,7 +190,7 @@ pub enum CheckError {
 /// (V4). An output has one memo, so it counts for one invoice.
 ///
 /// `since` is the number of the first present reading. An earlier one may be out of date: the request
-/// is not served by it, and [`Checked::is_current`] says whether the view needs it.
+/// is not served by it, and [`Checked::current`] is the view without it.
 pub fn check_payment(
     params: &ChainParams,
     terms: &Terms<'_>,
@@ -282,7 +282,7 @@ pub fn check_payment(
             may_serve: current.may_serve,
             ..all
         },
-        is_current: current.view == all.view,
+        current: current.view,
         reports,
     })
 }

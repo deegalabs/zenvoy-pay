@@ -335,6 +335,21 @@ fn an_invoice_is_paid_and_served_only_by_present_readings() {
 }
 
 #[test]
+fn a_confirmed_invoice_moves_back_before_every_payment_is_read() {
+    let mut shop = shop();
+    let invoice = shop.issue();
+    let place = Place::Mined(AT.height + 1);
+    shop.scan(AT.height + 10);
+    shop.pay(&invoice, 1, place, AMOUNT / 2);
+    let applied = shop.pay(&invoice, 2, place, AMOUNT / 2);
+    assert_eq!(applied.state, State::Confirmed);
+
+    shop.since = shop.number();
+    let applied = shop.pay(&invoice, 1, Place::Mined(AT.height + 9), AMOUNT / 2);
+    assert_eq!(applied.state, State::Seen);
+}
+
+#[test]
 fn a_payment_in_the_mempool_is_not_confirmed() {
     let mut shop = shop();
     let invoice = shop.issue();
