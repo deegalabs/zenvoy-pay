@@ -4,7 +4,6 @@
 //! answers have a size limit and exact shapes, and no text from the node is kept.
 
 use std::fmt;
-use std::net::IpAddr;
 use std::time::Duration;
 
 use pay_core::settlement::{PayoutTxId, Receipt};
@@ -102,7 +101,8 @@ impl RpcClient {
         pay_core::tls::check_installed()?;
         let url = Url::parse(url).map_err(|_| RpcError::Url)?;
         let user = !url.username().is_empty() || url.password().is_some();
-        let private = url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url));
+        let host = url.host_str().unwrap_or_default();
+        let private = pay_core::endpoint::https_or_loopback_http(url.scheme(), host);
         if user || !private {
             return Err(RpcError::Url);
         }
@@ -219,13 +219,6 @@ impl RpcClient {
             None => Err(RpcError::Malformed(method)),
         }
     }
-}
-
-fn is_loopback(url: &Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    // Not the name `localhost`: what it resolves to is not ours to say.
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn http_error(error: &reqwest::Error) -> RpcError {

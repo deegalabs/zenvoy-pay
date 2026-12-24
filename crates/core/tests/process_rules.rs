@@ -475,7 +475,8 @@ const CLIENT: &str = "    ) -> Result<Self, RpcError> {
         pay_core::tls::check_installed()?;
         let url = Url::parse(url).map_err(|_| RpcError::Url)?;
         let user = !url.username().is_empty() || url.password().is_some();
-        let private = url.scheme() == \"https\" || (url.scheme() == \"http\" && is_loopback(&url));
+        let host = url.host_str().unwrap_or_default();
+        let private = pay_core::endpoint::https_or_loopback_http(url.scheme(), host);
         if user || !private {
             return Err(RpcError::Url);
         }
