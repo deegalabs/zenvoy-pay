@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use facilitator::invoice::ReadError;
 use facilitator::sync::QUESTION_LIMIT;
+use facilitator::verify::{CheckError, MAX_TRANSACTIONS};
 use facilitator::watch::{look, step, Left, Round, StepError, Why};
 use pay_core::invoice::State;
 use pay_core::params::{MAX_TIP_ABOVE_SCAN, TESTNET};
@@ -634,6 +635,78 @@ async fn an_invoice_that_used_the_time_of_a_step_goes_behind_the_others() {
     assert_eq!(world.source.take_asked(), [silent.txid]);
     world.step().await.unwrap();
     assert_eq!(world.source.take_asked(), [paid.txid, silent.txid]);
+}
+
+#[tokio::test]
+async fn another_amount_for_a_known_transaction_is_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 1).await;
+    // Bytes with this id cannot pay another amount, so the row is what differs.
+    world.change("UPDATE payment SET value_zat = value_zat - 1");
+    let done = world.step_at(HEIGHT + 9).await;
+    assert!(matches!(
+        &done.left[..],
+        [Left {
+            why: Why::Check(CheckError::OtherAmount),
+            listed: None,
+            ..
+        }]
+    ));
+    assert_eq!(world.state(&invoice), State::Seen);
+    assert_eq!(world.reported(), ["other_amount transaction -1 - 1"]);
+}
+
+#[tokio::test]
+async fn payments_that_add_up_to_more_than_a_number_holds_are_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    for n in 1..=3 {
+        world.mine(&pay(&invoice, n), HEIGHT + 1);
+    }
+    world.step_at(HEIGHT + 1).await;
+    // Three of the largest amount that a row holds.
+    world.change("UPDATE payment SET value_zat = 9223372036854775807");
+    let more = pay(&invoice, AMOUNT);
+    world.mine(&more, HEIGHT + 2);
+    let done = world.step_at(HEIGHT + 9).await;
+    let listed = done.left.iter().find(|left| left.listed.is_some());
+    let Some(Left { txid, why, .. }) = listed else {
+        panic!("{:?}", done.left);
+    };
+    assert_eq!(*txid, more.txid);
+    assert!(matches!(why, Why::Check(CheckError::Sum(_))));
+    // It is not lost: the decided height waits below it.
+    assert_eq!(done.decided, Some(HEIGHT + 1));
+    assert_eq!(world.state(&invoice), State::Underpaid);
+    let reported = world.reported();
+    assert!(reported.contains(&"sum transaction -1 - -".to_owned()));
+}
+
+#[tokio::test]
+async fn many_small_payments_do_not_keep_out_one_that_reaches_the_amount() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let most = u64::try_from(MAX_TRANSACTIONS).unwrap();
+    for n in 1..=most {
+        world.mine(&pay(&invoice, n), HEIGHT + 1);
+    }
+    world.step_at(HEIGHT + 1).await;
+    assert_eq!(world.payments().len(), MAX_TRANSACTIONS);
+    assert_eq!(world.state(&invoice), State::Underpaid);
+    let reported = world.reported();
+    assert!(matches!(&reported[..], [one] if one.starts_with("bound_reached transaction -1 ")));
+
+    world.mine(&pay(&invoice, most + 1), HEIGHT + 2);
+    world.mine(&pay(&invoice, AMOUNT), HEIGHT + 3);
+    let done = world.step_at(deep(HEIGHT + 3)).await;
+    assert!(done.left.is_empty());
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    assert_eq!(world.payments().len(), MAX_TRANSACTIONS + 1);
+    let over = format!("over_bound transaction -1 {} 1", most + 1);
+    assert_eq!(world.reported()[1..], [over]);
 }
 
 #[tokio::test]

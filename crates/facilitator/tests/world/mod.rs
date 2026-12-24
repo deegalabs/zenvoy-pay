@@ -303,6 +303,11 @@ impl World {
         id.unwrap()
     }
 
+    pub fn change(&self, sql: &str) {
+        let raw = Connection::open(self.tmp.path().join(FILE)).unwrap();
+        raw.execute(sql, []).unwrap();
+    }
+
     pub fn texts(&self, sql: &str) -> Vec<String> {
         let raw = Connection::open(self.tmp.path().join(FILE)).unwrap();
         let mut statement = raw.prepare(sql).unwrap();
