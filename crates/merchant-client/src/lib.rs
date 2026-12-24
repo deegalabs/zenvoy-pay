@@ -5,6 +5,7 @@
 //! pass `spec/vectors/digest.json` and `spec/vectors/mac.json`. Nothing here reads a file, a
 //! clock or the network.
 
+pub mod api;
 pub mod digest;
 mod line;
 pub mod mac;
