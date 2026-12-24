@@ -530,11 +530,15 @@ impl<S: ChainSource + Sync> Step<'_, S> {
                 unread.push((first, Some(invoice::begin_reading(self.db)?), why));
             }
         }
+        // One that no later step reads again has to be told now.
+        let decided = self.outcome.decided;
+        let last = !invoice.state.is_watched(params, &invoice.heights, decided);
         for (txid, tried, why) in unread {
             let miss = |tx: &Transaction<'_>| invoice::miss(tx, id, &txid, tried);
             let missed: Option<u32> = self.db.write(miss)?;
             // A place that differs is news the first time.
-            let again = matches!(why, Why::OtherPlace) || missed.is_some_and(|steps| steps > 1);
+            let again =
+                last || matches!(why, Why::OtherPlace) || missed.is_some_and(|steps| steps > 1);
             self.leave(txid, None, Some(id), again, why)?;
         }
         Ok(())
@@ -718,6 +722,8 @@ fn merchant_accounts(db: &Db) -> Result<Vec<u32>, DbError> {
 struct Watched {
     id: i64,
     nonce: String,
+    state: State,
+    heights: InvoiceHeights,
     issued_height: u32,
     account: u32,
     payments: Vec<[u8; TXID_BYTES]>,
@@ -773,6 +779,8 @@ fn watched(
         watched.push(Watched {
             id,
             nonce: row.get("nonce")?,
+            state,
+            heights,
             issued_height: row.get("issued_height")?,
             account: row.get("account")?,
             payments: txids.collect::<Result<_, _>>()?,

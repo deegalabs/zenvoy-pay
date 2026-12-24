@@ -472,6 +472,32 @@ async fn a_review_is_read_again_in_the_step_that_ends_its_watch() {
 }
 
 #[tokio::test]
+async fn a_review_that_is_not_read_when_its_watch_ends_is_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT - 1);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(invoice.heights.deadline).await;
+    assert_eq!(world.state(&invoice), State::UnderReview);
+    let unavailable = Err(SourceError::Unavailable);
+    world.source.answer(paid.txid, unavailable);
+    // One late answer is no news while the invoice is read again.
+    let end = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+    world.step_at(end - 1).await;
+    assert!(world.reported().is_empty());
+    world.source.place(&paid, Place::Mined(HEIGHT + 1));
+    world.step().await.unwrap();
+
+    let unavailable = Err(SourceError::Unavailable);
+    world.source.answer(paid.txid, unavailable);
+    world.step_at(end).await;
+    assert_eq!(world.reported(), ["not_read transaction -1 - 1"]);
+    world.source.take_asked();
+    world.step().await.unwrap();
+    assert!(world.source.take_asked().is_empty());
+}
+
+#[tokio::test]
 async fn a_wallet_that_was_taken_back_closes_nothing() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);
