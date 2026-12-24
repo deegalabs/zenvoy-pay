@@ -956,6 +956,25 @@ fn a_paid_answer_arrives_whole_on_a_connection_past_its_time() {
 }
 
 #[test]
+fn what_a_client_sends_after_its_answer_does_not_cut_it() {
+    let proxy = Proxy::start();
+    let size = 1024 * 1024;
+    *proxy.upstream.reply.lock().unwrap() = Reply::of(200, &vec![b'a'; size]);
+    let mut stream = connect(proxy.address, &paid_get());
+    // Two sends a while apart, both after the proxy has closed its side.
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(500));
+        // A proxy that has let go may fail the write: the length below tells.
+        let _ = stream.write_all(b"a");
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let answer = read_all(stream);
+    assert_eq!(status_of(&answer), "HTTP/1.1 200");
+    let head = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    assert_eq!(answer.len() - head - 4, size);
+}
+
+#[test]
 fn a_client_that_never_closes_gives_its_place_back() {
     let proxy = Proxy::with("max_connections = 1", ROUTES);
     // Answered and closed by the proxy, and kept open by the client.
@@ -963,6 +982,17 @@ fn a_client_that_never_closes_gives_its_place_back() {
     let started = Instant::now();
     assert_eq!(proxy.get("/paid", &[]).status, 402);
     assert!(started.elapsed() < Duration::from_secs(6));
+}
+
+#[test]
+fn a_client_that_closed_its_side_gives_its_place_back_at_once() {
+    let proxy = Proxy::with("max_connections = 1", ROUTES);
+    let first = connect(proxy.address, &raw("GET", "/paid", &[], b""));
+    first.shutdown(Shutdown::Write).unwrap();
+    let started = Instant::now();
+    assert_eq!(proxy.get("/paid", &[]).status, 402);
+    // Well under the time a client still sending is read for.
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
