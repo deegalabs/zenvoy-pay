@@ -1,7 +1,7 @@
 //! The states of an invoice (`spec/v1.md` section 3).
 //!
 //! `spec/vectors/states.json` holds the same table for other implementations. `crates/core/tests/invoice.rs`
-//! fails when the states, next states, payable marks or review reasons differ between this file, the vectors
+//! fails when the states, next states, marks or review reasons differ between this file, the vectors
 //! and the text.
 
 use std::fmt;
@@ -90,6 +90,20 @@ impl State {
     /// [`ChainParams::takes_payment_at`](crate::params::ChainParams::takes_payment_at).
     pub const fn is_payable(self) -> bool {
         matches!(self, Self::Created | Self::Underpaid)
+    }
+
+    /// Whether an invoice in this state may be served. The time and the payments must allow it too:
+    /// [`InvoiceHeights::accepts_proof_at`] and [`Decision::may_serve`].
+    pub const fn is_servable(self) -> bool {
+        match self {
+            Self::Seen
+            | Self::Confirmed
+            | Self::Settling
+            | Self::FailedPayout
+            | Self::Settled
+            | Self::PayoutMismatch => true,
+            Self::Created | Self::Underpaid | Self::UnderReview | Self::Expired => false,
+        }
     }
 
     /// Whether the invoice counts for the most that its merchant may have open. `decided` is the last

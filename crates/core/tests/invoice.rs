@@ -151,6 +151,16 @@ fn the_cap_and_the_watch_follow_the_vectors() {
     }
 }
 
+/// Every state, those that are not servable too.
+#[test]
+fn the_states_that_can_be_served_follow_the_vectors() {
+    let states = &vectors("states")["states"];
+    for state in State::ALL {
+        let servable = states[state.name()]["servable"].as_bool().unwrap();
+        assert_eq!(state.is_servable(), servable, "{state}");
+    }
+}
+
 #[test]
 fn payment_is_never_reopened() {
     let mut table = published();
