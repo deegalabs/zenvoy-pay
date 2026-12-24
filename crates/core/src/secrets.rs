@@ -58,6 +58,8 @@ pub enum SecretError {
     Exists,
     #[error("cannot write the secret file: {0}")]
     Write(io::Error),
+    #[error(transparent)]
+    Folder(#[from] crate::folders::FolderError),
 }
 
 /// Reads a secret file. One trailing line feed is dropped; everything else is kept as it is.
@@ -99,9 +101,9 @@ fn load_owned_by(path: &Path, uid: u32) -> Result<Secret, SecretError> {
 }
 
 /// Writes a new secret file that `load` reads back: mode 0600 from the moment it exists, never
-/// over a file or through a link at its name. Nothing checks the folders above it: they must be
-/// ones only the caller's user can change, since a failed write removes the entry at the path,
-/// which is the file this call made only while no one else can rename those folders.
+/// over a file or through a link at its name. The folders above it must pass
+/// [`folders::check_above`](crate::folders::check_above): a failed write removes the entry at the
+/// path, which is the file this call made only while no one else can rename those folders.
 pub fn create(path: &Path, value: &[u8]) -> Result<(), SecretError> {
     if value.is_empty() {
         return Err(SecretError::Empty);
@@ -109,6 +111,7 @@ pub fn create(path: &Path, value: &[u8]) -> Result<(), SecretError> {
     if value.len() as u64 > MAX_SECRET_BYTES {
         return Err(SecretError::TooLarge);
     }
+    crate::folders::check_above(&crate::folders::settled(path).map_err(SecretError::Write)?)?;
     // `create_new` refuses any entry at the path, a link to nothing included; `NOFOLLOW` repeats
     // that for the name. No umask can widen the mode given here.
     let opened = OpenOptions::new()
@@ -249,6 +252,23 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(matches!(create(&link, b"new"), Err(SecretError::Exists)));
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn create_refuses_a_folder_others_may_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        let below = open.join("below");
+        fs::create_dir(&below).unwrap();
+        for path in [open.join("key"), below.join("key")] {
+            assert!(create(&path, b"value").is_err(), "{path:?}");
+            assert!(!path.exists(), "{path:?}");
+        }
+        // Sticky, as a shared temporary folder is: others cannot rename what is ours in it.
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).unwrap();
+        create(&below.join("key"), b"value").unwrap();
     }
 
     #[test]

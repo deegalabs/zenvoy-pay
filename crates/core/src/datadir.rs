@@ -7,8 +7,9 @@
 //! does not get the same directory.
 //!
 //! The path is made absolute and the links in its parents are followed once, when the directory is
-//! opened; the directory itself may not be a link. What this does not see: a parent directory that
-//! another user can rename. Name a path whose parents belong to root or to the service user.
+//! opened; the directory itself may not be a link. The folders above it must pass
+//! [`folders::check_above`](crate::folders::check_above): no one but root and the service user may
+//! rename what is in them.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -44,6 +45,8 @@ pub enum DataDirError {
     Name(String),
     #[error("`{0}` in the data directory is not a database file")]
     NotADatabase(String),
+    #[error(transparent)]
+    Folder(#[from] crate::folders::FolderError),
 }
 
 /// The first bytes of every SQLite database file, how long its header is, and where the header keeps
@@ -108,7 +111,8 @@ impl DataDir {
     }
 
     fn open_owned_by(path: &Path, uid: u32) -> Result<Self, DataDirError> {
-        let path = settled(path)?;
+        let path = crate::folders::settled(path)?;
+        crate::folders::check_above(&path)?;
         // NOFOLLOW: a link in place of the directory is refused, whoever made it.
         let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let held = match OpenOptions::new()
@@ -247,17 +251,6 @@ impl DataDir {
     }
 }
 
-/// The path as it is used from here on: absolute, without `.` and without a `/` at its end, and with
-/// the links of its parents followed. The last part is left as it is, for the open to refuse a link.
-/// An absolute path is also never read as anything other than a path by a database library.
-fn settled(path: &Path) -> io::Result<PathBuf> {
-    let path: PathBuf = std::path::absolute(path)?.components().collect();
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
-        _ => path.canonicalize(),
-    }
-}
-
 fn is_not_a_directory(error: &io::Error) -> bool {
     let errno = error
         .raw_os_error()
@@ -369,6 +362,20 @@ mod tests {
     fn put(path: &Path) {
         fs::write(path, b"").unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn a_directory_under_a_folder_others_may_change_is_refused() {
+        let top = tempfile::tempdir().unwrap();
+        let open = top.path().join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o770)).unwrap();
+        let data = open.join("data");
+        fs::create_dir(&data).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(DataDir::open(&data).is_err());
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        DataDir::open(&data).unwrap();
     }
 
     #[test]

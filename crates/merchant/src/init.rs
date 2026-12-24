@@ -2,8 +2,9 @@
 //! made, the files this run made are removed; a process stopped half way can still leave one, and
 //! the next run then refuses to write over it.
 //!
-//! Nothing checks the folders of the two paths: they must be ones only the service user can
-//! change. The key file is read back, and either file removed on a failure, through its path.
+//! The folders of both paths are checked by `pay_core::folders` before anything is written, so no
+//! one else can rename what is in them: the key file is read back, and either file removed on a
+//! failure, through its path.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -14,7 +15,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context};
 use merchant_client::mac::{Key, MIN_KEY};
-use pay_core::secrets;
+use pay_core::{folders, secrets};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -80,6 +81,11 @@ pub fn run(config: &Path, key_file: &Path, values: &Values) -> anyhow::Result<()
     }
     absent(config, "the configuration")?;
     absent(&key_file, "the key file")?;
+    // The key file's folders are checked again where it is made.
+    for (path, what) in [(config, "configuration"), (key_file.as_path(), "key file")] {
+        let settled = folders::settled(path).context(what)?;
+        folders::check_above(&settled).context(what)?;
+    }
     // Before any file is made, so nothing that needs no disk can fail after.
     let written = toml::to_string(&Config {
         facilitator: &values.facilitator,

@@ -1,6 +1,7 @@
 //! What more than one crate of this workspace needs, and nothing else.
 
 pub mod datadir;
+pub mod folders;
 pub mod invoice;
 pub mod params;
 pub mod rate;

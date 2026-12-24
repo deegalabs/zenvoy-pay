@@ -41,8 +41,8 @@ enum Command {
         /// The shop's server, which only the proxy may reach.
         #[arg(long, value_name = "URL")]
         upstream: String,
-        /// The key file to make, mode 0600. Its folder, and the configuration's, must be ones
-        /// only this user can change.
+        /// The key file to make, mode 0600. The folders above it, and above the configuration,
+        /// must belong to root or to this user, and no one else may change what is in them.
         #[arg(long, value_name = "PATH")]
         key_file: PathBuf,
         /// Anything else, refused without being printed: it may be a pasted key.

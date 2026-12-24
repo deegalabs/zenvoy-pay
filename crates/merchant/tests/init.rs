@@ -188,9 +188,15 @@ fn init_overwrites_nothing() {
 
 #[test]
 fn a_failed_config_write_leaves_no_key_file() {
+    use std::os::unix::fs::PermissionsExt;
+    // A folder of this user that passes the folder rule, where the write itself is refused.
     let f = files();
-    let config = f.config.with_file_name("missing").join("merchant.toml");
+    let closed = f.config.with_file_name("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let config = closed.join("merchant.toml");
     let out = init(&config, &f.key, KEY.as_bytes());
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
     let all = text(&out);
     assert!(!out.status.success());
     assert!(
@@ -540,4 +546,56 @@ fn init_stops_reading_after_one_key_and_a_line_feed() {
         "the key on standard input is not 64 lower-case hexadecimal characters",
     );
     assert!(!f.key.exists() && !f.config.exists());
+}
+
+/// Either file in a folder others may change: refused before anything is written, the folder named.
+#[test]
+fn a_folder_others_may_change_is_refused_for_either_file() {
+    use std::os::unix::fs::PermissionsExt;
+    for (open_config, open_key) in [(true, false), (false, true)] {
+        let f = files();
+        let open = f.config.parent().unwrap().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let config = if open_config {
+            open.join("merchant.toml")
+        } else {
+            f.config.clone()
+        };
+        let key = if open_key {
+            open.join("api.key")
+        } else {
+            f.key.clone()
+        };
+        let out = init(&config, &key, format!("{KEY}\n").as_bytes());
+        let what = if open_config {
+            "configuration"
+        } else {
+            "key file"
+        };
+        let text = text(&out);
+        assert!(
+            text.starts_with(&format!("merchant: {what}: the folder ")),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("has mode 0777; others may rename what is in it\n"),
+            "{text}"
+        );
+        assert!(out.stdout.is_empty() && !out.status.success());
+        assert!(!config.exists() && !key.exists(), "{text}");
+    }
+}
+
+/// A configuration folder that does not exist is refused before the key file is made.
+#[test]
+fn a_missing_config_folder_writes_nothing() {
+    let f = files();
+    let config = f.config.with_file_name("missing").join("merchant.toml");
+    let out = init(&config, &f.key, KEY.as_bytes());
+    refused(
+        &out,
+        "configuration: No such file or directory (os error 2)",
+    );
+    assert!(!f.key.exists());
 }
