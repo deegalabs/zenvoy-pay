@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 
 use self::config::{Config, Route};
 use self::deadline::Deadlined;
@@ -305,6 +306,15 @@ struct Line {
     why: Option<Why>,
 }
 
+/// The answer of the task that checks and forwards, which has logged it. `Err` is what to answer
+/// and to log for a task that ended without one.
+async fn ended(paid: JoinHandle<Answer>, line: Line) -> Result<Answer, (Answer, Line)> {
+    paid.await.map_err(|_| {
+        let why = Some(Why::PaidTaskFailed);
+        (unchecked(), Line { why, ..line })
+    })
+}
+
 impl Proxy {
     async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Answer {
         let mut line = Line {
@@ -373,12 +383,9 @@ impl Proxy {
             let (answer, why) = proxy.paid(route, received, &verify).await;
             proxy.finish(Line { why, ..line }, answer)
         });
-        match paid.await {
+        match ended(paid, line).await {
             Ok(answer) => answer,
-            Err(_) => {
-                let why = Some(Why::PaidTaskFailed);
-                self.finish(Line { why, ..line }, unchecked())
-            }
+            Err((answer, line)) => self.finish(line, answer),
         }
     }
 
@@ -753,7 +760,35 @@ async fn forward(
 
 #[cfg(test)]
 mod tests {
-    use super::connections;
+    use std::time::Instant;
+
+    use hyper::StatusCode;
+
+    use super::{connections, ended, Line};
+
+    #[test]
+    fn a_paid_task_that_ends_without_an_answer_is_a_503_that_says_so() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let line = Line {
+            route: Some(0),
+            started: Instant::now(),
+            why: None,
+        };
+        let ending = runtime.block_on(async {
+            // Aborted before it runs: it ends, as one that failed does, with nothing to give.
+            let paid = tokio::spawn(std::future::pending());
+            paid.abort();
+            ended(paid, line).await
+        });
+        let Err((answer, line)) = ending else {
+            panic!("there was no answer to give");
+        };
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(line.route, Some(0));
+        assert_eq!(line.why.unwrap().to_string(), "paid-task=failed");
+    }
 
     #[test]
     fn connections_leave_the_files_a_paid_request_needs() {
