@@ -868,6 +868,26 @@ fn connections_over_the_cap_wait() {
 }
 
 #[test]
+fn a_low_limit_of_open_files_lowers_the_connections_held() {
+    // 64 files leave 24 connections beside 4 requests in flight.
+    let few_files = ["prlimit", "--nofile=64:64"];
+    let top = "max_in_flight = 4\nheader_timeout_ms = 20000";
+    let proxy = Proxy::spawn(&few_files, None, top, ROUTES);
+    let mut idle: Vec<_> = (0..23).map(|_| connect(proxy.address, b"")).collect();
+    assert_eq!(proxy.get("/paid", &[]).status, 402);
+    idle.push(connect(proxy.address, b""));
+    let mut over = connect(proxy.address, &raw("GET", "/paid", &[], b""));
+    over.set_read_timeout(Some(Duration::from_millis(700)))
+        .unwrap();
+    let mut byte = [0; 1];
+    assert!(over.read(&mut byte).is_err(), "answered over the cap");
+    drop(idle);
+    over.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    assert_eq!(status_of(&read_all(over)), "HTTP/1.1 402");
+}
+
+#[test]
 fn a_start_with_too_few_open_files_is_refused() {
     let text = config_text(FACILITATOR, UPSTREAM, "", ROUTES);
     let (_dir, config) = configured(&text);
