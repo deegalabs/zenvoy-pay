@@ -1,0 +1,705 @@
+//! One step of the watcher: the transactions the wallet found and the payments known already are read
+//! again and applied to their invoices (`spec/v1.md` section 3).
+//!
+//! The wallet's list says which transactions to read and nothing more. What they pay is read from
+//! their bytes ([`invoice::read`]) and decided by [`invoice::apply`]. A step does not ask for the
+//! mempool: a payment is found when the wallet finds it in a block. A finder of other transactions
+//! belongs beside [`Step::detection`], with a [`Reading`] for [`Step::store`].
+//!
+//! Two heights are kept. `scanned_height` is what the wallet says. `decided_height` stays below the
+//! lowest transaction of the wallet's list that was not applied, and it alone closes invoices.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
+
+use pay_core::invoice::{Place, State};
+use pay_core::memo;
+use pay_core::params::{ChainParams, InvoiceHeights};
+use rusqlite::{named_params, params, params_from_iter, OptionalExtension, Transaction};
+use tokio::time::{timeout_at, Instant};
+use zcash_watch::{
+    AccountKeys, ChainSource, Detected, SourceError, ViewingKey, Wallet, WalletError, WalletScan,
+    MAX_REWIND, TXID_BYTES,
+};
+
+use crate::db::{Db, DbError};
+use crate::invoice::{self, Applied, ApplyError, ReadError};
+use crate::verify::{mined_height, CheckError, Reading, Report, ReportReason};
+
+/// The pool of a report about one output that a payment could be made with.
+const PAYMENT_POOL: &str = "payment";
+/// The pool of a report about outputs in any other pool.
+const OTHER_POOL: &str = "other";
+/// The pool and the action of a report about a transaction as a whole.
+const WHOLE: (&str, i64) = ("transaction", -1);
+
+/// The height from which the wallet scans each account.
+pub trait Birthdays {
+    fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError>;
+}
+
+impl Birthdays for Wallet {
+    fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError> {
+        Wallet::birthday(self, account)
+    }
+}
+
+/// An account that at least one merchant is paid in.
+#[derive(Debug, Clone)]
+struct Account {
+    key: ViewingKey,
+    birthday: Option<u32>,
+}
+
+/// The accounts of the merchant rows that the wallet has.
+#[derive(Debug, Clone, Default)]
+struct Accounts(BTreeMap<u32, Account>);
+
+impl AccountKeys for Accounts {
+    fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError> {
+        Ok(self.0.get(&account).map(|account| account.key.clone()))
+    }
+}
+
+/// What the wallet says before a step. The step itself does not hold the wallet.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    scanned: Option<u32>,
+    listed: Vec<Detected>,
+    accounts: Accounts,
+    /// Whether the wallet has the account of every merchant row.
+    every_account: bool,
+}
+
+/// When a step runs.
+#[derive(Debug, Clone, Copy)]
+pub struct Round {
+    pub now_ms: i64,
+    /// Whether the wallet was at the tip a moment before ([`zcash_watch::Progress::at_tip`]). While
+    /// it is not, the tip may be any number of blocks above it.
+    pub at_tip: bool,
+    /// The source is not asked after this. What is left waits for the next step.
+    pub until: Instant,
+}
+
+/// Why a transaction was not applied.
+#[derive(Debug, thiserror::Error)]
+pub enum Why {
+    #[error(transparent)]
+    Read(#[from] ReadError),
+    #[error("the time of the step was over")]
+    OutOfTime,
+    #[error("the wallet and the source give it another place")]
+    OtherPlace,
+    #[error(transparent)]
+    Check(#[from] CheckError),
+}
+
+/// A transaction that was not applied. When the wallet lists it, `decided_height` stays below it.
+#[derive(Debug)]
+pub struct Left {
+    pub txid: [u8; TXID_BYTES],
+    /// The height the wallet lists it at, or `None` for a known payment that was to be read again.
+    pub listed: Option<u32>,
+    pub why: Why,
+}
+
+/// What a step did.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub scanned: Option<u32>,
+    pub decided: Option<u32>,
+    pub tip: u32,
+    /// Transactions of the wallet's list that were applied, those that pay nothing too.
+    pub applied: usize,
+    pub left: Vec<Left>,
+    /// Watched invoices that cannot close, because the wallet does not scan the merchant's account
+    /// from their height of issue on.
+    pub not_covered: usize,
+    /// Rows this step added to `reported`.
+    pub reported: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StepError {
+    #[error("the chain tip: {0}")]
+    Tip(#[from] SourceError),
+    #[error("the source did not give the chain tip in the time of the step")]
+    OutOfTime,
+    #[error("the tip of the source is block {tip}, below block {scanned} the wallet scanned")]
+    TipBelow { tip: u32, scanned: u32 },
+    #[error("the tip of the source is block {tip}, too far above block {scanned} the wallet scanned a moment before")]
+    TipAbove { tip: u32, scanned: u32 },
+    #[error("the wallet: {0}")]
+    Wallet(#[from] WalletError),
+    #[error(transparent)]
+    Db(#[from] DbError),
+}
+
+impl From<rusqlite::Error> for StepError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Db(error.into())
+    }
+}
+
+/// Reads what a step needs of the wallet.
+pub fn look<W: WalletScan + AccountKeys + Birthdays>(
+    db: &Db,
+    params: &ChainParams,
+    wallet: &W,
+) -> Result<Seen, StepError> {
+    let scanned = wallet.fully_scanned()?;
+    let (stored, decided) = heights(db)?;
+    let watched = watched(db, params, decided)?;
+    let issued = watched.iter().map(|invoice| invoice.issued_height).min();
+    let mut accounts = Accounts::default();
+    let mut every_account = true;
+    for account in merchant_accounts(db)? {
+        if let Some(key) = wallet.viewing_key(account)? {
+            let birthday = wallet.birthday(account)?;
+            accounts.0.insert(account, Account { key, birthday });
+        } else {
+            every_account = false;
+        }
+    }
+    Ok(Seen {
+        scanned,
+        listed: wallet.detected_since(cursor(issued, stored, scanned))?,
+        accounts,
+        every_account,
+    })
+}
+
+/// The height above which the wallet is asked for its transactions: below every one that a
+/// reorganisation can still move, and below every one that can pay an invoice that is still watched.
+fn cursor(lowest_issue: Option<u32>, stored: Option<u32>, scanned: Option<u32>) -> u32 {
+    // A wallet that scanned nothing gives no height to start from.
+    let lowest = [lowest_issue, stored, Some(scanned.unwrap_or(0))];
+    let lowest = lowest.into_iter().flatten().min().unwrap_or(0);
+    lowest.saturating_sub(MAX_REWIND)
+}
+
+/// Applies what the wallet found, writes how far the chain was read, and reads the payments of every
+/// watched invoice again, in this order.
+///
+/// Nothing is written when the tip cannot be true for this wallet. An invoice or a transaction that
+/// could not be read is left as it was, and the others go on.
+pub async fn step<S: ChainSource + Sync>(
+    db: &mut Db,
+    params: &ChainParams,
+    source: &S,
+    seen: &Seen,
+    round: Round,
+) -> Result<Outcome, StepError> {
+    let tip = match in_time(round.until, source.tip()).await {
+        Some(tip) => tip?,
+        None => return Err(StepError::OutOfTime),
+    };
+    if let Some(scanned) = seen.scanned {
+        if tip < scanned {
+            return Err(StepError::TipBelow { tip, scanned });
+        }
+        if round.at_tip && !params.tip_fits_the_scan(scanned, tip) {
+            return Err(StepError::TipAbove { tip, scanned });
+        }
+    }
+    let mut step = Step {
+        db,
+        params,
+        source,
+        seen,
+        round,
+        listed: seen.listed.iter().map(|d| (d.txid, d.height)).collect(),
+        fresh: HashSet::new(),
+        outcome: Outcome {
+            scanned: seen.scanned,
+            tip,
+            ..Outcome::default()
+        },
+    };
+    step.detections().await?;
+    step.write_scan()?;
+    step.refresh_all().await?;
+    Ok(step.outcome)
+}
+
+struct Step<'a, S> {
+    db: &'a mut Db,
+    params: &'a ChainParams,
+    source: &'a S,
+    seen: &'a Seen,
+    round: Round,
+    listed: HashMap<[u8; TXID_BYTES], u32>,
+    /// The transactions this step has read already.
+    fresh: HashSet<[u8; TXID_BYTES]>,
+    outcome: Outcome,
+}
+
+/// Why something was not applied: the step goes on after `Left`, and ends after `Step`.
+enum Failure {
+    Left(Why),
+    Step(StepError),
+}
+
+impl From<Why> for Failure {
+    fn from(why: Why) -> Self {
+        Self::Left(why)
+    }
+}
+
+impl From<ReadError> for Failure {
+    fn from(error: ReadError) -> Self {
+        Self::Left(error.into())
+    }
+}
+
+impl From<DbError> for Failure {
+    fn from(error: DbError) -> Self {
+        Self::Step(error.into())
+    }
+}
+
+impl From<rusqlite::Error> for Failure {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Step(error.into())
+    }
+}
+
+impl From<ApplyError> for Failure {
+    fn from(error: ApplyError) -> Self {
+        match error {
+            ApplyError::Check(error) => Self::Left(Why::Check(error)),
+            ApplyError::Db(error) => error.into(),
+            // The row was read in this step, and no invoice is ever deleted.
+            ApplyError::NoInvoice => DbError::Corrupt("invoice").into(),
+        }
+    }
+}
+
+impl<S: ChainSource + Sync> Step<'_, S> {
+    async fn detections(&mut self) -> Result<(), StepError> {
+        let (before, _) = heights(self.db)?;
+        let seen = self.seen;
+        for item in &seen.listed {
+            if handled(self.db, &item.txid)? == Some(item.height) {
+                continue;
+            }
+            match self.detection(item).await {
+                Ok(()) => {
+                    self.fresh.insert(item.txid);
+                    self.outcome.applied += 1;
+                }
+                Err(Failure::Step(error)) => return Err(error),
+                Err(Failure::Left(why)) => {
+                    // An answer that is late once is no news. One that was missing in the step
+                    // before too is.
+                    let again = before.is_some_and(|before| item.height <= before);
+                    self.leave(item.txid, Some(item.height), again, why)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads one transaction of the wallet's list and applies it.
+    async fn detection(&mut self, item: &Detected) -> Result<(), Failure> {
+        let number = invoice::begin_reading(self.db)?;
+        let asked = in_time(self.round.until, self.source.transaction(&item.txid));
+        let found = asked.await.ok_or(Why::OutOfTime)?;
+        let found = found.map_err(ReadError::from)?;
+        let agreed = found
+            .as_ref()
+            .is_some_and(|found| found.place == zcash_watch::Place::Mined(item.height));
+        if !agreed {
+            return Err(Why::OtherPlace.into());
+        }
+        let mut readings = Vec::new();
+        let mut elsewhere = 0;
+        for (account, Account { key, .. }) in &self.seen.accounts.0 {
+            let tip = self.outcome.tip;
+            let read = invoice::reading_of(key, &item.txid, found.as_ref(), number, tip);
+            let (reading, others) = read.map_err(ReadError::from)?;
+            elsewhere += others;
+            readings.push((*account, reading));
+        }
+        self.store(item, &readings, elsewhere)
+    }
+
+    /// Applies one transaction to every invoice it pays, in one transaction of the database with the
+    /// mark that it was handled.
+    fn store(
+        &mut self,
+        item: &Detected,
+        readings: &[(u32, Reading)],
+        elsewhere: usize,
+    ) -> Result<(), Failure> {
+        let (params, now_ms) = (self.params, self.round.now_ms);
+        let (accounts, every_account) = (&self.seen.accounts, self.seen.every_account);
+        let added = self.db.write(|tx| {
+            let mut added = 0;
+            if elsewhere > 0 {
+                let row = Row::of_other_pool(item);
+                added += row.store(tx, None, now_ms)?;
+            }
+            for (account, reading) in readings {
+                let mut paid = BTreeSet::new();
+                for output in reading.outputs.iter().filter(|o| o.value_zat > 0) {
+                    let nonce = memo::nonce_of(&output.memo[..]);
+                    let payee = nonce.map(|nonce| payee(tx, nonce)).transpose()?.flatten();
+                    let (reason, id) = match (nonce, payee) {
+                        (Some(nonce), Some(payee)) if payee.account == *account => {
+                            paid.insert((nonce, payee));
+                            continue;
+                        }
+                        // The invoice is read with the key of its own merchant's account only.
+                        (_, Some(payee)) => (ReportReason::OtherReceiver, Some(payee.id)),
+                        (_, None) => (ReportReason::NoInvoice, None),
+                    };
+                    let report = Report {
+                        txid: reading.txid,
+                        action: Some(output.action),
+                        value_zat: output.value_zat,
+                        mined_height: mined_height(reading.place),
+                        reason,
+                    };
+                    added += Row::of(&report).store(tx, id, now_ms)?;
+                }
+                for (nonce, payee) in paid {
+                    let covered = accounts.cover(payee.account, payee.issued_height);
+                    let reading = std::slice::from_ref(reading);
+                    let applied = invoice::apply(tx, params, nonce, covered, reading)?;
+                    added += store_reports(tx, &applied, payee.id, now_ms)?;
+                }
+            }
+            // It is read again once the wallet has the account that is missing.
+            if every_account {
+                tx.execute(
+                    "INSERT INTO detection (txid, height) VALUES (?1, ?2) \
+                    ON CONFLICT (txid) DO UPDATE SET height = excluded.height",
+                    params![item.txid, item.height],
+                )?;
+            }
+            Ok::<_, Failure>(added)
+        })?;
+        self.outcome.reported += added;
+        Ok(())
+    }
+
+    /// Keeps what was not applied for the caller, and tells the operator when `again` or when it is
+    /// more than a missing answer.
+    fn leave(
+        &mut self,
+        txid: [u8; TXID_BYTES],
+        listed: Option<u32>,
+        again: bool,
+        why: Why,
+    ) -> Result<(), StepError> {
+        let reason = match &why {
+            Why::Read(ReadError::Bytes(_)) => Some(ReportReason::OtherBytes),
+            Why::Check(CheckError::OtherAmount) => Some(ReportReason::OtherAmount),
+            Why::Check(CheckError::Sum(_)) => Some(ReportReason::Sum),
+            Why::OtherPlace => again.then_some(ReportReason::OtherPlace),
+            Why::Read(_) | Why::OutOfTime => again.then_some(ReportReason::NotRead),
+        };
+        if let Some(reason) = reason {
+            let row = Row {
+                txid,
+                pool: WHOLE,
+                value_zat: None,
+                mined_height: listed,
+                reason,
+            };
+            let now_ms = self.round.now_ms;
+            let store = |tx: &Transaction<'_>| row.store(tx, None, now_ms);
+            self.outcome.reported += self.db.write(store)?;
+        }
+        self.outcome.left.push(Left { txid, listed, why });
+        Ok(())
+    }
+
+    fn write_scan(&mut self) -> Result<(), StepError> {
+        let left = self.outcome.left.iter().filter_map(|left| left.listed);
+        let (scanned, tip) = (self.outcome.scanned, self.outcome.tip);
+        // Every block below the lowest transaction that is left was applied.
+        let below = left.min().map(|height| height.saturating_sub(1));
+        let decided = scanned.map(|scanned| below.map_or(scanned, |below| below.min(scanned)));
+        let now_ms = self.round.now_ms;
+        self.db.write(|tx| {
+            tx.execute(
+                "UPDATE scan SET scanned_height = ?1, decided_height = ?2, tip = ?3, \
+                tip_read_at_ms = ?4",
+                params![scanned, decided, tip, now_ms],
+            )?;
+            Ok::<_, StepError>(())
+        })?;
+        self.outcome.decided = decided;
+        Ok(())
+    }
+
+    async fn refresh_all(&mut self) -> Result<(), StepError> {
+        for invoice in watched(self.db, self.params, self.outcome.decided)? {
+            match self.refresh(&invoice).await {
+                Ok(()) => {}
+                Err((_, Failure::Step(error))) => return Err(error),
+                Err((txid, Failure::Left(why))) => {
+                    let again = matches!(why, Why::OtherPlace);
+                    self.leave(txid, None, again, why)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the payments of one invoice again and applies them together. When one of them cannot be
+    /// read nothing is applied: the depth of a payment is not counted on from an old answer.
+    async fn refresh(&mut self, invoice: &Watched) -> Result<(), ([u8; TXID_BYTES], Failure)> {
+        let covered = self
+            .seen
+            .accounts
+            .cover(invoice.account, invoice.issued_height);
+        if !covered {
+            self.outcome.not_covered += 1;
+        }
+        let mut readings = Vec::new();
+        for txid in &invoice.payments {
+            // It was read in this step, and is stored.
+            if !self.fresh.contains(txid) {
+                let read = self.read_again(invoice.account, txid).await;
+                readings.push(read.map_err(|why| (*txid, why))?);
+            }
+        }
+        let (params, now_ms) = (self.params, self.round.now_ms);
+        let added = self.db.write(|tx| {
+            let applied = invoice::apply(tx, params, &invoice.nonce, covered, &readings)?;
+            Ok::<_, Failure>(store_reports(tx, &applied, invoice.id, now_ms)?)
+        });
+        let first = invoice.payments.first().copied().unwrap_or_default();
+        self.outcome.reported += added.map_err(|why| (first, why))?;
+        Ok(())
+    }
+
+    async fn read_again(
+        &mut self,
+        account: u32,
+        txid: &[u8; TXID_BYTES],
+    ) -> Result<Reading, Failure> {
+        let number = invoice::begin_reading(self.db)?;
+        let (accounts, tip) = (&self.seen.accounts, self.outcome.tip);
+        let asked = invoice::read(self.source, accounts, account, txid, number, tip);
+        let reading = in_time(self.round.until, asked).await;
+        let reading = reading.ok_or(Why::OutOfTime)??;
+        // A block the wallet scanned holds the payment only when the wallet found it there.
+        if let Place::Mined(height) = reading.place {
+            let scanned = self.seen.scanned.is_some_and(|scanned| height <= scanned);
+            if scanned && self.listed.get(txid) != Some(&height) {
+                return Err(Why::OtherPlace.into());
+            }
+        }
+        Ok(reading)
+    }
+}
+
+impl Accounts {
+    /// Whether the wallet scans `account` from the height of issue `issued` on.
+    fn cover(&self, account: u32, issued: u32) -> bool {
+        let birthday = self.0.get(&account).and_then(|account| account.birthday);
+        birthday.is_some_and(|birthday| birthday <= issued)
+    }
+}
+
+/// The answer, or `None` when it does not come before `until`.
+async fn in_time<T>(until: Instant, asked: impl Future<Output = T>) -> Option<T> {
+    if Instant::now() >= until {
+        return None;
+    }
+    timeout_at(until, asked).await.ok()
+}
+
+/// A row of `reported`.
+struct Row {
+    txid: [u8; TXID_BYTES],
+    /// The pool and the position of the output.
+    pool: (&'static str, i64),
+    value_zat: Option<u64>,
+    mined_height: Option<u32>,
+    reason: ReportReason,
+}
+
+impl Row {
+    fn of(report: &Report) -> Self {
+        Self {
+            txid: report.txid,
+            pool: report
+                .action
+                .map_or(WHOLE, |action| (PAYMENT_POOL, i64::from(action))),
+            value_zat: Some(report.value_zat),
+            mined_height: report.mined_height,
+            reason: report.reason,
+        }
+    }
+
+    /// One row for all outputs of the transaction in other pools: only their number is known.
+    fn of_other_pool(item: &Detected) -> Self {
+        Self {
+            txid: item.txid,
+            pool: (OTHER_POOL, 0),
+            value_zat: None,
+            mined_height: Some(item.height),
+            reason: ReportReason::OtherPool,
+        }
+    }
+
+    /// Stores the row unless the same thing was reported before. Gives the number of rows added.
+    fn store(
+        &self,
+        tx: &Transaction<'_>,
+        invoice: Option<i64>,
+        now_ms: i64,
+    ) -> Result<usize, DbError> {
+        Ok(tx.execute(
+            "INSERT INTO reported (txid, pool, action, value_zat, mined_height, reason, \
+            invoice_id, at_ms) VALUES (:txid, :pool, :action, :value_zat, :mined_height, :reason, \
+            :invoice_id, :at_ms) ON CONFLICT DO NOTHING",
+            named_params! {
+                ":txid": self.txid,
+                ":pool": self.pool.0,
+                ":action": self.pool.1,
+                ":value_zat": self.value_zat,
+                ":mined_height": self.mined_height,
+                ":reason": self.reason.name(),
+                ":invoice_id": invoice,
+                ":at_ms": now_ms,
+            },
+        )?)
+    }
+}
+
+fn store_reports(
+    tx: &Transaction<'_>,
+    applied: &Applied,
+    invoice: i64,
+    now_ms: i64,
+) -> Result<usize, DbError> {
+    let mut added = 0;
+    for report in &applied.reports {
+        added += Row::of(report).store(tx, Some(invoice), now_ms)?;
+    }
+    Ok(added)
+}
+
+/// The invoice that a memo names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Payee {
+    id: i64,
+    account: u32,
+    issued_height: u32,
+}
+
+fn payee(tx: &Transaction<'_>, nonce: &str) -> Result<Option<Payee>, DbError> {
+    let sql = "SELECT i.id, m.account, i.issued_height \
+        FROM invoice i JOIN merchant m ON m.id = i.merchant_id WHERE i.nonce = ?1";
+    let payee = tx.query_row(sql, [nonce], |row| {
+        Ok(Payee {
+            id: row.get(0)?,
+            account: row.get(1)?,
+            issued_height: row.get(2)?,
+        })
+    });
+    Ok(payee.optional()?)
+}
+
+/// `scanned_height` and `decided_height` as they are stored.
+fn heights(db: &Db) -> Result<(Option<u32>, Option<u32>), DbError> {
+    let sql = "SELECT scanned_height, decided_height FROM scan";
+    let row = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+    Ok(db.conn().query_row(sql, [], row)?)
+}
+
+/// The height at which the transaction was applied last.
+fn handled(db: &Db, txid: &[u8; TXID_BYTES]) -> Result<Option<u32>, DbError> {
+    let sql = "SELECT height FROM detection WHERE txid = ?1";
+    let height = db.conn().query_row(sql, [txid], |row| row.get(0));
+    Ok(height.optional()?)
+}
+
+fn merchant_accounts(db: &Db) -> Result<Vec<u32>, DbError> {
+    let mut statement = db
+        .conn()
+        .prepare("SELECT DISTINCT account FROM merchant ORDER BY account")?;
+    let accounts = statement.query_map([], |row| row.get(0))?;
+    Ok(accounts.collect::<Result<_, _>>()?)
+}
+
+struct Watched {
+    id: i64,
+    nonce: String,
+    issued_height: u32,
+    account: u32,
+    payments: Vec<[u8; TXID_BYTES]>,
+}
+
+/// The invoices whose payments are still read. Those without a payment come first, then the one that
+/// was read longest ago: a step that ends early does not leave out the same ones again.
+fn watched(db: &Db, params: &ChainParams, decided: Option<u32>) -> Result<Vec<Watched>, DbError> {
+    // The states that can be watched at all. The heights of the row decide after it.
+    let never_decided = InvoiceHeights {
+        deadline: u32::MAX,
+        lifetime: u32::MAX,
+    };
+    let states = State::ALL.iter();
+    let states = states.filter(|state| state.is_watched(params, &never_decided, None));
+    let states: Vec<&str> = states.map(|state| state.name()).collect();
+    let marks = vec!["?"; states.len()].join(", ");
+    let sql = format!(
+        "SELECT i.id, i.nonce, i.state, i.issued_height, i.deadline, i.lifetime, m.account \
+        FROM invoice i JOIN merchant m ON m.id = i.merchant_id WHERE i.state IN ({marks}) \
+        ORDER BY (SELECT ifnull(min(reading), 0) FROM payment WHERE invoice_id = i.id), i.id"
+    );
+    let mut payments = db
+        .conn()
+        .prepare("SELECT txid FROM payment WHERE invoice_id = ?1 ORDER BY id")?;
+    let mut statement = db.conn().prepare(&sql)?;
+    let mut rows = statement.query(params_from_iter(states))?;
+    let mut watched = Vec::new();
+    while let Some(row) = rows.next()? {
+        let state: String = row.get("state")?;
+        let state = State::from_name(&state).ok_or(DbError::Corrupt("state"))?;
+        let heights = InvoiceHeights {
+            deadline: row.get("deadline")?,
+            lifetime: row.get("lifetime")?,
+        };
+        if !state.is_watched(params, &heights, decided) {
+            continue;
+        }
+        let id = row.get("id")?;
+        let txids = payments.query_map([id], |row| row.get(0))?;
+        watched.push(Watched {
+            id,
+            nonce: row.get("nonce")?,
+            issued_height: row.get("issued_height")?,
+            account: row.get("account")?,
+            payments: txids.collect::<Result<_, _>>()?,
+        });
+    }
+    Ok(watched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wallet_is_asked_from_below_what_can_still_change() {
+        for (issue, stored, scanned, expected) in [
+            (None, None, None, 0),
+            (Some(1_000), Some(1_000), None, 0),
+            (None, None, Some(1_000), 901),
+            (Some(500), Some(900), Some(1_000), 401),
+            (Some(900), Some(500), Some(1_000), 401),
+            (Some(900), Some(1_000), Some(500), 401),
+            (Some(50), None, Some(1_000), 0),
+        ] {
+            assert_eq!(cursor(issue, stored, scanned), expected);
+        }
+    }
+}

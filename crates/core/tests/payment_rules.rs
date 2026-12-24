@@ -7,6 +7,7 @@ mod common;
 
 const INVOICE: &str = "crates/facilitator/src/invoice.rs";
 const VERIFY: &str = "crates/facilitator/src/verify.rs";
+const WATCH: &str = "crates/facilitator/src/watch.rs";
 
 /// What the shipped code may hold once, and where. The text is looked for without white space.
 const ONCE: &[(&str, &str)] = &[
@@ -18,6 +19,9 @@ const ONCE: &[(&str, &str)] = &[
     ("INTOpayment", INVOICE),
     ("INTOreview(", INVOICE),
     ("UPDATEinvoice", INVOICE),
+    ("INTOreported", WATCH),
+    ("INTOdetection", WATCH),
+    ("UPDATEscanSETscanned_height", WATCH),
 ];
 
 #[test]

@@ -7,3 +7,4 @@ pub mod db;
 pub mod invoice;
 pub mod merchant;
 pub mod verify;
+pub mod watch;
