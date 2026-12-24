@@ -318,6 +318,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_timeouts_left_out_are_the_ones_the_readme_gives() {
+        assert_eq!(header_timeout_ms(), 10_000);
+        assert_eq!(body_timeout_ms(), 10_000);
+        assert_eq!(write_timeout_ms(), 60_000);
+        assert_eq!(facilitator_timeout_ms(), 10_000);
+        assert_eq!(upstream_timeout_ms(), 30_000);
+    }
+
+    #[test]
     fn a_file_of_another_user_may_be_changed_by_them() {
         assert!(unchangeable(1000, 0o100_644, 1000));
         assert!(unchangeable(0, 0o100_644, 1000));

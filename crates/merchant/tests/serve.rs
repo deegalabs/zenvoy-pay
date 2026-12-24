@@ -1006,6 +1006,15 @@ fn serve_refuses_a_configuration_others_may_change() {
     set_mode(&shared, 0o700);
     set_mode(&open, 0o777);
     refused_file(&config, "others may rename");
+
+    // Opening a pipe nobody writes must not wait.
+    let pipe = dir.path().join("pipe.toml");
+    assert!(Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success());
+    refused_file(&pipe, "not a regular file");
 }
 
 #[test]

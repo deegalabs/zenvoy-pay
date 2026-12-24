@@ -140,6 +140,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_failure_has_a_fixed_label_for_the_log() {
+        for (failed, label) in [
+            (Failed::Call, "not-sent"),
+            (Failed::Unreachable, "unreachable"),
+            (Failed::Deadline, "timeout"),
+            (Failed::Status(401), "status-401"),
+            (Failed::Answer, "bad-answer"),
+        ] {
+            assert_eq!(failed.to_string(), label);
+        }
+    }
+
+    #[test]
     fn the_key_file_signs_as_the_vectors_say() {
         let vectors = include_str!("../../../../spec/vectors/mac.json");
         let vectors: serde_json::Value = serde_json::from_str(vectors).unwrap();
