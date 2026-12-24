@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use pay_core::datadir::{DataDir, DataDirError};
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 /// The name of the database file in its data directory. The wallet database of the watcher is another
 /// file.
@@ -168,6 +168,21 @@ impl Db {
 
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+
+    /// Runs `work` in one transaction that holds the write lock from its start. Nothing of it stays
+    /// when `work` fails.
+    pub fn write<T, E: From<DbError>>(
+        &mut self,
+        work: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(DbError::from)?;
+        let done = work(&tx)?;
+        tx.commit().map_err(DbError::from)?;
+        Ok(done)
     }
 
     pub fn schema_version(&self) -> Result<i64, DbError> {

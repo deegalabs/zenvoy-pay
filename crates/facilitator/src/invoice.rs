@@ -1,4 +1,5 @@
-//! Issuing an invoice and finding it again by its nonce (`spec/v1.md` rules S1, S2 and S4).
+//! Issuing an invoice, finding it again by its nonce (`spec/v1.md` rules S1, S2 and S4), and moving it
+//! by what was read of its payments (section 3).
 //!
 //! An invoice row holds everything it is later checked and paid with, written once: the heights of
 //! section 2.4, the rate of section 2.6, and the payout as the settlement adapter gave it. Nothing
@@ -6,15 +7,19 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use pay_core::invoice::State;
+use pay_core::invoice::{Paid, Place, ReviewReason, State, View};
 use pay_core::params::{ChainParams, InvoiceHeights};
 use pay_core::rate::{Rate, RateError};
 use pay_core::settlement::{Payout, PayoutOf, Settlement};
 use rand::TryCryptoRng;
-use rusqlite::{named_params, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{named_params, params, OptionalExtension, Row, Transaction, TransactionBehavior};
 
 use crate::db::{is_unique_violation, Db, DbError};
 use crate::merchant::MerchantId;
+use crate::verify::{
+    check_payment, mined_height, CheckError, Checked, Payment, Reading, ReadingNumber, Report,
+    ReportReason, Scan, Terms,
+};
 
 /// Random bytes in a nonce: 128 bits (rule S1).
 const NONCE_BYTES: usize = 16;
@@ -274,4 +279,350 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Result<Invoice, DbError>> {
         closes_at_ms: row.get("closes_at_ms")?,
         state,
     }))
+}
+
+/// What the readings made of an invoice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub state: State,
+    /// Whether the payment is enough to serve the request now. Not whether it was served before.
+    pub may_serve: bool,
+    /// For the operator. They are not stored here.
+    pub reports: Vec<Report>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApplyError {
+    #[error("no invoice has this nonce")]
+    NoInvoice,
+    #[error(transparent)]
+    Check(#[from] CheckError),
+    #[error(transparent)]
+    Db(#[from] DbError),
+}
+
+impl From<rusqlite::Error> for ApplyError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Db(error.into())
+    }
+}
+
+/// Gives a reading its number. Taken before the source is asked, so that an answer that was asked for
+/// earlier never replaces a later one. The count is in the database and goes on after a restart.
+pub fn begin_reading(db: &Db) -> Result<ReadingNumber, DbError> {
+    let sql = "UPDATE scan SET last_reading = last_reading + 1 RETURNING last_reading";
+    let number = db.conn().query_row(sql, [], |row| row.get(0))?;
+    Ok(ReadingNumber(number))
+}
+
+/// Puts `readings` into the payments of the invoice of `nonce` and moves the invoice by what they say.
+/// Without a reading it moves by what is stored and by how far the chain was read.
+///
+/// The one way in which a payment reaches an invoice. The rows are read here, under the write lock of
+/// `tx` ([`Db::write`]), so what another connection wrote before is seen. A transaction of the chain
+/// that pays several invoices is applied to all of them in one `tx`.
+pub fn apply(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    nonce: &str,
+    readings: &[Reading],
+) -> Result<Applied, ApplyError> {
+    let invoice = tx
+        .query_row(SELECT_BY_NONCE, [nonce], read)
+        .optional()?
+        .ok_or(ApplyError::NoInvoice)??;
+    let (id, receiver): (i64, [u8; 43]) = tx.query_row(
+        "SELECT i.id, m.receiver FROM invoice i JOIN merchant m ON m.id = i.merchant_id \
+        WHERE i.nonce = ?1",
+        [nonce],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let scan = tx.query_row(
+        "SELECT scanned_height, decided_height, tip FROM scan",
+        [],
+        |row| {
+            Ok(Scan {
+                scanned: row.get(0)?,
+                decided: row.get(1)?,
+                tip: row.get(2)?,
+            })
+        },
+    )?;
+    let last_reason = match invoice.state {
+        State::UnderReview => Some(stored_reason(tx, id)?),
+        _ => None,
+    };
+    let terms = Terms {
+        nonce: &invoice.nonce,
+        receiver: &receiver,
+        amount_zat: invoice.amount_zat,
+        heights: invoice.heights,
+        last_reason,
+    };
+    let checked = check_payment(params, &terms, &scan, stored_payments(tx, id)?, readings)?;
+    for payment in &checked.payments {
+        if readings.iter().any(|reading| reading.txid == payment.txid) {
+            store_payment(tx, id, payment)?;
+        }
+    }
+    transition(tx, id, &invoice, &scan, checked)
+}
+
+/// What a state does with a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Stay,
+    /// Through each of these states, in this order.
+    Move(&'static [State]),
+    /// UNDER_REVIEW stays, with the reason and the payments of now.
+    Evidence,
+    /// No state follows from this. The operator is told and nothing is written.
+    Report,
+}
+
+/// The one table of section 3: the state of an invoice against what its payments say.
+const fn step(from: State, view: View) -> Step {
+    use State::{Confirmed, Expired, Seen, UnderReview, Underpaid};
+    match (from, view) {
+        (State::Created, View::Nothing | View::Unchanged)
+        | (Underpaid, View::Underpaid | View::Unchanged)
+        | (Seen, View::Seen | View::Unchanged)
+        | (Confirmed, View::Confirmed)
+        | (Expired, View::Nothing | View::Expired) => Step::Stay,
+
+        (State::Created, View::Underpaid) => Step::Move(&[Underpaid]),
+        (State::Created, View::Expired) => Step::Move(&[Expired]),
+        (State::Created | Underpaid | UnderReview, View::Seen) => Step::Move(&[Seen]),
+        (State::Created | Underpaid | UnderReview, View::Confirmed) => {
+            Step::Move(&[Seen, Confirmed])
+        }
+        (Seen, View::Confirmed) => Step::Move(&[Confirmed]),
+        // The payment is not deep any more. Also when it left its block and no reason for a review is
+        // true yet: nothing is paid out from SEEN.
+        (Confirmed, View::Seen | View::Unchanged) => Step::Move(&[Seen]),
+        (State::Created | Underpaid | Seen | Confirmed, View::UnderReview(_)) => {
+            Step::Move(&[UnderReview])
+        }
+        (UnderReview, View::UnderReview(_)) => Step::Evidence,
+
+        // From here on the payout worker moves the invoice.
+        (
+            State::Settling | State::FailedPayout | State::Settled | State::PayoutMismatch,
+            View::Seen | View::Confirmed,
+        ) => Step::Stay,
+
+        (Underpaid, View::Nothing | View::Expired)
+        | (Seen | Confirmed, View::Nothing | View::Underpaid | View::Expired)
+        | (UnderReview, View::Nothing | View::Underpaid | View::Expired | View::Unchanged)
+        | (
+            Expired,
+            View::Underpaid | View::Seen | View::Confirmed | View::UnderReview(_) | View::Unchanged,
+        )
+        | (
+            State::Settling | State::FailedPayout | State::Settled | State::PayoutMismatch,
+            View::Nothing
+            | View::Underpaid
+            | View::UnderReview(_)
+            | View::Expired
+            | View::Unchanged,
+        ) => Step::Report,
+    }
+}
+
+/// Moves the row of an invoice as [`step`] says, with the evidence of a review.
+fn transition(
+    tx: &Transaction<'_>,
+    id: i64,
+    invoice: &Invoice,
+    scan: &Scan,
+    checked: Checked,
+) -> Result<Applied, ApplyError> {
+    let Checked {
+        payments,
+        decision,
+        mut reports,
+    } = checked;
+    let found = || {
+        let heights = &invoice.heights;
+        payments.iter().filter(|p| p.paid.is_found(heights))
+    };
+    let step = step(invoice.state, decision.view);
+    let mut state = invoice.state;
+    match step {
+        Step::Stay | Step::Evidence => {}
+        Step::Move(states) => {
+            for next in states {
+                tx.execute(
+                    "UPDATE invoice SET state = ?2 WHERE id = ?1",
+                    params![id, next.name()],
+                )?;
+                state = *next;
+            }
+        }
+        Step::Report => {
+            let reason = match invoice.state {
+                State::Expired => ReportReason::AfterExpired,
+                _ => ReportReason::NoMove,
+            };
+            reports.extend(found().map(|payment| Report::of_payment(payment, reason)));
+        }
+    }
+    if let (Step::Move(_) | Step::Evidence, View::UnderReview(reason)) = (step, decision.view) {
+        tx.execute(
+            "INSERT INTO review (invoice_id, reason, received_zat, at_tip) VALUES (?1, ?2, ?3, ?4) \
+            ON CONFLICT (invoice_id) DO UPDATE SET reason = excluded.reason, \
+            received_zat = excluded.received_zat, at_tip = excluded.at_tip",
+            params![id, reason.name(), decision.received_zat, scan.tip],
+        )?;
+        for payment in found() {
+            tx.execute(
+                "INSERT INTO review_tx (invoice_id, txid, mined_height) VALUES (?1, ?2, ?3) \
+                ON CONFLICT (invoice_id, txid) DO UPDATE SET mined_height = excluded.mined_height",
+                params![id, payment.txid, mined_height(payment.paid.place)],
+            )?;
+        }
+    }
+    Ok(Applied {
+        state,
+        may_serve: decision.may_serve,
+        reports,
+    })
+}
+
+fn stored_reason(tx: &Transaction<'_>, id: i64) -> Result<ReviewReason, DbError> {
+    let sql = "SELECT reason FROM review WHERE invoice_id = ?1";
+    let reason: Option<String> = tx.query_row(sql, [id], |row| row.get(0)).optional()?;
+    reason
+        .and_then(|name| ReviewReason::from_name(&name))
+        .ok_or(DbError::Corrupt("review"))
+}
+
+const fn place_name(place: Place) -> &'static str {
+    match place {
+        Place::Mined(_) => "mined",
+        Place::Mempool => "mempool",
+        Place::NotOnChain => "not_on_chain",
+        Place::Gone => "gone",
+    }
+}
+
+fn place_of(name: &str, mined_height: Option<u32>) -> Option<Place> {
+    match (name, mined_height) {
+        ("mined", Some(height)) => Some(Place::Mined(height)),
+        ("mempool", None) => Some(Place::Mempool),
+        ("not_on_chain", None) => Some(Place::NotOnChain),
+        ("gone", None) => Some(Place::Gone),
+        _ => None,
+    }
+}
+
+fn stored_payments(tx: &Transaction<'_>, id: i64) -> Result<Vec<Payment>, DbError> {
+    let mut statement = tx.prepare(
+        "SELECT txid, value_zat, place, mined_height, seen_mined, first_seen_decided, reading \
+        FROM payment WHERE invoice_id = ?1 ORDER BY id",
+    )?;
+    let mut rows = statement.query([id])?;
+    let mut payments = Vec::new();
+    while let Some(row) = rows.next()? {
+        let place: String = row.get("place")?;
+        let place = place_of(&place, row.get("mined_height")?);
+        payments.push(Payment {
+            txid: row.get("txid")?,
+            paid: Paid {
+                value_zat: row.get("value_zat")?,
+                place: place.ok_or(DbError::Corrupt("payment"))?,
+                seen_mined: row.get("seen_mined")?,
+                first_seen: row.get("first_seen_decided")?,
+            },
+            reading: ReadingNumber(row.get("reading")?),
+        });
+    }
+    Ok(payments)
+}
+
+fn store_payment(tx: &Transaction<'_>, id: i64, payment: &Payment) -> Result<(), DbError> {
+    tx.execute(
+        "INSERT INTO payment (invoice_id, txid, value_zat, place, mined_height, seen_mined, \
+        first_seen_decided, reading) \
+        VALUES (:invoice_id, :txid, :value_zat, :place, :mined_height, :seen_mined, \
+        :first_seen_decided, :reading) \
+        ON CONFLICT (invoice_id, txid) DO UPDATE SET place = excluded.place, \
+        mined_height = excluded.mined_height, seen_mined = excluded.seen_mined, \
+        reading = excluded.reading",
+        named_params! {
+            ":invoice_id": id,
+            ":txid": payment.txid,
+            ":value_zat": payment.paid.value_zat,
+            ":place": place_name(payment.paid.place),
+            ":mined_height": mined_height(payment.paid.place),
+            ":seen_mined": payment.paid.seen_mined,
+            ":first_seen_decided": payment.paid.first_seen,
+            ":reading": payment.reading.0,
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIEWS: [View; 7] = [
+        View::Nothing,
+        View::Underpaid,
+        View::Seen,
+        View::Confirmed,
+        View::UnderReview(ReviewReason::Late),
+        View::Expired,
+        View::Unchanged,
+    ];
+
+    /// The state whose name a view has. The other two views are no state.
+    fn named(view: View) -> Option<State> {
+        match view {
+            View::Underpaid => Some(State::Underpaid),
+            View::Seen => Some(State::Seen),
+            View::Confirmed => Some(State::Confirmed),
+            View::UnderReview(_) => Some(State::UnderReview),
+            View::Expired => Some(State::Expired),
+            View::Nothing | View::Unchanged => None,
+        }
+    }
+
+    #[test]
+    fn every_step_follows_the_table_of_states() {
+        let watched = |state: State| {
+            let heights = pay_core::params::TESTNET.invoice_heights(0);
+            state.is_watched(&pay_core::params::TESTNET, &heights, None)
+        };
+        for from in State::ALL.iter().copied() {
+            for view in VIEWS {
+                let to = named(view);
+                match step(from, view) {
+                    Step::Move(states) => {
+                        assert!(watched(from), "{from} is not moved by its payments");
+                        let mut at = from;
+                        for next in states {
+                            assert!(at.can_become(*next), "{at} to {next}");
+                            assert!(at.is_payable() || !next.is_payable(), "{at} to {next}");
+                            at = *next;
+                        }
+                        let back = (from, view) == (State::Confirmed, View::Unchanged);
+                        let end = if back { Some(State::Seen) } else { to };
+                        assert_eq!(Some(at), end, "{from} with {view:?}");
+                    }
+                    Step::Stay if watched(from) => {
+                        assert!(to.is_none() || to == Some(from), "{from} with {view:?}");
+                    }
+                    // Nothing the table of states allows is left out.
+                    Step::Report if watched(from) => {
+                        let left_out = to.is_some_and(|to| from.can_become(to));
+                        assert!(!left_out, "{from} with {view:?}");
+                    }
+                    Step::Evidence => assert_eq!((from, to), (State::UnderReview, Some(from))),
+                    Step::Stay | Step::Report => {}
+                }
+            }
+        }
+    }
 }

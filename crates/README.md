@@ -4,7 +4,7 @@
 |---|---|---|
 | `core` (`pay-core`) | what more than one crate needs: chain parameters, the invoice states, the settlement trait, the secret file loader, the TLS provider, the checked data directory, the rate, the memo of a payment | written |
 | `bsc-settle` | the settlement adapter for BNB Smart Chain; the only crate that may use EVM code | written |
-| `facilitator` | the service: invoices, verification, serve once, the payout queue | the command `check`, for the settler key, the BSC node and the contract; the database, merchants and issuing an invoice as a library, with no command or API yet |
+| `facilitator` | the service: invoices, verification, serve once, the payout queue | the command `check`, for the settler key, the BSC node and the contract; the database, merchants, issuing an invoice and moving it by its payments as a library, with no command or API yet |
 | `zcash-watch` | view-only Zcash scanning and memo reading | a library: the wallet database, the lightwalletd client, a sync step that checks blocks before they are scanned, viewing key files and reading what one transaction pays; nothing in the service calls it yet. See [`zcash-watch/README.md`](zcash-watch/README.md) |
 | `merchant-client` | canonical bytes of the request digest and of the API MAC | written; nothing calls it yet |
 | `merchant` | the merchant command, with the reverse proxy `merchant serve` | prints "not implemented yet" |
