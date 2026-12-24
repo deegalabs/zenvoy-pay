@@ -695,6 +695,7 @@ fn a_start_with_an_unsafe_address_or_route_is_refused() {
             "amount_zat",
         ),
         ("method = \"POST\"", "method = \"PO ST\"", "method or path"),
+        ("method = \"POST\"", "method = \"CONNECT\"", "CONNECT"),
     ] {
         let routes = ROUTES.replacen(from, to, 1);
         refused_at_start(&config_text(FACILITATOR, UPSTREAM, "", &routes), why);

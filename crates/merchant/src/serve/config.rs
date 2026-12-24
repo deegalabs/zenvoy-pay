@@ -257,6 +257,9 @@ fn check(route: RouteFile) -> Result<Route> {
     if !written || digest::of(&request).is_err() || !super::plain_path(&route.path) {
         bail!("its method or path is one no request is matched with");
     }
+    if route.method == "CONNECT" {
+        bail!("an answer to CONNECT carries no body, so a CONNECT route would sell nothing");
+    }
     let lower = route.path.to_ascii_lowercase();
     if lower == "/.zenvoy" || lower.starts_with("/.zenvoy/") {
         bail!("a path under /.zenvoy/ is the proxy's own");
