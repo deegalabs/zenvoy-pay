@@ -254,8 +254,9 @@ struct Step<'a, S> {
     seen: &'a Seen,
     round: Round,
     listed: HashMap<[u8; TXID_BYTES], u32>,
-    /// The transactions this step has read already.
-    fresh: HashSet<[u8; TXID_BYTES]>,
+    /// The payments this step has read and stored already: the row id of the invoice, and the
+    /// transaction. One transaction can pay an invoice whose account the wallet does not have.
+    fresh: HashSet<(i64, [u8; TXID_BYTES])>,
     outcome: Outcome,
 }
 
@@ -309,10 +310,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
                 continue;
             }
             match self.detection(item).await {
-                Ok(()) => {
-                    self.fresh.insert(item.txid);
-                    self.outcome.applied += 1;
-                }
+                Ok(()) => self.outcome.applied += 1,
                 Err(Failure::Step(error)) => return Err(error),
                 Err(Failure::Left(why)) => {
                     // An answer that is late once is no news. One that was missing in the step
@@ -356,8 +354,8 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     ) -> Result<(), Failure> {
         let (params, now_ms, since) = (self.params, self.round.now_ms, self.since);
         let (accounts, every_account) = (&self.seen.accounts, self.seen.every_account);
-        let added = self.db.write(|tx| {
-            let mut added = 0;
+        let (added, stored) = self.db.write(|tx| {
+            let (mut added, mut stored) = (0, Vec::new());
             if elsewhere > 0 {
                 let row = Row::of_other_pool(item);
                 added += row.store(tx, None, now_ms)?;
@@ -390,6 +388,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
                     let reading = std::slice::from_ref(reading);
                     let applied = invoice::apply(tx, params, nonce, covered, since, reading)?;
                     added += store_reports(tx, &applied, payee.id, now_ms)?;
+                    stored.push((payee.id, item.txid));
                 }
             }
             // It is read again once the wallet has the account that is missing.
@@ -400,8 +399,9 @@ impl<S: ChainSource + Sync> Step<'_, S> {
                     params![item.txid, item.height],
                 )?;
             }
-            Ok::<_, Failure>(added)
+            Ok::<_, Failure>((added, stored))
         })?;
+        self.fresh.extend(stored);
         self.outcome.reported += added;
         Ok(())
     }
@@ -488,8 +488,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         }
         let (mut readings, mut unread) = (Vec::new(), Vec::new());
         for txid in &invoice.payments {
-            // It was read in this step, and is stored.
-            if self.fresh.contains(txid) {
+            if self.fresh.contains(&(invoice.id, *txid)) {
                 continue;
             }
             let asked = Instant::now() < self.round.until;

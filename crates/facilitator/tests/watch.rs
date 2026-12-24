@@ -645,6 +645,28 @@ async fn an_invoice_is_not_confirmed_while_its_payment_is_not_read() {
 }
 
 #[tokio::test]
+async fn a_payment_read_for_another_invoice_only_is_not_read_for_this_one() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(2, HEIGHT));
+    let paid = [to(&one, 0, 0, AMOUNT), to(&two, 1, 0, 1)];
+    let paid = transaction(Pool::Paid, &paid);
+    world.mine(&paid, HEIGHT + 3);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&one), State::Confirmed);
+
+    // The wallet has the account of the second invoice only, and the block is another one.
+    world.said.accounts.remove(&0);
+    world.mine(&paid, HEIGHT + 6);
+    let done = world.step_at(HEIGHT + 7).await;
+    assert_eq!(done.applied, 1);
+    assert_eq!(world.state(&one), State::Seen);
+    assert_eq!(world.state(&two), State::Underpaid);
+    assert_eq!(done.left.len(), 1);
+    world.step().await.unwrap();
+    assert_eq!(world.reported(), ["not_read transaction -1 - 1"]);
+}
+
+#[tokio::test]
 async fn a_step_that_stops_leaves_nothing_confirmed_that_is_not_deep() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);
