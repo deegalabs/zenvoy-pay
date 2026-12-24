@@ -14,8 +14,8 @@ mod init;
 /// Zenvoy Pay merchant (testnets only).
 ///
 /// The API key is never an argument. A word in the place of the command is refused without being
-/// printed; a flag the command line does not know is printed in the error, so never give the key
-/// as a flag.
+/// printed. A flag the command line does not know, and a value given to `--help` or `--version`,
+/// are printed in the error: never give the key as a flag or as the value of one.
 #[derive(Parser)]
 #[command(version, disable_help_subcommand = true)]
 struct Cli {
@@ -26,7 +26,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Writes the configuration and the API key file, then exits. The key comes on standard input,
-    /// never as an argument; nothing is overwritten and the key is never printed.
+    /// never as an argument; nothing is overwritten and the key read there is never printed. A value
+    /// given to `--help` is printed in the error: never give the key as one.
     Init {
         /// The configuration file to make. It holds no secret.
         #[arg(long, value_name = "PATH")]

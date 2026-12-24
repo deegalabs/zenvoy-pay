@@ -306,7 +306,10 @@ fn a_second_spelling_of_the_key_file_is_not_taken_as_the_configuration() {
     std::fs::create_dir(dir.join("sub")).unwrap();
     let config = dir.join("sub").join("..").join("api.key");
     let out = run_with_key(command(&config, &f.key));
-    assert!(!out.status.success(), "{}", text(&out));
+    refused(
+        &out,
+        "configuration: File exists (os error 17); the key file was removed",
+    );
     holds_no_key(&text(&out));
     assert!(!f.key.exists(), "{}", text(&out));
 }
@@ -391,16 +394,25 @@ fn a_key_before_init_is_not_printed() {
     ] {
         let f = files();
         let out = before_init(&f, &before);
-        assert!(!out.status.success(), "{before:?}: {}", text(&out));
+        if before[0].starts_with("--key") {
+            assert!(out.stdout.is_empty() && !out.status.success());
+            assert!(
+                text(&out).starts_with("error: unexpected argument '--key' found"),
+                "{before:?}: {}",
+                text(&out)
+            );
+        } else {
+            refused(&out, "the command must be init; nothing was written");
+        }
         holds_no_key(&text(&out));
         assert!(!f.key.exists() && !f.config.exists());
     }
 }
 
-/// The one form still printed, as the help says: the key made into a flag. Nothing is written,
-/// and a change to how it is refused shows here.
+/// The forms still printed, as the help says: the key made into a flag, or given as the value of
+/// `--help` or `--version`. Nothing is written, and a change to how they are refused shows here.
 #[test]
-fn a_key_made_into_a_flag_before_init_is_refused_by_the_parser() {
+fn a_key_made_into_a_flag_or_its_value_is_refused_by_the_parser() {
     let f = files();
     let out = before_init(&f, &[&format!("--{KEY}")]);
     assert!(!out.status.success());
@@ -410,6 +422,15 @@ fn a_key_made_into_a_flag_before_init_is_refused_by_the_parser() {
         stderr.starts_with("error: unexpected argument '--"),
         "{stderr}"
     );
+    assert!(!f.key.exists() && !f.config.exists());
+    // After a whole `init`.
+    let mut cmd = command(&f.config, &f.key);
+    cmd.arg(format!("--help={KEY}"));
+    let out = cmd.stdin(Stdio::null()).output().unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("error: unexpected value '"), "{stderr}");
     assert!(!f.key.exists() && !f.config.exists());
 }
 
