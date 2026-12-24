@@ -28,7 +28,11 @@ pub const SYNC_LIMIT: Duration = Duration::from_secs(120);
 pub const STEP_LIMIT: Duration = Duration::from_secs(120);
 
 /// How long a step waits for one answer of the source, so that one that never comes does not use the
-/// time of the others. Twelve such answers still use the whole of [`STEP_LIMIT`].
+/// time of the others. Twelve such answers still use the whole of [`STEP_LIMIT`], and then the known
+/// payments are not read again. The transactions the wallet lists are asked for in the same order in
+/// every step, so the next one can end in the same way, and only the reports tell the operator. A loop
+/// that runs the steps needs both first: an order by the last question, and a part of the time that is
+/// kept for the known payments.
 pub const QUESTION_LIMIT: Duration = Duration::from_secs(10);
 
 /// In how many runs the wallet has to stop, with no step of the scan that succeeded between them,
