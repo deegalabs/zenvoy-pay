@@ -9,8 +9,8 @@
 //! holds a key, a MAC, a nonce or what a decoder said about a body.
 
 use std::future::Future;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
@@ -38,8 +38,8 @@ mod keys;
 mod limits;
 
 pub use keys::{Keys, KeysError};
+use limits::Buckets;
 pub use limits::Limit;
-use limits::Limits;
 
 /// The largest body that is read, for any call.
 const MAX_BODY: usize = 16 * 1024;
@@ -70,7 +70,8 @@ pub struct Timing {
     /// For the whole call up to the moment it holds the database. What it writes then is never cut.
     pub deadline: Duration,
     pub per_merchant: Limit,
-    /// For each address a connection comes from. A header that names another one changes nothing.
+    /// For each address a connection comes from, and for every call from there, also one that is
+    /// refused. A header that names another address changes nothing.
     pub per_peer: Limit,
 }
 
@@ -213,9 +214,10 @@ impl Server {
         if !address.ip().is_loopback() {
             return Err(ServerError::NotLoopback(address));
         }
-        let limits = Limits::new(config.timing.per_merchant, config.timing.per_peer);
+        let merchants = Buckets::new(config.timing.per_merchant);
         let service = Arc::new(Service {
-            held: Arc::new(Mutex::new(Held { db, limits })),
+            held: Arc::new(Mutex::new(Held { db, merchants })),
+            peers: std::sync::Mutex::new(Buckets::new(config.timing.per_peer)),
             config,
         });
         Ok(Self {
@@ -242,12 +244,21 @@ impl Server {
 struct Service<S> {
     config: Config<S>,
     held: Arc<Mutex<Held>>,
+    /// Apart from `held`, for which a call waits.
+    peers: std::sync::Mutex<Buckets<IpAddr>>,
+}
+
+impl<S> Service<S> {
+    fn peers(&self) -> MutexGuard<'_, Buckets<IpAddr>> {
+        // A call that panicked while it had this changed at most one bucket.
+        self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// What one call at a time has.
 struct Held {
     db: Db,
-    limits: Limits,
+    merchants: Buckets<MerchantId>,
 }
 
 /// A call whose MAC was checked, with the merchant its key belongs to.
@@ -299,6 +310,10 @@ where
     S: Settlement + Send + Sync + 'static,
 {
     let deadline = Instant::now() + service.config.timing.deadline;
+    let now_ms = (service.config.clock)();
+    if !service.peers().take(peer.ip(), now_ms) {
+        return Err(Refusal::TooMany.into());
+    }
     let (head, body) = request.into_parts();
     let body = timeout_at(deadline, to_bytes(body, MAX_BODY))
         .await
@@ -315,14 +330,9 @@ where
     // Not under the deadline: what is written is committed or not, and the answer says which.
     let written = tokio::task::spawn_blocking(move || {
         let held = &mut *held;
-        once(
-            &service.config,
-            held,
-            &signed,
-            peer,
-            deadline,
-            |tx, now_ms| handle(&service.config, tx, &signed, now_ms, &head, &body),
-        )
+        once(&service.config, held, &signed, deadline, |tx, now_ms| {
+            handle(&service.config, tx, &signed, now_ms, &head, &body)
+        })
     });
     written.await.map_err(|_| Stop::Failed("task"))?
 }
@@ -380,11 +390,10 @@ fn once<S, T>(
     config: &Config<S>,
     held: &mut Held,
     signed: &Signed,
-    peer: SocketAddr,
     deadline: Instant,
     work: impl FnOnce(&Transaction<'_>, u64) -> Result<T, Stop>,
 ) -> Result<T, Stop> {
-    let Held { db, limits } = held;
+    let Held { db, merchants } = held;
     db.write(|tx| {
         // The wait for another writer of the database is over here.
         if Instant::now() >= deadline {
@@ -398,7 +407,7 @@ fn once<S, T>(
         if is_remembered(tx, signed)? {
             return Err(Refusal::Repeated.into());
         }
-        if !limits.take(signed.merchant, peer.ip(), now_ms) {
+        if !merchants.take(signed.merchant, now_ms) {
             return Err(Refusal::TooMany.into());
         }
         let done = work(tx, now_ms)?;

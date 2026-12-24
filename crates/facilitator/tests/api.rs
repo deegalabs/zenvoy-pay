@@ -586,6 +586,32 @@ fn a_merchant_and_an_address_have_each_a_limit_of_calls() {
 }
 
 #[test]
+fn the_limit_of_an_address_counts_every_call() {
+    let mut unsigned = ask(1, NOW);
+    unsigned.header("Zenvoy-Mac").clear();
+    let mut other_mac = ask(1, NOW);
+    *other_mac.header("Zenvoy-Mac") = "0".repeat(64);
+    let large = ask_with(1, NOW, "POST", INVOICES, vec![b' '; 16 * 1024 + 1]);
+    let old = ask(1, NOW - 60_001);
+    for (refused, why) in [
+        (unsigned, NOT_SIGNED),
+        (other_mac, NOT_SIGNED),
+        (large, TOO_LARGE),
+        (old, TIME),
+    ] {
+        let shop = shop_with(Timing {
+            per_peer: TWO,
+            ..TIMING
+        });
+        shop.refuses(&refused, why);
+        shop.refuses(&refused, why);
+        // Whoever calls next from there, signed or not, is told the same before anything is read.
+        shop.refuses(&ask(1, NOW), TOO_MANY);
+        shop.refuses(&refused, TOO_MANY);
+    }
+}
+
+#[test]
 fn a_body_above_16_kib_is_refused_before_anything_is_read() {
     let shop = shop();
     let plain = |length: usize| ask_with(1, NOW, "POST", INVOICES, vec![b' '; length]);
