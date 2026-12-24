@@ -22,6 +22,7 @@ const ONCE: &[(&str, &str)] = &[
     ("UPDATEinvoice", INVOICE),
     ("INTOreported", WATCH),
     ("INTOdetection", WATCH),
+    ("DELETEFROMdetection", WATCH),
     ("UPDATEscanSETscanned_height", WATCH),
 ];
 
