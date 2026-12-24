@@ -108,6 +108,9 @@ Chosen on 2026-12-22:
   time.
 - **It believes its BSC endpoint.** If that endpoint wrongly reports a payout as done, a merchant is left
   unpaid.
+- **It believes its Zcash source.** It checks no proof, no signature and no inclusion in a block, so a source that
+  reports a payment that never happened gets it confirmed and served; a payout needs a second source that says
+  the same first.
 
 ## Open before this is accepted
 
