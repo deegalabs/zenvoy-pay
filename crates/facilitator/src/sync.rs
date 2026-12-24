@@ -26,6 +26,10 @@ pub const SYNC_LIMIT: Duration = Duration::from_secs(120);
 /// How long one step of the watcher asks the source.
 pub const STEP_LIMIT: Duration = Duration::from_secs(120);
 
+/// How long a step waits for one answer of the source, so that one that never comes does not use the
+/// time of the others. Twelve such answers still use the whole of [`STEP_LIMIT`].
+pub const QUESTION_LIMIT: Duration = Duration::from_secs(10);
+
 /// In how many runs one after the other the wallet has to stop before a new wallet file is the way
 /// out. A busy database gives one of the same errors, and another server can give other blocks.
 const STOPS_FOR_A_NEW_FILE: u32 = 3;
@@ -267,6 +271,7 @@ pub async fn turn<F: BlockFeed + Send + Sync + 'static>(
         now_ms,
         at_tip: synced.trouble.is_none(),
         until: Instant::now() + STEP_LIMIT,
+        question: QUESTION_LIMIT,
     };
     let seen = sync.wallet().map(|wallet| look(db, params, wallet));
     let step = match seen {

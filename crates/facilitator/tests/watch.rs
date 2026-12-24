@@ -9,7 +9,8 @@ mod world;
 use std::time::Duration;
 
 use facilitator::invoice::ReadError;
-use facilitator::watch::{look, step, Round, StepError, Why};
+use facilitator::sync::QUESTION_LIMIT;
+use facilitator::watch::{look, step, Left, Round, StepError, Why};
 use pay_core::invoice::State;
 use pay_core::params::{MAX_TIP_ABOVE_SCAN, TESTNET};
 use tokio::time::Instant;
@@ -47,6 +48,7 @@ async fn a_payment_the_wallet_found_is_read_and_confirmed() {
             now_ms: NOW_MS,
             at_tip: true,
             until: Instant::now() + Duration::from_secs(60),
+            question: QUESTION_LIMIT,
         };
         let done = step(&mut world.db, &TESTNET, &world.source, &seen, round).await;
         let done = done.unwrap();
@@ -570,6 +572,46 @@ async fn a_step_ends_when_its_time_is_over() {
 }
 
 #[tokio::test]
+async fn an_answer_that_never_comes_takes_no_time_from_the_others() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let (silent, paid) = (pay(&one, AMOUNT), pay(&two, AMOUNT));
+    world.mine(&silent, HEIGHT + 1);
+    world.mine(&paid, HEIGHT + 2);
+    *world.source.silent.lock().unwrap() = Some(silent.txid);
+    world.limit = Duration::from_secs(2);
+    world.question = Duration::from_millis(100);
+    let done = world.step_at(HEIGHT + 4).await;
+    assert_eq!(world.source.take_asked(), [silent.txid, paid.txid]);
+    assert!(matches!(
+        &done.left[..],
+        [Left {
+            why: Why::Read(ReadError::Source(SourceError::Deadline)),
+            ..
+        }]
+    ));
+    assert_eq!((done.applied, done.decided), (1, Some(HEIGHT)));
+    assert_eq!(world.state(&two), State::Confirmed);
+}
+
+#[tokio::test]
+async fn an_invoice_that_used_the_time_of_a_step_goes_behind_the_others() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let (silent, paid) = (pay(&one, AMOUNT), pay(&two, AMOUNT));
+    world.mine(&silent, HEIGHT + 1);
+    world.mine(&paid, HEIGHT + 2);
+    world.step_at(HEIGHT + 4).await;
+    *world.source.silent.lock().unwrap() = Some(silent.txid);
+    world.limit = Duration::from_millis(300);
+    world.source.take_asked();
+    world.step().await.unwrap();
+    assert_eq!(world.source.take_asked(), [silent.txid]);
+    world.step().await.unwrap();
+    assert_eq!(world.source.take_asked(), [paid.txid, silent.txid]);
+}
+
+#[tokio::test]
 async fn a_transaction_is_read_again_when_the_wallet_gets_a_missing_account() {
     let mut world = world();
     let (one, two) = (world.issue(0, HEIGHT), world.issue(2, HEIGHT));
@@ -595,6 +637,7 @@ fn a_step_can_run_in_a_task() {
         now_ms: NOW_MS,
         at_tip: true,
         until: Instant::now(),
+        question: QUESTION_LIMIT,
     };
     moves(&step(&mut world.db, &TESTNET, &world.source, &seen, round));
 }

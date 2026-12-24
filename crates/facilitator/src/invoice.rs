@@ -591,15 +591,17 @@ fn stored_reason(tx: &Transaction<'_>, id: i64) -> Result<ReviewReason, DbError>
 }
 
 /// Notes that a step did not read a payment that is stored. Gives the number of such steps since it was
-/// read last, or `None` when the invoice has no such payment.
+/// read last, or `None` when the invoice has no such payment. `tried` is a number taken after the
+/// question, and `None` when there was no time to ask.
 pub(crate) fn miss(
     tx: &Transaction<'_>,
     id: i64,
     txid: &[u8; TXID_BYTES],
+    tried: Option<ReadingNumber>,
 ) -> Result<Option<u32>, DbError> {
-    let sql = "UPDATE payment SET missed = missed + 1 WHERE invoice_id = ?1 AND txid = ?2 \
+    let sql = "UPDATE payment SET missed = missed + 1, tried = ifnull(?3, tried) WHERE invoice_id = ?1 AND txid = ?2 \
         RETURNING missed";
-    let missed = tx.query_row(sql, params![id, txid], |row| row.get(0));
+    let missed = tx.query_row(sql, params![id, txid, tried.map(|n| n.0)], |row| row.get(0));
     Ok(missed.optional()?)
 }
 
@@ -649,12 +651,13 @@ fn stored_payments(tx: &Transaction<'_>, id: i64) -> Result<Vec<Payment>, DbErro
 fn store_payment(tx: &Transaction<'_>, id: i64, payment: &Payment) -> Result<(), DbError> {
     tx.execute(
         "INSERT INTO payment (invoice_id, txid, value_zat, place, mined_height, seen_mined, \
-        first_seen_decided, reading) \
+        first_seen_decided, reading, tried) \
         VALUES (:invoice_id, :txid, :value_zat, :place, :mined_height, :seen_mined, \
-        :first_seen_decided, :reading) \
+        :first_seen_decided, :reading, :reading) \
         ON CONFLICT (invoice_id, txid) DO UPDATE SET place = excluded.place, \
         mined_height = excluded.mined_height, seen_mined = excluded.seen_mined, \
-        reading = excluded.reading, missed = 0",
+        reading = excluded.reading, missed = 0, \
+        tried = excluded.tried",
         named_params! {
             ":invoice_id": id,
             ":txid": payment.txid,

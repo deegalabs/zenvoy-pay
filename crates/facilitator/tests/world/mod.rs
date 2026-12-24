@@ -16,6 +16,7 @@ use bsc_settle::ChainId;
 use facilitator::db::{Db, FILE};
 use facilitator::invoice::{self, Invoice, IssuedAt, NewInvoice};
 use facilitator::merchant::{self, MerchantId, NewMerchant};
+use facilitator::sync::QUESTION_LIMIT;
 use facilitator::watch::{look, step, Birthdays, Outcome, Round, StepError};
 use pay_core::datadir::DataDir;
 use pay_core::invoice::State;
@@ -196,6 +197,8 @@ pub struct World {
     pub merchants: [MerchantId; 3],
     pub at_tip: bool,
     pub limit: Duration,
+    /// How long one answer may take.
+    pub question: Duration,
 }
 
 /// Three merchants of two accounts that are scanned from [`HEIGHT`] on, with nothing found yet.
@@ -233,6 +236,7 @@ pub fn world() -> World {
         merchants,
         at_tip: true,
         limit: Duration::from_secs(60),
+        question: QUESTION_LIMIT,
     }
 }
 
@@ -275,6 +279,7 @@ impl World {
             now_ms: NOW_MS,
             at_tip: self.at_tip,
             until: Instant::now() + self.limit,
+            question: self.question,
         };
         step(&mut self.db, &TESTNET, &self.source, &seen, round).await
     }
