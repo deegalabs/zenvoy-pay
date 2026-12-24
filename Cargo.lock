@@ -1680,6 +1680,17 @@ checksum = "3d97bbf43eb4f088f8ca469930cde17fa036207c9a5e02ccc5107c4e8b17c964"
 [[package]]
 name = "merchant"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "merchant-client",
+ "pay-core",
+ "serde",
+ "tempfile",
+ "toml",
+ "zeroize",
+]
 
 [[package]]
 name = "merchant-client"
@@ -1690,6 +1701,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
