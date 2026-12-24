@@ -20,11 +20,13 @@ use prost::Message;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use zcash_client_backend::data_api::chain::{error::Error as ChainError, BlockSource, ChainState};
 use zcash_client_backend::data_api::AccountBirthday;
-use zcash_client_backend::proto::compact_formats::{CompactBlock, CompactOrchardAction, CompactTx};
+use zcash_client_backend::proto::compact_formats::{
+    CompactBlock, CompactOrchardAction, CompactSaplingOutput, CompactTx,
+};
 use zcash_client_backend::proto::service::TreeState;
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_primitives::block::BlockHash;
-use zcash_primitives::merkle_tree::write_commitment_tree;
+use zcash_primitives::merkle_tree::{write_commitment_tree, HashSer};
 use zcash_primitives::transaction::{Authorized as TxAuthorized, TransactionData};
 use zcash_protocol::consensus::{BlockHeight, BranchId, TEST_NETWORK};
 use zcash_protocol::value::ZatBalance;
@@ -313,10 +315,38 @@ impl Blocks {
                     continue;
                 }
                 transaction.txid[..8].copy_from_slice(&height);
-                for action in &mut transaction.ironwood_actions {
+                let actions = transaction.ironwood_actions.iter_mut();
+                for action in actions.chain(&mut transaction.actions) {
                     action.nullifier[..8].copy_from_slice(&height);
                 }
             }
+        }
+        self
+    }
+
+    /// The same chain, with one more output of the oldest shielded pool in each block. No key reads
+    /// one, and the chains of two marks have other notes.
+    pub fn with_oldest(mut self, mark: u8) -> Self {
+        for (count, block) in (1..).zip(&mut self.0) {
+            let height = u32::try_from(block.height).unwrap();
+            let mut commitment = [0u8; 32];
+            commitment[0] = mark;
+            commitment[1..5].copy_from_slice(&height.to_le_bytes());
+            let index = block.vtx.last().map_or(1, |last| last.index + 1);
+            let mut txid = block_hash(mark, height);
+            txid[0] = 0xc0;
+            block.vtx.push(CompactTx {
+                index,
+                txid: txid.to_vec(),
+                outputs: vec![CompactSaplingOutput {
+                    cmu: commitment.to_vec(),
+                    ephemeral_key: vec![0; 32],
+                    ciphertext: vec![0; 52],
+                }],
+                ..Default::default()
+            });
+            let sizes = block.chain_metadata.as_mut().unwrap();
+            sizes.sapling_commitment_tree_size = count;
         }
         self
     }
@@ -345,6 +375,7 @@ pub fn state_after(blocks: &[CompactBlock]) -> TreeState {
         network: "test".to_owned(),
         height: last.height,
         hash: BlockHash(last.hash.clone().try_into().unwrap()).to_string(),
+        sapling_tree: oldest_tree_of(transactions().flat_map(|t| &t.outputs)),
         orchard_tree: tree_of(transactions().flat_map(|t| &t.actions)),
         ironwood_tree: tree_of(transactions().flat_map(|t| &t.ironwood_actions)),
         ..Default::default()
@@ -357,6 +388,17 @@ fn tree_of<'a>(actions: impl Iterator<Item = &'a CompactOrchardAction>) -> Strin
     for action in actions {
         let commitment = action.cmx.clone().try_into().unwrap();
         tree.append(MerkleHashOrchard::from_bytes(&commitment).unwrap())
+            .unwrap();
+    }
+    let mut bytes = Vec::new();
+    write_commitment_tree(&tree, &mut bytes).unwrap();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn oldest_tree_of<'a>(outputs: impl Iterator<Item = &'a CompactSaplingOutput>) -> String {
+    let mut tree = TreeState::default().sapling_tree().unwrap();
+    for output in outputs {
+        tree.append(HashSer::read(&output.cmu[..]).unwrap())
             .unwrap();
     }
     let mut bytes = Vec::new();
