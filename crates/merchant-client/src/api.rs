@@ -51,8 +51,11 @@ pub struct Unreadable;
 /// No body of the API holds a list, and one that does is refused. Without that, a list of the
 /// values in order would be read as the body they belong to: a second spelling of the same
 /// answer, which two readers could take differently.
+///
+/// The whole body is UTF-8, also in a field that is passed over, which the decoder alone
+/// would not look at.
 pub fn read<T: DeserializeOwned>(body: &[u8]) -> Result<T, Unreadable> {
-    if holds_a_list(body) {
+    if std::str::from_utf8(body).is_err() || holds_a_list(body) {
         return Err(Unreadable);
     }
     serde_json::from_slice(body).map_err(|_| Unreadable)
@@ -330,9 +333,10 @@ pub enum VerifyAnswer {
         txid: Txid,
         network: String,
     },
-    /// The invoice is open and no payment that may be served was found. The two times are
-    /// those of [`InvoiceAnswer`]: from `closes_at_ms` on, the option names the invoice and
-    /// is no offer to pay, since a payment sent then comes too late.
+    /// No payment that may be served was found. The two times are those of
+    /// [`InvoiceAnswer`]: from `closes_at_ms` on, the option names the invoice and is no
+    /// offer to pay. That clock refuses nothing: a payment sent after it still counts when
+    /// it is mined in time.
     NotYet {
         challenge: Challenge,
         closes_at_ms: u64,
@@ -353,11 +357,22 @@ macro_rules! reasons {
         /// Why a request is refused. The list is closed; `spec/v1.md` section 4 holds it, and
         /// says for each reason whether trying again can change the answer.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(from = "String")]
         pub enum Reason {
             $($(#[$doc])* #[serde(rename = $name)] $variant,)+
             /// A reason this side does not know. It is read and cannot be written.
-            #[serde(other, rename = "unknown", skip_serializing)]
+            #[serde(skip_serializing)]
             Unknown,
+        }
+
+        /// A reason is read from a text and from nothing else, so it has one spelling.
+        impl From<String> for Reason {
+            fn from(name: String) -> Self {
+                match name.as_str() {
+                    $($name => Self::$variant,)+
+                    _ => Self::Unknown,
+                }
+            }
         }
 
         impl Reason {

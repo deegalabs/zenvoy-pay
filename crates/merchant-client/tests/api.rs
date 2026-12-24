@@ -131,22 +131,35 @@ fn challenge_json() -> Value {
 
 #[test]
 fn the_names_of_the_api_are_those_of_the_spec() {
+    assert_eq!(PREFIX, "Zenvoy-");
     let mut names = BTreeSet::new();
     for name in [KEY_ID, TIMESTAMP, REQUEST_ID, MAC] {
         assert!(name.starts_with(PREFIX), "{name}");
+        assert!(name.len() > PREFIX.len(), "{name}");
         names.insert(name.to_owned());
     }
     for reason in Reason::ALL {
         names.insert(reason.name().to_owned());
     }
     let mut written = BTreeSet::new();
+    let mut kinds = BTreeSet::new();
     for (answer, _) in answers() {
+        // A kind of answer added later does not compile here until it has a line, and then a
+        // row in the table.
+        kinds.insert(match answer {
+            VerifyAnswer::Serve { .. } => 0,
+            VerifyAnswer::NotYet { .. } => 1,
+            VerifyAnswer::AlreadyServed => 2,
+            VerifyAnswer::Refused { .. } => 3,
+            VerifyAnswer::Unknown => 4,
+        });
         let value = serde_json::to_value(&answer).unwrap();
         names.insert(value["result"].as_str().unwrap().to_owned());
         keys(&value, &mut written);
     }
     // The tables of the section hold these names and no other: a row nobody writes, or a
     // reason the code does not have, fails here as a missing one does.
+    assert_eq!(kinds, BTreeSet::from([0, 1, 2, 3]));
     assert_eq!(rows(), names);
 
     for call in [INVOICES, VERIFY] {
@@ -250,6 +263,33 @@ fn an_answer_with_an_unknown_tag_is_one_that_serves_nothing() {
         r#"{{"result":"serve","txid":"{txid}","network":"zcash:testnet","later":1}}"#
     ));
     assert!(matches!(later.unwrap(), VerifyAnswer::Serve { .. }));
+    for (answer, text) in answers() {
+        let mut text = text;
+        text["later"] = json!({ "more": 1 });
+        assert_eq!(decode(&text.to_string()), Ok(answer));
+    }
+    let mut invoice =
+        json!({ "challenge": challenge_json(), "closes_at_ms": 2, "server_time_ms": 1 });
+    invoice["later"] = json!("x");
+    let read_invoice: InvoiceAnswer = read(invoice.to_string().as_bytes()).unwrap();
+    assert_eq!(read_invoice.closes_at_ms, 2);
+    // A field added later holds no list, or the whole answer is refused.
+    let with_list =
+        format!(r#"{{"result":"serve","txid":"{txid}","network":"zcash:testnet","later":[]}}"#);
+    // Every field of an answer is asked for: none has a value when it is missing.
+    let no_network = format!(r#"{{"result":"serve","txid":"{txid}"}}"#);
+    let no_close = format!(
+        r#"{{"result":"not-yet","server_time_ms":1,"challenge":{}}}"#,
+        challenge_json()
+    );
+    let no_time = format!(
+        r#"{{"result":"not-yet","closes_at_ms":2,"challenge":{}}}"#,
+        challenge_json()
+    );
+    for text in [&no_close, &no_time] {
+        let text = text.replace(r#""result":"not-yet","#, "");
+        assert_eq!(read::<InvoiceAnswer>(text.as_bytes()), Err(Unreadable));
+    }
     let doubled = format!(
         r#"{{"result":"refused","result":"serve","txid":"{txid}","network":"zcash:testnet"}}"#
     );
@@ -257,6 +297,11 @@ fn an_answer_with_an_unknown_tag_is_one_that_serves_nothing() {
     for text in [
         doubled.as_str(),
         listed.as_str(),
+        with_list.as_str(),
+        no_network.as_str(),
+        no_close.as_str(),
+        no_time.as_str(),
+        r#"{"result":"refused"}"#,
         r#"["already-served"]"#,
         r#"["refused","no-valid-nonce"]"#,
         r#"{"result":"serve"}"#,
@@ -284,6 +329,64 @@ fn a_body_holds_no_list_and_one_that_cannot_be_read_is_not_quoted() {
         .to_string()
         .replace("utest1example", r#"u[\"]"#);
     assert_eq!(read::<Challenge>(text.as_bytes()).unwrap().pay_to, "u[\"]");
+
+    let serve = |rest: &str| {
+        let body = format!(
+            r#"{{"result":"serve","txid":"{}",{rest}}}"#,
+            "cd".repeat(32)
+        );
+        read::<VerifyAnswer>(body.as_bytes())
+    };
+    // A text ends at the first quote that is not escaped, and a list after it is still one.
+    let network = |answer: Result<VerifyAnswer, Unreadable>| match answer {
+        Ok(VerifyAnswer::Serve { network, .. }) => network,
+        other => format!("{other:?}"),
+    };
+    assert_eq!(network(serve(r#""network":"\"[""#)), "\"[");
+    assert_eq!(network(serve(r#""network":"\\\"[""#)), "\\\"[");
+    assert_eq!(network(serve(r#""network":"n","x":"\\""#)), "n");
+    for rest in [
+        r#""network":"n","x":"\"","y":[1]"#,
+        r#""network":"n","x":"\\","y":[1]"#,
+        r#""network":"n","x":"\\\"","y":[1]"#,
+        r#""network":"n","x[":"a","y":[1]"#,
+    ] {
+        assert_eq!(serve(rest), Err(Unreadable), "{rest}");
+    }
+
+    // A body is one document, in UTF-8, and nothing stands before or after it.
+    let already = br#"{"result":"already-served"}"#;
+    assert_eq!(
+        read::<VerifyAnswer>(already),
+        Ok(VerifyAnswer::AlreadyServed)
+    );
+    let around = |before: &[u8], after: &[u8]| {
+        let body = [before, already.as_slice(), after].concat();
+        read::<VerifyAnswer>(&body)
+    };
+    assert_eq!(around(b" \n", b"\r\n "), Ok(VerifyAnswer::AlreadyServed));
+    assert_eq!(around(b"", already), Err(Unreadable));
+    assert_eq!(around(b"", b"x"), Err(Unreadable));
+    assert_eq!(around(b"", b"\0"), Err(Unreadable));
+    assert_eq!(around(b"\xef\xbb\xbf", b""), Err(Unreadable));
+    for bad in [&b"\xff"[..], b"\xc0\xaf", b"\xed\xa0\x80"] {
+        let field = [
+            &br#"{"result":"already-served","x":""#[..],
+            bad,
+            &br#""}"#[..],
+        ]
+        .concat();
+        assert_eq!(read::<VerifyAnswer>(&field), Err(Unreadable), "{bad:?}");
+        let invoice = [
+            &br#"{"closes_at_ms":2,"server_time_ms":1,"x":""#[..],
+            bad,
+            &br#"","challenge":"#[..],
+            challenge_json().to_string().as_bytes(),
+            b"}",
+        ]
+        .concat();
+        assert_eq!(read::<InvoiceAnswer>(&invoice), Err(Unreadable), "{bad:?}");
+    }
 
     let positional = format!(r#"["abc",null,"{hex}"]"#);
     let challenge_as_list = format!(
@@ -325,6 +428,20 @@ fn a_reason_nobody_knows_is_still_a_refusal() {
             reason: Reason::Unknown
         }
     );
+    // A reason is a text, in one spelling.
+    for text in [
+        r#"{"result":"refused","reason":{"no-valid-nonce":null}}"#,
+        r#"{"result":"refused","reason":{"under-review":null}}"#,
+        r#"{"result":"refused","reason":{"x":null}}"#,
+        r#"{"result":"refused","reason":null}"#,
+        r#"{"result":"refused","reason":1}"#,
+    ] {
+        assert_eq!(
+            read::<VerifyAnswer>(text.as_bytes()),
+            Err(Unreadable),
+            "{text}"
+        );
+    }
     for reason in Reason::ALL {
         let text = format!(r#"{{"result":"refused","reason":"{}"}}"#, reason.name());
         assert_eq!(decode(&text), VerifyAnswer::Refused { reason: *reason });
@@ -500,4 +617,5 @@ fn what_names_a_payment_or_a_request_is_not_printed() {
     assert_eq!(format!("{:?}", nonce("abc")), "Nonce(..)");
     assert_eq!(format!("{:?}", txid()), "Txid(..)");
     assert!(printed.contains("100000"), "{printed}");
+    assert!(format!("{:?}", challenge()).contains("100000"));
 }
