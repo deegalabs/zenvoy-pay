@@ -12,8 +12,15 @@
 
 Known limits of the watcher in `facilitator`:
 
-- Only one watcher may run on a database at a time. Nothing enforces that yet: the command that starts it has to.
+- Only one watcher may run on a database at a time. The lock on the data directory refuses a second
+  process. Inside one process nothing refuses a second watcher: the command that starts it has to.
 - `CONFIRMED` rests on what one chain source answers. A payout needs a second source that says the same first.
+- While the source does not answer, the transactions the wallet lists can use the whole time of every step, and the
+  known payments are not read again. The loop that runs the steps has to ask first for what was asked for longest
+  ago, and to keep a part of the time for the known payments.
+- A review is read a last time in the step that ends its watch. When that step stops after it wrote the heights and
+  before this reading, no later step makes it and nothing is reported. The invoice stays `UNDER_REVIEW`. The loop
+  has to let a step end before it stops, and a crash there needs the operator.
 
 `bsc-settle` is EVM-generic: its encoding, signing and calls hold nothing that only BSC has. Another EVM test
 network that takes legacy transactions and supports the `cancun` EVM version needs a new decision record and:

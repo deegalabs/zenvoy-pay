@@ -464,7 +464,8 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     }
 
     /// `before` is the decided height of the step before. An invoice that was still watched there is
-    /// read once more, however far the scan went in between.
+    /// read once more, however far the scan went in between. The new height is written already, so when
+    /// the step stops here no later one makes that last reading.
     async fn refresh_all(&mut self, before: Option<u32>) -> Result<(), StepError> {
         // Without a height every invoice that can be watched is, and `None` is below every height.
         let decided = before.min(self.outcome.decided);
