@@ -36,3 +36,9 @@ fn a_nonce_is_1_to_64_characters_of_the_base64url_alphabet() {
         assert!(serde_json::from_str::<Nonce>(&quoted).is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn a_nonce_does_not_show_in_debug_output() {
+    let nonce = Nonce::try_from("Zx9_abc-123".to_owned()).unwrap();
+    assert_eq!(format!("{nonce:?}"), "Nonce([redacted])");
+}
