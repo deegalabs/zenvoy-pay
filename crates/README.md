@@ -10,6 +10,11 @@
 | `merchant` | the merchant command, with the reverse proxy `merchant serve` | prints "not implemented yet" |
 | `verify-evidence` | checks a published payment against its settlement | prints "not implemented yet" |
 
+Known limits of the watcher in `facilitator`:
+
+- Only one watcher may run on a database at a time. Nothing enforces that yet: the command that starts it has to.
+- `CONFIRMED` rests on what one chain source answers. A payout needs a second source that says the same first.
+
 `bsc-settle` is EVM-generic: its encoding, signing and calls hold nothing that only BSC has. Another EVM test
 network that takes legacy transactions and supports the `cancun` EVM version needs a new decision record and:
 
