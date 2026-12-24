@@ -704,6 +704,7 @@ fn a_start_with_an_unsafe_address_or_route_is_refused() {
         "max_connections",
         "max_invoices_per_second",
         "max_verifies_per_second",
+        "connection_timeout_ms",
         "header_timeout_ms",
         "body_timeout_ms",
         "write_timeout_ms",
@@ -1016,6 +1017,17 @@ fn bodies_still_arriving_hold_at_most_their_budget() {
     drop(slow);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(proxy.pay("POST", "/paid", &body).status, 200);
+}
+
+#[test]
+fn the_budget_is_sized_for_the_largest_body_of_the_routes() {
+    // A route of 64 bytes and, after it, one of 16.
+    let small = "\n[[route]]\nmethod = \"POST\"\npath = \"/small\"\namount_zat = 100000\n\
+                 body = \"bytes\"\nmax_body_bytes = 16\n";
+    let proxy = Proxy::with("max_in_flight = 2", &format!("{ROUTES}{small}"));
+    let _slow = stalled_post(proxy.address, 64);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(proxy.pay("POST", "/paid", &[b'a'; 64]).status, 200);
 }
 
 #[test]
@@ -1333,6 +1345,18 @@ fn the_log_names_why_a_facilitator_call_failed() {
 }
 
 #[test]
+fn the_log_names_a_wrong_price_given_for_a_payment() {
+    let proxy = Proxy::start();
+    let mut challenge = option();
+    challenge["amount"] = json!("1");
+    let not_yet = json!({ "result": "not-yet", "challenge": challenge });
+    *proxy.facilitator.verify.lock().unwrap() = Reply::json(&not_yet);
+    assert_eq!(proxy.pay("GET", "/paid", b"").status, 503);
+    let log = proxy.stop();
+    assert!(log.contains("ms facilitator=wrong-price\n"), "{log}");
+}
+
+#[test]
 fn the_log_names_the_cause_of_each_503_of_the_proxy() {
     // Each cap at its lowest, one at a time.
     let top = "max_invoices_per_second = 1\nmax_verifies_per_second = 1";
@@ -1422,6 +1446,18 @@ fn a_head_answer_keeps_the_length_the_upstream_gave() {
     let response = proxy.pay("HEAD", "/paid", b"");
     assert_eq!(response.status, 200);
     assert_eq!(response.header("content-length"), "42");
+}
+
+#[test]
+fn the_length_the_upstream_gave_is_not_passed_on_outside_head() {
+    let proxy = Proxy::start();
+    // Spelled as the proxy would not spell it, so that whose header arrives can be told.
+    let answer = b"HTTP/1.1 200 X\r\nContent-Length: 002\r\n\r\nok";
+    *proxy.upstream.reply.lock().unwrap() = Reply::raw(answer);
+    let response = proxy.pay("GET", "/paid", b"");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("content-length"), "2");
+    assert_eq!(response.body, b"ok");
 }
 
 #[test]
