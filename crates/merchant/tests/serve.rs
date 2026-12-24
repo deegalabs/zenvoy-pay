@@ -887,6 +887,49 @@ fn a_low_limit_of_open_files_lowers_the_connections_held() {
     assert_eq!(status_of(&read_all(over)), "HTTP/1.1 402");
 }
 
+/// One connection that asks for a path with no route again and again, for as long as it can.
+fn keep_asking(address: SocketAddr) -> std::thread::JoinHandle<()> {
+    let request = format!("GET /nothing HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+    let mut stream = connect(address, request.as_bytes());
+    std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(12);
+        let mut answer = [0; 1024];
+        while Instant::now() < until && stream.read(&mut answer).is_ok_and(|n| n > 0) {
+            std::thread::sleep(Duration::from_millis(200));
+            if stream.write_all(request.as_bytes()).is_err() {
+                return;
+            }
+        }
+    })
+}
+
+#[test]
+fn a_client_cannot_keep_its_slot_by_asking_again() {
+    let top = "max_connections = 2\nconnection_timeout_ms = 1000";
+    let proxy = Proxy::with(top, ROUTES);
+    let holders = [keep_asking(proxy.address), keep_asking(proxy.address)];
+    let started = Instant::now();
+    assert_eq!(proxy.get("/paid", &[]).status, 402);
+    assert!(started.elapsed() < Duration::from_secs(6));
+    for holder in holders {
+        holder.join().unwrap();
+    }
+}
+
+#[test]
+fn a_connection_past_its_time_still_gets_the_answer_in_progress() {
+    let proxy = Proxy::with("connection_timeout_ms = 300", ROUTES);
+    slow_verify(&proxy, 1000);
+    let proof = support::proof();
+    // It does not ask to be closed: the proxy does that once the answer is sent.
+    let request = format!("GET /paid HTTP/1.1\r\nHost: {HOST}\r\n{proof}\r\n\r\n");
+    let started = Instant::now();
+    let answer = read_all(connect(proxy.address, request.as_bytes()));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(status_of(&answer), "HTTP/1.1 200");
+    assert!(answer.ends_with(b"the goods"));
+}
+
 #[test]
 fn a_start_with_too_few_open_files_is_refused() {
     let text = config_text(FACILITATOR, UPSTREAM, "", ROUTES);

@@ -53,7 +53,8 @@ body = "bytes"                              # "not-part" if neither the price no
 ```
 
 Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight = 64`,
-`max_invoices_per_second = 10`, `max_verifies_per_second = 20`, `header_timeout_ms = 10000`,
+`max_invoices_per_second = 10`, `max_verifies_per_second = 20`, `connection_timeout_ms = 60000`,
+`header_timeout_ms = 10000`,
 `body_timeout_ms = 10000`, `write_timeout_ms = 60000`, `facilitator_timeout_ms = 10000`,
 `upstream_timeout_ms = 30000`.
 
@@ -67,6 +68,9 @@ Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight 
   connection also holds up to 16 KiB of its request while it is read.
 - Over `max_verifies_per_second`, a request with a proof gets 503 and nothing is asked of the facilitator.
 - `write_timeout_ms` is the time a client has to take an answer.
+- `connection_timeout_ms` is how long a connection takes new requests. After it, the request in progress is
+  answered and the connection closed, so a client that keeps asking does not keep its place among
+  `max_connections`. A client can still open new ones: limit connections per client in front of the proxy.
 
 Who can change the configuration or the key file decides where your money goes. Neither group nor others may
 write the configuration, it must belong to root or to the user running the proxy, and every folder on the way

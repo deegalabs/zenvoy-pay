@@ -39,6 +39,8 @@ struct File {
     max_invoices_per_second: u32,
     #[serde(default = "max_verifies_per_second")]
     max_verifies_per_second: u32,
+    #[serde(default = "connection_timeout_ms")]
+    connection_timeout_ms: u64,
     #[serde(default = "header_timeout_ms")]
     header_timeout_ms: u64,
     #[serde(default = "body_timeout_ms")]
@@ -85,6 +87,9 @@ fn max_verifies_per_second() -> u32 {
 fn write_timeout_ms() -> u64 {
     60_000
 }
+fn connection_timeout_ms() -> u64 {
+    60_000
+}
 fn header_timeout_ms() -> u64 {
     10_000
 }
@@ -118,6 +123,7 @@ pub struct Config {
     pub max_connections: usize,
     pub max_invoices_per_second: u32,
     pub max_verifies_per_second: u32,
+    pub connection_timeout: Duration,
     pub header_timeout: Duration,
     pub body_timeout: Duration,
     pub write_timeout: Duration,
@@ -152,6 +158,7 @@ pub fn load(path: &Path) -> Result<Config> {
         u64::from(file.max_connections),
         u64::from(file.max_invoices_per_second),
         u64::from(file.max_verifies_per_second),
+        file.connection_timeout_ms,
         file.header_timeout_ms,
         file.body_timeout_ms,
         file.write_timeout_ms,
@@ -197,6 +204,7 @@ pub fn load(path: &Path) -> Result<Config> {
         max_connections: usize::from(file.max_connections),
         max_invoices_per_second: file.max_invoices_per_second,
         max_verifies_per_second: file.max_verifies_per_second,
+        connection_timeout: millis(file.connection_timeout_ms),
         header_timeout: millis(file.header_timeout_ms),
         body_timeout: millis(file.body_timeout_ms),
         write_timeout: millis(file.write_timeout_ms),
@@ -319,6 +327,7 @@ mod tests {
 
     #[test]
     fn the_timeouts_left_out_are_the_ones_the_readme_gives() {
+        assert_eq!(connection_timeout_ms(), 60_000);
         assert_eq!(header_timeout_ms(), 10_000);
         assert_eq!(body_timeout_ms(), 10_000);
         assert_eq!(write_timeout_ms(), 60_000);

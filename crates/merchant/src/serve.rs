@@ -233,19 +233,28 @@ async fn accept(proxy: Arc<Proxy>) -> Result<()> {
             let _slot = slot;
             let stream = Deadlined::new(stream, proxy.config.write_timeout);
             let header_timeout = proxy.config.header_timeout;
+            let life = proxy.config.connection_timeout;
             let service = service_fn(move |request| {
                 let proxy = proxy.clone();
                 async move { Ok::<_, Infallible>(proxy.handle(request).await) }
             });
-            // What goes wrong on a client's connection is the client's to see.
-            let _ = hyper::server::conn::http1::Builder::new()
+            let connection = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(header_timeout)
                 .max_buf_size(MAX_HEAD)
                 // A client may close its write side and still wait for what it paid for.
                 .half_close(true)
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
+                .serve_connection(TokioIo::new(stream), service);
+            let mut connection = std::pin::pin!(connection);
+            // What goes wrong on a client's connection is the client's to see.
+            if tokio::time::timeout(life, connection.as_mut())
+                .await
+                .is_err()
+            {
+                // The request in progress is answered, and no other is read.
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            }
         });
     }
 }
