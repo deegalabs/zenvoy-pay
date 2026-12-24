@@ -159,6 +159,10 @@ const MERCHANT_DAYS_PER_CONTRACT_DAY: u128 = 4;
 /// network uses it.
 pub const LOCAL_CHAIN_ID: u64 = 31_337;
 
+/// How far a reported tip may be above the last block read once the blocks were read up to the tip:
+/// as many blocks as one question of the scan asks for. At the block target they take 41 minutes.
+pub const MAX_TIP_ABOVE_SCAN: u32 = 99;
+
 impl ChainParams {
     /// Payment deadline E: the last height at which a payment of an invoice issued at
     /// `issue_height` still settles.
@@ -207,6 +211,12 @@ impl ChainParams {
         scanned.is_some_and(|scanned| self.is_deep_enough(mined, tip.min(scanned)))
     }
 
+    /// Whether a reported tip can be true when `scanned` is the last block read and the blocks were
+    /// read up to the tip a moment before. [`MAX_TIP_ABOVE_SCAN`] blocks take far longer than that.
+    pub fn tip_fits_the_scan(&self, scanned: u32, tip: u32) -> bool {
+        tip <= scanned.saturating_add(MAX_TIP_ABOVE_SCAN)
+    }
+
     /// When the page stops asking for a payment, in Unix milliseconds. The heights above, not this
     /// clock, decide whether a payment settles.
     pub fn payment_closes_at_ms(&self, issued_ms: u64) -> u64 {
@@ -246,6 +256,20 @@ impl ChainParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tip_far_above_the_scan_does_not_fit_it() {
+        assert_eq!(MAX_TIP_ABOVE_SCAN * TESTNET.zcash.block_target_secs, 2_475);
+        for (scanned, tip, fits) in [
+            (1_000, 1_000, true),
+            (1_000, 1_099, true),
+            (1_000, 1_100, false),
+            (1_000, u32::MAX, false),
+            (u32::MAX, u32::MAX, true),
+        ] {
+            assert_eq!(TESTNET.tip_fits_the_scan(scanned, tip), fits, "{tip}");
+        }
+    }
 
     /// Written out again on purpose: a change of network must also change this test.
     #[test]
