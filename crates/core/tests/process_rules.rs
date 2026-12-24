@@ -183,12 +183,12 @@ fn the_tls_check_sees_each_way_to_change_a_client() {
 const RPC: &str = "crates/bsc-settle/src/rpc.rs";
 const LIGHTWALLETD: &str = "crates/zcash-watch/src/lightwalletd.rs";
 
-/// The only files that may name something that opens a connection, and each use they make of it,
-/// which appears once.
 /// The merchant proxy's client of the facilitator, and of the merchant's own server.
 const PROXY_FACILITATOR: &str = "crates/merchant/src/serve/facilitator.rs";
 const PROXY_UPSTREAM: &str = "crates/merchant/src/serve/upstream.rs";
 
+/// The only files that may name something that opens a connection, and each use they make of it,
+/// which appears once.
 const NETWORK_USES: &[(&str, &[&str])] = &[
     (
         LIGHTWALLETD,
