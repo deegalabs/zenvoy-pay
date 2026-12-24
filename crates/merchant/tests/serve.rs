@@ -1169,7 +1169,9 @@ fn the_headers_of_one_connection_do_not_come_back_from_the_upstream() {
     let response = proxy.pay("GET", "/paid", b"");
     assert_eq!(response.status, 200);
     for (name, value) in dropped {
-        assert!(!response.all(name).contains(&value), "{name}");
+        // The proxy writes a `Connection` of its own, which may join values on one line.
+        let kept = response.all(name).iter().any(|v| v.contains(value));
+        assert!(!kept, "{name}: {:?}", response.all(name));
     }
 
     let chunked = b"HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
