@@ -298,7 +298,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
                     // An answer that is late once is no news. One that was missing in the step
                     // before too is.
                     let again = before.is_some_and(|before| item.height <= before);
-                    self.leave(item.txid, Some(item.height), again, why)?;
+                    self.leave(item.txid, Some(item.height), None, again, why)?;
                 }
             }
         }
@@ -390,11 +390,12 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     }
 
     /// Keeps what was not applied for the caller, and tells the operator when `again` or when it is
-    /// more than a missing answer.
+    /// more than a missing answer. `invoice` is the one whose stored payment it is.
     fn leave(
         &mut self,
         txid: [u8; TXID_BYTES],
         listed: Option<u32>,
+        invoice: Option<i64>,
         again: bool,
         why: Why,
     ) -> Result<(), StepError> {
@@ -414,7 +415,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
                 reason,
             };
             let now_ms = self.round.now_ms;
-            let store = |tx: &Transaction<'_>| row.store(tx, None, now_ms);
+            let store = |tx: &Transaction<'_>| row.store(tx, invoice, now_ms);
             self.outcome.reported += self.db.write(store)?;
         }
         self.outcome.left.push(Left { txid, listed, why });
@@ -446,8 +447,12 @@ impl<S: ChainSource + Sync> Step<'_, S> {
                 Ok(()) => {}
                 Err((_, Failure::Step(error))) => return Err(error),
                 Err((txid, Failure::Left(why))) => {
-                    let again = matches!(why, Why::OtherPlace);
-                    self.leave(txid, None, again, why)?;
+                    let miss = |tx: &Transaction<'_>| invoice::miss(tx, invoice.id, &txid);
+                    let missed: Option<u32> = self.db.write(miss)?;
+                    // A place that differs is news the first time.
+                    let again =
+                        matches!(why, Why::OtherPlace) || missed.is_some_and(|steps| steps > 1);
+                    self.leave(txid, None, Some(invoice.id), again, why)?;
                 }
             }
         }

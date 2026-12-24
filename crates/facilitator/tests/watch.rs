@@ -182,7 +182,7 @@ async fn a_stored_payment_is_in_the_block_where_the_wallet_found_it() {
     let done = world.step().await.unwrap();
     assert!(matches!(done.left[0].why, Why::OtherPlace));
     assert_eq!(world.state(&invoice), State::Seen);
-    assert_eq!(world.reported(), ["other_place transaction -1 - -"]);
+    assert_eq!(world.reported(), ["other_place transaction -1 - 1"]);
 
     // Mined again: the wallet lists the other height, so it is applied again.
     world.mine(&paid, HEIGHT + 6);
@@ -402,6 +402,46 @@ async fn a_payment_that_cannot_be_read_again_leaves_its_invoice_as_it_was() {
     assert_eq!(done.decided, Some(HEIGHT + 9));
     assert_eq!(world.state(&one), State::Seen);
     assert_eq!(world.state(&two), State::Confirmed);
+    // One late answer is no news, and it is told once when it stays.
+    assert!(world.reported().is_empty());
+    for _ in 0..2 {
+        world.step().await.unwrap();
+        assert_eq!(world.reported(), ["not_read transaction -1 - 1"]);
+    }
+    assert_eq!(world.state(&one), State::Seen);
+}
+
+#[tokio::test]
+async fn a_payment_that_was_read_between_two_failures_is_not_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 9).await;
+    for _ in 0..3 {
+        world.source.answer(paid.txid, Err(SourceError::Deadline));
+        world.step().await.unwrap();
+        world.source.place(&paid, Place::Mined(HEIGHT + 1));
+        world.step().await.unwrap();
+    }
+    assert!(world.reported().is_empty());
+}
+
+#[tokio::test]
+async fn a_payment_that_no_step_has_time_for_is_reported() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (paid, silent) = (pay(&invoice, AMOUNT), pay(&invoice, 1));
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 9).await;
+    world.mine(&silent, HEIGHT + 2);
+    *world.source.silent.lock().unwrap() = Some(silent.txid);
+    world.limit = Duration::from_millis(600);
+    for _ in 0..2 {
+        world.step().await.unwrap();
+    }
+    let reported = world.reported();
+    assert!(reported.contains(&"not_read transaction -1 - 1".to_owned()));
 }
 
 #[tokio::test]

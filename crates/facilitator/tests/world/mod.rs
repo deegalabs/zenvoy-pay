@@ -270,12 +270,12 @@ impl World {
     }
 
     pub async fn step(&mut self) -> Result<Outcome, StepError> {
+        let seen = look(&self.db, &TESTNET, &self.said)?;
         let round = Round {
             now_ms: NOW_MS,
             at_tip: self.at_tip,
             until: Instant::now() + self.limit,
         };
-        let seen = look(&self.db, &TESTNET, &self.said)?;
         step(&mut self.db, &TESTNET, &self.source, &seen, round).await
     }
 

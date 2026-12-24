@@ -590,6 +590,19 @@ fn stored_reason(tx: &Transaction<'_>, id: i64) -> Result<ReviewReason, DbError>
         .ok_or(DbError::Corrupt("review"))
 }
 
+/// Notes that a step did not read a payment that is stored. Gives the number of such steps since it was
+/// read last, or `None` when the invoice has no such payment.
+pub(crate) fn miss(
+    tx: &Transaction<'_>,
+    id: i64,
+    txid: &[u8; TXID_BYTES],
+) -> Result<Option<u32>, DbError> {
+    let sql = "UPDATE payment SET missed = missed + 1 WHERE invoice_id = ?1 AND txid = ?2 \
+        RETURNING missed";
+    let missed = tx.query_row(sql, params![id, txid], |row| row.get(0));
+    Ok(missed.optional()?)
+}
+
 const fn place_name(place: Place) -> &'static str {
     match place {
         Place::Mined(_) => "mined",
@@ -641,7 +654,7 @@ fn store_payment(tx: &Transaction<'_>, id: i64, payment: &Payment) -> Result<(),
         :first_seen_decided, :reading) \
         ON CONFLICT (invoice_id, txid) DO UPDATE SET place = excluded.place, \
         mined_height = excluded.mined_height, seen_mined = excluded.seen_mined, \
-        reading = excluded.reading",
+        reading = excluded.reading, missed = 0",
         named_params! {
             ":invoice_id": id,
             ":txid": payment.txid,

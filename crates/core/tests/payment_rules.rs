@@ -17,6 +17,7 @@ const ONCE: &[(&str, &str)] = &[
     ("==*terms.receiver", VERIFY),
     ("decide(", VERIFY),
     ("INTOpayment", INVOICE),
+    ("UPDATEpayment", INVOICE),
     ("INTOreview(", INVOICE),
     ("UPDATEinvoice", INVOICE),
     ("INTOreported", WATCH),

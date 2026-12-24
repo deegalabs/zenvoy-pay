@@ -15,6 +15,8 @@ CREATE TABLE payment (
     first_seen_decided INTEGER CHECK (first_seen_decided >= 0),
     -- The number of the last reading (scan.last_reading). An earlier one does not replace it.
     reading INTEGER NOT NULL CHECK (reading > 0),
+    -- In how many steps the payment was to be read and was not, since the last reading.
+    missed INTEGER NOT NULL DEFAULT 0 CHECK (missed >= 0),
     UNIQUE (invoice_id, txid),
     CHECK ((place = 'mined') = (mined_height IS NOT NULL)),
     CHECK (place <> 'mined' OR seen_mined = 1)

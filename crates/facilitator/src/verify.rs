@@ -90,7 +90,8 @@ pub enum ReportReason {
     NoInvoice,
     /// Outputs to an account of the facilitator in a pool that no payment is made in.
     OtherPool,
-    /// The wallet lists the transaction, and it could not be read in more than one step.
+    /// The wallet lists the transaction, or it is a payment that is stored, and it could not be read in
+    /// more than one step.
     NotRead,
     /// The wallet and the source give the transaction another place.
     OtherPlace,
