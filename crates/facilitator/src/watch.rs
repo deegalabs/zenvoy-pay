@@ -450,12 +450,14 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     fn write_scan(&mut self, decided: Option<u32>) -> Result<(), StepError> {
         let (scanned, tip) = (self.outcome.scanned, self.outcome.tip);
         let (params, now_ms) = (self.params, self.round.now_ms);
+        let (cursor, listed) = (self.seen.cursor, &self.listed);
         self.db.write(|tx| {
             tx.execute(
                 "UPDATE scan SET scanned_height = ?1, decided_height = ?2, tip = ?3, \
                 tip_read_at_ms = ?4",
                 params![scanned, decided, tip, now_ms],
             )?;
+            forget_unlisted(tx, cursor, listed)?;
             invoice::step_back_all(tx, params)?;
             Ok::<_, StepError>(())
         })?;
@@ -712,6 +714,22 @@ fn handled(db: &Db, txid: &[u8; TXID_BYTES]) -> Result<Option<(u32, bool)>, DbEr
     let sql = "SELECT height, every_account FROM detection WHERE txid = ?1";
     let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
     Ok(db.conn().query_row(sql, [txid], read).optional()?)
+}
+
+/// Removes the mark of each transaction that would be on the wallet's list if it were still in a
+/// block. A mark that stays then says in which block below the list its transaction is.
+fn forget_unlisted(
+    tx: &Transaction<'_>,
+    cursor: u32,
+    listed: &HashMap<[u8; TXID_BYTES], u32>,
+) -> Result<(), DbError> {
+    let mut marks = tx.prepare("SELECT txid FROM detection WHERE height > ?1")?;
+    let marks = marks.query_map([cursor], |row| row.get(0))?;
+    let marks: Vec<[u8; TXID_BYTES]> = marks.collect::<Result<_, _>>()?;
+    for txid in marks.iter().filter(|txid| !listed.contains_key(*txid)) {
+        tx.execute("DELETE FROM detection WHERE txid = ?1", [txid])?;
+    }
+    Ok(())
 }
 
 fn merchant_accounts(db: &Db) -> Result<Vec<u32>, DbError> {

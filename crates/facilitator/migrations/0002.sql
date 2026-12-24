@@ -26,7 +26,8 @@ CREATE TABLE payment (
 ) STRICT;
 
 -- The height at which each transaction of the wallet was last handled. Written in the transaction
--- that applied it to every invoice it pays in the accounts the wallet had.
+-- that applied it to every invoice it pays in the accounts the wallet had,
+-- and removed when the wallet does not list it any more in a block it can still list.
 CREATE TABLE detection (
     txid BLOB PRIMARY KEY NOT NULL CHECK (length(txid) = 32),
     height INTEGER NOT NULL CHECK (height >= 0),

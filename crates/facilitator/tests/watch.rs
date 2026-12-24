@@ -894,6 +894,27 @@ async fn a_payment_below_the_list_counts_also_when_another_account_was_missing()
 }
 
 #[tokio::test]
+async fn a_payment_that_left_its_block_is_not_in_it_again_without_the_wallet() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+    world.mine(&first, HEIGHT + 1);
+    world.step_at(HEIGHT + 5).await;
+    world.said.listed.clear();
+    world.source.answer(first.txid, Ok(None));
+    world.step_at(HEIGHT + 6).await;
+    let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+    world.step_at(last).await;
+    assert_eq!(world.state(&invoice), State::UnderReview);
+
+    world.source.place(&first, Place::Mined(HEIGHT + 1));
+    world.mine(&second, invoice.heights.deadline);
+    world.step_at(last + 1).await;
+    assert_eq!(world.state(&invoice), State::UnderReview);
+    assert_eq!(world.reported(), ["other_place transaction -1 - 1"]);
+}
+
+#[tokio::test]
 async fn a_step_ends_when_its_time_is_over() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);
