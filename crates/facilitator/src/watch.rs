@@ -566,13 +566,15 @@ impl<S: ChainSource + Sync> Step<'_, S> {
 
     /// Whether the wallet can be right when the transaction is in this place. One that it lists is in
     /// the block it was found in and nowhere else. One that it does not list is in no block it scanned,
-    /// or in one below the list, where no reorganisation moves it: then it is where it was applied.
+    /// or in one below the list, where no reorganisation moves it: then it has a mark
+    /// ([`forget_unlisted`]) and is in that block and nowhere else.
     fn agrees(&self, txid: &[u8; TXID_BYTES], place: Place) -> Result<bool, DbError> {
-        Ok(match (self.listed.get(txid), place) {
-            (Some(height), place) => place == Place::Mined(*height),
-            (None, Place::Mined(height)) if height <= self.seen.cursor => {
-                handled(self.db, txid)?.is_some_and(|(at, _)| at == height)
-            }
+        let known = match self.listed.get(txid) {
+            Some(height) => Some(*height),
+            None => handled(self.db, txid)?.map(|(height, _)| height),
+        };
+        Ok(match (known, place) {
+            (Some(height), place) => place == Place::Mined(height),
             (None, Place::Mined(height)) => {
                 self.seen.scanned.is_none_or(|scanned| height > scanned)
             }
