@@ -99,9 +99,9 @@ fn load_owned_by(path: &Path, uid: u32) -> Result<Secret, SecretError> {
 }
 
 /// Writes a new secret file that `load` reads back: mode 0600 from the moment it exists, never
-/// over a file or through a link at its name. The folders above it are trusted, as the data
-/// directory's are: a failed write removes the entry at the path, which is the file this call made
-/// only while no one else can rename those folders.
+/// over a file or through a link at its name. Nothing checks the folders above it: they must be
+/// ones only the caller's user can change, since a failed write removes the entry at the path,
+/// which is the file this call made only while no one else can rename those folders.
 pub fn create(path: &Path, value: &[u8]) -> Result<(), SecretError> {
     if value.is_empty() {
         return Err(SecretError::Empty);

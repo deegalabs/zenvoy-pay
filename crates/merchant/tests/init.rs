@@ -11,6 +11,8 @@ use std::process::{Command, Output, Stdio};
 /// A test value, made for this file.
 const KEY: &str = "5a1c0ffee0ddba11fee1dead0123456789abcdef0123456789abcdef01234567";
 const CANARY: &str = "canary-not-a-key";
+/// The longest address `init` takes.
+const MAX_VALUE: usize = 256;
 
 struct Files {
     _dir: tempfile::TempDir,
@@ -76,9 +78,10 @@ fn text(out: &Output) -> String {
     )
 }
 
-/// Fails with this line and nothing else.
+/// Fails with this line on standard error and nothing else.
 fn refused(out: &Output, line: &str) {
     assert_eq!(text(out), format!("merchant: {line}\n"));
+    assert!(out.stdout.is_empty(), "{}", text(out));
     assert!(!out.status.success());
 }
 
@@ -99,7 +102,8 @@ fn the_key_file_is_0600_and_never_printed() {
         let f = files();
         let out = init(&f.config, &f.key, stdin.as_bytes());
         assert!(out.status.success(), "{}", text(&out));
-        assert_eq!(text(&out), "wrote the configuration and the key file\n");
+        assert_eq!(out.stdout, b"wrote the configuration and the key file\n");
+        assert!(out.stderr.is_empty(), "{}", text(&out));
         let meta = std::fs::symlink_metadata(&f.key).unwrap();
         assert!(meta.is_file());
         assert_eq!(meta.mode() & 0o7777, 0o600);
@@ -127,6 +131,7 @@ fn a_key_that_is_not_the_api_format_is_refused_and_not_echoed() {
         KEY.to_uppercase(),
         format!("{KEY}\n\n"),
         format!("{KEY} "),
+        format!("{KEY}\r\n"),
         String::new(),
     ] {
         let f = files();
@@ -172,6 +177,13 @@ fn init_overwrites_nothing() {
     let out = init(&f.config, &f.config, KEY.as_bytes());
     refused(&out, "the configuration and the key file must be two files");
     assert!(!f.config.exists());
+    // One file named once relative, once absolute.
+    let f = files();
+    let mut cmd = command(Path::new("api.key"), &f.key);
+    cmd.current_dir(f.key.parent().unwrap());
+    let out = run_with_key(cmd);
+    refused(&out, "the configuration and the key file must be two files");
+    assert!(!f.key.exists());
 }
 
 #[test]
@@ -222,6 +234,7 @@ fn values_that_do_not_fit_one_line_of_text_are_refused() {
         "must be 1 to 256 visible ASCII characters, without a space, a quote, '@', '?' or '#'";
     let key_id = "key-id: the key id is not 1 to 64 of lower-case letters, digits and '-', not starting with '-'";
     let long_id = "a".repeat(65);
+    let long_address = format!("https://{}", "a".repeat(MAX_VALUE + 1 - 8));
     for (flag, value) in [
         ("--key-id", ""),
         ("--key-id", "shop 1"),
@@ -229,6 +242,12 @@ fn values_that_do_not_fit_one_line_of_text_are_refused() {
         ("--key-id", "Shop_1"),
         ("--key-id", "-shop"),
         ("--key-id", &long_id),
+        ("--key-id", "shop/1"),
+        ("--facilitator", &long_address),
+        ("--facilitator", "https://a.example/'x"),
+        ("--facilitator", "https://a.example/ x"),
+        ("--facilitator", "https://a.example/\x01"),
+        ("--facilitator", "https://\u{e9}.example"),
         ("--facilitator", "https://a.example/\"x"),
         ("--facilitator", "https://user:pass@facilitator.example"),
         ("--upstream", "http://127.0.0.1:8080/?token=1"),
@@ -245,6 +264,51 @@ fn values_that_do_not_fit_one_line_of_text_are_refused() {
         refused(&out, &line);
         assert!(!f.key.exists() && !f.config.exists());
     }
+}
+
+/// The longest address and the longest key id are taken as they are.
+#[test]
+fn the_longest_values_are_written() {
+    let f = files();
+    let address = format!("https://{}", "a".repeat(MAX_VALUE - 8));
+    let id = "a".repeat(64);
+    let changed = [("--facilitator", address.as_str()), ("--key-id", &id)];
+    let out = run_with_key(command_with(&f.config, &f.key, &changed));
+    assert!(out.status.success(), "{}", text(&out));
+    let written = std::fs::read_to_string(&f.config).unwrap();
+    assert!(
+        written.contains(&format!("facilitator = \"{address}\"")),
+        "{written}"
+    );
+    assert!(written.contains(&format!("key_id = \"{id}\"")), "{written}");
+}
+
+/// A relative key file is named in the configuration by its absolute path, so `serve` finds it
+/// from any folder.
+#[test]
+fn the_configuration_names_the_key_file_by_its_absolute_path() {
+    let f = files();
+    let dir = f.config.parent().unwrap().to_owned();
+    let mut cmd = command(Path::new("merchant.toml"), Path::new("api.key"));
+    cmd.current_dir(&dir);
+    let out = run_with_key(cmd);
+    assert!(out.status.success(), "{}", text(&out));
+    let written = std::fs::read_to_string(&f.config).unwrap();
+    let line = format!("key_file = \"{}\"", f.key.canonicalize().unwrap().display());
+    assert!(written.lines().any(|l| l == line), "{written}");
+}
+
+/// Two spellings of one file: the configuration is never written over the key file.
+#[test]
+fn a_second_spelling_of_the_key_file_is_not_taken_as_the_configuration() {
+    let f = files();
+    let dir = f.config.parent().unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let config = dir.join("sub").join("..").join("api.key");
+    let out = run_with_key(command(&config, &f.key));
+    assert!(!out.status.success(), "{}", text(&out));
+    holds_no_key(&text(&out));
+    assert!(!f.key.exists(), "{}", text(&out));
 }
 
 /// `init` with `cmd` and the key on standard input.
@@ -357,13 +421,17 @@ fn a_write_that_fails_part_way_leaves_neither_file() {
             &format!("exec prlimit --fsize={limit} env --ignore-signal=XFSZ"),
             &command(&f.config, &f.key),
         );
-        assert!(!out.status.success(), "{}", text(&out));
-        holds_no_key(&text(&out));
-        assert!(
-            !f.key.exists() && !f.config.exists(),
-            "{limit}: {}",
-            text(&out)
-        );
+        let all = text(&out);
+        // The limit must be what failed, not a missing tool.
+        let start = if limit == 10 {
+            "merchant: key file: "
+        } else {
+            "merchant: configuration: "
+        };
+        assert!(all.starts_with(start), "{limit}: {all}");
+        assert!(!out.status.success(), "{all}");
+        holds_no_key(&all);
+        assert!(!f.key.exists() && !f.config.exists(), "{limit}: {all}");
     }
 }
 

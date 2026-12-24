@@ -2,9 +2,8 @@
 //! made, the files this run made are removed; a process stopped half way can still leave one, and
 //! the next run then refuses to write over it.
 //!
-//! The paths are trusted as far as their folders are: like the data directory, they must lie in
-//! folders that only the service user can change. The key file is read back, and removed on a
-//! failure, through its path.
+//! Nothing checks the folders of the two paths: they must be ones only the service user can
+//! change. The key file is read back, and either file removed on a failure, through its path.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -63,7 +62,8 @@ pub fn run(config: &Path, key_file: &Path, values: &Values) -> anyhow::Result<()
     if Key::from_hex(&text).is_err() {
         bail!("the key on standard input is not 64 lower-case hexadecimal characters");
     }
-    // A key pasted into an argument would be written where others can read it.
+    // A key pasted whole into an argument would be written or printed. A part of it, or another
+    // key, is not seen.
     let arguments = [
         config.as_os_str().as_bytes(),
         key_file.as_os_str().as_bytes(),
