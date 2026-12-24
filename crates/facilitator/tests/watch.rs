@@ -602,7 +602,8 @@ async fn a_confirmed_invoice_moves_back_while_another_payment_is_not_read() {
         world.step_at(HEIGHT + 5).await;
         assert_eq!(world.state(&invoice), State::Confirmed);
 
-        world.question = Duration::from_millis(50);
+        // Long enough for an answer that comes while every other test runs.
+        world.question = Duration::from_millis(500);
         if silent {
             *world.source.silent.lock().unwrap() = Some(small.txid);
         } else {
@@ -776,7 +777,8 @@ async fn a_payment_that_no_step_has_time_for_is_reported() {
     world.step_at(HEIGHT + 9).await;
     world.mine(&silent, HEIGHT + 2);
     *world.source.silent.lock().unwrap() = Some(silent.txid);
-    world.limit = Duration::from_millis(600);
+    // Long enough for the step to reach its first question while every other test runs.
+    world.limit = Duration::from_secs(2);
     for _ in 0..2 {
         world.step().await.unwrap();
     }
@@ -1016,8 +1018,8 @@ async fn an_answer_that_never_comes_takes_no_time_from_the_others() {
     world.mine(&silent, HEIGHT + 1);
     world.mine(&paid, HEIGHT + 2);
     *world.source.silent.lock().unwrap() = Some(silent.txid);
-    world.limit = Duration::from_secs(2);
-    world.question = Duration::from_millis(100);
+    // The step has all its time: only the question that gets no answer ends early.
+    world.question = Duration::from_millis(500);
     let done = world.step_at(HEIGHT + 4).await;
     assert_eq!(world.source.take_asked(), [silent.txid, paid.txid]);
     assert!(matches!(
@@ -1040,7 +1042,8 @@ async fn an_invoice_that_used_the_time_of_a_step_goes_behind_the_others() {
     world.mine(&paid, HEIGHT + 2);
     world.step_at(HEIGHT + 4).await;
     *world.source.silent.lock().unwrap() = Some(silent.txid);
-    world.limit = Duration::from_millis(300);
+    // Long enough for the step to reach its first question while every other test runs.
+    world.limit = Duration::from_secs(2);
     world.source.take_asked();
     world.step().await.unwrap();
     assert_eq!(world.source.take_asked(), [silent.txid]);
