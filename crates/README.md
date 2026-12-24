@@ -16,8 +16,8 @@ Known limits of the watcher in `facilitator`:
   process. Inside one process nothing refuses a second watcher: the command that starts it has to.
 - `CONFIRMED` rests on what one chain source answers. A payout needs a second source that says the same first.
 - While the source does not answer, the transactions the wallet lists can use the whole time of every step, and the
-  known payments are not read again. The loop that runs the steps has to ask first for what was asked for longest
-  ago, and to keep a part of the time for the known payments.
+  known payments are not read again. Before a loop runs the steps, a step has to ask first for what was asked for
+  longest ago, and to keep a part of its time for the known payments.
 - A review is read a last time in the step that ends its watch. When that step stops after it wrote the heights and
   before this reading, no later step makes it and nothing is reported. The invoice stays `UNDER_REVIEW`. The loop
   has to let a step end before it stops, and a crash there needs the operator.
