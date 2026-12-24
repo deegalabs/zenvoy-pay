@@ -403,6 +403,31 @@ async fn an_invoice_issued_below_the_birthday_of_its_account_is_not_closed() {
 }
 
 #[tokio::test]
+async fn a_review_is_read_again_in_the_step_that_ends_its_watch() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT - 1);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(invoice.heights.deadline).await;
+    let review = "SELECT reason || ' ' || received_zat FROM review";
+    let under = format!("underpaid {}", AMOUNT - 1);
+    assert_eq!(world.texts(review), [under]);
+
+    // The scan goes past the end of the watch in one run, and the payment left its block in between.
+    world.said.listed.clear();
+    world.source.place(&paid, Place::NotOnChain);
+    let end = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+    world.source.take_asked();
+    world.step_at(end + 50).await;
+    assert_eq!(world.source.take_asked(), [paid.txid]);
+    assert_eq!(world.state(&invoice), State::UnderReview);
+    assert_eq!(world.texts(review), ["dropped 0"]);
+
+    world.step_at(end + 51).await;
+    assert!(world.source.take_asked().is_empty());
+}
+
+#[tokio::test]
 async fn a_wallet_that_was_taken_back_closes_nothing() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);

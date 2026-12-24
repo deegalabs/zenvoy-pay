@@ -226,8 +226,9 @@ pub async fn step<S: ChainSource + Sync>(
         },
     };
     step.detections().await?;
+    let (_, before) = heights(step.db)?;
     step.write_scan()?;
-    step.refresh_all().await?;
+    step.refresh_all(before).await?;
     Ok(step.outcome)
 }
 
@@ -447,8 +448,12 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         Ok(())
     }
 
-    async fn refresh_all(&mut self) -> Result<(), StepError> {
-        for invoice in watched(self.db, self.params, self.outcome.decided, Some(self.since))? {
+    /// `before` is the decided height of the step before. An invoice that was still watched there is
+    /// read once more, however far the scan went in between.
+    async fn refresh_all(&mut self, before: Option<u32>) -> Result<(), StepError> {
+        // Without a height every invoice that can be watched is, and `None` is below every height.
+        let decided = before.min(self.outcome.decided);
+        for invoice in watched(self.db, self.params, decided, Some(self.since))? {
             let asked = Instant::now() < self.round.until;
             match self.refresh(&invoice).await {
                 Ok(()) => {}
