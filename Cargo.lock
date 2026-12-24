@@ -1699,6 +1699,7 @@ dependencies = [
  "pay-core",
  "rand 0.10.5",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

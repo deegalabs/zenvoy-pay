@@ -16,8 +16,29 @@ use serde::Serialize;
 /// The most of an answer that is read.
 const MAX_ANSWER: usize = 16 * 1024;
 
-/// The facilitator gave no answer this proxy acts on. It carries nothing of what was said.
-pub struct Failed;
+/// Why the facilitator gave no answer this proxy acts on. It carries nothing of what was said.
+#[derive(Clone, Copy)]
+pub enum Failed {
+    /// The call could not be made: it could not be serialised or signed.
+    Call,
+    Unreachable,
+    Deadline,
+    Status(u16),
+    /// Too long, cut short or not of the agreed shape.
+    Answer,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Call => f.write_str("not-sent"),
+            Self::Unreachable => f.write_str("unreachable"),
+            Self::Deadline => f.write_str("timeout"),
+            Self::Status(status) => write!(f, "status-{status}"),
+            Self::Answer => f.write_str("bad-answer"),
+        }
+    }
+}
 
 pub struct Facilitator {
     client: Client,
@@ -59,13 +80,13 @@ impl Facilitator {
         path: &str,
         body: &B,
     ) -> Result<A, Failed> {
-        let body = serde_json::to_vec(body).map_err(|_| Failed)?;
+        let body = serde_json::to_vec(body).map_err(|_| Failed::Call)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let timestamp = now.map_err(|_| Failed)?.as_millis().to_string();
+        let timestamp = now.map_err(|_| Failed::Call)?.as_millis().to_string();
         let mut id = [0; 16];
-        SysRng.try_fill_bytes(&mut id).map_err(|_| Failed)?;
+        SysRng.try_fill_bytes(&mut id).map_err(|_| Failed::Call)?;
         let id = URL_SAFE_NO_PAD.encode(id);
-        let tag = sign(&self.key, path, &timestamp, &id, &body).map_err(|_| Failed)?;
+        let tag = sign(&self.key, path, &timestamp, &id, &body).map_err(|_| Failed::Call)?;
 
         let request = self
             .client
@@ -76,18 +97,23 @@ impl Facilitator {
             .header(api::REQUEST_ID, id)
             .header(api::MAC, tag)
             .body(body);
-        let mut response = request.send().await.map_err(|_| Failed)?;
-        if response.status().as_u16() != 200 {
-            return Err(Failed);
+        // The error's own text names the address.
+        let failed = |timeout: bool, other: Failed| if timeout { Failed::Deadline } else { other };
+        let sent = request.send().await;
+        let mut response = sent.map_err(|e| failed(e.is_timeout(), Failed::Unreachable))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(Failed::Status(status));
         }
         let mut answer = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Failed)? {
+        let cut = |timeout| failed(timeout, Failed::Answer);
+        while let Some(chunk) = response.chunk().await.map_err(|e| cut(e.is_timeout()))? {
             if answer.len() + chunk.len() > MAX_ANSWER {
-                return Err(Failed);
+                return Err(Failed::Answer);
             }
             answer.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&answer).map_err(|_| Failed)
+        serde_json::from_slice(&answer).map_err(|_| Failed::Answer)
     }
 }
 

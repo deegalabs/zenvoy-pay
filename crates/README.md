@@ -47,14 +47,27 @@ method = "GET"
 path = "/report"                            # matched exactly; the query is free and is paid for
 amount_zat = 100000
 body = "bytes"                              # "not-part" if neither the price nor the response depends on it
-# max_body_bytes = 1048576
+# max_body_bytes = 1048576                  # default: this, and 0 for GET, HEAD, OPTIONS and DELETE
 # forward_headers = ["X-Order"]             # beyond Accept, Accept-Encoding, Accept-Language,
                                             # Content-Type and User-Agent
 ```
 
-Caps and timeouts, with their defaults: `max_in_flight = 64`, `max_invoices_per_second = 10`,
-`header_timeout_ms = 10000`, `body_timeout_ms = 30000`, `facilitator_timeout_ms = 10000`,
+Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight = 64`,
+`max_invoices_per_second = 10`, `max_verifies_per_second = 20`, `header_timeout_ms = 10000`,
+`body_timeout_ms = 10000`, `write_timeout_ms = 60000`, `facilitator_timeout_ms = 10000`,
 `upstream_timeout_ms = 30000`.
+
+- `max_connections` is how many clients are held at once; the next one waits. It is lowered at start, with a
+  line in the log, to what the limit of open files (`ulimit -n`) leaves beside two for each request in
+  flight, and the proxy does not start when that leaves none.
+- `max_in_flight` counts requests that have arrived whole: an invoice or a payment being checked and
+  forwarded.
+- Over `max_verifies_per_second`, a request with a proof gets 503 and nothing is asked of the facilitator.
+- `write_timeout_ms` is the time a client has to take an answer.
+
+Who can change the configuration or the key file decides where your money goes. Neither group nor others may
+write the configuration, it must belong to root or to the user running the proxy, and every folder on the way
+to either file, through links too, must be one that only those two can rename things in (or sticky).
 
 What you must know before you run it:
 
@@ -65,9 +78,18 @@ What you must know before you run it:
 - **Your server takes the method and the path from the request line only.** A server or framework that lets a
   header, a query parameter or a body field replace them (method override, URL rewrite) serves another route
   than the one that was paid for.
+- **No route may vary its price or its content by a header the proxy forwards**, `Content-Type` and your
+  `forward_headers` included: the payment is not for them, so the buyer chooses them freely.
+- **Your server must honour `Content-Length` on every method.** A route takes no body on `GET`, `HEAD`,
+  `OPTIONS` and `DELETE` (400) unless it sets `max_body_bytes`.
 - **Your server must not be reachable from outside.** Whoever reaches it directly pays nothing. Have it listen
   on a loopback address.
-- The proxy re-frames every request and never passes the client's framing on.
+- The proxy re-frames every request and never passes the client's framing on. Each goes over its own
+  connection, opened before the payment is checked and left unused unless the answer is `serve`; a server that
+  cannot be reached is a 503 and the payment is not spent.
+- The proxy alone says what may be cached: it answers `Cache-Control: no-store` and drops your server's other
+  cache headers.
+- An answer of your server over 10 MiB is not passed on: the buyer gets 502.
 - A path with a `.` or `..` segment, an empty segment (a trailing `/` too), a `\` or an encoded dot, slash or
   backslash is refused, on every route.
 - When the facilitator has said `serve` and your server then fails, the payment is spent: the buyer gets 502

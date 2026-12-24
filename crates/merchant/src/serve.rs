@@ -5,6 +5,7 @@
 //! upstream is given what was paid for. The client's framing is read and never passed on.
 
 mod config;
+mod deadline;
 mod facilitator;
 mod upstream;
 
@@ -26,18 +27,25 @@ use hyper::{Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use merchant_client::api::{self, Challenge, Nonce, VerifyAnswer};
 use merchant_client::{digest, mac};
+use pay_core::{folders, params};
+use rustix::process::getrlimit;
+use rustix::process::Resource;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 use self::config::{Config, Route};
-use self::facilitator::Facilitator;
-use self::upstream::Upstream;
+use self::deadline::Deadlined;
+use self::facilitator::{Facilitator, Failed};
+use self::upstream::{Connection, Upstream};
 
 /// The most of a request's head that is read.
 const MAX_HEAD: usize = 16 * 1024;
 /// The most of a `PAYMENT-SIGNATURE` value that is decoded.
 const MAX_PROOF: usize = 4096;
+/// The files the process needs beside its connections: standard streams, the listener, the
+/// runtime, the connections kept to the facilitator and name lookups.
+const SPARE_FILES: u64 = 32;
 
 const PAYMENT_SIGNATURE: &str = "payment-signature";
 const PAYMENT_REQUIRED: &str = "payment-required";
@@ -59,9 +67,56 @@ struct Proxy {
     facilitator: Facilitator,
     upstream: Upstream,
     in_flight: Arc<Semaphore>,
-    /// The start of the current second and the invoice calls made in it.
-    invoices: Mutex<(Instant, u32)>,
+    invoices: PerSecond,
+    verifies: PerSecond,
 }
+
+/// At most `most` of something in each second.
+struct PerSecond {
+    most: u32,
+    /// The start of the current second and what was counted in it.
+    window: Mutex<(Instant, u32)>,
+}
+
+impl PerSecond {
+    fn new(most: u32) -> Self {
+        let window = Mutex::new((Instant::now(), 0));
+        Self { most, window }
+    }
+
+    /// Whether one more may happen now.
+    fn take(&self) -> bool {
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        if window.0.elapsed() >= Duration::from_secs(1) {
+            *window = (Instant::now(), 0);
+        }
+        let may = window.1 < self.most;
+        window.1 = window.1.saturating_add(1);
+        may
+    }
+}
+
+/// Why no answer of the facilitator was acted on, for the log.
+#[derive(Clone, Copy)]
+enum Why {
+    Call(Failed),
+    UnknownAnswer,
+    /// Its amount or network is not the route's.
+    WrongPrice,
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Call(failed) => failed.fmt(f),
+            Self::UnknownAnswer => f.write_str("unknown-answer"),
+            Self::WrongPrice => f.write_str("wrong-price"),
+        }
+    }
+}
+
+/// An answer, and why it is not the one the facilitator was asked for.
+type Outcome = (Answer, Option<Why>);
 
 /// A request as it arrived. It has no `Debug`: it holds what was bought.
 struct Received {
@@ -76,10 +131,24 @@ struct Received {
 
 /// Serves until the process is stopped.
 pub fn run(config: &Path) -> Result<()> {
-    let config = config::load(config)?;
+    let mut config = config::load(config)?;
+    let limit = getrlimit(Resource::Nofile).current;
+    let cap = connections(config.max_connections, config.max_in_flight, limit).context(
+        "the limit of open files is too low for max_in_flight: raise it (ulimit -n) or lower \
+         max_in_flight",
+    )?;
+    if cap < config.max_connections {
+        let _ = writeln!(
+            std::io::stderr(),
+            "connections capped at {cap} by the limit of open files"
+        );
+        config.max_connections = cap;
+    }
     // The text of the file is cleared as soon as it is decoded.
     let key = {
-        let secret = pay_core::secrets::load(&config.key_file).context("the API key file")?;
+        // As the configuration: no one else may put another file in its place.
+        let path = folders::followed(&config.key_file).context("the API key file")?;
+        let secret = pay_core::secrets::load(&path).context("the API key file")?;
         mac::Key::from_hex(secret.expose()).context("the API key file")?
     };
     let facilitator = Facilitator::new(
@@ -95,7 +164,8 @@ pub fn run(config: &Path) -> Result<()> {
         .context("the runtime")?;
     let proxy = Arc::new(Proxy {
         in_flight: Arc::new(Semaphore::new(config.max_in_flight)),
-        invoices: Mutex::new((Instant::now(), 0)),
+        invoices: PerSecond::new(config.max_invoices_per_second),
+        verifies: PerSecond::new(config.max_verifies_per_second),
         config,
         facilitator,
         upstream,
@@ -109,7 +179,10 @@ async fn accept(proxy: Arc<Proxy>) -> Result<()> {
         .context("cannot listen")?;
     let address = listener.local_addr().context("cannot listen")?;
     writeln!(std::io::stdout(), "listening on {address}").context("cannot write")?;
+    let slots = Arc::new(Semaphore::new(proxy.config.max_connections));
     loop {
+        // Taken before a connection is: over the cap, clients wait to be accepted.
+        let slot = slots.clone().acquire_owned().await.context("connections")?;
         let Ok((stream, _)) = listener.accept().await else {
             // Out of file handles, or a connection that ended while it waited.
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -117,6 +190,8 @@ async fn accept(proxy: Arc<Proxy>) -> Result<()> {
         };
         let proxy = proxy.clone();
         tokio::spawn(async move {
+            let _slot = slot;
+            let stream = Deadlined::new(stream, proxy.config.write_timeout);
             let header_timeout = proxy.config.header_timeout;
             let service = service_fn(move |request| {
                 let proxy = proxy.clone();
@@ -127,10 +202,23 @@ async fn accept(proxy: Arc<Proxy>) -> Result<()> {
                 .timer(TokioTimer::new())
                 .header_read_timeout(header_timeout)
                 .max_buf_size(MAX_HEAD)
+                // A client may close its write side and still wait for what it paid for.
+                .half_close(true)
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });
     }
+}
+
+/// How many clients to hold at once: what is configured, or as many as the limit of open files
+/// leaves beside two more for each request in flight. `None` when it leaves none.
+fn connections(configured: usize, in_flight: usize, limit: Option<u64>) -> Option<usize> {
+    let Some(limit) = limit else {
+        return Some(configured);
+    };
+    let used = SPARE_FILES + 2 * u64::try_from(in_flight).ok()?;
+    let left = usize::try_from(limit.saturating_sub(used)).unwrap_or(usize::MAX);
+    Some(configured.min(left)).filter(|cap| *cap > 0)
 }
 
 /// What a log line says of a request: the route as configured, never what a client sent.
@@ -138,6 +226,7 @@ async fn accept(proxy: Arc<Proxy>) -> Result<()> {
 struct Line {
     route: Option<usize>,
     started: Instant,
+    why: Option<Why>,
 }
 
 impl Proxy {
@@ -145,13 +234,7 @@ impl Proxy {
         let mut line = Line {
             route: None,
             started: Instant::now(),
-        };
-        // Held until the answer is made, by the forward too when the client has left.
-        let Ok(permit) = self.in_flight.clone().try_acquire_owned() else {
-            return self.finish(
-                line,
-                text(StatusCode::SERVICE_UNAVAILABLE, "too many requests\n"),
-            );
+            why: None,
         };
         let (head, body) = request.into_parts();
         let (host, target) = match self.front(&head) {
@@ -181,9 +264,17 @@ impl Proxy {
                 text(StatusCode::BAD_REQUEST, "the request is refused\n"),
             );
         };
+        // Taken once the request is here whole, so a slow client holds none, and held until the
+        // answer is made, by the forward too when the client has left.
+        let Ok(permit) = self.in_flight.clone().try_acquire_owned() else {
+            return self.finish(
+                line,
+                text(StatusCode::SERVICE_UNAVAILABLE, "too many requests\n"),
+            );
+        };
         if !received.headers.contains_key(PAYMENT_SIGNATURE) {
-            let answer = self.invoice(route, request_digest).await;
-            return self.finish(line, answer);
+            let (answer, why) = self.invoice(route, request_digest).await;
+            return self.finish(Line { why, ..line }, answer);
         }
         let Some((nonce, txid)) = proof(&received.headers) else {
             return self.finish(line, refusal("invalid-payload"));
@@ -199,8 +290,8 @@ impl Proxy {
         let paid = tokio::spawn(async move {
             let _permit = permit;
             let route = &proxy.config.routes[index];
-            let answer = proxy.paid(route, received, &verify).await;
-            proxy.finish(line, answer)
+            let (answer, why) = proxy.paid(route, received, &verify).await;
+            proxy.finish(Line { why, ..line }, answer)
         });
         match paid.await {
             Ok(answer) => answer,
@@ -217,10 +308,12 @@ impl Proxy {
         let number = line.route.map_or("-".to_owned(), |i| (i + 1).to_string());
         let status = answer.status().as_u16();
         let millis = line.started.elapsed().as_millis();
+        let why = line.why.map(|why| format!(" facilitator={why}"));
+        let why = why.unwrap_or_default();
         // A log that cannot be written stops no request.
         let _ = writeln!(
             std::io::stderr(),
-            "{method} route={number} status={status} {millis}ms"
+            "{method} route={number} status={status} {millis}ms{why}"
         );
         answer
     }
@@ -265,32 +358,23 @@ impl Proxy {
         let read = Limited::new(body, limit).collect();
         match tokio::time::timeout(self.config.body_timeout, read).await {
             Ok(Ok(body)) => Ok(body.to_bytes()),
+            // A route that takes no body: the request is not one of its kind.
+            Ok(Err(e)) if e.is::<LengthLimitError>() && limit == 0 => Err(StatusCode::BAD_REQUEST),
             Ok(Err(e)) if e.is::<LengthLimitError>() => Err(StatusCode::PAYLOAD_TOO_LARGE),
             Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
             Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
         }
     }
 
-    /// Whether one more invoice may be asked for in this second.
-    fn may_invoice(&self) -> bool {
-        let mut window = self.invoices.lock().unwrap_or_else(PoisonError::into_inner);
-        if window.0.elapsed() >= Duration::from_secs(1) {
-            *window = (Instant::now(), 0);
-        }
-        let may = window.1 < self.config.max_invoices_per_second;
-        window.1 = window.1.saturating_add(1);
-        may
-    }
-
-    async fn invoice(&self, route: &Route, request_digest: String) -> Answer {
+    async fn invoice(&self, route: &Route, request_digest: String) -> Outcome {
         let none = || {
             text(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no invoice could be made\n",
             )
         };
-        if !self.may_invoice() {
-            return none();
+        if !self.invoices.take() {
+            return (none(), None);
         }
         let request = api::InvoiceRequest {
             request_digest,
@@ -298,16 +382,32 @@ impl Proxy {
         };
         let call = self.facilitator.call(api::INVOICES, &request);
         match call.await {
-            Ok(api::InvoiceAnswer { challenge: c, .. }) => challenge(None, Some(c)),
-            Err(_) => none(),
+            Ok(api::InvoiceAnswer { challenge: c, .. }) if priced(route, &c) => {
+                (challenge(None, Some(c)), None)
+            }
+            Ok(_) => (none(), Some(Why::WrongPrice)),
+            Err(failed) => (none(), Some(Why::Call(failed))),
         }
     }
 
     /// Asks whether the payment serves this request, and forwards it only on `serve`.
-    async fn paid(&self, route: &Route, received: Received, verify: &api::VerifyRequest) -> Answer {
-        match self.facilitator.call(api::VERIFY, verify).await {
+    async fn paid(
+        &self,
+        route: &Route,
+        received: Received,
+        verify: &api::VerifyRequest,
+    ) -> Outcome {
+        if !self.verifies.take() {
+            return (unchecked(), None);
+        }
+        // Before the call: once it says `serve`, the payment is spent.
+        let Some(open) = self.upstream.connect().await else {
+            let why = "the shop cannot be reached\n";
+            return (text(StatusCode::SERVICE_UNAVAILABLE, why), None);
+        };
+        let answer = match self.facilitator.call(api::VERIFY, verify).await {
             Ok(VerifyAnswer::Serve { txid, network }) => {
-                let mut answer = forward(&self.upstream, route, received).await;
+                let mut answer = forward(&self.upstream, open, route, received).await;
                 let paid = Settlement {
                     success: true,
                     txid: &txid,
@@ -318,12 +418,23 @@ impl Proxy {
                 }
                 answer
             }
-            Ok(VerifyAnswer::NotYet { challenge: c }) => challenge(None, Some(c)),
+            Ok(VerifyAnswer::NotYet { challenge: c }) if priced(route, &c) => {
+                challenge(None, Some(c))
+            }
+            Ok(VerifyAnswer::NotYet { .. }) => return (unchecked(), Some(Why::WrongPrice)),
             Ok(VerifyAnswer::AlreadyServed) => refusal("payment-replayed"),
             Ok(VerifyAnswer::Refused { .. }) => refusal("invalid-payload"),
-            Ok(VerifyAnswer::Unknown) | Err(_) => unchecked(),
-        }
+            Ok(VerifyAnswer::Unknown) => return (unchecked(), Some(Why::UnknownAnswer)),
+            Err(failed) => return (unchecked(), Some(Why::Call(failed))),
+        };
+        (answer, None)
     }
+}
+
+/// Whether the option the facilitator gave asks what the route costs, on the network of this
+/// service.
+fn priced(route: &Route, option: &Challenge) -> bool {
+    option.amount == route.amount_zat.to_string() && option.network == params::TESTNET.zcash.caip2
 }
 
 /// The route of exactly this method and path.
@@ -466,7 +577,12 @@ fn listed(headers: &HeaderMap) -> Vec<String> {
 }
 
 /// Sends the request that was digested to the upstream and gives its answer.
-async fn forward(upstream: &Upstream, route: &Route, received: Received) -> Answer {
+async fn forward(
+    upstream: &Upstream,
+    open: Connection,
+    route: &Route,
+    received: Received,
+) -> Answer {
     let failed = || text(StatusCode::BAD_GATEWAY, "the shop did not answer\n");
     let dropped = listed(&received.headers);
     let head = received.method == Method::HEAD;
@@ -480,6 +596,8 @@ async fn forward(upstream: &Upstream, route: &Route, received: Received) -> Answ
     let headers = request.headers_mut();
     headers.insert(header::HOST, host);
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    // One request for each connection.
+    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
     for name in FORWARDED.iter().chain(&route.forward_headers) {
         if dropped.iter().any(|d| d == name.as_str()) {
             continue;
@@ -493,7 +611,7 @@ async fn forward(upstream: &Upstream, route: &Route, received: Received) -> Answ
         }
     }
 
-    let Some(response) = upstream.send(request).await else {
+    let Some(response) = upstream.send(open, request).await else {
         return failed();
     };
     let (mut parts, body) = response.into_parts();
@@ -511,6 +629,11 @@ async fn forward(upstream: &Upstream, route: &Route, received: Received) -> Answ
                 || name.starts_with("proxy-")
                 || ["connection", "keep-alive", "te", "trailer", "upgrade"].contains(&name)
                 || name == "transfer-encoding"
+                // The proxy alone says what may be cached, and a proxy in front of it must not
+                // take these over `Cache-Control`, nor serve another of its files.
+                || name.ends_with("cdn-cache-control")
+                || name.starts_with("x-accel-")
+                || ["surrogate-control", "expires", "age"].contains(&name)
                 // A HEAD answer has no body to count: its length is the upstream's to say.
                 || (name == "content-length" && !head)
         })
@@ -523,4 +646,18 @@ async fn forward(upstream: &Upstream, route: &Route, received: Received) -> Answ
     *answer.status_mut() = parts.status;
     *answer.headers_mut() = parts.headers;
     answer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connections;
+
+    #[test]
+    fn connections_leave_the_files_a_paid_request_needs() {
+        assert_eq!(connections(512, 64, Some(1024)), Some(512));
+        assert_eq!(connections(512, 4, Some(64)), Some(24));
+        assert_eq!(connections(512, 64, Some(160)), None);
+        assert_eq!(connections(512, 64, Some(161)), Some(1));
+        assert_eq!(connections(512, 64, None), Some(512));
+    }
 }

@@ -3,13 +3,18 @@
 //! No error here quotes a value of the file: a key or a password may be pasted where a value
 //! belongs.
 
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::net::SocketAddr;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use hyper::header::HeaderName;
 use merchant_client::digest;
+use pay_core::folders;
+use rustix::fs::OFlags;
 use serde::Deserialize;
 
 /// All the zatoshi there can be.
@@ -28,12 +33,18 @@ struct File {
     routes: Vec<RouteFile>,
     #[serde(default = "max_in_flight")]
     max_in_flight: u16,
+    #[serde(default = "max_connections")]
+    max_connections: u16,
     #[serde(default = "max_invoices_per_second")]
     max_invoices_per_second: u32,
+    #[serde(default = "max_verifies_per_second")]
+    max_verifies_per_second: u32,
     #[serde(default = "header_timeout_ms")]
     header_timeout_ms: u64,
     #[serde(default = "body_timeout_ms")]
     body_timeout_ms: u64,
+    #[serde(default = "write_timeout_ms")]
+    write_timeout_ms: u64,
     #[serde(default = "facilitator_timeout_ms")]
     facilitator_timeout_ms: u64,
     #[serde(default = "upstream_timeout_ms")]
@@ -47,8 +58,7 @@ struct RouteFile {
     path: String,
     amount_zat: u64,
     body: BodyRule,
-    #[serde(default = "max_body_bytes")]
-    max_body_bytes: u32,
+    max_body_bytes: Option<u32>,
     #[serde(default)]
     forward_headers: Vec<String>,
 }
@@ -63,14 +73,23 @@ enum BodyRule {
 fn max_in_flight() -> u16 {
     64
 }
+fn max_connections() -> u16 {
+    512
+}
 fn max_invoices_per_second() -> u32 {
     10
+}
+fn max_verifies_per_second() -> u32 {
+    20
+}
+fn write_timeout_ms() -> u64 {
+    60_000
 }
 fn header_timeout_ms() -> u64 {
     10_000
 }
 fn body_timeout_ms() -> u64 {
-    30_000
+    10_000
 }
 fn facilitator_timeout_ms() -> u64 {
     10_000
@@ -78,8 +97,12 @@ fn facilitator_timeout_ms() -> u64 {
 fn upstream_timeout_ms() -> u64 {
     30_000
 }
-fn max_body_bytes() -> u32 {
-    1024 * 1024
+/// The body a route takes when it does not say: none on the methods that normally carry none.
+fn body_limit(method: &str) -> u32 {
+    match method {
+        "GET" | "HEAD" | "OPTIONS" | "DELETE" => 0,
+        _ => 1024 * 1024,
+    }
 }
 
 pub struct Config {
@@ -92,9 +115,12 @@ pub struct Config {
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<Route>,
     pub max_in_flight: usize,
+    pub max_connections: usize,
     pub max_invoices_per_second: u32,
+    pub max_verifies_per_second: u32,
     pub header_timeout: Duration,
     pub body_timeout: Duration,
+    pub write_timeout: Duration,
     pub facilitator_timeout: Duration,
     pub upstream_timeout: Duration,
 }
@@ -111,7 +137,7 @@ pub struct Route {
 
 /// Reads and checks the file. The two addresses are checked by the clients that use them.
 pub fn load(path: &Path) -> Result<Config> {
-    let text = std::fs::read_to_string(path).context("cannot read the configuration")?;
+    let text = read(path)?;
     // The parser's own message quotes the line it refuses.
     let file: File = toml::from_str(&text).map_err(|e| {
         let at = e.span().map_or(0, |span| span.start);
@@ -123,9 +149,12 @@ pub fn load(path: &Path) -> Result<Config> {
 
     let limits = [
         u64::from(file.max_in_flight),
+        u64::from(file.max_connections),
         u64::from(file.max_invoices_per_second),
+        u64::from(file.max_verifies_per_second),
         file.header_timeout_ms,
         file.body_timeout_ms,
+        file.write_timeout_ms,
         file.facilitator_timeout_ms,
         file.upstream_timeout_ms,
     ];
@@ -165,12 +194,48 @@ pub fn load(path: &Path) -> Result<Config> {
         allowed_hosts,
         routes,
         max_in_flight: usize::from(file.max_in_flight),
+        max_connections: usize::from(file.max_connections),
         max_invoices_per_second: file.max_invoices_per_second,
+        max_verifies_per_second: file.max_verifies_per_second,
         header_timeout: millis(file.header_timeout_ms),
         body_timeout: millis(file.body_timeout_ms),
+        write_timeout: millis(file.write_timeout_ms),
         facilitator_timeout: millis(file.facilitator_timeout_ms),
         upstream_timeout: millis(file.upstream_timeout_ms),
     })
+}
+
+/// The text of the file, which decides where a call goes and what a route costs: it must be one
+/// that only root and this user can change or put another in place of.
+fn read(path: &Path) -> Result<String> {
+    let what = "cannot read the configuration";
+    let real = folders::followed(path).context(what)?;
+    // Without NONBLOCK, opening a named pipe waits for a writer.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(real)
+        .context(what)?;
+    // Checked on the open file, so what was checked is what is read.
+    let meta = file.metadata().context(what)?;
+    if !meta.is_file() {
+        bail!("the configuration is not a regular file");
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    if !unchangeable(meta.uid(), meta.mode(), uid) {
+        bail!(
+            "the configuration may be changed by others: it must belong to root or to the user \
+             of this process, and neither group nor others may write it"
+        );
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).context(what)?;
+    Ok(text)
+}
+
+/// Whether only root and the user `uid` may write a file with this owner and mode.
+fn unchangeable(owner: u32, mode: u32, uid: u32) -> bool {
+    (owner == 0 || owner == uid) && mode & 0o022 == 0
 }
 
 fn check(route: RouteFile) -> Result<Route> {
@@ -196,12 +261,15 @@ fn check(route: RouteFile) -> Result<Route> {
         .iter()
         .map(|name| forwardable(name))
         .collect::<Result<_>>()?;
+    let max_body_bytes = route
+        .max_body_bytes
+        .unwrap_or_else(|| body_limit(&route.method));
     Ok(Route {
         method: route.method,
         path: route.path,
         amount_zat: route.amount_zat,
         body_in_digest: route.body == BodyRule::Bytes,
-        max_body_bytes: usize::try_from(route.max_body_bytes).context("max_body_bytes")?,
+        max_body_bytes: usize::try_from(max_body_bytes).context("max_body_bytes")?,
         forward_headers,
     })
 }
@@ -243,4 +311,18 @@ fn forwardable(name: &str) -> Result<HeaderName> {
         bail!("forward_headers holds a reserved name");
     }
     Ok(header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_of_another_user_may_be_changed_by_them() {
+        assert!(unchangeable(1000, 0o100_644, 1000));
+        assert!(unchangeable(0, 0o100_644, 1000));
+        assert!(!unchangeable(1001, 0o100_600, 1000));
+        assert!(!unchangeable(1000, 0o100_620, 1000));
+        assert!(!unchangeable(0, 0o100_602, 1000));
+    }
 }

@@ -6,10 +6,12 @@
 
 mod support;
 
-use std::io::Write;
-use std::net::TcpStream;
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use support::*;
@@ -129,14 +131,23 @@ fn a_facilitator_that_is_down_serves_nothing() {
 #[test]
 fn an_invoice_call_that_fails_is_a_503() {
     let proxy = Proxy::with("facilitator_timeout_ms = 500", ROUTES);
-    let mut extra = invoice();
-    extra["challenge"]["resource"] = json!("a field the proxy would drop");
+    let unknown = |place: &str| {
+        let mut answer = invoice();
+        answer.pointer_mut(place).unwrap()["resource"] = json!("a field the proxy would drop");
+        Reply::json(&answer)
+    };
     for reply in [
         Reply::of(500, b"facilitator-canary"),
         Reply::of(429, invoice().to_string().as_bytes()),
         Reply::of(200, b"{}"),
-        Reply::json(&extra),
-        Reply::of(200, " ".repeat(20_000).as_bytes()),
+        unknown("/challenge"),
+        unknown("/challenge/extra"),
+        unknown("/challenge/extra/memoBinding"),
+        // A good invoice, but longer than is read: only its length refuses it.
+        Reply::of(
+            200,
+            format!("{}{}", invoice(), " ".repeat(20_000)).as_bytes(),
+        ),
         Reply::json(&invoice()).after(Duration::from_secs(3)),
     ] {
         *proxy.facilitator.invoices.lock().unwrap() = reply;
@@ -441,6 +452,7 @@ fn a_header_cannot_choose_another_route_at_the_upstream() {
         [
             "accept",
             "accept-encoding",
+            "connection",
             "content-length",
             "content-type",
             "host",
@@ -638,6 +650,12 @@ fn a_start_with_an_unsafe_address_or_route_is_refused() {
         "http://canary.example",
         "http://127.0.0.1:8080/canary",
         "http://canary@127.0.0.1:8080",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:canary",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://[::1]:",
+        "http://127.0.0.1:8080#canary",
     ] {
         let text = config_text(FACILITATOR, upstream, "", ROUTES);
         refused_at_start(&text, "upstream must be http to a loopback IP address");
@@ -661,6 +679,8 @@ fn a_start_with_an_unsafe_address_or_route_is_refused() {
         ("/canary%2F", "path"),
         ("/canary?a=1", "path"),
         ("canary", "path"),
+        ("/.Zenvoy/canary", "under /.zenvoy/"),
+        ("/canary x", "path"),
     ] {
         refused_at_start(&config_text(FACILITATOR, UPSTREAM, "", &route(path)), why);
     }
@@ -669,14 +689,34 @@ fn a_start_with_an_unsafe_address_or_route_is_refused() {
         ("amount_zat = 100000", "amount_zat = 0", "amount_zat"),
         ("body = \"bytes\"", "body = \"canary\"", "line "),
         ("max_body_bytes = 64", "free = true", "line "),
+        (
+            "amount_zat = 100000",
+            "amount_zat = 2100000000000001",
+            "amount_zat",
+        ),
+        ("method = \"POST\"", "method = \"PO ST\"", "method or path"),
     ] {
         let routes = ROUTES.replacen(from, to, 1);
         refused_at_start(&config_text(FACILITATOR, UPSTREAM, "", &routes), why);
     }
-    for top in ["max_in_flight = 0", "facilitator_timeout_ms = 0"] {
+    for name in [
+        "max_in_flight",
+        "max_connections",
+        "max_invoices_per_second",
+        "max_verifies_per_second",
+        "header_timeout_ms",
+        "body_timeout_ms",
+        "write_timeout_ms",
+        "facilitator_timeout_ms",
+        "upstream_timeout_ms",
+    ] {
+        let top = &format!("{name} = 0");
         refused_at_start(&config_text(FACILITATOR, UPSTREAM, top, ROUTES), "0");
     }
+    let text = config_text(FACILITATOR, UPSTREAM, "canary = 1", ROUTES);
+    refused_at_start(&text, "line ");
     let good = config_text(FACILITATOR, UPSTREAM, "", ROUTES);
+    refused_at_start(&good.replace(KEY_ID, "Canary_id"), "key_id");
     let hosts = "allowed_hosts = [\"shop.example\"]";
     for to in [
         "allowed_hosts = []",
@@ -714,6 +754,10 @@ fn a_reserved_header_in_forward_headers_is_refused_at_start() {
         "X-Original-URL",
         "X-Original-URI",
         "X-Rewrite-URL",
+        "X-Override-URL",
+        "X-Original-Host",
+        "X-Host",
+        "Proxy-Authenticate",
         "not a name",
     ] {
         let routes = ROUTES.replacen(
@@ -724,4 +768,432 @@ fn a_reserved_header_in_forward_headers_is_refused_at_start() {
         let text = config_text(FACILITATOR, UPSTREAM, "", &routes);
         refused_at_start(&text, "forward_headers");
     }
+}
+
+/// A connection to the proxy with these bytes written on it.
+fn connect(address: SocketAddr, bytes: &[u8]) -> TcpStream {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.write_all(bytes).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream
+}
+
+/// What arrives until the proxy closes.
+fn read_all(mut stream: TcpStream) -> Vec<u8> {
+    let mut all = Vec::new();
+    let _ = stream.read_to_end(&mut all);
+    all
+}
+
+fn status_of(answer: &[u8]) -> &str {
+    std::str::from_utf8(answer.get(..12).unwrap_or_default()).unwrap()
+}
+
+fn paid_get() -> Vec<u8> {
+    raw("GET", "/paid", &[&support::proof()], b"")
+}
+
+fn slow_verify(proxy: &Proxy, millis: u64) {
+    *proxy.facilitator.verify.lock().unwrap() =
+        Reply::json(&served()).after(Duration::from_millis(millis));
+}
+
+/// An address nothing listens on.
+fn closed_address() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+#[test]
+fn many_idle_connections_do_not_fail_a_paid_request() {
+    let few_files = ["prlimit", "--nofile=64:64"];
+    let proxy = Proxy::spawn(&few_files, None, "max_in_flight = 4", ROUTES);
+    slow_verify(&proxy, 1000);
+    let buyer = connect(proxy.address, &paid_get());
+    proxy.facilitator.wait(1);
+    let idle: Vec<_> = (0..100).map(|_| connect(proxy.address, b"")).collect();
+    let answer = read_all(buyer);
+    assert_eq!(status_of(&answer), "HTTP/1.1 200");
+    drop(idle);
+}
+
+#[test]
+fn nothing_is_asked_when_the_upstream_cannot_be_reached() {
+    let proxy = Proxy::spawn(&[], Some(closed_address()), "", ROUTES);
+    let response = proxy.pay("GET", "/paid", b"");
+    assert_eq!(response.status, 503);
+    assert_eq!(response.body, b"the shop cannot be reached\n");
+    assert!(response.all("payment-response").is_empty());
+    assert!(proxy.facilitator.calls().is_empty());
+}
+
+#[test]
+fn an_upstream_that_closes_an_idle_connection_is_dialled_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (first, _) = listener.accept().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        drop(first);
+        let (mut second, _) = listener.accept().unwrap();
+        let mut request = [0; 1024];
+        assert!(second.read(&mut request).unwrap() > 0);
+        let answer = b"HTTP/1.1 200 X\r\ncontent-length: 2\r\n\r\nok";
+        second.write_all(answer).unwrap();
+    });
+    let proxy = Proxy::spawn(&[], Some(address), "", ROUTES);
+    slow_verify(&proxy, 600);
+    let response = proxy.pay("GET", "/paid", b"");
+    assert_eq!((response.status, &response.body[..]), (200, &b"ok"[..]));
+}
+
+#[test]
+fn connections_over_the_cap_wait() {
+    let proxy = Proxy::with("max_connections = 2\nheader_timeout_ms = 20000", ROUTES);
+    let first = connect(proxy.address, b"");
+    let _second = connect(proxy.address, b"");
+    let mut third = connect(proxy.address, &raw("GET", "/paid", &[], b""));
+    third
+        .set_read_timeout(Some(Duration::from_millis(700)))
+        .unwrap();
+    let mut byte = [0; 1];
+    assert!(third.read(&mut byte).is_err(), "answered over the cap");
+    drop(first);
+    third
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    assert_eq!(status_of(&read_all(third)), "HTTP/1.1 402");
+}
+
+#[test]
+fn a_start_with_too_few_open_files_is_refused() {
+    let text = config_text(FACILITATOR, UPSTREAM, "", ROUTES);
+    let (_dir, config) = configured(&text);
+    let wrapper = ["20", "prlimit", "--nofile=64:64"];
+    let out = Command::new("timeout")
+        .args(wrapper)
+        .arg(env!("CARGO_BIN_EXE_merchant"))
+        .args(["serve", "--config"])
+        .arg(config)
+        .output()
+        .unwrap();
+    let all = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(all.contains("open files"), "{all}");
+}
+
+#[test]
+fn a_request_still_arriving_is_not_counted_in_flight() {
+    let proxy = Proxy::with("max_in_flight = 2", ROUTES);
+    let head = format!("POST /paid HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 10\r\n\r\na");
+    let slow: Vec<_> = (0..4)
+        .map(|_| connect(proxy.address, head.as_bytes()))
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(proxy.get("/paid", &[]).status, 402);
+    drop(slow);
+}
+
+#[test]
+fn get_head_options_and_delete_take_no_body_unless_the_route_says_so() {
+    let routes: String = ["GET", "HEAD", "OPTIONS", "DELETE"]
+        .iter()
+        .map(|method| {
+            format!(
+                "[[route]]\nmethod = \"{method}\"\npath = \"/paid\"\namount_zat = 100000\n\
+                 body = \"bytes\"\n"
+            )
+        })
+        .collect();
+    let proxy = Proxy::with("", &routes);
+    let inside = b"GET /expensive HTTP/1.1\r\nHost: shop.example\r\n\r\n";
+    for method in ["GET", "HEAD", "OPTIONS", "DELETE"] {
+        assert_eq!(proxy.pay(method, "/paid", inside).status, 400, "{method}");
+        let chunked = format!(
+            "{method} /paid HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\
+             Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n"
+        );
+        assert_eq!(proxy.send(chunked.as_bytes()).status, 400, "{method}");
+    }
+    assert!(proxy.facilitator.calls().is_empty());
+    assert_eq!(proxy.upstream.log.count(), 0);
+
+    // A route that says it takes a body gets it, one request to the connection.
+    let routes = routes.replace("body = \"bytes\"", "body = \"bytes\"\nmax_body_bytes = 100");
+    let proxy = Proxy::with("", &routes);
+    assert_eq!(proxy.pay("GET", "/paid", inside).status, 200);
+    assert_eq!(proxy.upstream.log.all()[0].header("connection"), "close");
+}
+
+/// `serve` given this configuration file stops, saying `why`.
+fn refused_file(config: &Path, why: &str) {
+    let out = Command::new("timeout")
+        .arg("20")
+        .arg(env!("CARGO_BIN_EXE_merchant"))
+        .args(["serve", "--config"])
+        .arg(config)
+        .output()
+        .unwrap();
+    let all = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{why}: {all}");
+    assert!(all.contains(why), "{why}: {all}");
+    assert!(!all.contains(KEY), "{all}");
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn serve_refuses_a_configuration_others_may_change() {
+    let text = config_text(FACILITATOR, UPSTREAM, "", ROUTES);
+    for mode in [0o620, 0o602, 0o666] {
+        let (_dir, config) = configured(&text);
+        set_mode(&config, mode);
+        refused_file(&config, "may be changed by others");
+    }
+    let (dir, config) = configured(&text);
+    refused_file(dir.path(), "not a regular file");
+    set_mode(dir.path(), 0o777);
+    refused_file(&config, "others may rename");
+
+    // The key file alone in a folder others may change.
+    let (dir, config) = configured(&text);
+    let open = dir.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::rename(dir.path().join("api.key"), open.join("api.key")).unwrap();
+    set_mode(&open, 0o777);
+    let written = std::fs::read_to_string(&config).unwrap();
+    let moved = written.replace("/api.key", "/open/api.key");
+    std::fs::write(&config, &moved).unwrap();
+    refused_file(&config, "others may rename");
+
+    // A link, in a folder others may change, to each of the two files.
+    set_mode(&open, 0o700);
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::os::unix::fs::symlink(&open, shared.join("keys")).unwrap();
+    std::os::unix::fs::symlink(&config, shared.join("merchant.toml")).unwrap();
+    set_mode(&shared, 0o777);
+    refused_file(&shared.join("merchant.toml"), "others may rename");
+    let linked = moved.replace("/open/api.key", "/shared/keys/api.key");
+    std::fs::write(&config, linked).unwrap();
+    refused_file(&config, "others may rename");
+}
+
+#[test]
+fn no_cache_header_of_the_upstream_reaches_the_client() {
+    let names = [
+        "CDN-Cache-Control",
+        "Cloudflare-CDN-Cache-Control",
+        "Vendor-CDN-Cache-Control",
+        "Surrogate-Control",
+        "X-Accel-Expires",
+        "X-Accel-Redirect",
+        "Expires",
+        "Age",
+    ];
+    let proxy = Proxy::start();
+    let reply = names.iter().fold(Reply::of(200, b"x"), |reply, name| {
+        reply.header(name, "max-age=3600")
+    });
+    *proxy.upstream.reply.lock().unwrap() = reply;
+    let response = proxy.pay("GET", "/paid", b"");
+    assert_eq!(response.status, 200);
+    for name in names {
+        assert!(response.all(name).is_empty(), "{name}");
+    }
+    assert_eq!(response.header("cache-control"), "no-store");
+}
+
+#[test]
+fn verify_calls_over_their_cap_are_503_with_no_call() {
+    let proxy = Proxy::with("max_verifies_per_second = 2", ROUTES);
+    let statuses: Vec<_> = (0..4)
+        .map(|_| proxy.pay("GET", "/paid", b"").status)
+        .collect();
+    assert_eq!(statuses, [200, 200, 503, 503]);
+    assert_eq!(proxy.facilitator.calls().len(), 2);
+    // Invoices are counted apart.
+    assert_eq!(proxy.get("/paid", &[]).status, 402);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(proxy.pay("GET", "/paid", b"").status, 200);
+}
+
+#[test]
+fn a_client_that_does_not_read_is_cut_off() {
+    let proxy = Proxy::with("write_timeout_ms = 500", ROUTES);
+    let size = 10 * 1024 * 1024;
+    *proxy.upstream.reply.lock().unwrap() = Reply::of(200, &vec![b'a'; size]);
+    let stream = connect(proxy.address, &paid_get());
+    std::thread::sleep(Duration::from_secs(3));
+    let got = read_all(stream).len();
+    assert!(got > 0 && got < size, "{got}");
+    // A client that reads gets all of it.
+    assert_eq!(proxy.pay("GET", "/paid", b"").body.len(), size);
+}
+
+#[test]
+fn a_client_that_closes_its_write_side_still_gets_its_answer() {
+    let proxy = Proxy::start();
+    slow_verify(&proxy, 500);
+    let stream = connect(proxy.address, &paid_get());
+    stream.shutdown(Shutdown::Write).unwrap();
+    let answer = read_all(stream);
+    assert_eq!(status_of(&answer), "HTTP/1.1 200");
+    assert!(answer.ends_with(b"the goods"));
+}
+
+#[test]
+fn a_price_or_network_other_than_the_route_is_not_offered() {
+    let proxy = Proxy::start();
+    for (field, value) in [
+        ("amount", "999999"),
+        ("amount", "0100000"),
+        ("network", "zcash:mainnet"),
+    ] {
+        let mut answer = invoice();
+        answer["challenge"][field] = json!(value);
+        *proxy.facilitator.invoices.lock().unwrap() = Reply::json(&answer);
+        let verify = json!({ "result": "not-yet", "challenge": answer["challenge"] });
+        *proxy.facilitator.verify.lock().unwrap() = Reply::json(&verify);
+        for response in [proxy.get("/paid", &[]), proxy.pay("GET", "/paid", b"")] {
+            assert_eq!(response.status, 503, "{field} {value}");
+            assert!(response.all("payment-required").is_empty());
+        }
+    }
+}
+
+#[test]
+fn the_log_names_why_a_facilitator_call_failed() {
+    let proxy = Proxy::with("facilitator_timeout_ms = 500", ROUTES);
+    let mut other_price = invoice();
+    other_price["challenge"]["amount"] = json!("1");
+    for reply in [
+        Reply::of(401, b"facilitator-canary"),
+        Reply::of(200, b"facilitator-canary"),
+        Reply::json(&invoice()).after(Duration::from_secs(3)),
+        Reply::json(&other_price),
+    ] {
+        *proxy.facilitator.invoices.lock().unwrap() = reply;
+        proxy.get("/paid", &[]);
+    }
+    let unknown = Reply::json(&json!({ "result": "facilitator-canary" }));
+    *proxy.facilitator.verify.lock().unwrap() = unknown;
+    proxy.pay("GET", "/paid", b"");
+    let log = proxy.stop();
+    for why in [
+        "status-401",
+        "bad-answer",
+        "timeout",
+        "wrong-price",
+        "unknown-answer",
+    ] {
+        assert!(log.contains(&format!("ms facilitator={why}\n")), "{log}");
+    }
+    assert!(!log.contains("canary"), "{log}");
+}
+
+#[test]
+fn the_headers_of_one_connection_do_not_come_back_from_the_upstream() {
+    let proxy = Proxy::start();
+    let dropped = [
+        ("Connection", "x-hop"),
+        ("X-Hop", "1"),
+        ("Keep-Alive", "timeout=5"),
+        ("TE", "trailers"),
+        ("Trailer", "x-end"),
+        ("Upgrade", "websocket"),
+        ("Proxy-Authenticate", "Basic"),
+        ("Proxy-Anything", "1"),
+    ];
+    let reply = dropped
+        .iter()
+        .fold(Reply::of(200, b"x"), |reply, (name, value)| {
+            reply.header(name, value)
+        });
+    *proxy.upstream.reply.lock().unwrap() = reply;
+    let response = proxy.pay("GET", "/paid", b"");
+    assert_eq!(response.status, 200);
+    for (name, value) in dropped {
+        assert!(!response.all(name).contains(&value), "{name}");
+    }
+
+    let chunked = b"HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+    *proxy.upstream.reply.lock().unwrap() = Reply::raw(chunked);
+    let response = proxy.pay("GET", "/paid", b"");
+    assert!(response.all("transfer-encoding").is_empty());
+    assert_eq!(response.header("content-length"), "2");
+    assert_eq!(response.body, b"ok");
+}
+
+#[test]
+fn an_upstream_that_switches_protocols_is_a_502() {
+    let proxy = Proxy::start();
+    let switch = b"HTTP/1.1 101 X\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
+    *proxy.upstream.reply.lock().unwrap() = Reply::raw(switch);
+    let response = proxy.pay("GET", "/paid", b"");
+    assert_eq!(response.status, 502);
+    assert_eq!(response.decoded("payment-response")["txid"], TXID);
+}
+
+#[test]
+fn a_head_answer_keeps_the_length_the_upstream_gave() {
+    let routes = ROUTES.replacen("\"GET\"", "\"HEAD\"", 1);
+    let proxy = Proxy::with("", &routes);
+    let answer = b"HTTP/1.1 200 X\r\nContent-Length: 42\r\n\r\n";
+    *proxy.upstream.reply.lock().unwrap() = Reply::raw(answer);
+    let response = proxy.pay("HEAD", "/paid", b"");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("content-length"), "42");
+}
+
+#[test]
+fn the_upstream_gets_one_of_each_name_and_the_canonical_host() {
+    let routes = ROUTES.replace(
+        "max_body_bytes = 64",
+        "max_body_bytes = 64\nforward_headers = [\"Accept\", \"X-Order\", \"x-order\"]",
+    );
+    let proxy = Proxy::with("", &routes);
+    let proof = support::proof();
+    let raw = format!(
+        "POST /paid HTTP/1.1\r\nHost: SHOP.Example.\r\nConnection: close\r\n{proof}\r\n\
+         Accept: a\r\nX-Order: 1\r\n\r\n"
+    );
+    assert_eq!(proxy.send(raw.as_bytes()).status, 200);
+    let seen = proxy.upstream.log.all().remove(0);
+    assert_eq!(seen.all("accept"), ["a"]);
+    assert_eq!(seen.all("x-order"), ["1"]);
+    assert_eq!(seen.header("host"), HOST);
+}
+
+#[test]
+fn a_request_that_stops_part_way_is_ended_at_its_deadline() {
+    let proxy = Proxy::with("header_timeout_ms = 500\nbody_timeout_ms = 500", ROUTES);
+    let started = Instant::now();
+    let head = format!("POST /paid HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 10\r\n\r\nab");
+    let mut stream = connect(proxy.address, head.as_bytes());
+    let mut first = [0; 12];
+    stream.read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"HTTP/1.1 408");
+    // A head that never ends: closed with no answer to it.
+    read_all(connect(proxy.address, b"GET /paid HTTP/1.1\r\nHo"));
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(proxy.facilitator.calls().is_empty());
+}
+
+#[test]
+fn a_head_over_16_kib_is_refused() {
+    let proxy = Proxy::start();
+    let long = format!("X-Long: {}", "a".repeat(20_000));
+    assert_eq!(proxy.get("/paid", &[&long]).status, 431);
+    assert!(proxy.facilitator.calls().is_empty());
+}
+
+#[test]
+fn the_highest_amount_and_a_forwardable_header_start() {
+    let routes = ROUTES.replace("amount_zat = 100000", "amount_zat = 2100000000000000");
+    Proxy::with("", &routes);
 }

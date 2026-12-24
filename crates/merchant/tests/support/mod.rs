@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -67,6 +67,8 @@ pub struct Reply {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub delay: Duration,
+    /// Sent as it is, in place of all the above but the delay.
+    pub raw: Option<Vec<u8>>,
 }
 
 impl Reply {
@@ -80,12 +82,19 @@ impl Reply {
             headers: Vec::new(),
             body: body.to_vec(),
             delay: Duration::ZERO,
+            raw: None,
         }
     }
 
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_owned(), value.to_owned()));
         self
+    }
+
+    pub fn raw(answer: &[u8]) -> Self {
+        let mut reply = Self::of(0, b"");
+        reply.raw = Some(answer.to_vec());
+        reply
     }
 
     pub fn after(mut self, delay: Duration) -> Self {
@@ -151,6 +160,9 @@ fn serve(answer: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> (SocketAddr
                     }
                     out.extend(format!("content-length: {}\r\n\r\n", reply.body.len()).bytes());
                     out.extend(&reply.body);
+                    if let Some(raw) = reply.raw {
+                        out = raw;
+                    }
                     if writer.write_all(&out).is_err() {
                         return;
                     }
@@ -312,6 +324,8 @@ pub fn configured(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let config = dir.path().join("merchant.toml");
     let text = text.replace("KEY_FILE", key.to_str().unwrap());
     std::fs::write(&config, text).unwrap();
+    // Whatever the umask of the machine: `serve` refuses a file others may write.
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
     (dir, config)
 }
 
@@ -351,15 +365,28 @@ impl Proxy {
     }
 
     pub fn with(top: &str, routes: &str) -> Self {
+        Self::spawn(&[], None, top, routes)
+    }
+
+    /// `serve` run by `wrapper`, if one is given, in front of `upstream` or of a fake one.
+    pub fn spawn(
+        wrapper: &[&str],
+        upstream_at: Option<SocketAddr>,
+        top: &str,
+        routes: &str,
+    ) -> Self {
         let (facilitator, upstream) = (Facilitator::start(), Upstream::start());
         let text = config_text(
             &format!("http://{}", facilitator.address),
-            &format!("http://{}", upstream.address),
+            &format!("http://{}", upstream_at.unwrap_or(upstream.address)),
             top,
             routes,
         );
         let (dir, config) = configured(&text);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_merchant"))
+        let mut command: Vec<&str> = wrapper.to_vec();
+        command.push(env!("CARGO_BIN_EXE_merchant"));
+        let mut child = Command::new(command[0])
+            .args(&command[1..])
             .args(["serve", "--config"])
             .arg(config)
             // Neither is read: a call that went to the proxy named here would fail.
