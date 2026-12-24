@@ -37,6 +37,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001.sql"),
     include_str!("../migrations/0002.sql"),
     include_str!("../migrations/0003.sql"),
+    include_str!("../migrations/0004.sql"),
 ];
 
 /// How long a statement waits for another connection of this process before it fails.
@@ -959,6 +960,26 @@ mod tests {
         let mut statement = db.conn().prepare(sql).unwrap();
         let rows = statement.query_map([], |row| row.get(0)).unwrap();
         rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn the_time_an_invoice_was_served_at_is_written_once() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        db.conn().execute(INVOICE, [1]).unwrap();
+        let set = |time: Option<i64>| {
+            let sql = "UPDATE invoice SET served_at_ms = ?1 WHERE id = 1";
+            db.conn().execute(sql, [time])
+        };
+        set(Some(5)).unwrap();
+        for time in [None, Some(4), Some(6)] {
+            let error = set(time).unwrap_err().to_string();
+            assert!(error.contains("served once"), "{time:?}: {error}");
+        }
+        // The rest of the row moves on.
+        let paid = "UPDATE invoice SET state = 'SEEN' WHERE id = 1";
+        db.conn().execute(paid, []).unwrap();
     }
 
     /// On a connection of the service, a merchant and an invoice stay as they were written, whatever

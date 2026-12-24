@@ -349,7 +349,7 @@ fn the_rate_is_fixed_and_stored_in_the_invoice() {
 }
 
 /// Every column an invoice is issued with refuses a change, by this service and by any connection
-/// with the settings of one; the state is the one column that moves.
+/// with the settings of one. Only the state moves, and the time it was served at is written once.
 #[test]
 fn the_terms_of_an_issued_invoice_cannot_be_changed() {
     let mut shop = shop();
@@ -363,8 +363,8 @@ fn the_terms_of_an_issued_invoice_cannot_be_changed() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(columns.len(), 18);
-    for column in &columns {
+    assert_eq!(columns.len(), 19);
+    for column in columns.iter().filter(|column| *column != "served_at_ms") {
         // Another value of the kind the column holds, so that only the rule refuses it.
         let kind: String = raw
             .query_row(
