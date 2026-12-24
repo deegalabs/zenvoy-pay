@@ -18,20 +18,23 @@ use zcash_watch::{
 use crate::db::Db;
 use crate::watch::{look, step, Outcome, Round, StepError};
 
-/// How long one run brings the wallet nearer to the tip. With [`STEP_LIMIT`] a turn ends within four
-/// minutes, about ten blocks at the block target. The deadline of an invoice leaves the payer a
-/// margin of 120.
+/// How long one run brings the wallet nearer to the tip. With [`STEP_LIMIT`] a turn waits at most four
+/// minutes for the scan and the source, which is under ten blocks of 25 seconds. The deadline of an
+/// invoice leaves a margin of 120 blocks. What a turn does with the wallet file and the database
+/// between them has no limit.
 pub const SYNC_LIMIT: Duration = Duration::from_secs(120);
 
-/// How long one step of the watcher asks the source.
+/// How long one step of the watcher asks the source, for all its questions together.
 pub const STEP_LIMIT: Duration = Duration::from_secs(120);
 
 /// How long a step waits for one answer of the source, so that one that never comes does not use the
 /// time of the others. Twelve such answers still use the whole of [`STEP_LIMIT`].
 pub const QUESTION_LIMIT: Duration = Duration::from_secs(10);
 
-/// In how many runs one after the other the wallet has to stop before a new wallet file is the way
-/// out. A busy database gives one of the same errors, and another server can give other blocks.
+/// In how many runs the wallet has to stop, with no step of the scan that succeeded between them,
+/// before a new wallet file is the way out. A run that ended for another reason does not count and
+/// does not start the count again. A busy database gives one of the same errors, and another server
+/// can give other blocks.
 const STOPS_FOR_A_NEW_FILE: u32 = 3;
 
 type Done = (Option<Wallet>, Result<Progress, SyncError>);
@@ -45,11 +48,11 @@ pub struct WalletSync<F> {
     running: Option<JoinHandle<Done>>,
     size: u32,
     limit: Duration,
-    /// Answers without blocks, one after the other.
+    /// Runs that ended without blocks from the source, since the last step of the scan that succeeded.
     unavailable: u32,
     /// How many blocks are still asked for one at a time.
     alone: u32,
-    /// Runs in which the wallet stopped, one after the other.
+    /// Runs in which the wallet stopped, since the last step of the scan that succeeded.
     stops: u32,
 }
 
@@ -72,7 +75,7 @@ pub enum Trouble {
     #[error("the scan is still at work; the next run waits for it")]
     StillRunning,
     /// The wallet does not go on by itself: the errors the README of `zcash-watch` lists.
-    #[error("the wallet stopped, {} so far: {error}{}", in_runs(*.runs), advice(*.runs))]
+    #[error("the wallet stopped in {}: {error}{}", in_runs(*.runs), advice(*.runs))]
     Stopped { error: SyncError, runs: u32 },
     /// The source does not give this one block, so the wallet stays below it.
     #[error("block {height} cannot be read from this server: {error}")]
@@ -87,7 +90,7 @@ pub enum Trouble {
 fn in_runs(count: u32) -> String {
     match count {
         1 => "1 run".to_owned(),
-        more => format!("{more} runs in a row"),
+        more => format!("{more} runs since it last went on"),
     }
 }
 
@@ -280,4 +283,29 @@ pub async fn turn<F: BlockFeed + Send + Sync + 'static>(
         Some(Ok(seen)) => Some(step(db, params, &*sync.feed, &seen, round).await),
     };
     Turn { synced, step }
+}
+
+#[cfg(test)]
+mod tests {
+    use pay_core::params::TESTNET;
+
+    use super::*;
+
+    /// The numbers the comments of the limits name.
+    #[test]
+    fn a_turn_waits_for_less_than_the_margin_of_an_invoice() {
+        let turn = SYNC_LIMIT + STEP_LIMIT;
+        assert_eq!(turn, Duration::from_secs(4 * 60));
+        let block = Duration::from_secs(TESTNET.zcash.block_target_secs.into());
+        assert_eq!(block, Duration::from_secs(25));
+        assert!(turn < 10 * block);
+        assert_eq!(TESTNET.invoice.margin_blocks, 120);
+        assert_eq!(STEP_LIMIT, 12 * QUESTION_LIMIT);
+    }
+
+    #[test]
+    fn the_text_says_since_when_the_runs_are_counted() {
+        assert_eq!(in_runs(1), "1 run");
+        assert_eq!(in_runs(3), "3 runs since it last went on");
+    }
 }
