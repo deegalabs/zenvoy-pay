@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 CI = ".github/workflows/ci.yml"
-MEMBER = "crates/merchant/Cargo.toml"
+MEMBER = "crates/verify-evidence/Cargo.toml"
 VECTOR = "spec/vectors/x402/reject-amount-zero.json"
 PROOF = "evidence/PROOF.md"
 # In two parts, so that this file passes the check it tests.
