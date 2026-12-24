@@ -716,21 +716,42 @@ async fn a_step_that_stops_before_it_read_every_payment_pays_nothing() {
 
 #[tokio::test]
 async fn a_payment_found_after_the_last_reading_brings_the_others_with_it() {
+    // The wallet is not asked for its transactions from so far below as the first height.
+    for at in [HEIGHT + 1, HEIGHT + 100] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+        world.mine(&first, at);
+        let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+        world.step_at(last).await;
+        assert_eq!(world.state(&invoice), State::UnderReview);
+        world.source.take_asked();
+        world.step().await.unwrap();
+        assert!(world.source.take_asked().is_empty());
+
+        world.mine(&second, invoice.heights.deadline);
+        world.step().await.unwrap();
+        assert_eq!(world.source.take_asked(), [second.txid, first.txid]);
+        assert_eq!(world.state(&invoice), State::Confirmed);
+        assert!(world.reported().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_payment_below_the_list_is_in_the_block_where_it_was_applied() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);
     let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
-    world.mine(&first, HEIGHT + 100);
+    world.mine(&first, HEIGHT + 1);
     let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
     world.step_at(last).await;
-    assert_eq!(world.state(&invoice), State::UnderReview);
-    world.source.take_asked();
     world.step().await.unwrap();
-    assert!(world.source.take_asked().is_empty());
 
     world.mine(&second, invoice.heights.deadline);
+    world.source.place(&first, Place::Mined(HEIGHT + 2));
     world.step().await.unwrap();
-    assert_eq!(world.source.take_asked(), [second.txid, first.txid]);
-    assert_eq!(world.state(&invoice), State::Confirmed);
+    assert_eq!(world.state(&invoice), State::UnderReview);
+    assert_eq!(world.reported(), ["other_place transaction -1 - 1"]);
 }
 
 #[tokio::test]
