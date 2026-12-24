@@ -17,6 +17,9 @@ pub const MEMO_BYTES: usize = 512;
 /// amount.
 pub const MAX_TRANSACTIONS: usize = 16;
 
+/// Transactions stored for one invoice at the very most, whatever each of them pays.
+pub const MOST_TRANSACTIONS: usize = 32;
+
 /// One shielded output that was made for an account of the facilitator.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Output {
@@ -76,7 +79,8 @@ pub enum ReportReason {
     OtherReceiver,
     /// The invoice holds [`MAX_TRANSACTIONS`] now.
     BoundReached,
-    /// The invoice held [`MAX_TRANSACTIONS`] already, so this one does not count.
+    /// The invoice held [`MAX_TRANSACTIONS`] already and this one is under the amount, or it held
+    /// [`MOST_TRANSACTIONS`]. This one is not stored and does not count.
     OverBound,
     /// A payment of an invoice that is EXPIRED.
     AfterExpired,
@@ -215,7 +219,8 @@ pub fn check_payment(
             },
             reading: reading.number,
         };
-        if payments.len() >= MAX_TRANSACTIONS && value < terms.amount_zat {
+        let held = payments.len();
+        if held >= MOST_TRANSACTIONS || (held >= MAX_TRANSACTIONS && value < terms.amount_zat) {
             reports.push(Report::of_payment(&payment, ReportReason::OverBound));
             continue;
         }

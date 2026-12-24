@@ -488,6 +488,26 @@ fn sixteen_transactions_count_and_then_only_one_that_reaches_the_amount() {
 }
 
 #[test]
+fn an_invoice_never_holds_more_than_thirty_two_transactions() {
+    let mut shop = shop();
+    let invoice = shop.issue();
+    shop.scan(AT.height + 1);
+    for tx in 1..=32 {
+        shop.pay(&invoice, tx, Place::Mempool, AMOUNT);
+    }
+    assert_eq!(shop.rows().len(), 32);
+
+    let applied = shop.pay(&invoice, 33, Place::Mempool, AMOUNT);
+    assert_eq!(reasons(&applied), [ReportReason::OverBound]);
+    assert_eq!(applied.reports[0].value_zat, AMOUNT);
+    assert_eq!(applied.state, State::Seen);
+    assert_eq!(shop.rows().len(), 32);
+    // One that is stored is still followed.
+    let applied = shop.pay(&invoice, 32, Place::Mined(AT.height + 1), AMOUNT);
+    assert!(applied.reports.is_empty());
+}
+
+#[test]
 fn an_invoice_expires_only_when_the_blocks_up_to_l_were_applied() {
     let mut shop = shop();
     let invoice = shop.issue();
