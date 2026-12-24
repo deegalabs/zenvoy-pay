@@ -64,8 +64,9 @@ Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight 
 - `max_in_flight` counts requests that have arrived whole: an invoice or a payment being checked and
   forwarded.
 - Request bodies, those still arriving included, hold at most `max_in_flight` times the largest
-  `max_body_bytes` of your routes (64 MiB at the defaults); over that, a request with a body gets 503. Each
-  connection also holds up to 16 KiB of its request while it is read.
+  `max_body_bytes` of your routes (64 MiB at the defaults); over that, a request with a body gets 503. The
+  memory of the process runs above that figure: each connection also reads through a buffer of up to 16 KiB,
+  and a body may be kept in more room than its length.
 - Over `max_verifies_per_second`, a request with a proof gets 503 and nothing is asked of the facilitator.
 - `write_timeout_ms` is the time a client has to take an answer.
 - `connection_timeout_ms` is how long a connection takes new requests. After it, the request in progress is
