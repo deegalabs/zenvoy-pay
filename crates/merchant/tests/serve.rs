@@ -1060,6 +1060,32 @@ fn a_client_that_does_not_read_is_cut_off() {
     assert_eq!(proxy.pay("GET", "/paid", b"").body.len(), size);
 }
 
+/// The status line and the head of one answer with no body, on a connection that stays open.
+fn read_one_head(stream: &mut TcpStream) -> String {
+    let mut all = Vec::new();
+    let mut byte = [0; 1];
+    while !all.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+        all.push(byte[0]);
+    }
+    String::from_utf8(all).unwrap()
+}
+
+#[test]
+fn the_time_to_take_an_answer_starts_again_with_each_answer() {
+    let proxy = Proxy::with("write_timeout_ms = 500", ROUTES);
+    let request = format!("GET /nothing HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+    let mut stream = connect(proxy.address, request.as_bytes());
+    for _ in 0..2 {
+        let head = read_one_head(&mut stream);
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        let length = "no such route\n".len();
+        stream.read_exact(&mut vec![0; length]).unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+        let _ = stream.write_all(request.as_bytes());
+    }
+    assert!(read_one_head(&mut stream).starts_with("HTTP/1.1 404"));
+}
+
 #[test]
 fn a_client_that_closes_its_write_side_still_gets_its_answer() {
     let proxy = Proxy::start();
