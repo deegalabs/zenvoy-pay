@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use pay_core::datadir::{DataDir, DataDirError};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use zcash_client_backend::data_api::chain::{
     error::Error as ChainError, scan_cached_blocks, ChainState,
 };
@@ -120,6 +120,11 @@ pub enum WalletError {
     /// of [`WalletError::NoteTree`].
     #[error("block {0} has a transaction the wallet has at another height")]
     Repeated(u32),
+    /// The database of the wallet refused the blocks because of what it keeps already, for example a
+    /// note it holds that comes under another transaction id. It keeps the notes of blocks that were
+    /// taken back too. The way out is that of [`WalletError::NoteTree`].
+    #[error("the blocks do not agree with what the wallet keeps already")]
+    Conflict,
     /// The block was not scanned, or the library cannot go back to it any more. The way out is that
     /// of [`WalletError::NoteTree`].
     #[error("the wallet cannot be taken back to block {0}")]
@@ -404,7 +409,8 @@ impl Wallet {
     /// A block whose hash is not the one the wallet stored is [`WalletError::HashDifference`]. That
     /// is found here when the last block scanned was replaced after these were checked, and when an
     /// account was imported below blocks that were scanned before and replaced since. The wallet
-    /// does not scan past the latter, and a new wallet file does.
+    /// does not scan past the latter, and a new wallet file does. [`WalletError::Conflict`] is the
+    /// refusal of the database for blocks that do not agree with what it keeps.
     ///
     /// A block with a transaction the wallet lists at another height is [`WalletError::Repeated`].
     /// One it lists at the height of that block is scanned: this is so when an account was imported
@@ -430,6 +436,10 @@ impl Wallet {
                 ScanError::PrevHashMismatch { at_height }
                 | ScanError::BlockHashMismatch { at_height, .. },
             ) => WalletError::HashDifference(u32::from(at_height)),
+            ChainError::Wallet(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(
+                e,
+                _,
+            ))) if e.code == ErrorCode::ConstraintViolation => WalletError::Conflict,
             _ => WalletError::Library("scan"),
         })?;
         Ok(())

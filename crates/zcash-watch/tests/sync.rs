@@ -22,6 +22,10 @@ use zcash_watch::{
 type Transactions<'a> = &'a [&'a TestTransaction];
 
 fn pay(seed: u8) -> TestTransaction {
+    pay_in(Pool::Paid, seed)
+}
+
+fn pay_in(pool: Pool, seed: u8) -> TestTransaction {
     let to = Transfer {
         owner: seed,
         sender: None,
@@ -29,7 +33,7 @@ fn pay(seed: u8) -> TestTransaction {
         value_zat: 1_000,
         memo: memo("test"),
     };
-    transaction(Pool::Paid, &[to])
+    transaction(pool, &[to])
 }
 
 fn wallet() -> (tempfile::TempDir, Arc<DataDir>, Wallet) {
@@ -553,6 +557,53 @@ async fn a_block_the_library_refuses_takes_nothing_back() {
     assert_eq!(refused.rewound_to, None);
     // Not even the good block before it is kept.
     assert_eq!(says(&wallet), before);
+}
+
+/// The wallet keeps the note of a payment that was taken back. When another chain has the same note
+/// under another transaction id, no scan of this wallet goes past it, and a new wallet file does.
+#[tokio::test]
+async fn a_held_note_under_another_transaction_stops_the_wallet() {
+    for (pool, later) in [
+        (Pool::Paid, 0),
+        (Pool::Paid, 3),
+        (Pool::Older, 0),
+        (Pool::Older, 3),
+    ] {
+        let paid = pay_in(pool, 1);
+        let to_first = [&paid];
+        let mut contents: Vec<Transactions> = vec![&[]; 8];
+        contents[5] = &to_first;
+        let chain = blocks(HEIGHT, &contents);
+        let mut contents: Vec<Transactions> = vec![&[]; 20];
+        contents[later] = &to_first;
+        let at = HEIGHT + 5 + u32::try_from(later).unwrap();
+        let other = chain.fork(1, HEIGHT + 5, &contents);
+        let other = Feed::of(&other.edited(at, |block| block.vtx[0].txid = vec![0xee; 32]));
+
+        let (_tmp, _dir, mut held) = wallet();
+        scan(&mut held, &chain);
+        for rewound_to in [Some(HEIGHT + 4), None, None] {
+            let done;
+            (held, done) = step(held, &other, MAX_BLOCKS).await;
+            let refused = done.unwrap_err();
+            assert!(
+                matches!(refused.cause, SyncCause::Wallet(WalletError::Conflict)),
+                "{refused:?}"
+            );
+            assert_eq!(refused.rewound_to, rewound_to);
+            assert_eq!(held.base().unwrap(), HEIGHT + 4);
+            assert_eq!(held.detected_since(0).unwrap(), []);
+        }
+
+        let (_tmp, _dir, new) = wallet();
+        let (new, done) = step(new, &other, MAX_BLOCKS).await;
+        assert!(done.unwrap().at_tip);
+        let found = Detected {
+            txid: [0xee; 32],
+            height: at,
+        };
+        assert_eq!(new.detected_since(0).unwrap(), [found]);
+    }
 }
 
 #[tokio::test]
