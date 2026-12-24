@@ -195,10 +195,12 @@ async fn the_wallet_and_the_source_must_name_the_same_block() {
             Some(place) => world.source.place(&paid, place),
             None => world.source.answer(paid.txid, Ok(None)),
         }
-        for _ in 0..2 {
+        // The source may be a moment behind the wallet, so it is told from the second step on.
+        for told in [0, 1] {
             let done = world.step_at(HEIGHT + 9).await;
             assert!(matches!(done.left[0].why, Why::OtherPlace), "{answer:?}");
             assert_eq!(done.decided, Some(HEIGHT));
+            assert_eq!(world.reported().len(), told);
         }
         assert_eq!(world.state(&invoice), State::Created);
         assert!(world.payments().is_empty());
@@ -698,9 +700,7 @@ async fn a_step_that_stops_leaves_nothing_confirmed_that_is_not_deep() {
 
     // The wallet was taken back by one block, and the step is dropped at its first question.
     world.scan(HEIGHT + 4);
-    *world.source.silent.lock().unwrap() = Some(paid.txid);
-    let stopped = tokio::time::timeout(Duration::from_millis(300), world.step());
-    assert!(stopped.await.is_err());
+    world.cut_step(paid.txid).await;
     let at = HEIGHT + 4;
     assert_eq!(world.stored(), format!("{at} {at} {at}"));
     assert_eq!(world.state(&invoice), State::Seen);
@@ -823,13 +823,10 @@ async fn a_step_that_stops_before_it_read_every_payment_pays_nothing() {
     world.step_at(HEIGHT + 9).await;
     world.mine(&second, HEIGHT + 8);
     world.scan(HEIGHT + 20);
-    *world.source.silent.lock().unwrap() = Some(first.txid);
-    let stopped = tokio::time::timeout(Duration::from_millis(300), world.step());
-    assert!(stopped.await.is_err());
+    world.cut_step(first.txid).await;
     assert_eq!(world.payments().len(), 2);
     assert_eq!(world.state(&invoice), State::Underpaid);
 
-    *world.source.silent.lock().unwrap() = None;
     world.step().await.unwrap();
     assert_eq!(world.state(&invoice), State::Confirmed);
 }
@@ -933,6 +930,55 @@ async fn a_payment_below_the_list_that_the_source_does_not_have_is_reported() {
         let reported = world.reported();
         assert_eq!(reported, ["other_place transaction -1 - 1"], "{answer:?}");
     }
+}
+
+#[tokio::test]
+async fn a_step_that_stops_at_a_new_transaction_has_written_the_heights() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (paid, new) = (pay(&invoice, AMOUNT), pay(&invoice, 1));
+    world.mine(&paid, HEIGHT + 3);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+
+    // The wallet was taken back by one block.
+    world.mine(&new, HEIGHT + 4);
+    world.scan(HEIGHT + 4);
+    world.cut_step(new.txid).await;
+    let at = HEIGHT + 4;
+    assert_eq!(world.stored(), format!("{at} {at} {at}"));
+    assert_eq!(world.state(&invoice), State::Seen);
+}
+
+#[tokio::test]
+async fn a_step_that_stops_has_not_decided_the_blocks_it_did_not_apply() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.step_at(HEIGHT + 5).await;
+    world.mine(&paid, HEIGHT + 7);
+    let past = invoice.heights.lifetime + 1;
+    world.scan(past);
+    world.cut_step(paid.txid).await;
+    assert_eq!(world.stored(), format!("{past} {} {past}", HEIGHT + 5));
+
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
+async fn a_confirmed_invoice_moves_back_when_its_reading_is_refused() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    // What is stored is still enough, and what is read is another amount.
+    world.change("UPDATE payment SET value_zat = value_zat + 1");
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Seen);
+    assert_eq!(world.reported(), ["other_amount transaction -1 - 1"]);
 }
 
 #[tokio::test]
@@ -1124,8 +1170,10 @@ async fn a_transaction_is_read_again_when_the_wallet_gets_a_missing_account() {
     assert_eq!(world.state(&one), State::Confirmed);
     assert_eq!(world.state(&two), State::Created);
     world.said.accounts.insert(1, account);
-    world.step().await.unwrap();
-    assert_eq!(world.state(&two), State::Confirmed);
+    for applied in [1, 0] {
+        assert_eq!(world.step().await.unwrap().applied, applied);
+        assert_eq!(world.state(&two), State::Confirmed);
+    }
 }
 
 /// The service runs a step in a task.

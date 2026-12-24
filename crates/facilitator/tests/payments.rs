@@ -350,6 +350,34 @@ fn a_confirmed_invoice_moves_back_before_every_payment_is_read() {
 }
 
 #[test]
+fn an_invoice_that_is_not_confirmed_does_not_move_by_a_part_of_its_payments() {
+    let mut shop = shop();
+    let mined = Place::Mined(AT.height + 1);
+    for before in [State::Created, State::Underpaid, State::UnderReview] {
+        let invoice = shop.issue();
+        shop.scan(AT.height + 1);
+        if before != State::Created {
+            shop.pay(&invoice, 1, mined, 1);
+        }
+        if before == State::UnderReview {
+            shop.scan(invoice.heights.deadline);
+            shop.pay(&invoice, 1, mined, 1);
+        }
+        assert_eq!(shop.state(&invoice), before);
+
+        // Enough, and not deep.
+        let place = Place::Mined(invoice.heights.deadline);
+        let reading = shop.reading(2, place, vec![pays(&invoice, AMOUNT)]);
+        let since = shop.since;
+        let back = |tx: &rusqlite::Transaction<'_>| {
+            invoice::step_back(tx, &TESTNET, &invoice.nonce, since, &[reading])
+        };
+        assert_eq!(shop.db.write(back).unwrap().state, before);
+        assert_eq!(shop.apply(&invoice, &[]).unwrap().state, State::Seen);
+    }
+}
+
+#[test]
 fn a_payment_in_the_mempool_is_not_confirmed() {
     let mut shop = shop();
     let invoice = shop.issue();

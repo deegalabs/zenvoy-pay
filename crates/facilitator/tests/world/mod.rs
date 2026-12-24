@@ -273,15 +273,38 @@ impl World {
         self.source.feed.tip = height;
     }
 
-    pub async fn step(&mut self) -> Result<Outcome, StepError> {
-        let seen = look(&self.db, &TESTNET, &self.said)?;
-        let round = Round {
+    fn round(&self) -> Round {
+        Round {
             now_ms: NOW_MS,
             at_tip: self.at_tip,
             until: Instant::now() + self.limit,
             question: self.question,
-        };
+        }
+    }
+
+    pub async fn step(&mut self) -> Result<Outcome, StepError> {
+        let seen = look(&self.db, &TESTNET, &self.said)?;
+        let round = self.round();
         step(&mut self.db, &TESTNET, &self.source, &seen, round).await
+    }
+
+    /// A step that is dropped while it waits for the answer about `txid`, which never comes.
+    pub async fn cut_step(&mut self, txid: [u8; 32]) {
+        *self.source.silent.lock().unwrap() = Some(txid);
+        self.source.take_asked();
+        let seen = look(&self.db, &TESTNET, &self.said).unwrap();
+        let round = self.round();
+        let source = &self.source;
+        let asked = async {
+            while !source.asked.lock().unwrap().contains(&txid) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            done = step(&mut self.db, &TESTNET, source, &seen, round) => panic!("{done:?}"),
+            () = asked => {}
+        }
+        *source.silent.lock().unwrap() = None;
     }
 
     /// [`World::scan`] to `height` and one step.
