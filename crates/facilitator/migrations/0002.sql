@@ -26,10 +26,12 @@ CREATE TABLE payment (
 ) STRICT;
 
 -- The height at which each transaction of the wallet was last handled. Written in the transaction
--- that applied it to every invoice it pays.
+-- that applied it to every invoice it pays in the accounts the wallet had.
 CREATE TABLE detection (
     txid BLOB PRIMARY KEY NOT NULL CHECK (length(txid) = 32),
-    height INTEGER NOT NULL CHECK (height >= 0)
+    height INTEGER NOT NULL CHECK (height >= 0),
+    -- Whether the wallet had the account of every merchant then.
+    every_account INTEGER NOT NULL CHECK (every_account IN (0, 1))
 ) STRICT;
 
 -- Why an invoice is UNDER_REVIEW, written with that state. The row stays when the invoice leaves it.

@@ -854,6 +854,25 @@ async fn a_payment_below_the_list_is_in_the_block_where_it_was_applied() {
 }
 
 #[tokio::test]
+async fn a_payment_below_the_list_counts_also_when_another_account_was_missing() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+    let account = world.said.accounts.remove(&1).unwrap();
+    world.mine(&first, HEIGHT + 1);
+    let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+    world.step_at(last).await;
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::UnderReview);
+
+    world.said.accounts.insert(1, account);
+    world.mine(&second, invoice.heights.deadline);
+    world.step().await.unwrap();
+    assert!(world.reported().is_empty(), "{:?}", world.reported());
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
 async fn a_step_ends_when_its_time_is_over() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);

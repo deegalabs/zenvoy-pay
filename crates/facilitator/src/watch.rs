@@ -306,7 +306,8 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     async fn detections(&mut self, before: Option<u32>) -> Result<(), StepError> {
         let seen = self.seen;
         for item in &seen.listed {
-            if handled(self.db, &item.txid)? == Some(item.height) {
+            // It is read again once the wallet has an account that was missing.
+            if handled(self.db, &item.txid)? == Some((item.height, true)) {
                 continue;
             }
             match self.detection(item).await {
@@ -391,14 +392,12 @@ impl<S: ChainSource + Sync> Step<'_, S> {
                     stored.push((payee.id, item.txid));
                 }
             }
-            // It is read again once the wallet has the account that is missing.
-            if every_account {
-                tx.execute(
-                    "INSERT INTO detection (txid, height) VALUES (?1, ?2) \
-                    ON CONFLICT (txid) DO UPDATE SET height = excluded.height",
-                    params![item.txid, item.height],
-                )?;
-            }
+            tx.execute(
+                "INSERT INTO detection (txid, height, every_account) VALUES (?1, ?2, ?3) \
+                ON CONFLICT (txid) DO UPDATE SET height = excluded.height, \
+                every_account = excluded.every_account",
+                params![item.txid, item.height, every_account],
+            )?;
             Ok::<_, Failure>((added, stored))
         })?;
         self.fresh.extend(stored);
@@ -569,7 +568,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         Ok(match (self.listed.get(txid), place) {
             (Some(height), place) => place == Place::Mined(*height),
             (None, Place::Mined(height)) if height <= self.seen.cursor => {
-                handled(self.db, txid)? == Some(height)
+                handled(self.db, txid)?.is_some_and(|(at, _)| at == height)
             }
             (None, Place::Mined(height)) => {
                 self.seen.scanned.is_none_or(|scanned| height > scanned)
@@ -708,10 +707,10 @@ fn heights(db: &Db) -> Result<(Option<u32>, Option<u32>), DbError> {
 }
 
 /// The height at which the transaction was applied last.
-fn handled(db: &Db, txid: &[u8; TXID_BYTES]) -> Result<Option<u32>, DbError> {
-    let sql = "SELECT height FROM detection WHERE txid = ?1";
-    let height = db.conn().query_row(sql, [txid], |row| row.get(0));
-    Ok(height.optional()?)
+fn handled(db: &Db, txid: &[u8; TXID_BYTES]) -> Result<Option<(u32, bool)>, DbError> {
+    let sql = "SELECT height, every_account FROM detection WHERE txid = ?1";
+    let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+    Ok(db.conn().query_row(sql, [txid], read).optional()?)
 }
 
 fn merchant_accounts(db: &Db) -> Result<Vec<u32>, DbError> {
