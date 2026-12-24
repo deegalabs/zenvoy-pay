@@ -116,8 +116,9 @@ pub enum WalletError {
     FirstState(u32),
     #[error("the blocks do not follow block {0}, the last one the wallet scanned")]
     NotNext(u32),
-    /// The wallet lists a transaction of this block at a lower height already.
-    #[error("block {0} repeats a transaction the wallet has at a lower height")]
+    /// The wallet lists a transaction of this block at another height already. The way out is that
+    /// of [`WalletError::NoteTree`].
+    #[error("block {0} has a transaction the wallet has at another height")]
     Repeated(u32),
     /// The block was not scanned, or the library cannot go back to it any more. The way out is that
     /// of [`WalletError::NoteTree`].
@@ -405,9 +406,9 @@ impl Wallet {
     /// account was imported below blocks that were scanned before and replaced since. The wallet
     /// does not scan past the latter, and a new wallet file does.
     ///
-    /// A block with a transaction the wallet has at the last block scanned or below is refused: a
-    /// transaction is on a chain once, and the library would move it to the later height. This
-    /// takes one query by transaction id for each transaction of the blocks.
+    /// A block with a transaction the wallet lists at another height is [`WalletError::Repeated`].
+    /// One it lists at the height of that block is scanned: this is so when an account was imported
+    /// below it. This takes one query by transaction id for each transaction of the blocks.
     pub fn scan(&mut self, blocks: &CheckedBlocks) -> Result<(), WalletError> {
         let prior = blocks.prior();
         let base = self.base()?;
@@ -415,7 +416,7 @@ impl Wallet {
             return Err(WalletError::NotNext(base));
         }
         self.refuse_replaced(prior)?;
-        self.refuse_repeated(blocks, base)?;
+        self.refuse_repeated(blocks)?;
         scan_cached_blocks(
             &TEST_NETWORK,
             &AtHand(blocks),
@@ -434,10 +435,10 @@ impl Wallet {
         Ok(())
     }
 
-    fn refuse_repeated(&self, blocks: &CheckedBlocks, base: u32) -> Result<(), WalletError> {
+    fn refuse_repeated(&self, blocks: &CheckedBlocks) -> Result<(), WalletError> {
         let unread = |_: SqliteClientError| WalletError::Library("height of a transaction");
         if self.library.chain_height().map_err(unread)?.is_none() {
-            // Nothing was scanned, so no transaction has a height, and the library looks up none.
+            // No transaction has a height yet, and the library refuses to look one up.
             return Ok(());
         }
         for (height, id) in blocks.transactions() {
@@ -446,7 +447,7 @@ impl Wallet {
             let mined = self.library.get_tx_height(TxId::from_bytes(id));
             if mined
                 .map_err(unread)?
-                .is_some_and(|at| u32::from(at) <= base)
+                .is_some_and(|at| u32::from(at) != height)
             {
                 return Err(WalletError::Repeated(height));
             }

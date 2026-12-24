@@ -57,7 +57,7 @@ after it. Before the wallet sees them:
 - each block has the next height, names the hash of the block before it, and states note tree sizes that are the
   sizes before it plus its own outputs;
 - each hash, id, nullifier, commitment, key and ciphertext has the length of its type, and no header is there;
-- no block has a transaction the wallet lists at the last block scanned or below;
+- no block has a transaction the wallet lists at another height;
 - there are at most 99 blocks and 32 MiB of them, each at most 1 MiB and 27,000 transactions. A block the server did
   not send yet is not an error: what came is scanned.
 

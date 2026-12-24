@@ -13,6 +13,7 @@ use support::{
     TestTransaction, Transfer, HEIGHT,
 };
 use zcash_client_backend::data_api::AccountBirthday;
+use zcash_protocol::consensus::{NetworkUpgrade, Parameters, TEST_NETWORK};
 use zcash_watch::{
     check, AccountKeys, Detected, Flaw, Wallet, WalletError, WalletScan, MAX_REWIND,
 };
@@ -308,8 +309,7 @@ fn a_rewind_to_a_block_the_wallet_did_not_scan_is_refused() {
     assert_eq!(wallet.rewind(HEIGHT + 1).unwrap(), HEIGHT + 1);
 }
 
-/// A transaction is on a chain once: one the wallet lists already is not taken from a later block,
-/// however far above it is.
+/// A transaction is on a chain once: one the wallet lists already is not taken from a later block.
 #[test]
 fn a_block_that_repeats_a_listed_transaction_is_refused() {
     let (paid, stranger) = (pay(1), pay(9));
@@ -337,6 +337,90 @@ fn a_block_that_repeats_a_listed_transaction_is_refused() {
         let found = wallet.detected_since(0).unwrap();
         assert_eq!(found, [detected(&paid, HEIGHT + 1)]);
     }
+}
+
+/// An account imported lower sends the scan back over blocks that are stored already, so the wallet
+/// can list a transaction above the block the scan goes on from. A block that has it at another
+/// height is refused there too.
+#[test]
+fn a_block_that_moves_a_transaction_listed_above_the_base_is_refused() {
+    let paid = pay(1);
+    let to_first = [&paid];
+    let with_payment_at = |at: usize| {
+        let mut contents: Vec<&[&TestTransaction]> = vec![&[]; 400];
+        contents[at] = &to_first;
+        blocks(HEIGHT, &contents)
+    };
+    let chain = with_payment_at(150);
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    let start = born(&chain, HEIGHT + 120);
+    wallet.import(0, &key(1), &start).unwrap();
+    scan(&mut wallet, &chain);
+    wallet.import(1, &key(2), &birthday(HEIGHT)).unwrap();
+    let listed = [detected(&paid, HEIGHT + 150)];
+    assert_eq!(wallet.detected_since(0).unwrap(), listed);
+
+    // The hashes are the same.
+    let moved = with_payment_at(130);
+    let first = next(&mut wallet, &moved, 99);
+    wallet.scan(&first).unwrap();
+    let base = wallet.base().unwrap();
+    assert_eq!(base, HEIGHT + 98);
+    let second = next(&mut wallet, &moved, 99);
+    let refused = wallet.scan(&second);
+    assert!(
+        matches!(refused, Err(WalletError::Repeated(at)) if at == HEIGHT + 130),
+        "{refused:?}"
+    );
+    assert_eq!(wallet.base().unwrap(), base);
+    assert_eq!(wallet.detected_since(0).unwrap(), listed);
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.detected_since(0).unwrap(), listed);
+}
+
+/// An account can start at the first height the wallet library scans. The library has no chain height
+/// then, and the first scan goes on all the same.
+#[test]
+fn the_first_blocks_of_the_pool_are_scanned() {
+    let first = TEST_NETWORK
+        .activation_height(NetworkUpgrade::Sapling)
+        .unwrap();
+    let first = u32::from(first);
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    wallet.import(0, &key(1), &birthday(first)).unwrap();
+    let chain = blocks(first, &[&[&pay(9)], &[]]);
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(chain.last()));
+}
+
+/// A listed transaction at the height it is listed at is met again when an account is imported
+/// lower, and is no repeat.
+#[test]
+fn known_payments_are_scanned_again_after_a_lower_import() {
+    let (to_first, to_second, stranger) = (pay(1), pay(2), pay(9));
+    let each = [&stranger];
+    let (first, second) = ([&to_first], [&to_second]);
+    let mut contents: Vec<&[&TestTransaction]> = vec![&each; 260];
+    contents[60] = &first;
+    contents[20] = &second;
+    let chain = blocks(HEIGHT, &contents).apart();
+    let mut held = chain.clone();
+    held.0.truncate(241);
+    let (_tmp, dir) = data_dir();
+    let mut wallet = Wallet::open(&dir).unwrap();
+    let (later, lower) = (born(&chain, HEIGHT + 50), born(&chain, HEIGHT + 10));
+    wallet.import(0, &key(1), &later).unwrap();
+    scan(&mut wallet, &held);
+    wallet.import(1, &key(2), &lower).unwrap();
+    assert_eq!(wallet.base().unwrap(), HEIGHT + 9);
+    let known = detected(&to_first, HEIGHT + 60);
+    assert_eq!(wallet.detected_since(0).unwrap(), [known]);
+    scan(&mut wallet, &chain);
+    assert_eq!(wallet.base().unwrap(), chain.last());
+    let found = [detected(&to_second, HEIGHT + 20), known];
+    assert_eq!(wallet.detected_since(0).unwrap(), found);
 }
 
 /// The bound is the same whether the blocks changed a note tree or not.
