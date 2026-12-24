@@ -95,6 +95,38 @@ async fn a_transaction_that_was_not_read_holds_the_decided_height() {
 }
 
 #[tokio::test]
+async fn a_transaction_that_was_not_read_stays_on_the_list_however_far_the_scan_is() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let at = invoice.heights.lifetime + 1;
+    world.step_at(at - 1).await;
+    assert_eq!(world.state(&invoice), State::Expired);
+
+    // No invoice is watched any more, and the scan goes on in one run.
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, at);
+    let answer = world.source.answers.lock().unwrap()[&paid.txid].clone();
+    world
+        .source
+        .answer(paid.txid, Err(SourceError::Unavailable));
+    let done = world.step_at(at + 200).await;
+    assert_eq!(done.decided, Some(at - 1));
+    // The wallet can be scanned from the start again in between.
+    for scanned in [Some(at + 200), None, Some(at + 200)] {
+        world.said.scanned = scanned;
+        let done = world.step().await.unwrap();
+        assert_eq!(done.decided, scanned.map(|_| at - 1));
+        assert_eq!(done.left.len(), 1);
+    }
+    world.source.answer(paid.txid, answer);
+    let done = world.step().await.unwrap();
+    assert_eq!((done.applied, done.decided), (1, Some(at + 200)));
+    let late = format!("after_expired transaction -1 {AMOUNT} 1");
+    let reported = world.reported();
+    assert_eq!(reported, ["not_read transaction -1 - -", &late]);
+}
+
+#[tokio::test]
 async fn an_invoice_expires_when_the_wallet_passed_l_and_not_when_the_tip_did() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);

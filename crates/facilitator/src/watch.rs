@@ -7,7 +7,8 @@
 //! belongs beside [`Step::detection`], with a [`Reading`] for [`Step::store`].
 //!
 //! Two heights are kept. `scanned_height` is what the wallet says. `decided_height` stays below the
-//! lowest transaction of the wallet's list that was not applied, and it alone closes invoices.
+//! lowest transaction of the wallet's list that was not applied, and it alone closes invoices. The
+//! list is asked for from below it, so such a transaction stays on the list until it is applied.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -149,7 +150,7 @@ pub fn look<W: WalletScan + AccountKeys + Birthdays>(
     wallet: &W,
 ) -> Result<Seen, StepError> {
     let scanned = wallet.fully_scanned()?;
-    let (stored, decided) = heights(db)?;
+    let (_, decided) = heights(db)?;
     let watched = watched(db, params, decided, None)?;
     let issued = watched.iter().map(|invoice| invoice.issued_height).min();
     let mut accounts = Accounts::default();
@@ -164,17 +165,19 @@ pub fn look<W: WalletScan + AccountKeys + Birthdays>(
     }
     Ok(Seen {
         scanned,
-        listed: wallet.detected_since(cursor(issued, stored, scanned))?,
+        listed: wallet.detected_since(cursor(issued, decided, scanned))?,
         accounts,
         every_account,
     })
 }
 
 /// The height above which the wallet is asked for its transactions: below every one that a
-/// reorganisation can still move, and below every one that can pay an invoice that is still watched.
-fn cursor(lowest_issue: Option<u32>, stored: Option<u32>, scanned: Option<u32>) -> u32 {
-    // A wallet that scanned nothing gives no height to start from.
-    let lowest = [lowest_issue, stored, Some(scanned.unwrap_or(0))];
+/// reorganisation can still move, below every one that can pay an invoice that is still watched, and
+/// below every one that was not applied yet: `decided`, as it is stored, is below those.
+fn cursor(lowest_issue: Option<u32>, decided: Option<u32>, scanned: Option<u32>) -> u32 {
+    // Without one of the last two there is no height to start from.
+    let (decided, scanned) = (decided.unwrap_or(0), scanned.unwrap_or(0));
+    let lowest = [lowest_issue, Some(decided), Some(scanned)];
     let lowest = lowest.into_iter().flatten().min().unwrap_or(0);
     lowest.saturating_sub(MAX_REWIND)
 }
@@ -711,16 +714,18 @@ mod tests {
 
     #[test]
     fn the_wallet_is_asked_from_below_what_can_still_change() {
-        for (issue, stored, scanned, expected) in [
+        for (issue, decided, scanned, expected) in [
             (None, None, None, 0),
             (Some(1_000), Some(1_000), None, 0),
-            (None, None, Some(1_000), 901),
+            (None, None, Some(1_000), 0),
+            (None, Some(1_000), Some(1_000), 901),
+            (None, Some(300), Some(1_000), 201),
             (Some(500), Some(900), Some(1_000), 401),
             (Some(900), Some(500), Some(1_000), 401),
             (Some(900), Some(1_000), Some(500), 401),
             (Some(50), None, Some(1_000), 0),
         ] {
-            assert_eq!(cursor(issue, stored, scanned), expected);
+            assert_eq!(cursor(issue, decided, scanned), expected);
         }
     }
 }
