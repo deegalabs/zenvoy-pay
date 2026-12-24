@@ -114,9 +114,10 @@ pub struct Outcome {
     /// Transactions of the wallet's list that were applied, those that pay nothing too.
     pub applied: usize,
     pub left: Vec<Left>,
-    /// Watched invoices that cannot close, because the wallet does not scan the merchant's account
-    /// from their height of issue on.
-    pub not_covered: usize,
+    /// The row ids of the watched invoices that cannot close, because the wallet does not scan the
+    /// merchant's account from their height of issue on. They are here in every step, for the operator:
+    /// `reported` has no row for them, as there is no transaction to name.
+    pub not_covered: Vec<i64>,
     /// Rows this step added to `reported`.
     pub reported: usize,
 }
@@ -470,7 +471,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
             .accounts
             .cover(invoice.account, invoice.issued_height);
         if !covered {
-            self.outcome.not_covered += 1;
+            self.outcome.not_covered.push(invoice.id);
         }
         let mut readings = Vec::new();
         for txid in &invoice.payments {

@@ -387,7 +387,8 @@ async fn an_invoice_issued_below_the_birthday_of_its_account_is_not_closed() {
     world.said.accounts.insert(1, (world::seed(1), HEIGHT + 1));
     let past = late.heights.lifetime + 10;
     let done = world.step_at(past).await;
-    assert_eq!(done.not_covered, 2);
+    let ids = [&late, &none].map(|invoice| world.id(invoice));
+    assert_eq!(done.not_covered, ids);
     assert_eq!(world.state(&late), State::Created);
     assert_eq!(world.state(&none), State::Created);
     assert_eq!(world.state(&covered), State::Expired);

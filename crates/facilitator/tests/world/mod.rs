@@ -290,6 +290,14 @@ impl World {
         stored.unwrap().state
     }
 
+    /// The id of the row of the invoice.
+    pub fn id(&self, invoice: &Invoice) -> i64 {
+        let raw = Connection::open(self.tmp.path().join(FILE)).unwrap();
+        let sql = "SELECT id FROM invoice WHERE nonce = ?1";
+        let id = raw.query_row(sql, [&invoice.nonce], |row| row.get(0));
+        id.unwrap()
+    }
+
     pub fn texts(&self, sql: &str) -> Vec<String> {
         let raw = Connection::open(self.tmp.path().join(FILE)).unwrap();
         let mut statement = raw.prepare(sql).unwrap();
