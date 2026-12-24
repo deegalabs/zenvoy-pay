@@ -76,7 +76,8 @@ it, from the top down and at most 99, takes the wallet back to the highest one b
 does so once in a step, and for no other error. An answer without every hash that was asked is an error of that
 answer and changes nothing. A server whose tip is below the wallet is reported and changes nothing.
 
-These errors stop a wallet, which is left as it is:
+These errors stop a wallet. It is left as it is, or at the block that `SyncError::rewound_to` names when the step had
+taken it back already:
 
 - `DeepReorg`: none of the 99 blocks below the last one is common, or none of those the wallet holds when they are
   fewer. A reorganisation that reaches the first block the wallet scanned ends here however short it is;
@@ -87,7 +88,8 @@ These errors stop a wallet, which is left as it is:
 - `Conflict`: the wallet database refused the scan, because the blocks do not agree with what it keeps already, for
   example a note it holds that comes under another transaction id. It keeps the notes of blocks that were taken back
   too;
-- `HashDifference` or `Rewind`, when an account was imported below blocks that were replaced since.
+- `HashDifference`, `Rewind`, `Repeated` or `Conflict`, when an account was imported below blocks that were replaced
+  since.
 
 When one of them comes again with an answer that is known to be good, the way out is the same for all: a new wallet
 file, with the accounts imported again, as in "Scanning again".
