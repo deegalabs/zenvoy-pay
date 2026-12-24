@@ -1,8 +1,9 @@
 //! The wire types of the facilitator's API for merchants: header names, paths, bodies and
 //! answers, as `spec/v1.md` section 4 lists them. The facilitator writes what the proxy reads
 //! through these types, so a name is spelled in one place. Nothing here decides a rule: the
-//! types only say what a well-formed body is.
+//! types and [`read`] only say what a well-formed body is.
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// What the name of every header of the API starts with.
@@ -35,6 +36,46 @@ pub enum Invalid {
     Digest,
     #[error("a transaction id is 64 lower-case hexadecimal characters")]
     Txid,
+}
+
+/// A body that is not one of this API's. The text is fixed, so what was sent is in no error:
+/// the decoder's own text quotes it, and a nonce in a log names a payment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the body is not one this API reads")]
+pub struct Unreadable;
+
+/// Reads a body of the API from the bytes that arrived, once. Both sides read through here,
+/// and from the bytes: read through a generic JSON value first, the last of two equal fields
+/// would win where here both are refused.
+///
+/// No body of the API holds a list, and one that does is refused. Without that, a list of the
+/// values in order would be read as the body they belong to: a second spelling of the same
+/// answer, which two readers could take differently.
+pub fn read<T: DeserializeOwned>(body: &[u8]) -> Result<T, Unreadable> {
+    if holds_a_list(body) {
+        return Err(Unreadable);
+    }
+    serde_json::from_slice(body).map_err(|_| Unreadable)
+}
+
+/// Whether a `[` stands outside every text of the body. In JSON that is where a list starts.
+fn holds_a_list(body: &[u8]) -> bool {
+    let (mut in_text, mut escaped) = (false, false);
+    for &byte in body {
+        if in_text {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_text = false,
+                _ => {}
+            }
+        } else if byte == b'"' {
+            in_text = true;
+        } else if byte == b'[' {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_hex_of_32_bytes(text: &str) -> bool {
@@ -223,8 +264,8 @@ pub struct InvoiceAnswer {
 
 /// The x402 payment option of one invoice, which the proxy passes to the payer as it is. A
 /// field this side does not know is refused and not dropped, since the payer echoes the option
-/// exactly.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// exactly. The address is not printed: beside an amount and a time it names a merchant's sale.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Challenge {
     pub scheme: String,
@@ -234,6 +275,19 @@ pub struct Challenge {
     pub pay_to: String,
     pub max_timeout_seconds: u64,
     pub extra: Extra,
+}
+
+impl std::fmt::Debug for Challenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Challenge")
+            .field("scheme", &self.scheme)
+            .field("network", &self.network)
+            .field("asset", &self.asset)
+            .field("amount", &self.amount)
+            .field("max_timeout_seconds", &self.max_timeout_seconds)
+            .field("extra", &self.extra)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,38 +319,44 @@ pub struct VerifyRequest {
 }
 
 /// The answer to `POST /v1/verify`. Only `Serve` lets a request through; every other answer,
-/// and one this side does not know, serves nothing.
+/// and one this side does not know, serves nothing. A field of an answer that this side does
+/// not know is passed over, the option inside it aside.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "kebab-case")]
 pub enum VerifyAnswer {
-    /// Serve this request, once.
+    /// Serve this request, once. The transaction is one of the invoice's own payments, never
+    /// a copy of the one the request named.
     Serve {
         txid: Txid,
         network: String,
     },
-    /// The invoice is open and not paid yet, or not deep enough: the payer may try again.
+    /// The invoice is open and no payment that may be served was found. The two times are
+    /// those of [`InvoiceAnswer`]: from `closes_at_ms` on, the option names the invoice and
+    /// is no offer to pay, since a payment sent then comes too late.
     NotYet {
         challenge: Challenge,
+        closes_at_ms: u64,
+        server_time_ms: u64,
     },
     /// This nonce was answered `serve` before.
     AlreadyServed,
     Refused {
         reason: Reason,
     },
-    /// Any tag this side does not know. The facilitator never writes it.
-    #[serde(other)]
+    /// Any tag this side does not know. It is read and cannot be written.
+    #[serde(other, skip_serializing)]
     Unknown,
 }
 
 macro_rules! reasons {
     ($($(#[$doc:meta])* $variant:ident = $name:literal,)+) => {
-        /// Why a request is refused for good: trying again with the same nonce changes nothing.
-        /// The list is closed; `spec/v1.md` section 4 holds it.
+        /// Why a request is refused. The list is closed; `spec/v1.md` section 4 holds it, and
+        /// says for each reason whether trying again can change the answer.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         pub enum Reason {
             $($(#[$doc])* #[serde(rename = $name)] $variant,)+
-            /// A reason this side does not know. The facilitator never writes it.
-            #[serde(other, rename = "unknown")]
+            /// A reason this side does not know. It is read and cannot be written.
+            #[serde(other, rename = "unknown", skip_serializing)]
             Unknown,
         }
 
@@ -317,9 +377,10 @@ macro_rules! reasons {
 reasons! {
     /// The caller has no valid nonce for this request: the nonce is not one of this merchant's
     /// invoices, is past its lifetime, or was issued for another request (rules V1, V2 and F5).
-    /// One answer for all of them, so that it tells nobody which of them is true.
+    /// One answer for all of them, so that it tells nobody which of them is true. Trying again
+    /// with this nonce changes nothing.
     NoValidNonce = "no-valid-nonce",
     /// A payment was found that cannot settle the invoice as it is. The payer contacts the
-    /// merchant.
+    /// merchant. It is not final while the nonce lives: an invoice can leave the review.
     UnderReview = "under-review",
 }

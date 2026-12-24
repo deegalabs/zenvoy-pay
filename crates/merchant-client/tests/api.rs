@@ -4,14 +4,93 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeSet;
+
 use merchant_client::api::{
-    Amount, Challenge, Digest, Extra, InvoiceAnswer, InvoiceRequest, MemoBinding, Nonce, Reason,
-    Txid, VerifyAnswer, VerifyRequest, INVOICES, KEY_ID, MAC, PREFIX, REQUEST_ID, TIMESTAMP,
-    VERIFY,
+    read, Amount, Challenge, Digest, Extra, InvoiceAnswer, InvoiceRequest, MemoBinding, Nonce,
+    Reason, Txid, Unreadable, VerifyAnswer, VerifyRequest, INVOICES, KEY_ID, MAC, PREFIX,
+    REQUEST_ID, TIMESTAMP, VERIFY,
 };
 use serde_json::{json, Value};
 
 const SPEC: &str = include_str!("../../../spec/v1.md");
+const MEMO_VECTORS: &str = include_str!("../../../spec/vectors/memo.json");
+
+/// Section 4 of the spec, and nothing after it.
+fn section() -> &'static str {
+    let (_, rest) = SPEC.split_once("\n## 4. API for merchants\n").unwrap();
+    rest.split_once("\n## ")
+        .map_or(rest, |(section, _)| section)
+}
+
+/// The first cell of every row of the section's tables that is a quoted name, the head of a
+/// table aside.
+fn rows() -> BTreeSet<String> {
+    let lines: Vec<_> = section().lines().collect();
+    let head = |at: usize| {
+        lines
+            .get(at + 1)
+            .is_some_and(|next| next.starts_with("|---"))
+    };
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !head(*at))
+        .filter_map(|(_, line)| line.strip_prefix("| `"))
+        .filter_map(|rest| rest.split_once("` |"))
+        .map(|(name, _)| name.to_owned())
+        .collect()
+}
+
+/// Every key a body is written with, at any depth.
+fn keys(value: &Value, into: &mut BTreeSet<String>) {
+    if let Value::Object(map) = value {
+        for (key, inner) in map {
+            into.insert(key.clone());
+            keys(inner, into);
+        }
+    }
+}
+
+fn txid() -> Txid {
+    Txid::try_from("cd".repeat(32)).unwrap()
+}
+
+/// One answer of each kind the facilitator writes, with the bytes it is written as.
+fn answers() -> Vec<(VerifyAnswer, Value)> {
+    vec![
+        (
+            VerifyAnswer::Serve {
+                txid: txid(),
+                network: "zcash:testnet".to_owned(),
+            },
+            json!({ "result": "serve", "txid": "cd".repeat(32), "network": "zcash:testnet" }),
+        ),
+        (
+            VerifyAnswer::NotYet {
+                challenge: challenge(),
+                closes_at_ms: 1_800_000_300_000,
+                server_time_ms: 1_800_000_000_000,
+            },
+            json!({
+                "result": "not-yet",
+                "challenge": challenge_json(),
+                "closes_at_ms": 1_800_000_300_000_u64,
+                "server_time_ms": 1_800_000_000_000_u64
+            }),
+        ),
+        (
+            VerifyAnswer::AlreadyServed,
+            json!({ "result": "already-served" }),
+        ),
+        (
+            VerifyAnswer::Refused {
+                reason: Reason::NoValidNonce,
+            },
+            json!({ "result": "refused", "reason": "no-valid-nonce" }),
+        ),
+    ]
+}
 
 fn nonce(text: &str) -> Nonce {
     Nonce::try_from(text.to_owned()).unwrap()
@@ -52,18 +131,46 @@ fn challenge_json() -> Value {
 
 #[test]
 fn the_names_of_the_api_are_those_of_the_spec() {
+    let mut names = BTreeSet::new();
     for name in [KEY_ID, TIMESTAMP, REQUEST_ID, MAC] {
         assert!(name.starts_with(PREFIX), "{name}");
-        assert!(SPEC.contains(&format!("`{name}`")), "{name}");
-    }
-    for call in [INVOICES, VERIFY] {
-        assert!(SPEC.contains(&format!("`POST {call}`")), "{call}");
+        names.insert(name.to_owned());
     }
     for reason in Reason::ALL {
-        assert!(SPEC.contains(&format!("`{}`", reason.name())), "{reason:?}");
+        names.insert(reason.name().to_owned());
     }
-    for result in ["serve", "not-yet", "already-served", "refused"] {
-        assert!(SPEC.contains(&format!("`{result}`")), "{result}");
+    let mut written = BTreeSet::new();
+    for (answer, _) in answers() {
+        let value = serde_json::to_value(&answer).unwrap();
+        names.insert(value["result"].as_str().unwrap().to_owned());
+        keys(&value, &mut written);
+    }
+    // The tables of the section hold these names and no other: a row nobody writes, or a
+    // reason the code does not have, fails here as a missing one does.
+    assert_eq!(rows(), names);
+
+    for call in [INVOICES, VERIFY] {
+        assert!(section().contains(&format!("`POST {call}`")), "{call}");
+    }
+    let invoice = InvoiceRequest {
+        request_digest: Digest::from([0xab; 32]),
+        amount: amount("1"),
+    };
+    let verify = VerifyRequest {
+        nonce: nonce("abc"),
+        txid: Some(txid()),
+        request_digest: Digest::from([0xab; 32]),
+    };
+    let answer = InvoiceAnswer {
+        challenge: challenge(),
+        closes_at_ms: 2,
+        server_time_ms: 1,
+    };
+    keys(&serde_json::to_value(&invoice).unwrap(), &mut written);
+    keys(&serde_json::to_value(&verify).unwrap(), &mut written);
+    keys(&serde_json::to_value(&answer).unwrap(), &mut written);
+    for key in written {
+        assert!(section().contains(&format!("`{key}`")), "{key}");
     }
 }
 
@@ -94,10 +201,9 @@ fn each_body_of_the_api_is_written_as_the_spec_shows_it() {
         })
     );
 
-    let txid = Txid::try_from("cd".repeat(32)).unwrap();
     let verify = VerifyRequest {
         nonce: nonce("AAECAwQFBgcICQoLDA0ODw"),
-        txid: Some(txid.clone()),
+        txid: Some(txid()),
         request_digest: digest,
     };
     assert_eq!(
@@ -113,43 +219,18 @@ fn each_body_of_the_api_is_written_as_the_spec_shows_it() {
         json!({ "nonce": "AAECAwQFBgcICQoLDA0ODw", "request_digest": hex })
     );
 
-    let answers = [
-        (
-            VerifyAnswer::Serve {
-                txid,
-                network: "zcash:testnet".to_owned(),
-            },
-            json!({ "result": "serve", "txid": "cd".repeat(32), "network": "zcash:testnet" }),
-        ),
-        (
-            VerifyAnswer::NotYet {
-                challenge: challenge(),
-            },
-            json!({ "result": "not-yet", "challenge": challenge_json() }),
-        ),
-        (
-            VerifyAnswer::AlreadyServed,
-            json!({ "result": "already-served" }),
-        ),
-        (
-            VerifyAnswer::Refused {
-                reason: Reason::NoValidNonce,
-            },
-            json!({ "result": "refused", "reason": "no-valid-nonce" }),
-        ),
-    ];
-    for (answer, text) in answers {
+    for (answer, text) in answers() {
         assert_eq!(serde_json::to_value(&answer).unwrap(), text);
         assert_eq!(
-            serde_json::from_value::<VerifyAnswer>(text).unwrap(),
-            answer
+            read::<VerifyAnswer>(text.to_string().as_bytes()),
+            Ok(answer)
         );
     }
 }
 
 #[test]
 fn an_answer_with_an_unknown_tag_is_one_that_serves_nothing() {
-    let decode = |text: &str| serde_json::from_str::<VerifyAnswer>(text);
+    let decode = |text: &str| read::<VerifyAnswer>(text.as_bytes());
     for text in [
         r#"{"result":"serve-anyway"}"#,
         r#"{"result":"Serve","txid":"a","network":"b"}"#,
@@ -163,7 +244,21 @@ fn an_answer_with_an_unknown_tag_is_one_that_serves_nothing() {
         r#"{{"result":"serve","txid":"{txid}","network":"zcash:testnet"}}"#
     ));
     assert!(matches!(serve.unwrap(), VerifyAnswer::Serve { .. }));
+    // A field of an answer that this side does not know is passed over: it cannot be what
+    // makes an answer serve, and it does not stop one.
+    let later = decode(&format!(
+        r#"{{"result":"serve","txid":"{txid}","network":"zcash:testnet","later":1}}"#
+    ));
+    assert!(matches!(later.unwrap(), VerifyAnswer::Serve { .. }));
+    let doubled = format!(
+        r#"{{"result":"refused","result":"serve","txid":"{txid}","network":"zcash:testnet"}}"#
+    );
+    let listed = format!(r#"["serve","{txid}","zcash:testnet"]"#);
     for text in [
+        doubled.as_str(),
+        listed.as_str(),
+        r#"["already-served"]"#,
+        r#"["refused","no-valid-nonce"]"#,
         r#"{"result":"serve"}"#,
         r#"{"result":"serve","txid":"a","network":"b"}"#,
         r#"{"txid":"a"}"#,
@@ -171,13 +266,59 @@ fn an_answer_with_an_unknown_tag_is_one_that_serves_nothing() {
         "[]",
         "",
     ] {
-        assert!(decode(text).is_err(), "{text}");
+        assert_eq!(decode(text), Err(Unreadable), "{text}");
+    }
+    // The answer nobody knows is read and never written.
+    assert!(serde_json::to_value(VerifyAnswer::Unknown).is_err());
+    assert!(serde_json::to_value(Reason::Unknown).is_err());
+}
+
+#[test]
+fn a_body_holds_no_list_and_one_that_cannot_be_read_is_not_quoted() {
+    let hex = "ab".repeat(32);
+    let good = format!(r#" {{"nonce":"abc","txid":null,"request_digest":"{hex}"}} "#);
+    let request: VerifyRequest = read(good.as_bytes()).unwrap();
+    assert_eq!(request.txid, None);
+    // A bracket inside a text is a character and not a list.
+    let text = challenge_json()
+        .to_string()
+        .replace("utest1example", r#"u[\"]"#);
+    assert_eq!(read::<Challenge>(text.as_bytes()).unwrap().pay_to, "u[\"]");
+
+    let positional = format!(r#"["abc",null,"{hex}"]"#);
+    let challenge_as_list = format!(
+        r#"{{"result":"not-yet","closes_at_ms":2,"server_time_ms":1,"challenge":{}}}"#,
+        r#"["exact","zcash:testnet","ZEC","1","u",300,{"memoBinding":{"version":1,"nonce":"abc"}}]"#
+    );
+    assert_eq!(
+        read::<VerifyRequest>(positional.as_bytes()),
+        Err(Unreadable)
+    );
+    assert_eq!(
+        read::<VerifyAnswer>(challenge_as_list.as_bytes()),
+        Err(Unreadable)
+    );
+    assert_eq!(
+        read::<InvoiceRequest>(format!(r#"["{hex}","1"]"#).as_bytes()),
+        Err(Unreadable)
+    );
+
+    // What was sent is in no error: a nonce in a log names a payment.
+    for body in [
+        r#""SECRETNONCE""#.to_owned(),
+        format!(r#"{{"nonce":"abc","request_digest":"{hex}","SECRETNONCE":1}}"#),
+        format!(r#"{{"nonce":7,"request_digest":"{hex}","txid":"SECRETNONCE"}}"#),
+        r#"{"nonce":"SECRET NONCE","request_digest":"SECRETNONCE"}"#.to_owned(),
+    ] {
+        let error = read::<VerifyRequest>(body.as_bytes()).unwrap_err();
+        assert_eq!(error.to_string(), "the body is not one this API reads");
+        assert!(!format!("{error:?}").contains("SECRET"), "{error:?}");
     }
 }
 
 #[test]
 fn a_reason_nobody_knows_is_still_a_refusal() {
-    let decode = |text: &str| serde_json::from_str::<VerifyAnswer>(text).unwrap();
+    let decode = |text: &str| read::<VerifyAnswer>(text.as_bytes()).unwrap();
     assert_eq!(
         decode(r#"{"result":"refused","reason":"a-reason-of-next-year"}"#),
         VerifyAnswer::Refused {
@@ -194,6 +335,7 @@ fn a_reason_nobody_knows_is_still_a_refusal() {
     }
     assert!(!Reason::ALL.contains(&Reason::Unknown));
     let mut names: Vec<_> = Reason::ALL.iter().map(|r| r.name()).collect();
+    names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), Reason::ALL.len());
 }
@@ -209,6 +351,20 @@ fn a_nonce_is_1_to_64_characters_of_the_base64url_alphabet() {
         assert!(serde_json::from_str::<Nonce>(&quoted).is_err(), "{bad:?}");
     }
     assert_eq!(nonce("Zx9_abc-123").as_str(), "Zx9_abc-123");
+
+    // The memo rule of `pay-core` reads the same vectors: the two cannot part unseen.
+    let vectors: Value = serde_json::from_str(MEMO_VECTORS).unwrap();
+    let accepted = vectors["accepted"].as_array().unwrap();
+    let refused = vectors["refused_nonces"].as_array().unwrap();
+    assert!(accepted.len() >= 5 && refused.len() >= 20);
+    for vector in accepted {
+        let good = vector["nonce"].as_str().unwrap();
+        assert!(Nonce::try_from(good.to_owned()).is_ok(), "{good}");
+    }
+    for bad in refused {
+        let bad = bad.as_str().unwrap();
+        assert!(Nonce::try_from(bad.to_owned()).is_err(), "{bad:?}");
+    }
 }
 
 #[test]
@@ -289,6 +445,12 @@ fn a_body_with_a_field_nobody_asked_for_is_refused() {
     assert!(serde_json::from_value::<InvoiceRequest>(with(invoice, "pay_to")).is_err());
     assert!(serde_json::from_value::<VerifyRequest>(with(verify, "amount")).is_err());
     assert!(serde_json::from_value::<Challenge>(with(challenge_json(), "payee")).is_err());
+    let mut in_extra = challenge_json();
+    in_extra["extra"]["memo"] = json!("x");
+    assert!(serde_json::from_value::<Challenge>(in_extra).is_err());
+    let mut in_binding = challenge_json();
+    in_binding["extra"]["memoBinding"]["memo"] = json!("x");
+    assert!(serde_json::from_value::<Challenge>(in_binding).is_err());
 
     let mut second = challenge_json();
     second["extra"]["memoBinding"]["version"] = json!(2);
@@ -315,15 +477,27 @@ fn what_names_a_payment_or_a_request_is_not_printed() {
     let printed = format!(
         "{request:?} {invoice:?} {answer:?} {:?} {:?}",
         VerifyAnswer::NotYet {
-            challenge: challenge()
+            challenge: challenge(),
+            closes_at_ms: 2,
+            server_time_ms: 1
         },
         VerifyAnswer::Serve {
-            txid: Txid::try_from("cd".repeat(32)).unwrap(),
+            txid: txid(),
             network: "zcash:testnet".to_owned()
         }
     );
-    for secret in ["AAECAwQFBgcICQoLDA0ODw", &"ab".repeat(32), &"cd".repeat(32)] {
+    // The address is left out too: beside an amount and a time it names a merchant's sale.
+    for secret in [
+        "AAECAwQFBgcICQoLDA0ODw",
+        &"ab".repeat(32),
+        &"cd".repeat(32),
+        "utest1example",
+    ] {
         assert!(!printed.contains(secret), "{printed}");
     }
+    // Each is checked by what it prints, since bytes print as numbers and not as hex.
+    assert_eq!(format!("{:?}", Digest::from([0xab; 32])), "Digest(..)");
+    assert_eq!(format!("{:?}", nonce("abc")), "Nonce(..)");
+    assert_eq!(format!("{:?}", txid()), "Txid(..)");
     assert!(printed.contains("100000"), "{printed}");
 }
