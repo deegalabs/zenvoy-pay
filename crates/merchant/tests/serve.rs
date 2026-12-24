@@ -1059,6 +1059,10 @@ fn the_budget_is_sized_for_the_largest_body_of_the_routes() {
     let _slow = stalled_post(proxy.address, 64);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(proxy.pay("POST", "/paid", &[b'a'; 64]).status, 200);
+    // With two such bodies, 126 of the 128 bytes are held: the routes added up would leave more.
+    let _second = stalled_post(proxy.address, 64);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(proxy.pay("POST", "/small", &[b'a'; 16]).status, 503);
 }
 
 #[test]
