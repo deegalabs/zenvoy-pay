@@ -135,6 +135,8 @@ enum Why {
     /// Its amount or network is not the route's.
     WrongPrice,
     UpstreamUnreachable,
+    /// The task that checks and forwards ended without an answer.
+    PaidTaskFailed,
     /// The setting, or the budget, that is used up.
     Cap(&'static str),
 }
@@ -146,6 +148,7 @@ impl std::fmt::Display for Why {
             Self::UnknownAnswer => f.write_str("facilitator=unknown-answer"),
             Self::WrongPrice => f.write_str("facilitator=wrong-price"),
             Self::UpstreamUnreachable => f.write_str("upstream=unreachable"),
+            Self::PaidTaskFailed => f.write_str("paid-task=failed"),
             Self::Cap(cap) => write!(f, "cap={cap}"),
         }
     }
@@ -353,7 +356,10 @@ impl Proxy {
         });
         match paid.await {
             Ok(answer) => answer,
-            Err(_) => self.finish(line, unchecked()),
+            Err(_) => {
+                let why = Some(Why::PaidTaskFailed);
+                self.finish(Line { why, ..line }, unchecked())
+            }
         }
     }
 
