@@ -327,10 +327,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         let asked = self.source.transaction(&item.txid);
         let found = self.round.ask(asked).await?;
         let found = found.map_err(ReadError::from)?;
-        let agreed = found
-            .as_ref()
-            .is_some_and(|found| found.place == zcash_watch::Place::Mined(item.height));
-        if !agreed {
+        if !self.agrees(&item.txid, invoice::place_in(found.as_ref())) {
             return Err(Why::OtherPlace.into());
         }
         let mut readings = Vec::new();
@@ -548,14 +545,22 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         let (accounts, tip) = (&self.seen.accounts, self.outcome.tip);
         let asked = invoice::read(self.source, accounts, account, txid, number, tip);
         let reading = self.round.ask(asked).await??;
-        // A block the wallet scanned holds the payment only when the wallet found it there.
-        if let Place::Mined(height) = reading.place {
-            let scanned = self.seen.scanned.is_some_and(|scanned| height <= scanned);
-            if scanned && self.listed.get(txid) != Some(&height) {
-                return Err(Why::OtherPlace.into());
-            }
+        if !self.agrees(txid, reading.place) {
+            return Err(Why::OtherPlace.into());
         }
         Ok(reading)
+    }
+
+    /// Whether the wallet can be right when the transaction is in this place. One that it lists is in
+    /// the block it was found in and nowhere else. One that it does not list is in no block it scanned.
+    fn agrees(&self, txid: &[u8; TXID_BYTES], place: Place) -> bool {
+        match (self.listed.get(txid), place) {
+            (Some(height), place) => place == Place::Mined(*height),
+            (None, Place::Mined(height)) => {
+                self.seen.scanned.is_none_or(|scanned| height > scanned)
+            }
+            (None, _) => true,
+        }
     }
 }
 

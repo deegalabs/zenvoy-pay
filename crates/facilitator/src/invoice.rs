@@ -351,6 +351,16 @@ pub async fn read<S: ChainSource, K: AccountKeys>(
     Ok(reading_of(&key, txid, found.as_ref(), number, tip)?.0)
 }
 
+/// Where an answer places the transaction that was asked for.
+pub(crate) fn place_in(found: Option<&Found>) -> Place {
+    match found.map(|found| found.place) {
+        Some(zcash_watch::Place::Mined(height)) => Place::Mined(height),
+        Some(zcash_watch::Place::Mempool) => Place::Mempool,
+        Some(zcash_watch::Place::NotOnChain) => Place::NotOnChain,
+        None => Place::Gone,
+    }
+}
+
 /// What an answer says to the account of `key`, and how many outputs to it are in pools that no
 /// payment is made in.
 pub(crate) fn reading_of(
@@ -363,18 +373,13 @@ pub(crate) fn reading_of(
     let mut reading = Reading {
         number,
         txid: *txid,
-        place: Place::Gone,
+        place: place_in(found),
         outputs: Vec::new(),
     };
     let Some(found) = found else {
         return Ok((reading, 0));
     };
     let payment = read_payment(key, txid, found, tip)?;
-    reading.place = match payment.place {
-        zcash_watch::Place::Mined(height) => Place::Mined(height),
-        zcash_watch::Place::Mempool => Place::Mempool,
-        zcash_watch::Place::NotOnChain => Place::NotOnChain,
-    };
     let outputs = payment.outputs.into_iter().map(|output| Output {
         action: output.index,
         receiver: output.receiver,

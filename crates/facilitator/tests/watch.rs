@@ -230,6 +230,46 @@ async fn a_stored_payment_is_in_the_block_where_the_wallet_found_it() {
 }
 
 #[tokio::test]
+async fn a_payment_the_wallet_lists_is_in_no_other_place() {
+    for answer in [Some(Place::Mempool), Some(Place::NotOnChain), None] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let paid = pay(&invoice, AMOUNT);
+        world.mine(&paid, HEIGHT + 3);
+        world.step_at(HEIGHT + 5).await;
+        assert_eq!(world.state(&invoice), State::Confirmed);
+        let stored = world.payments();
+        match answer {
+            Some(place) => world.source.place(&paid, place),
+            None => world.source.answer(paid.txid, Ok(None)),
+        }
+        let end = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+        for height in [HEIGHT + 6, end + 1] {
+            let done = world.step_at(height).await;
+            assert!(
+                matches!(
+                    &done.left[..],
+                    [Left {
+                        why: Why::OtherPlace,
+                        ..
+                    }]
+                ),
+                "{answer:?} {:?}",
+                done.left
+            );
+            // It was not read, so it is not deep, and nothing else is said of it.
+            assert_eq!(world.state(&invoice), State::Seen);
+            assert_eq!(world.payments(), stored);
+        }
+        assert_eq!(world.reported(), ["other_place transaction -1 - 1"]);
+
+        world.source.place(&paid, Place::Mined(HEIGHT + 3));
+        world.step().await.unwrap();
+        assert_eq!(world.state(&invoice), State::Confirmed);
+    }
+}
+
+#[tokio::test]
 async fn what_the_wallet_lists_counts_for_nothing_by_itself() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);
