@@ -645,6 +645,27 @@ async fn an_invoice_is_not_confirmed_while_its_payment_is_not_read() {
 }
 
 #[tokio::test]
+async fn an_invoice_does_not_rise_while_a_payment_it_does_not_need_is_not_read() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (small, paid) = (pay(&invoice, 1), pay(&invoice, AMOUNT));
+    world.mine(&small, HEIGHT + 2);
+    world.mine(&paid, HEIGHT + 3);
+    world.step_at(HEIGHT + 4).await;
+    assert_eq!(world.state(&invoice), State::Seen);
+
+    let unavailable = Err(SourceError::Unavailable);
+    world.source.answer(small.txid, unavailable);
+    for height in [5, 9] {
+        world.step_at(HEIGHT + height).await;
+        assert_eq!(world.state(&invoice), State::Seen);
+    }
+    world.source.place(&small, Place::Mined(HEIGHT + 2));
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+#[tokio::test]
 async fn a_payment_read_for_another_invoice_only_is_not_read_for_this_one() {
     let mut world = world();
     let (one, two) = (world.issue(0, HEIGHT), world.issue(2, HEIGHT));
