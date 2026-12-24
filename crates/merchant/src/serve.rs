@@ -60,6 +60,35 @@ const FORWARDED: [HeaderName; 5] = [
     header::USER_AGENT,
 ];
 
+/// The headers of the upstream's answer that reach the client: those that describe the answer
+/// itself. Every other name is dropped, so that none a cache or a server in front would act on,
+/// now or later, gets through.
+const PASSED_BACK: [&str; 23] = [
+    "accept-ranges",
+    "access-control-allow-credentials",
+    "access-control-allow-origin",
+    "access-control-expose-headers",
+    "allow",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-range",
+    "content-security-policy",
+    "content-type",
+    "etag",
+    "last-modified",
+    "link",
+    "location",
+    "referrer-policy",
+    "retry-after",
+    "set-cookie",
+    "strict-transport-security",
+    "vary",
+    "www-authenticate",
+    "x-content-type-options",
+    "x-frame-options",
+];
+
 type Answer = Response<Full<Bytes>>;
 
 struct Proxy {
@@ -660,18 +689,9 @@ async fn forward(
         .keys()
         .filter(|name| {
             let name = name.as_str();
-            dropped.iter().any(|d| d == name)
-                || name.starts_with("payment-")
-                || name.starts_with("proxy-")
-                || ["connection", "keep-alive", "te", "trailer", "upgrade"].contains(&name)
-                || name == "transfer-encoding"
-                // The proxy alone says what may be cached, and a proxy in front of it must not
-                // take these over `Cache-Control`, nor serve another of its files.
-                || name.ends_with("cdn-cache-control")
-                || name.starts_with("x-accel-")
-                || ["surrogate-control", "expires", "age"].contains(&name)
-                // A HEAD answer has no body to count: its length is the upstream's to say.
-                || (name == "content-length" && !head)
+            // A HEAD answer has no body to count: its length is the upstream's to say.
+            let passed = PASSED_BACK.contains(&name) || (head && name == "content-length");
+            !passed || dropped.iter().any(|d| d == name)
         })
         .cloned()
         .collect();

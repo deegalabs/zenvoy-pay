@@ -93,8 +93,13 @@ What you must know before you run it:
 - The proxy re-frames every request and never passes the client's framing on. Each goes over its own
   connection, opened before the payment is checked and left unused unless the answer is `serve`; a server that
   cannot be reached is a 503 and the payment is not spent.
-- The proxy alone says what may be cached: it answers `Cache-Control: no-store` and drops your server's other
-  cache headers.
+- The proxy alone says what may be cached: it answers `Cache-Control: no-store`. Of your server's headers only
+  these reach the buyer, and every other one is dropped, your own included: `Accept-Ranges`,
+  `Access-Control-Allow-Credentials`, `Access-Control-Allow-Origin`, `Access-Control-Expose-Headers`, `Allow`,
+  `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Content-Range`, `Content-Security-Policy`,
+  `Content-Type`, `ETag`, `Last-Modified`, `Link`, `Location`, `Referrer-Policy`, `Retry-After`, `Set-Cookie`,
+  `Strict-Transport-Security`, `Vary`, `WWW-Authenticate`, `X-Content-Type-Options` and `X-Frame-Options` (and
+  `Content-Length` on `HEAD`). One that your `Connection` header lists is dropped too.
 - An answer of your server over 10 MiB is not passed on: the buyer gets 502.
 - A path with a `.` or `..` segment, an empty segment (a trailing `/` too), a `\` or an encoded dot, slash or
   backslash is refused, on every route.

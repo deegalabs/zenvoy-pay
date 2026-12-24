@@ -169,7 +169,7 @@ fn every_402_is_no_store() {
             .header("PAYMENT-REQUIRED", "theirs")
             .header("PAYMENT-RESPONSE", "theirs")
             .header("PAYMENT-SIGNATURE", "theirs")
-            .header("X-Kept", "yes")
+            .header("Content-Type", "text/kept")
     };
     let mut responses = vec![proxy.get("/paid", &[])];
     responses.push(proxy.get("/paid", &["PAYMENT-SIGNATURE: ?"]));
@@ -191,7 +191,7 @@ fn every_402_is_no_store() {
         assert!(response.all("payment-required").is_empty());
         assert!(response.all("payment-signature").is_empty());
         assert_eq!(response.decoded("payment-response")["success"], true);
-        assert_eq!(response.header("x-kept"), "yes");
+        assert_eq!(response.header("content-type"), "text/kept");
     }
 }
 
@@ -1070,6 +1070,21 @@ fn no_cache_header_of_the_upstream_reaches_the_client() {
         "X-Accel-Redirect",
         "Expires",
         "Age",
+        "Edge-Control",
+        "Akamai-Cache-Control",
+        "X-LiteSpeed-Cache-Control",
+        "X-LiteSpeed-Cache",
+        "Fastly-Surrogate-Control",
+        "Varnish-Cache-Control",
+        "X-Cache-Control",
+        "Surrogate-Key",
+        "Cache-Tag",
+        "Pragma",
+        "X-Sendfile",
+        "X-Lighttpd-Send-File",
+        "X-Reproxy-URL",
+        // A name nobody has thought of yet.
+        "X-Some-Later-Cache",
     ];
     let proxy = Proxy::start();
     let reply = names.iter().fold(Reply::of(200, b"x"), |reply, name| {
@@ -1082,6 +1097,49 @@ fn no_cache_header_of_the_upstream_reaches_the_client() {
         assert!(response.all(name).is_empty(), "{name}");
     }
     assert_eq!(response.header("cache-control"), "no-store");
+}
+
+#[test]
+fn the_headers_that_describe_an_answer_reach_the_client() {
+    let proxy = Proxy::start();
+    let kept = [
+        ("Accept-Ranges", "bytes"),
+        ("Access-Control-Allow-Credentials", "true"),
+        ("Access-Control-Allow-Origin", "https://shop.example"),
+        ("Access-Control-Expose-Headers", "etag"),
+        ("Allow", "GET"),
+        ("Content-Disposition", "attachment"),
+        ("Content-Encoding", "identity"),
+        ("Content-Language", "en"),
+        ("Content-Range", "bytes 0-0/1"),
+        ("Content-Security-Policy", "default-src 'none'"),
+        ("Content-Type", "text/plain"),
+        ("ETag", "\"v1\""),
+        ("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT"),
+        ("Link", "</a>; rel=next"),
+        ("Location", "/elsewhere"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Retry-After", "1"),
+        ("Strict-Transport-Security", "max-age=1"),
+        ("Vary", "Accept"),
+        ("WWW-Authenticate", "Basic"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+    ];
+    let reply = kept
+        .iter()
+        .fold(Reply::of(200, b"x"), |reply, (name, value)| {
+            reply.header(name, value)
+        });
+    let cookies = reply
+        .header("Set-Cookie", "a=1")
+        .header("Set-Cookie", "b=2");
+    *proxy.upstream.reply.lock().unwrap() = cookies;
+    let response = proxy.pay("GET", "/paid", b"");
+    for (name, value) in kept {
+        assert_eq!(response.header(name), value, "{name}");
+    }
+    assert_eq!(response.all("set-cookie"), ["a=1", "b=2"]);
 }
 
 #[test]
@@ -1202,8 +1260,9 @@ fn the_log_names_why_a_facilitator_call_failed() {
 fn the_headers_of_one_connection_do_not_come_back_from_the_upstream() {
     let proxy = Proxy::start();
     let dropped = [
-        ("Connection", "x-hop"),
+        ("Connection", "x-hop, content-language"),
         ("X-Hop", "1"),
+        ("Content-Language", "en"),
         ("Keep-Alive", "timeout=5"),
         ("TE", "trailers"),
         ("Trailer", "x-end"),
@@ -1221,6 +1280,7 @@ fn the_headers_of_one_connection_do_not_come_back_from_the_upstream() {
     assert_eq!(response.status, 200);
     for (name, value) in dropped {
         // The proxy writes a `Connection` of its own, which may join values on one line.
+        let value = value.split(',').next().unwrap();
         let kept = response.all(name).iter().any(|v| v.contains(value));
         assert!(!kept, "{name}: {:?}", response.all(name));
     }
