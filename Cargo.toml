@@ -39,6 +39,11 @@ serde_json = "1"
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
 tokio = { version = "=1.55.0", default-features = false }
 hex = "=0.4.3"
+# The proxy: a server that bounds and reads each request itself, and a client of one connection that
+# sends the target's bytes unchanged. Ranges, so that `Cargo.lock` keeps the versions it has.
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
+http-body-util = "0.1"
 
 # Request digests and MACs
 hmac = "0.12"

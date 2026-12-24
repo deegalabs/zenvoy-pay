@@ -185,6 +185,10 @@ const LIGHTWALLETD: &str = "crates/zcash-watch/src/lightwalletd.rs";
 
 /// The only files that may name something that opens a connection, and each use they make of it,
 /// which appears once.
+/// The merchant proxy's client of the facilitator, and of the merchant's own server.
+const PROXY_FACILITATOR: &str = "crates/merchant/src/serve/facilitator.rs";
+const PROXY_UPSTREAM: &str = "crates/merchant/src/serve/upstream.rs";
+
 const NETWORK_USES: &[(&str, &[&str])] = &[
     (
         LIGHTWALLETD,
@@ -216,6 +220,17 @@ const NETWORK_USES: &[(&str, &[&str])] = &[
             "rustls::crypto::aws_lc_rs::default_provider()",
         ],
     ),
+    (
+        PROXY_FACILITATOR,
+        &["use reqwest::{redirect, Client, Url};"],
+    ),
+    (
+        PROXY_UPSTREAM,
+        &[
+            "use tokio::net::TcpStream;",
+            "TcpStream::connect(self.address)",
+        ],
+    ),
 ];
 
 /// The direct dependencies of the crates, development ones aside. A new one is a new line here:
@@ -227,6 +242,9 @@ const DEPENDENCIES: &[&str] = &[
     "clap",
     "hex",
     "hmac",
+    "http_body_util",
+    "hyper",
+    "hyper_util",
     "merchant_client",
     "pay_core",
     "prost",
@@ -255,6 +273,8 @@ const DEPENDENCIES: &[&str] = &[
 /// The features of the dependencies whose features decide how a client connects or whom it trusts;
 /// `default` stands for the default ones.
 const FEATURES: &[(&str, &[&str])] = &[
+    ("hyper", &["client", "http1", "server"]),
+    ("hyper_util", &["tokio"]),
     ("reqwest", &["rustls-tls-webpki-roots-no-provider"]),
     ("rustix", &["default", "fs", "process"]),
     (
@@ -555,6 +575,27 @@ fn the_http_client_has_the_reviewed_settings() {
     ] {
         assert_eq!(changed_in_client(&format!("{src}\n{added}")), [found]);
     }
+}
+
+/// The builder of the proxy's client of the facilitator, as reviewed: a deadline, no redirect and
+/// no proxy. The address it takes is checked above it.
+const PROXY_CLIENT: &str = "Client::builder()
+            .timeout(deadline)
+            .redirect(redirect::Policy::none())
+            .no_proxy()
+            .build()";
+
+#[test]
+fn the_proxy_client_of_the_facilitator_has_the_reviewed_settings() {
+    let sources = common::product_sources();
+    let (_, src) = sources
+        .iter()
+        .find(|(path, _)| path == PROXY_FACILITATOR)
+        .unwrap();
+    assert_eq!(src.matches(PROXY_CLIENT).count(), 1);
+    // No other client is made.
+    assert_eq!(src.matches("Client::").count(), 1);
+    assert_eq!(src.matches("https_or_loopback_http(").count(), 1);
 }
 
 /// How often the source of the lightwalletd client has each text that decides whom it trusts, which

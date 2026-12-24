@@ -1,0 +1,526 @@
+//! `merchant serve`: a reverse proxy in front of the merchant's server. A request to a priced
+//! route reaches it only after the facilitator has answered `serve` for that very request.
+//!
+//! The request is read whole and held in one value, which is both digested and forwarded, so the
+//! upstream is given what was paid for. The client's framing is read and never passed on.
+
+mod config;
+mod facilitator;
+mod upstream;
+
+use std::convert::Infallible;
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::http::request::Parts;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode, Version};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use merchant_client::api::{self, Challenge, Nonce, VerifyAnswer};
+use merchant_client::{digest, mac};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+
+use self::config::{Config, Route};
+use self::facilitator::Facilitator;
+use self::upstream::Upstream;
+
+/// The most of a request's head that is read.
+const MAX_HEAD: usize = 16 * 1024;
+/// The most of a `PAYMENT-SIGNATURE` value that is decoded.
+const MAX_PROOF: usize = 4096;
+
+const PAYMENT_SIGNATURE: &str = "payment-signature";
+const PAYMENT_REQUIRED: &str = "payment-required";
+const PAYMENT_RESPONSE: &str = "payment-response";
+
+/// Headers of the client that are forwarded on every route.
+const FORWARDED: [HeaderName; 5] = [
+    header::ACCEPT,
+    header::ACCEPT_ENCODING,
+    header::ACCEPT_LANGUAGE,
+    header::CONTENT_TYPE,
+    header::USER_AGENT,
+];
+
+type Answer = Response<Full<Bytes>>;
+
+struct Proxy {
+    config: Config,
+    facilitator: Facilitator,
+    upstream: Upstream,
+    in_flight: Arc<Semaphore>,
+    /// The start of the current second and the invoice calls made in it.
+    invoices: Mutex<(Instant, u32)>,
+}
+
+/// A request as it arrived. It has no `Debug`: it holds what was bought.
+struct Received {
+    method: Method,
+    /// In the one spelling `digest::host` gives.
+    host: String,
+    /// The path and the query, as sent.
+    target: String,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+/// Serves until the process is stopped.
+pub fn run(config: &Path) -> Result<()> {
+    let config = config::load(config)?;
+    // The text of the file is cleared as soon as it is decoded.
+    let key = {
+        let secret = pay_core::secrets::load(&config.key_file).context("the API key file")?;
+        mac::Key::from_hex(secret.expose()).context("the API key file")?
+    };
+    let facilitator = Facilitator::new(
+        &config.facilitator,
+        config.key_id.clone(),
+        key,
+        config.facilitator_timeout,
+    )?;
+    let upstream = Upstream::new(&config.upstream, config.upstream_timeout)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("the runtime")?;
+    let proxy = Arc::new(Proxy {
+        in_flight: Arc::new(Semaphore::new(config.max_in_flight)),
+        invoices: Mutex::new((Instant::now(), 0)),
+        config,
+        facilitator,
+        upstream,
+    });
+    runtime.block_on(accept(proxy))
+}
+
+async fn accept(proxy: Arc<Proxy>) -> Result<()> {
+    let listener = TcpListener::bind(proxy.config.listen)
+        .await
+        .context("cannot listen")?;
+    let address = listener.local_addr().context("cannot listen")?;
+    writeln!(std::io::stdout(), "listening on {address}").context("cannot write")?;
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            // Out of file handles, or a connection that ended while it waited.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let proxy = proxy.clone();
+        tokio::spawn(async move {
+            let header_timeout = proxy.config.header_timeout;
+            let service = service_fn(move |request| {
+                let proxy = proxy.clone();
+                async move { Ok::<_, Infallible>(proxy.handle(request).await) }
+            });
+            // What goes wrong on a client's connection is the client's to see.
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_timeout)
+                .max_buf_size(MAX_HEAD)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+
+/// What a log line says of a request: the route as configured, never what a client sent.
+#[derive(Clone, Copy)]
+struct Line {
+    route: Option<usize>,
+    started: Instant,
+}
+
+impl Proxy {
+    async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Answer {
+        let mut line = Line {
+            route: None,
+            started: Instant::now(),
+        };
+        // Held until the answer is made, by the forward too when the client has left.
+        let Ok(permit) = self.in_flight.clone().try_acquire_owned() else {
+            return self.finish(
+                line,
+                text(StatusCode::SERVICE_UNAVAILABLE, "too many requests\n"),
+            );
+        };
+        let (head, body) = request.into_parts();
+        let (host, target) = match self.front(&head) {
+            Ok(front) => front,
+            Err(status) => return self.finish(line, text(status, "the request is refused\n")),
+        };
+        let path = head.uri.path();
+        let Some(index) = route(&self.config.routes, head.method.as_str(), path) else {
+            return self.finish(line, text(StatusCode::NOT_FOUND, "no such route\n"));
+        };
+        line.route = Some(index);
+        let route = &self.config.routes[index];
+        let body = match self.read(body, route.max_body_bytes).await {
+            Ok(body) => body,
+            Err(status) => return self.finish(line, text(status, "the body is refused\n")),
+        };
+        let received = Received {
+            method: head.method,
+            host,
+            target,
+            headers: head.headers,
+            body,
+        };
+        let Ok(request_digest) = digest(&received, route.body_in_digest) else {
+            return self.finish(
+                line,
+                text(StatusCode::BAD_REQUEST, "the request is refused\n"),
+            );
+        };
+        if !received.headers.contains_key(PAYMENT_SIGNATURE) {
+            let answer = self.invoice(route, request_digest).await;
+            return self.finish(line, answer);
+        }
+        let Some((nonce, txid)) = proof(&received.headers) else {
+            return self.finish(line, refusal("invalid-payload"));
+        };
+        let verify = api::VerifyRequest {
+            nonce,
+            txid,
+            request_digest,
+        };
+        // A task of its own: once the facilitator says `serve`, the payment is spent, and a
+        // client that leaves must not stop the forward.
+        let proxy = self.clone();
+        let paid = tokio::spawn(async move {
+            let _permit = permit;
+            let route = &proxy.config.routes[index];
+            let answer = proxy.paid(route, received, &verify).await;
+            proxy.finish(line, answer)
+        });
+        match paid.await {
+            Ok(answer) => answer,
+            Err(_) => self.finish(line, unchecked()),
+        }
+    }
+
+    /// Marks an answer of the proxy's own or of the upstream, and logs it.
+    fn finish(&self, line: Line, mut answer: Answer) -> Answer {
+        let no_store = HeaderValue::from_static("no-store");
+        answer.headers_mut().insert(header::CACHE_CONTROL, no_store);
+        let route = line.route.map(|i| &self.config.routes[i]);
+        let method = route.map_or("-", |r| r.method.as_str());
+        let number = line.route.map_or("-".to_owned(), |i| (i + 1).to_string());
+        let status = answer.status().as_u16();
+        let millis = line.started.elapsed().as_millis();
+        // A log that cannot be written stops no request.
+        let _ = writeln!(
+            std::io::stderr(),
+            "{method} route={number} status={status} {millis}ms"
+        );
+        answer
+    }
+
+    /// The host and the target of a request whose form is one the proxy takes. Nothing of the
+    /// body has been read.
+    fn front(&self, head: &Parts) -> Result<(String, String), StatusCode> {
+        let bad = StatusCode::BAD_REQUEST;
+        if head.version != Version::HTTP_11 || head.headers.contains_key(header::UPGRADE) {
+            return Err(bad);
+        }
+        // A path and a query alone: an absolute target names a host beside `Host`.
+        if head.uri.scheme().is_some() || head.uri.authority().is_some() {
+            return Err(bad);
+        }
+        let target = head.uri.path_and_query().ok_or(bad)?.as_str();
+        let mut hosts = head.headers.get_all(header::HOST).iter();
+        let (Some(host), None) = (hosts.next(), hosts.next()) else {
+            return Err(bad);
+        };
+        let host = digest::host(host.to_str().map_err(|_| bad)?).map_err(|_| bad)?;
+        if !self.config.allowed_hosts.contains(&host) {
+            return Err(StatusCode::MISDIRECTED_REQUEST);
+        }
+        let request = digest::Request {
+            method: head.method.as_str(),
+            host: &host,
+            target: target.as_bytes(),
+            body: digest::Body::NotPart,
+        };
+        if !target.starts_with('/') || digest::of(&request).is_err() {
+            return Err(bad);
+        }
+        if !plain_path(head.uri.path()) {
+            return Err(bad);
+        }
+        Ok((host, target.to_owned()))
+    }
+
+    /// The whole body, up to the limit of the route.
+    async fn read(&self, body: Incoming, limit: usize) -> Result<Bytes, StatusCode> {
+        let read = Limited::new(body, limit).collect();
+        match tokio::time::timeout(self.config.body_timeout, read).await {
+            Ok(Ok(body)) => Ok(body.to_bytes()),
+            Ok(Err(e)) if e.is::<LengthLimitError>() => Err(StatusCode::PAYLOAD_TOO_LARGE),
+            Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
+            Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+        }
+    }
+
+    /// Whether one more invoice may be asked for in this second.
+    fn may_invoice(&self) -> bool {
+        let mut window = self.invoices.lock().unwrap_or_else(PoisonError::into_inner);
+        if window.0.elapsed() >= Duration::from_secs(1) {
+            *window = (Instant::now(), 0);
+        }
+        let may = window.1 < self.config.max_invoices_per_second;
+        window.1 = window.1.saturating_add(1);
+        may
+    }
+
+    async fn invoice(&self, route: &Route, request_digest: String) -> Answer {
+        let none = || {
+            text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no invoice could be made\n",
+            )
+        };
+        if !self.may_invoice() {
+            return none();
+        }
+        let request = api::InvoiceRequest {
+            request_digest,
+            amount: route.amount_zat.to_string(),
+        };
+        let call = self.facilitator.call(api::INVOICES, &request);
+        match call.await {
+            Ok(api::InvoiceAnswer { challenge: c, .. }) => challenge(None, Some(c)),
+            Err(_) => none(),
+        }
+    }
+
+    /// Asks whether the payment serves this request, and forwards it only on `serve`.
+    async fn paid(&self, route: &Route, received: Received, verify: &api::VerifyRequest) -> Answer {
+        match self.facilitator.call(api::VERIFY, verify).await {
+            Ok(VerifyAnswer::Serve { txid, network }) => {
+                let mut answer = forward(&self.upstream, route, received).await;
+                let paid = Settlement {
+                    success: true,
+                    txid: &txid,
+                    network: &network,
+                };
+                if let Some(value) = encoded(&paid) {
+                    answer.headers_mut().insert(PAYMENT_RESPONSE, value);
+                }
+                answer
+            }
+            Ok(VerifyAnswer::NotYet { challenge: c }) => challenge(None, Some(c)),
+            Ok(VerifyAnswer::AlreadyServed) => refusal("payment-replayed"),
+            Ok(VerifyAnswer::Refused { .. }) => refusal("invalid-payload"),
+            Ok(VerifyAnswer::Unknown) | Err(_) => unchecked(),
+        }
+    }
+}
+
+/// The route of exactly this method and path.
+fn route(routes: &[Route], method: &str, path: &str) -> Option<usize> {
+    routes
+        .iter()
+        .position(|r| r.method == method && r.path == path)
+}
+
+/// Whether a path reads one way only. A server that resolves `..`, merges `//`, drops a last `/`,
+/// reads `\` as `/` or decodes `%2F` would take another path for another route.
+fn plain_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let coded = ["%2e", "%2f", "%5c"].iter().any(|c| lower.contains(c));
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let segment = |s: &str| !s.is_empty() && s != "." && s != "..";
+    !coded && !path.contains('\\') && (rest.is_empty() || rest.split('/').all(segment))
+}
+
+/// The request digest of what arrived, in hex.
+fn digest(received: &Received, body_in_digest: bool) -> Result<String, merchant_client::Error> {
+    let body = if body_in_digest {
+        digest::Body::Bytes(&received.body)
+    } else {
+        digest::Body::NotPart
+    };
+    let request = digest::Request {
+        method: received.method.as_str(),
+        host: &received.host,
+        target: received.target.as_bytes(),
+        body,
+    };
+    Ok(hex::encode(digest::of(&request)?))
+}
+
+/// The nonce and the transaction id of the one proof a request carries.
+fn proof(headers: &HeaderMap) -> Option<(Nonce, Option<String>)> {
+    #[derive(Deserialize)]
+    struct Proof {
+        accepted: Accepted,
+        #[serde(default)]
+        payload: Payload,
+    }
+    #[derive(Deserialize)]
+    struct Accepted {
+        extra: Extra,
+    }
+    #[derive(Deserialize)]
+    struct Extra {
+        #[serde(rename = "memoBinding")]
+        memo_binding: Binding,
+    }
+    #[derive(Deserialize)]
+    struct Binding {
+        nonce: Nonce,
+    }
+    #[derive(Deserialize, Default)]
+    struct Payload {
+        #[serde(default)]
+        txid: Option<String>,
+    }
+
+    let mut values = headers.get_all(PAYMENT_SIGNATURE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    if value.len() > MAX_PROOF {
+        return None;
+    }
+    let json = STANDARD.decode(value.as_bytes()).ok()?;
+    let proof: Proof = serde_json::from_slice(&json).ok()?;
+    Some((proof.accepted.extra.memo_binding.nonce, proof.payload.txid))
+}
+
+/// A 402: the x402 envelope in `PAYMENT-REQUIRED`, with the facilitator's option as it gave it.
+fn challenge(error: Option<&str>, option: Option<Challenge>) -> Answer {
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "x402Version")]
+        version: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<&'a str>,
+        accepts: Vec<Challenge>,
+    }
+    let envelope = Envelope {
+        version: 2,
+        error,
+        accepts: option.into_iter().collect(),
+    };
+    let Some(value) = encoded(&envelope) else {
+        return unchecked();
+    };
+    let mut answer = Response::new(Full::default());
+    *answer.status_mut() = StatusCode::PAYMENT_REQUIRED;
+    answer.headers_mut().insert(PAYMENT_REQUIRED, value);
+    answer
+}
+
+/// A 402 that offers nothing to pay.
+fn refusal(error: &str) -> Answer {
+    challenge(Some(error), None)
+}
+
+/// The answer when a payment could not be checked: nothing is known of it, and nothing is served.
+fn unchecked() -> Answer {
+    let why = "the payment could not be checked\n";
+    text(StatusCode::SERVICE_UNAVAILABLE, why)
+}
+
+/// What `PAYMENT-RESPONSE` holds.
+#[derive(Serialize)]
+struct Settlement<'a> {
+    success: bool,
+    txid: &'a str,
+    network: &'a str,
+}
+
+/// A header value holding JSON in base64.
+fn encoded(value: &impl Serialize) -> Option<HeaderValue> {
+    let json = serde_json::to_vec(value).ok()?;
+    HeaderValue::from_str(&STANDARD.encode(json)).ok()
+}
+
+fn text(status: StatusCode, body: &'static str) -> Answer {
+    let mut answer = Response::new(Full::new(Bytes::from_static(body.as_bytes())));
+    *answer.status_mut() = status;
+    answer
+}
+
+/// The names a message's `Connection` header lists: they are for that connection alone.
+fn listed(headers: &HeaderMap) -> Vec<String> {
+    let values = headers.get_all(header::CONNECTION).iter();
+    let names = values.filter_map(|v| v.to_str().ok());
+    names
+        .flat_map(|v| v.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect()
+}
+
+/// Sends the request that was digested to the upstream and gives its answer.
+async fn forward(upstream: &Upstream, route: &Route, received: Received) -> Answer {
+    let failed = || text(StatusCode::BAD_GATEWAY, "the shop did not answer\n");
+    let dropped = listed(&received.headers);
+    let head = received.method == Method::HEAD;
+    let length = received.body.len();
+    let mut request = Request::new(Full::new(received.body));
+    *request.method_mut() = received.method;
+    let (Ok(target), Ok(host)) = (received.target.parse(), received.host.parse()) else {
+        return failed();
+    };
+    *request.uri_mut() = target;
+    let headers = request.headers_mut();
+    headers.insert(header::HOST, host);
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    for name in FORWARDED.iter().chain(&route.forward_headers) {
+        if dropped.iter().any(|d| d == name.as_str()) {
+            continue;
+        }
+        // A name listed twice is forwarded once.
+        if headers.contains_key(name) {
+            continue;
+        }
+        for value in received.headers.get_all(name) {
+            headers.append(name, value.clone());
+        }
+    }
+
+    let Some(response) = upstream.send(request).await else {
+        return failed();
+    };
+    let (mut parts, body) = response.into_parts();
+    if parts.status == StatusCode::SWITCHING_PROTOCOLS {
+        return failed();
+    }
+    let dropped = listed(&parts.headers);
+    let gone: Vec<HeaderName> = parts
+        .headers
+        .keys()
+        .filter(|name| {
+            let name = name.as_str();
+            dropped.iter().any(|d| d == name)
+                || name.starts_with("payment-")
+                || name.starts_with("proxy-")
+                || ["connection", "keep-alive", "te", "trailer", "upgrade"].contains(&name)
+                || name == "transfer-encoding"
+                // A HEAD answer has no body to count: its length is the upstream's to say.
+                || (name == "content-length" && !head)
+        })
+        .cloned()
+        .collect();
+    for name in gone {
+        parts.headers.remove(name);
+    }
+    let mut answer = Response::new(Full::new(body));
+    *answer.status_mut() = parts.status;
+    *answer.headers_mut() = parts.headers;
+    answer
+}

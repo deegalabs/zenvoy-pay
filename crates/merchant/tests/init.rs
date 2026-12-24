@@ -408,7 +408,10 @@ fn a_key_before_init_is_not_printed() {
                 text(&out)
             );
         } else {
-            refused(&out, "the command must be init; nothing was written");
+            refused(
+                &out,
+                "the command must be init or serve; nothing was written",
+            );
         }
         holds_no_key(&text(&out));
         assert!(!f.key.exists() && !f.config.exists());

@@ -13,7 +13,7 @@ use pay_core::params::TESTNET;
 const OWNERS: &[&str] = &["facilitator", "contract", "merchant proxy"];
 const RULES: &[&str] = &[
     "V0", "V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "S1", "S2", "S3", "S4", "S5", "F1", "F2",
-    "F3", "F4", "F5", "F6", "F7", "F8",
+    "F3", "F4", "F5", "F6", "F7", "F8", "F9",
 ];
 
 /// Names of the tests in a Rust source that run. Comments and ignored tests do not count.
