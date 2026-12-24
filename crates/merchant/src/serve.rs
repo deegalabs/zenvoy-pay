@@ -306,13 +306,16 @@ struct Line {
     why: Option<Why>,
 }
 
-/// The answer of the task that checks and forwards, which has logged it. `Err` is what to answer
-/// and to log for a task that ended without one.
-async fn ended(paid: JoinHandle<Answer>, line: Line) -> Result<Answer, (Answer, Line)> {
-    paid.await.map_err(|_| {
-        let why = Some(Why::PaidTaskFailed);
-        (unchecked(), Line { why, ..line })
-    })
+/// The answer of the task that checks and forwards, which has logged it. For a task that ended
+/// without one, the answer to give and the line still to be logged.
+async fn ended(paid: JoinHandle<Answer>, line: Line) -> (Answer, Option<Line>) {
+    match paid.await {
+        Ok(answer) => (answer, None),
+        Err(_) => {
+            let why = Some(Why::PaidTaskFailed);
+            (unchecked(), Some(Line { why, ..line }))
+        }
+    }
 }
 
 impl Proxy {
@@ -384,8 +387,8 @@ impl Proxy {
             proxy.finish(Line { why, ..line }, answer)
         });
         match ended(paid, line).await {
-            Ok(answer) => answer,
-            Err((answer, line)) => self.finish(line, answer),
+            (answer, None) => answer,
+            (answer, Some(line)) => self.finish(line, answer),
         }
     }
 
@@ -782,8 +785,8 @@ mod tests {
             paid.abort();
             ended(paid, line).await
         });
-        let Err((answer, line)) = ending else {
-            panic!("there was no answer to give");
+        let (answer, Some(line)) = ending else {
+            panic!("there was nothing to log");
         };
         assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(line.route, Some(0));
