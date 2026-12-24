@@ -54,7 +54,8 @@ pub enum SyncCause {
     /// Another chain, or a server that is behind. The wallet keeps what it holds.
     #[error("the tip of the server is block {tip}, below block {scanned} the wallet scanned")]
     TipBelow { tip: u32, scanned: u32 },
-    /// A new wallet file scans the other chain; this one cannot be taken back to it.
+    /// A new wallet file scans the other chain; this one cannot be taken back to it. A wallet that
+    /// holds fewer blocks ends here too when all of them were replaced, however few they are.
     #[error("no block of the {MAX_REWIND} below block {scanned} is on the chain of the server")]
     DeepReorg { scanned: u32 },
     /// The thread that had the wallet ended in a panic. The wallet is opened again from its file.

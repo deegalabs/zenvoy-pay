@@ -78,18 +78,29 @@ answer and changes nothing. A server whose tip is below the wallet is reported a
 
 These errors stop a wallet, which is left as it is:
 
-- `DeepReorg`: none of the 99 blocks is common;
+- `DeepReorg`: none of the 99 blocks below the last one is common, or none of those the wallet holds when they are
+  fewer. A reorganisation that reaches the first block the wallet scanned ends here however short it is;
 - `Rewind`: the library cannot go back to the common block any more;
 - `NoteTree`: the note trees at the last block are others than the wallet holds, under the same hash;
 - `FirstState`: the first state has other note tree sizes than the birthday;
+- `Repeated`: a block has a transaction the wallet lists at another height;
+- `Conflict`: the wallet database refused the scan, because the blocks do not agree with what it keeps already, for
+  example a note it holds that comes under another transaction id. It keeps the notes of blocks that were taken back
+  too;
 - `HashDifference` or `Rewind`, when an account was imported below blocks that were replaced since.
 
 When one of them comes again with an answer that is known to be good, the way out is the same for all: a new wallet
 file, with the accounts imported again, as in "Scanning again".
 
+One more thing stops a wallet, and a new wallet file does not help: a block whose message is above 1 MiB. Its height
+stays `Unavailable` from that server whatever the size of the step, and the wallet stays below it. The limit has
+room for a full block from a server that leaves out the transactions without a shielded part, which the client
+expects when it names no pool. The way out is a server that does.
+
 When the answer with the blocks is over a limit or late, `SyncError::wants_fewer` says so and `next_size` gives the
 size for the next step: half, down to one block, and twice as many again after a scan. The search for the common
-block does not use that size: it makes its own questions smaller, down to one hash.
+block does not use that size: it makes its own questions smaller, down to one hash. One step asks at most 107
+questions. The client bounds the time of each; a limit for the whole step is the caller's.
 
 ## The birthday of an account
 

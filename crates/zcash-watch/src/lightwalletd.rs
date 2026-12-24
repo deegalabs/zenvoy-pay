@@ -27,9 +27,12 @@ use crate::source::{found, tip_height, ChainSource, Found, SourceError, TXID_BYT
 /// further: the deadline would end the call anyway, and the list is held in memory.
 const MAX_MEMPOOL: usize = 100_000;
 
-/// The most bytes of one message with a compact block: 1 MiB. A full block of 2 MB is well below
-/// it: a shielded input or output takes less than a fifth of its bytes in compact form. The other
-/// answers keep the limit of the library, since a transaction can have 2 MB.
+/// The most bytes of one message with a compact block: 1 MiB. It rests on a server that leaves out
+/// the transactions without a shielded part when no pool is named: a shielded input or output takes
+/// less than a fifth of its bytes in compact form, so a full block of 2 MB is below the limit then.
+/// From a server that lists every transaction a full block can be above it, and the blocks of that
+/// height are [`SourceError::Unavailable`] for every size of a step. The other answers keep the
+/// limit of the library, since a transaction can have 2 MB.
 const MAX_BLOCK_MESSAGE: usize = 1024 * 1024;
 
 /// The most transactions of one block. A block of 2 MB has room for fewer: the smallest
@@ -1178,6 +1181,9 @@ mod tests {
             let (server, _) = answering(script, SOON).await;
             let blocks = server.blocks(at.clone()).await;
             assert_eq!(blocks.is_ok(), read, "{bytes}: {:?}", blocks.err());
+            if let Err(error) = blocks {
+                assert_eq!(error, SourceError::Unavailable);
+            }
             let hashes = server.hashes(at.clone()).await;
             assert_eq!(hashes.is_ok(), read, "{bytes}: {hashes:?}");
         }
