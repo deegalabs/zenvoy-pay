@@ -18,7 +18,7 @@ use zcash_watch::{SourceError, TXID_BYTES};
 use super::*;
 use crate::invoice::{Applied, ApplyError, ReadError};
 use crate::verify::{check_digest, load_invoice, serve_once, Loaded, Reading, ReadingNumber};
-use crate::watch::{agrees, covers, heights, store_reports};
+use crate::watch::{agrees, covers, store_reports};
 
 /// The one answer for a caller that has no valid nonce for its request, whatever it lacks.
 const NO_VALID_NONCE: VerifyAnswer = VerifyAnswer::Refused {
@@ -241,9 +241,8 @@ impl Look {
     ) -> Result<Applied, Stop> {
         let nonce = &self.loaded.invoice.nonce;
         // A place that the wallet does not agree with is no answer, as for the watcher.
-        let (scanned, _) = heights(tx)?;
         let agreed = |reading: &Reading| -> Result<bool, DbError> {
-            let agrees = agrees(tx, &reading.txid, None, scanned, reading.place)?;
+            let agrees = agrees(tx, &reading.txid, reading.place)?;
             if !agrees {
                 not_read("other place");
             }

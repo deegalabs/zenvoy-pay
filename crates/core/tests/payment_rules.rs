@@ -26,6 +26,8 @@ const ONCE: &[(&str, &[&str])] = &[
     ("INTOreported", &[WATCH]),
     ("INTOdetection", &[WATCH]),
     ("DELETEFROMdetection", &[WATCH]),
+    ("INTOlisted", &[WATCH]),
+    ("DELETEFROMlisted", &[WATCH]),
     ("UPDATEscanSETscanned_height", &[WATCH]),
 ];
 

@@ -156,26 +156,29 @@ impl Shop {
     }
 
     /// A transaction that pays the invoice of the first merchant, at this place of the chain.
-    fn paid(&self, invoice: &Invoice, value_zat: u64, place: Place) -> TestTransaction {
+    fn paid(&mut self, invoice: &Invoice, value_zat: u64, place: Place) -> TestTransaction {
         let transaction = pay(invoice, value_zat);
         self.place(&transaction, place);
         transaction
     }
 
-    /// The chain has the transaction at this place, and the watcher found it there when that is a
-    /// block.
-    fn place(&self, transaction: &TestTransaction, place: Place) {
+    /// The chain has the transaction at this place, and the wallet lists it when that is a block.
+    ///
+    /// The watcher wrote down what the wallet lists and is still to read it: its step is cut there.
+    fn place(&mut self, transaction: &TestTransaction, place: Place) {
         self.chain.place(transaction, place);
         if let Place::Mined(height) = place {
-            let sql = "INSERT INTO detection (txid, height, every_account) VALUES (?1, ?2, 1) \
-                ON CONFLICT (txid) DO UPDATE SET height = excluded.height";
-            let found = (transaction.txid, height);
-            self.raw().execute(sql, found).unwrap();
+            let sql = "SELECT scanned_height FROM scan";
+            let scanned = self.raw().query_row(sql, [], |row| row.get(0)).unwrap();
+            self.world.scan(scanned);
+            self.world.list(transaction, height);
+            let first = self.world.said.listed[0].txid;
+            wait(self.world.cut_step(first));
         }
     }
 
     /// Stores `count` payments of the least amount.
-    fn stored(&self, invoice: &Invoice, count: usize) {
+    fn stored(&mut self, invoice: &Invoice, count: usize) {
         let sql = "INSERT INTO payment (invoice_id, txid, value_zat, place, seen_mined, \
             first_seen_decided, reading, tried) VALUES (?1, ?2, 1, 'mempool', 0, ?3, 1, 1)";
         let id = self.world.id(invoice);
@@ -226,7 +229,8 @@ impl Shop {
             UNION ALL SELECT 'payment ' || id || invoice_id || hex(txid) || place || value_zat \
             FROM payment \
             UNION ALL SELECT 'reported ' || id FROM reported \
-            UNION ALL SELECT 'detection ' || hex(txid) FROM detection ORDER BY 1",
+            UNION ALL SELECT 'detection ' || hex(txid) FROM detection \
+            UNION ALL SELECT 'listed ' || hex(txid) || height FROM listed ORDER BY 1",
         )
     }
 
@@ -236,6 +240,11 @@ impl Shop {
         let served = served.query_row(sql, [&invoice.nonce], |row| row.get(0));
         served.unwrap()
     }
+}
+
+fn wait<T>(work: impl std::future::Future<Output = T>) -> T {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_all().build().unwrap().block_on(work)
 }
 
 /// The states from `from` to `to`, by the shortest way that the rules allow.
@@ -507,6 +516,53 @@ fn a_place_that_the_wallet_does_not_agree_with_changes_nothing() {
     shop.chain.place(&found, Place::Mined(HEIGHT + 2));
     assert_eq!(shop.verify(&other, Some(&found)), serves(&found));
     assert_eq!(shop.world.state(&other), State::Confirmed);
+}
+
+#[test]
+fn a_payment_the_wallet_lists_is_served_before_the_watcher_has_read_it() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let payment = pay(&invoice, AMOUNT);
+    shop.world.mine(&payment, HEIGHT + 1);
+    shop.world.scan(HEIGHT + 1);
+    // The source has no answer for the watcher, and has one for the call.
+    let nothing = Err(SourceError::Unavailable);
+    shop.world.source.answer(payment.txid, nothing);
+    for _ in 0..2 {
+        let outcome = wait(shop.world.step()).unwrap();
+        assert_eq!((outcome.applied, outcome.left.len()), (0, 1));
+    }
+    assert!(shop.world.payments().is_empty());
+    shop.chain.place(&payment, Place::Mined(HEIGHT + 1));
+    assert_eq!(shop.verify(&invoice, Some(&payment)), serves(&payment));
+}
+
+#[test]
+fn a_payment_the_wallet_lists_in_another_block_now_keeps_its_invoice_where_it_is() {
+    let mut shop = shop();
+    let deep = |mined| mined + TESTNET.zcash.confirmations - 1;
+    let [moved, other] = [1; 2].map(|n| shop.issue(n));
+    let payments = [&moved, &other].map(|invoice| pay(invoice, AMOUNT));
+    for payment in &payments {
+        shop.world.mine(payment, HEIGHT + 1);
+    }
+    wait(shop.world.step_at(deep(HEIGHT + 1)));
+    for payment in &payments {
+        shop.world.mine(payment, HEIGHT + 2);
+    }
+    shop.world.scan(deep(HEIGHT + 2));
+    // The step has written what the wallet lists, and waits for the first transaction.
+    wait(shop.world.cut_step(payments[0].txid));
+    let states = |shop: &Shop| [&moved, &other].map(|invoice| shop.world.state(invoice));
+    assert_eq!(states(&shop), [State::Confirmed; 2]);
+
+    shop.chain.place(&payments[0], Place::Mined(HEIGHT + 2));
+    assert_eq!(shop.verify(&moved, None), serves(&payments[0]));
+    assert_eq!(states(&shop), [State::Confirmed; 2]);
+    // The block it was in before is not its place any more.
+    shop.chain.place(&payments[1], Place::Mined(HEIGHT + 1));
+    assert_eq!(result(&shop.verify(&other, None)), "not-yet");
+    assert!(!shop.is_served(&other));
 }
 
 #[test]

@@ -16,7 +16,7 @@
 //! when the step stops there. That a payment is in another block now, or in none, is seen only when it
 //! is read.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
@@ -238,7 +238,6 @@ pub async fn step<S: ChainSource + Sync>(
         source,
         seen,
         round,
-        listed: seen.listed.iter().map(|d| (d.txid, d.height)).collect(),
         fresh: HashSet::new(),
         outcome: Outcome {
             scanned: seen.scanned,
@@ -263,7 +262,6 @@ struct Step<'a, S> {
     source: &'a S,
     seen: &'a Seen,
     round: Round,
-    listed: HashMap<[u8; TXID_BYTES], u32>,
     /// The payments this step has read and stored already: the row id of the invoice, and the
     /// transaction. One transaction can pay an invoice whose account the wallet does not have.
     fresh: HashSet<(i64, [u8; TXID_BYTES])>,
@@ -340,7 +338,11 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         let asked = self.source.transaction(&item.txid);
         let found = self.round.ask(asked).await?;
         let found = found.map_err(ReadError::from)?;
-        if !self.agrees(&item.txid, invoice::place_in(found.as_ref()))? {
+        if !agrees(
+            self.db.conn(),
+            &item.txid,
+            invoice::place_in(found.as_ref()),
+        )? {
             return Err(Why::OtherPlace.into());
         }
         let mut readings = Vec::new();
@@ -460,14 +462,14 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     fn write_scan(&mut self, decided: Option<u32>) -> Result<(), StepError> {
         let (scanned, tip) = (self.outcome.scanned, self.outcome.tip);
         let (params, now_ms) = (self.params, self.round.now_ms);
-        let (cursor, listed) = (self.seen.cursor, &self.listed);
+        let seen = self.seen;
         self.db.write(|tx| {
             tx.execute(
                 "UPDATE scan SET scanned_height = ?1, decided_height = ?2, tip = ?3, \
                 tip_read_at_ms = ?4",
                 params![scanned, decided, tip, now_ms],
             )?;
-            forget_unlisted(tx, cursor, listed)?;
+            store_list(tx, seen)?;
             invoice::step_back_all(tx, params)?;
             Ok::<_, StepError>(())
         })?;
@@ -568,32 +570,28 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         let (accounts, tip) = (&self.seen.accounts, self.outcome.tip);
         let asked = invoice::read(self.source, accounts, account, txid, number, tip);
         let reading = self.round.ask(asked).await??;
-        if !self.agrees(txid, reading.place)? {
+        if !agrees(self.db.conn(), txid, reading.place)? {
             return Err(Why::OtherPlace.into());
         }
         Ok(reading)
-    }
-
-    fn agrees(&self, txid: &[u8; TXID_BYTES], place: Place) -> Result<bool, DbError> {
-        let listed = self.listed.get(txid).copied();
-        agrees(self.db.conn(), txid, listed, self.seen.scanned, place)
     }
 }
 
 /// Whether the wallet can be right when the transaction is in this place. One that it lists is in the
 /// block it was found in and nowhere else. One that it does not list is in no block it scanned, or in
-/// one below the list, where no reorganisation moves it: then it has a mark ([`forget_unlisted`]) and
+/// one below the list, where no reorganisation moves it: then it has a mark ([`store_list`]) and
 /// is in that block and nowhere else.
 ///
-/// `listed` is the block of the wallet's list, for a caller that has the list. The mark says it to one
-/// that has not, once the watcher applied the transaction.
+/// The list and the scanned height are those of the last step, stored together. So this says the same
+/// to a step and to a call, whatever the watcher could read of the transaction.
 pub(crate) fn agrees(
     conn: &Connection,
     txid: &[u8; TXID_BYTES],
-    listed: Option<u32>,
-    scanned: Option<u32>,
     place: Place,
 ) -> Result<bool, DbError> {
+    let (scanned, _) = heights(conn)?;
+    let sql = "SELECT height FROM listed WHERE txid = ?1";
+    let listed: Option<u32> = conn.query_row(sql, [txid], |row| row.get(0)).optional()?;
     let known = match listed {
         Some(height) => Some(height),
         None => handled(conn, txid)?.map(|(height, _)| height),
@@ -742,19 +740,17 @@ fn handled(conn: &Connection, txid: &[u8; TXID_BYTES]) -> Result<Option<(u32, bo
     Ok(conn.query_row(sql, [txid], read).optional()?)
 }
 
-/// Removes the mark of each transaction that would be on the wallet's list if it were still in a
-/// block. A mark that stays then says in which block below the list its transaction is.
-fn forget_unlisted(
-    tx: &Transaction<'_>,
-    cursor: u32,
-    listed: &HashMap<[u8; TXID_BYTES], u32>,
-) -> Result<(), DbError> {
-    let mut marks = tx.prepare("SELECT txid FROM detection WHERE height > ?1")?;
-    let marks = marks.query_map([cursor], |row| row.get(0))?;
-    let marks: Vec<[u8; TXID_BYTES]> = marks.collect::<Result<_, _>>()?;
-    for txid in marks.iter().filter(|txid| !listed.contains_key(*txid)) {
-        tx.execute("DELETE FROM detection WHERE txid = ?1", [txid])?;
+/// Puts the wallet's list in the place of the one before, and removes the mark of each transaction
+/// that would be on it if it were still in a block. A mark that stays then says in which block below
+/// the list its transaction is.
+fn store_list(tx: &Transaction<'_>, seen: &Seen) -> Result<(), DbError> {
+    tx.execute("DELETE FROM listed", [])?;
+    let mut insert = tx.prepare("INSERT OR REPLACE INTO listed (txid, height) VALUES (?1, ?2)")?;
+    for item in &seen.listed {
+        insert.execute(params![item.txid, item.height])?;
     }
+    let sql = "DELETE FROM detection WHERE height > ?1 AND txid NOT IN (SELECT txid FROM listed)";
+    tx.execute(sql, [seen.cursor])?;
     Ok(())
 }
 
