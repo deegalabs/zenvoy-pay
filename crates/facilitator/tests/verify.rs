@@ -882,8 +882,6 @@ fn a_stored_payment_is_read_again_before_it_serves() {
     shop.place(&first, Place::Mined(HEIGHT + 2));
     let second = shop.paid(&invoice, AMOUNT, Place::Mined(HEIGHT + 2));
     assert_eq!(shop.verify(&invoice, Some(&second)), serves(&first));
-    // What there is to tell the operator is for the watcher to tell.
-    assert!(shop.world.reported().is_empty());
 }
 
 #[test]
@@ -1032,6 +1030,51 @@ fn a_named_transaction_that_one_limit_refuses_takes_nothing_from_the_other() {
     let asked = [&a, &a, &a, &a, &b, &b, &c, &d].map(|i| named(&shop, i));
     // The last half is for invoices for which nothing was read yet.
     assert_eq!(asked, [1, 1, 0, 0, 1, 0, 1, 0]);
+}
+
+#[test]
+fn the_operator_is_told_once_when_a_call_finds_the_last_payment_an_invoice_holds() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    for n in 1..=16 {
+        assert!(shop.world.reported().is_empty(), "at {n}");
+        let payment = shop.paid(&invoice, 1, Place::Mempool);
+        assert_eq!(result(&shop.verify(&invoice, Some(&payment))), "not-yet");
+    }
+    let told = ["bound_reached transaction -1 1 1"];
+    assert_eq!(shop.world.reported(), told);
+    assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
+    assert_eq!(shop.world.reported(), told);
+}
+
+#[test]
+fn why_a_transaction_was_not_read_is_logged_without_naming_it() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let found = |bytes: &[u8], place| {
+        let bytes = bytes.to_vec();
+        Ok(Some(Found { bytes, place }))
+    };
+    let named: [TestTransaction; 6] = std::array::from_fn(|_| pay(&invoice, AMOUNT));
+    let answers = [
+        (Err(SourceError::Unavailable), "source unavailable"),
+        (Err(SourceError::Deadline), "no answer in time"),
+        (Err(SourceError::TooMuch), "answer too large"),
+        (Err(SourceError::Answer("height")), "answer not possible"),
+        (found(&named[0].bytes, Place::Mempool), "other bytes"),
+        (found(&named[5].bytes, Place::Mined(HEIGHT)), "other place"),
+    ];
+    for (payment, (answer, cause)) in named.iter().zip(answers) {
+        shop.chain.answer(payment.txid, answer);
+        assert_eq!(result(&shop.verify(&invoice, Some(payment))), "not-yet");
+        let log = LOG.lock().unwrap().clone();
+        assert!(log.contains(&format!("cause=\"{cause}\"")), "{cause}");
+    }
+    let log = LOG.lock().unwrap().clone();
+    for payment in &named {
+        let stored: String = payment.txid.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!log.contains(&stored) && !log.contains(&shown(payment)));
+    }
 }
 
 #[test]

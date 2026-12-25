@@ -692,7 +692,9 @@ impl Row {
     }
 }
 
-fn store_reports(
+/// Stores what the operator is to be told of an invoice, each thing once. Gives the number of rows
+/// added.
+pub(crate) fn store_reports(
     tx: &Transaction<'_>,
     applied: &Applied,
     invoice: i64,

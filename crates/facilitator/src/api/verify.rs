@@ -6,19 +6,19 @@
 //! and marks the invoice as served, in one more transaction.
 //!
 //! Everything that is decided about payments is decided by [`invoice::apply`]. That the transaction a
-//! proof names was not found, or could not be read, is neither an answer nor a line in the log: the
-//! call goes on as if none had been named.
+//! proof names was not found, or could not be read, is no answer: the call goes on as if none had been
+//! named. Why one was not read is a fixed text in the log, which does not say which one.
 
 use std::sync::Arc;
 
 use merchant_client::api::{Reason, VerifyAnswer, VerifyRequest};
 use pay_core::invoice::State;
-use zcash_watch::TXID_BYTES;
+use zcash_watch::{SourceError, TXID_BYTES};
 
 use super::*;
-use crate::invoice::{Applied, ApplyError};
+use crate::invoice::{Applied, ApplyError, ReadError};
 use crate::verify::{check_digest, load_invoice, serve_once, Loaded, Reading, ReadingNumber};
-use crate::watch::{agrees, covers, heights};
+use crate::watch::{agrees, covers, heights, store_reports};
 
 /// The one answer for a caller that has no valid nonce for its request, whatever it lacks.
 const NO_VALID_NONCE: VerifyAnswer = VerifyAnswer::Refused {
@@ -162,9 +162,16 @@ impl Look {
         for (txid, number) in self.stored.iter().chain(&self.named) {
             let (chain, wallet) = (&config.chain, &config.wallet);
             let answer = invoice::read(chain, wallet, account, txid, *number, self.tip);
-            // Why there is none is told to nobody.
-            let Ok(Ok(reading)) = timeout_at(until, answer).await else {
-                continue;
+            let reading = match timeout_at(until, answer).await {
+                Ok(Ok(reading)) => reading,
+                Ok(Err(error)) => {
+                    not_read(cause_of(&error));
+                    continue;
+                }
+                Err(_) => {
+                    not_read(NO_ANSWER);
+                    continue;
+                }
             };
             if self.named.is_some_and(|(_, of_named)| of_named == *number) {
                 named = Some(reading);
@@ -203,6 +210,8 @@ impl Look {
         }
 
         let applied = self.apply(tx, &config.params, read)?;
+        let now_i64 = i64::try_from(now_ms).map_err(|_| Stop::Failed("clock"))?;
+        store_reports(tx, &applied, loaded.id, now_i64)?;
         if applied.state == State::UnderReview {
             return written(&UNDER_REVIEW);
         }
@@ -217,15 +226,13 @@ impl Look {
             txid: txid::wire(&txid).ok_or(Stop::Failed("txid"))?,
             network: loaded.invoice.network,
         })?;
-        let now_ms = i64::try_from(now_ms).map_err(|_| Stop::Failed("clock"))?;
-        if !serve_once(tx, loaded.id, now_ms)? {
+        if !serve_once(tx, loaded.id, now_i64)? {
             return written(&VerifyAnswer::AlreadyServed);
         }
         Ok(serve)
     }
 
-    /// Puts what was read into the payments of the invoice, as a step of the watcher does. What there
-    /// is to tell the operator is left to the watcher, which finds the same transactions.
+    /// Puts what was read into the payments of the invoice, as a step of the watcher does.
     fn apply(
         &self,
         tx: &Transaction<'_>,
@@ -235,7 +242,13 @@ impl Look {
         let nonce = &self.loaded.invoice.nonce;
         // A place that the wallet does not agree with is no answer, as for the watcher.
         let (scanned, _) = heights(tx)?;
-        let agreed = |reading: &Reading| agrees(tx, &reading.txid, None, scanned, reading.place);
+        let agreed = |reading: &Reading| -> Result<bool, DbError> {
+            let agrees = agrees(tx, &reading.txid, None, scanned, reading.place)?;
+            if !agrees {
+                not_read("other place");
+            }
+            Ok(agrees)
+        };
         let mut stored = Vec::new();
         for reading in &read.stored {
             if agreed(reading)? {
@@ -281,6 +294,27 @@ fn not_yet<S, C, W>(config: &Config<S, C, W>, invoice: &Invoice) -> Result<Vec<u
         closes_at_ms: offer.closes_at_ms,
         server_time_ms: offer.server_time_ms,
     })
+}
+
+const NO_ANSWER: &str = "no answer in time";
+
+/// `cause` is a text of this program's own.
+fn not_read(cause: &'static str) {
+    tracing::warn!(cause, "a transaction was not read for a call");
+}
+
+const fn cause_of(error: &ReadError) -> &'static str {
+    match error {
+        ReadError::Source(SourceError::Deadline) => NO_ANSWER,
+        ReadError::Source(SourceError::TooMuch) => "answer too large",
+        ReadError::Source(SourceError::Answer(_)) => "answer not possible",
+        ReadError::Source(SourceError::Unavailable | SourceError::Tls(_) | SourceError::Url) => {
+            "source unavailable"
+        }
+        ReadError::Bytes(_) => "other bytes",
+        ReadError::NoKey => "no viewing key",
+        ReadError::Wallet(_) => "wallet",
+    }
 }
 
 impl From<ApplyError> for Stop {
