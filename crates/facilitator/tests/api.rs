@@ -40,6 +40,7 @@ const NO_SUCH_CALL: (u16, &str) = (404, r#"{"error":"no-such-call"}"#);
 const BODY: (u16, &str) = (400, r#"{"error":"body"}"#);
 const AMOUNT: (u16, &str) = (422, r#"{"error":"amount"}"#);
 const OPEN_INVOICES: (u16, &str) = (503, r#"{"error":"open-invoices"}"#);
+const DAILY_INVOICES: (u16, &str) = (503, r#"{"error":"daily-invoices"}"#);
 const CHAIN_TIP: (u16, &str) = (503, r#"{"error":"chain-tip"}"#);
 const TOO_LARGE: (u16, &str) = (413, r#"{"error":"body-too-large"}"#);
 const TOO_SLOW: (u16, &str) = (408, r#"{"error":"body-too-slow"}"#);
@@ -621,6 +622,34 @@ fn an_amount_that_cannot_be_invoiced_is_refused_and_named() {
         let call = ask_with(1, NOW, "POST", INVOICES, invoice_body(amount));
         shop.refuses(&call, AMOUNT);
     }
+}
+
+#[test]
+fn a_merchant_gets_no_more_invoices_in_a_day_than_it_may_have() {
+    let shop = shop();
+    let change = |sql: &str| shop.raw().execute(sql, []).unwrap();
+    change("UPDATE merchant SET daily_count_cap = 1");
+    shop.accepts(&ask(1, NOW));
+    // One that is over counts for the day all the same.
+    change("UPDATE invoice SET state = 'EXPIRED'");
+    let call = ask(1, NOW);
+    shop.refuses(&call, DAILY_INVOICES);
+    // The cap is each merchant's own, and the refusal left no row.
+    shop.accepts(&ask(2, NOW));
+    change("UPDATE merchant SET daily_count_cap = 2");
+    shop.accepts(&call);
+    change("UPDATE merchant SET daily_count_cap = 1");
+
+    let next_day = NOW + 24 * 60 * 60 * 1000;
+    let at = |now: u64| {
+        shop.at(now);
+        shop.set_tip(Some((TIP, now)));
+        ask(1, now)
+    };
+    shop.refuses(&at(next_day - 1), DAILY_INVOICES);
+    shop.accepts(&at(next_day));
+    // A clock that was set back forgets none.
+    shop.refuses(&at(next_day - 1_000), DAILY_INVOICES);
 }
 
 #[test]

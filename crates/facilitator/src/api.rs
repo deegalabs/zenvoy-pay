@@ -161,6 +161,7 @@ refusals! {
     Body = BAD_REQUEST "body",
     Amount = UNPROCESSABLE_ENTITY "amount",
     OpenInvoices = SERVICE_UNAVAILABLE "open-invoices",
+    DailyInvoices = SERVICE_UNAVAILABLE "daily-invoices",
     ChainTip = SERVICE_UNAVAILABLE "chain-tip",
     Internal = INTERNAL_SERVER_ERROR "internal",
 }
@@ -206,6 +207,7 @@ impl From<InvoiceError> for Stop {
             | InvoiceError::AboveDailyValueCap
             | InvoiceError::AboveContractDay => Self::Refused(Refusal::Amount),
             InvoiceError::OpenCap => Self::Refused(Refusal::OpenInvoices),
+            InvoiceError::DailyCountCap => Self::Refused(Refusal::DailyInvoices),
             InvoiceError::Db(error) => error.into(),
             InvoiceError::NoMerchant => Self::Failed("merchant"),
             InvoiceError::Time => Self::Failed("clock"),

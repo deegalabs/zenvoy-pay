@@ -89,7 +89,10 @@ fn shop() -> Shop {
 fn shop_with(timing: Timing) -> Shop {
     let world = world();
     // No test here is about the limits of a merchant's invoices.
-    world.change("UPDATE merchant SET open_cap = 1000000, daily_value_cap_zat = 1000000000000");
+    world.change(
+        "UPDATE merchant SET open_cap = 1000000, daily_count_cap = 1000000, \
+        daily_value_cap_zat = 1000000000000",
+    );
     let keys = tempfile::tempdir().unwrap();
     let mode = std::fs::Permissions::from_mode;
     std::fs::set_permissions(keys.path(), mode(0o700)).unwrap();

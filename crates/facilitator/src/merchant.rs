@@ -39,7 +39,7 @@ pub struct NewMerchant {
     pub payee: String,
     /// Invoices that may be open at once.
     pub open_cap: u32,
-    /// Invoices per day.
+    /// Invoices it may be issued in any 24 hours.
     pub daily_count_cap: u32,
     /// The zatoshis the merchant is paid for per day. No single invoice is larger.
     pub daily_value_cap_zat: u64,

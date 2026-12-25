@@ -117,7 +117,7 @@ impl Shop {
 
     /// For a test that issues more than its merchant may have open.
     fn raise_open_cap(&self) {
-        let raised = "UPDATE merchant SET open_cap = 1000000";
+        let raised = "UPDATE merchant SET open_cap = 1000000, daily_count_cap = 1000000";
         self.raw().execute(raised, []).unwrap();
     }
 

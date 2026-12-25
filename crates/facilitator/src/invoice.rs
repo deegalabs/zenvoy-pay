@@ -111,6 +111,8 @@ pub enum InvoiceError {
     AboveContractDay,
     #[error("the merchant has as many open invoices as it may have")]
     OpenCap,
+    #[error("the merchant was issued as many invoices in the last day as it may have")]
+    DailyCountCap,
     #[error("the time of issue is not a time the database can hold")]
     Time,
     #[error("the settlement adapter refuses the payout: {0}")]
@@ -147,7 +149,7 @@ pub fn issue<S: Settlement, R: TryCryptoRng>(
 }
 
 /// [`issue`] for a caller that writes more in the same transaction. `tx` holds the write lock
-/// ([`Db::write`]), so between the count of the open invoices and the new row nobody adds one.
+/// ([`Db::write`]), so between the counts of the invoices and the new row nobody adds one.
 pub(crate) fn issue_in<S: Settlement, R: TryCryptoRng>(
     tx: &Transaction<'_>,
     params: &ChainParams,
@@ -173,14 +175,16 @@ pub(crate) fn issue_in<S: Settlement, R: TryCryptoRng>(
     let closes_at_ms =
         i64::try_from(params.payment_closes_at_ms(at.now_ms)).map_err(|_| InvoiceError::Time)?;
 
-    let merchant: Option<(String, u64, u32)> = tx
+    let merchant: Option<(String, u64, u32, u32)> = tx
         .query_row(
-            "SELECT payee, daily_value_cap_zat, open_cap FROM merchant WHERE id = ?1",
+            "SELECT payee, daily_value_cap_zat, open_cap, daily_count_cap FROM merchant \
+            WHERE id = ?1",
             [new.merchant.0],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let (payee, daily_value_cap_zat, open_cap) = merchant.ok_or(InvoiceError::NoMerchant)?;
+    let (payee, daily_value_cap_zat, open_cap, daily_count_cap) =
+        merchant.ok_or(InvoiceError::NoMerchant)?;
     // The stored cap was measured at the rate of its day, so the amount is measured at today's too.
     if new.amount_zat > daily_value_cap_zat {
         return Err(InvoiceError::AboveDailyValueCap);
@@ -190,6 +194,9 @@ pub(crate) fn issue_in<S: Settlement, R: TryCryptoRng>(
     }
     if open_invoices(tx, new.merchant, &heights)? >= open_cap as usize {
         return Err(InvoiceError::OpenCap);
+    }
+    if issued_since(tx, new.merchant, issued_at_ms - DAY_MS)? >= daily_count_cap {
+        return Err(InvoiceError::DailyCountCap);
     }
     let payee: S::Payee = payee
         .parse()
@@ -264,6 +271,15 @@ fn open_invoices(
         }
     }
     Ok(open)
+}
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// How many invoices of the merchant were issued after `after_ms`, in whatever state they are. One
+/// from a time that is still to come counts: a clock that was set back opens no second day.
+fn issued_since(tx: &Transaction<'_>, merchant: MerchantId, after_ms: i64) -> Result<u32, DbError> {
+    let sql = "SELECT count(*) FROM invoice WHERE merchant_id = ?1 AND issued_at_ms > ?2";
+    Ok(tx.query_row(sql, params![merchant.0, after_ms], |row| row.get(0))?)
 }
 
 /// The invoice of a nonce (rule S2), in whatever state it is.
