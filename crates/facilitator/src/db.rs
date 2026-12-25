@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use pay_core::datadir::{DataDir, DataDirError};
+use pay_core::invoice::State;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
@@ -41,6 +42,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0005.sql"),
     include_str!("../migrations/0006.sql"),
     include_str!("../migrations/0007.sql"),
+    include_str!("../migrations/0008.sql"),
 ];
 
 /// How long a statement waits for another connection of this process before it fails.
@@ -258,6 +260,38 @@ impl Db {
     }
 }
 
+/// An invoice that a restore refused, for the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    /// The number of its row. The nonce is told to nobody but the payer and the merchant (rule F8).
+    pub row: i64,
+    pub state: State,
+}
+
+/// The condition on a row of `invoice` that no restore refused it. Every statement that asks for it
+/// takes it from here.
+pub(crate) const NOT_REFUSED: &str = "refused_at_ms IS NULL";
+
+/// Refuses every invoice that was not served, whatever its state, and gives those that were not
+/// refused before, in the order of their rows. Neither the state nor the mark of a served invoice is
+/// written.
+pub(crate) fn refuse_unserved(tx: &Transaction<'_>, now_ms: i64) -> Result<Vec<Refused>, DbError> {
+    let sql = format!(
+        "UPDATE invoice SET refused_at_ms = ?1 WHERE served_at_ms IS NULL AND {NOT_REFUSED} \
+        RETURNING id, state"
+    );
+    let mut statement = tx.prepare(&sql)?;
+    let marked = statement.query_map([now_ms], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut refused = Vec::new();
+    for marked in marked {
+        let (row, state): (i64, String) = marked?;
+        let state = State::from_name(&state).ok_or(DbError::Corrupt("state"))?;
+        refused.push(Refused { row, state });
+    }
+    refused.sort_unstable_by_key(|refused| refused.row);
+    Ok(refused)
+}
+
 /// Whether a statement failed on a UNIQUE or PRIMARY KEY constraint.
 pub(crate) fn is_unique_violation(error: &rusqlite::Error) -> bool {
     use rusqlite::ffi::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE};
@@ -384,8 +418,6 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<(), DbError> {
 
 #[cfg(test)]
 mod tests {
-    use pay_core::invoice::State;
-
     use super::*;
 
     fn dir() -> (tempfile::TempDir, Arc<DataDir>) {
@@ -451,12 +483,25 @@ mod tests {
                 assert_eq!(before.schema_version().unwrap(), target as i64 - 1);
                 before.conn().execute(MERCHANT, [1]).unwrap();
                 before.conn().execute(INVOICE, [1]).unwrap();
+                if target > 4 {
+                    // One that was served, from the version on that writes it down.
+                    before.conn().execute(INVOICE, [2]).unwrap();
+                    let serve = "UPDATE invoice SET served_at_ms = 5 WHERE id = 2";
+                    before.conn().execute(serve, []).unwrap();
+                }
                 kept = rows(&before);
-                assert_eq!(kept.len(), 2);
+                assert_eq!(kept.len(), if target > 4 { 3 } else { 2 });
             }
             let after = Db::open_with(&dir, &MIGRATIONS[..target]).unwrap();
             assert_eq!(after.schema_version().unwrap(), target as i64);
             assert_eq!(rows(&after), kept);
+            if target == 8 {
+                // An invoice from before the mark is not refused.
+                let sql = "SELECT group_concat(ifnull(served_at_ms, '-') || ' ' \
+                    || ifnull(refused_at_ms, '-')) FROM invoice";
+                let marks: String = after.conn().query_row(sql, [], |row| row.get(0)).unwrap();
+                assert_eq!(marks, "- -,5 -");
+            }
         }
         let (_tmp, dir) = dir();
         let db = Db::open(&dir).unwrap();
@@ -985,6 +1030,35 @@ mod tests {
         // The rest of the row moves on.
         let paid = "UPDATE invoice SET state = 'SEEN' WHERE id = 1";
         db.conn().execute(paid, []).unwrap();
+    }
+
+    #[test]
+    fn no_statement_takes_the_refusal_back() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        for id in [1, 2, 3] {
+            db.conn().execute(INVOICE, [id]).unwrap();
+        }
+        let change = |sql: &str| db.conn().execute(sql, []);
+        change("UPDATE invoice SET refused_at_ms = 5 WHERE id = 1").unwrap();
+        for time in ["NULL", "4", "6"] {
+            let sql = format!("UPDATE invoice SET refused_at_ms = {time} WHERE id = 1");
+            let error = change(&sql).unwrap_err().to_string();
+            assert!(error.contains("refused once"), "{time}: {error}");
+        }
+        // The rest of the row moves on.
+        change("UPDATE invoice SET state = 'SEEN' WHERE id = 1").unwrap();
+
+        // One that was served is not refused, nor is it with the statement that marks it as served.
+        change("UPDATE invoice SET served_at_ms = 5 WHERE id = 2").unwrap();
+        for sql in [
+            "UPDATE invoice SET refused_at_ms = 6 WHERE id = 2",
+            "UPDATE invoice SET refused_at_ms = 6, served_at_ms = 6 WHERE id = 3",
+        ] {
+            let error = change(sql).unwrap_err().to_string();
+            assert!(error.contains("never when it was served"), "{sql}: {error}");
+        }
     }
 
     /// On a connection of the service, a merchant and an invoice stay as they were written, whatever

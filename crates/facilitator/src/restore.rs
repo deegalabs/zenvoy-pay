@@ -1,0 +1,19 @@
+//! What is done once after the invoice database was put back from a backup (`spec/v1.md` rule V6).
+//!
+//! The restored file does not hold what was served after the backup was made, and nothing in it says
+//! that it is one. So whoever restored it runs this, and no invoice that the file holds as not served
+//! is served after that.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use pay_core::datadir::DataDir;
+
+use crate::db::{refuse_unserved, Db, DbError, Refused};
+
+/// Refuses every invoice in the database of `data_dir` that was not served, and gives those that were
+/// not refused before. The directory is held for as long as this runs, so no service uses it.
+pub fn run(data_dir: &Path, now_ms: i64) -> Result<Vec<Refused>, DbError> {
+    let dir = Arc::new(DataDir::open(data_dir)?);
+    Db::open(&dir)?.write(|tx| refuse_unserved(tx, now_ms))
+}

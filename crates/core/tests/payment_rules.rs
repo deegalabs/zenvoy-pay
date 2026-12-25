@@ -5,6 +5,7 @@
 
 mod common;
 
+const DB: &str = "crates/facilitator/src/db.rs";
 const INVOICE: &str = "crates/facilitator/src/invoice.rs";
 const VERIFY: &str = "crates/facilitator/src/verify.rs";
 const WATCH: &str = "crates/facilitator/src/watch.rs";
@@ -20,9 +21,11 @@ const ONCE: &[(&str, &[&str])] = &[
     ("INTOpayment", &[INVOICE]),
     ("UPDATEpayment", &[INVOICE]),
     ("INTOreview(", &[INVOICE]),
-    ("UPDATEinvoice", &[INVOICE, VERIFY]),
+    ("UPDATEinvoice", &[DB, INVOICE, VERIFY]),
     ("UPDATEinvoiceSETstate", &[INVOICE]),
     ("UPDATEinvoiceSETserved_at_ms", &[VERIFY]),
+    ("UPDATEinvoiceSETrefused_at_ms", &[DB]),
+    ("refused_at_msIS", &[DB]),
     ("INTOreported", &[WATCH]),
     ("INTOdetection", &[WATCH]),
     ("DELETEFROMdetection", &[WATCH]),
