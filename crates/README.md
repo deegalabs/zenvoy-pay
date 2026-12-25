@@ -156,6 +156,7 @@ What you must know before you run it:
   backslash is refused, on every route.
 - An invoice whose time to pay is over is not offered again. A buyer whose payment is still on its way then gets
   503, with `facilitator=closed-invoice` in the log, and not a 402 to pay a second time. It sends the same proof
-  again: a payment mined in time is still served.
+  again, while the facilitator still takes that proof (`spec/v1.md`, section 2.4): a payment mined in time is
+  then served.
 - When the facilitator has said `serve` and your server then fails, the payment is spent: the buyer gets 502
   with the payment answer.
