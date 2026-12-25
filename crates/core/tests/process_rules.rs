@@ -1078,6 +1078,15 @@ fn turns_a_lint_off(src: &str) -> bool {
     })
 }
 
+/// A command prints for its user: its `main.rs`, and no other file, may allow that for one item.
+fn without_the_prints_of_a_command(path: &str, src: &str) -> String {
+    if !path.ends_with("/src/main.rs") {
+        return src.to_owned();
+    }
+    src.replace("#[allow(clippy::print_stdout)]", "")
+        .replace("#[allow(clippy::print_stderr)]", "")
+}
+
 /// The lints themselves: the table is whole, every local package is one the test above reads, and
 /// no shipped code turns one of them off.
 #[test]
@@ -1092,6 +1101,8 @@ fn the_workspace_lints_cannot_be_left_out() {
         todo = "deny"
         unimplemented = "deny"
         dbg_macro = "deny"
+        print_stdout = "deny"
+        print_stderr = "deny"
     "#
     .parse()
     .unwrap();
@@ -1119,6 +1130,7 @@ fn the_workspace_lints_cannot_be_left_out() {
     assert_eq!(locked, read, "a local package lies outside crates/");
 
     for (path, src) in common::product_sources() {
+        let src = without_the_prints_of_a_command(&path, &src);
         assert!(!turns_a_lint_off(&src), "{path} turns a workspace lint off");
     }
 
@@ -1137,6 +1149,15 @@ fn the_workspace_lints_cannot_be_left_out() {
     ] {
         assert!(!turns_a_lint_off(no), "{no}");
     }
+
+    let print = "#[allow(clippy::print_stderr)]";
+    let of = |path, src| turns_a_lint_off(&without_the_prints_of_a_command(path, src));
+    assert!(!of("crates/a/src/main.rs", print));
+    assert!(of("crates/a/src/api.rs", print));
+    assert!(of(
+        "crates/a/src/main.rs",
+        "#![allow(clippy::print_stderr)]"
+    ));
 
     // Only a line of its own starts a test module.
     let text = "let a = \"#[cfg(test)]\nmod tests {\";\nb();\n}\n";
