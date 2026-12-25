@@ -36,7 +36,9 @@ tUSDT (mock), `0xDD1e1664dC44E4B09F085fF0932fa17836b18cF5`.
 | `0xc8e39Fd3c72586463Ee5dC2e57373f62f0bb2248` | owner: merchants, daily cap, pause, ownership transfer |
 | `0x2f97FA52C224F503AFE3870aD5B5Df59A6a1B925` | settler: the only role that can call `settle`; also holds gas |
 
-The token has no value and these are throwaway testnet keys. The contract source is not verified on BscScan yet.
+The token has no value and these are throwaway testnet keys. The source of both contracts is
+verified on BscScan testnet: [`Settlement`](https://testnet.bscscan.com/address/0x4E4fB71156Fbe863531fc77B44da4071dC87a283#code),
+[tUSDT (mock)](https://testnet.bscscan.com/address/0xDD1e1664dC44E4B09F085fF0932fa17836b18cF5#code).
 
 What each key can do: [`contracts/README.md`](contracts/README.md). How it was funded:
 [`evidence/`](evidence/2026-12-22-bsc-testnet-funding.md). Every transaction and how to check it:

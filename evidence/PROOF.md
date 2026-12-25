@@ -59,6 +59,7 @@ Transactions, in the order they were mined. Status and block were read from two 
 | Claim | Proof | Re-check | Checked on |
 |---|---|---|---|
 | The creation code sent in both deployments is the build of `contracts/` | hashes in [`bytecode.sha256`](../contracts/script/bytecode.sha256) | `build`, then `creation` | 2026-12-22 |
+| The source of both contracts is verified on BscScan testnet | BscScan accepted the source of `contracts/` for both addresses, compiler 0.8.39 | `source` | 2026-12-25 |
 | The contract records, under the invoice key, that 5 tUSDT (mock) was paid to that merchant | `0x45258947a795aff4c2ad868ad67904710b47f120bb3925f9e180a3e24dd02d77` ([note](../docs/spikes/2026-12-22-bsc-testnet-evm-target.md)) | `payment` | 2026-12-22 |
 | The owner of `Settlement` is `0xc8e39Fd3c72586463Ee5dC2e57373f62f0bb2248` and its settler is `0x2f97FA52C224F503AFE3870aD5B5Df59A6a1B925` | [note](../docs/spikes/2026-12-22-bsc-testnet-evm-target.md) | `roles` | 2026-12-22 |
 | After the two `settle` calls, the daily cap is 100, the float 995 and the merchant's balance 5 tUSDT (mock) | [record](2026-12-22-bsc-testnet-funding.md), [note](../docs/spikes/2026-12-22-bsc-testnet-evm-target.md) | `balances` | 2026-12-22 |
@@ -99,6 +100,7 @@ KEY=0x45258947a795aff4c2ad868ad67904710b47f120bb3925f9e180a3e24dd02d77
 | `code` | `cast code "$ADDRESS" --rpc-url "$RPC"`, with the address of the row | not `0x` |
 | `build` | `contracts/script/check-build.sh` | exit 0 |
 | `creation` | `cast tx "$HASH" input --rpc-url "$RPC" \| cut -c1-$((2 + 2 * SIZE)) \| tr -d '\n' \| sha256sum`, with `SIZE` 3696 for `Settlement` and 2695 for tUSDT (mock) | the `bytecode` hash of that contract |
+| `source` | `curl "https://api.etherscan.io/v2/api?chainid=97&module=contract&action=getsourcecode&address=$ADDRESS&apikey=$ETHERSCAN_API_KEY"`, with the address of each contract | `ContractName` is `Settlement` or `MockStablecoin`, and `SourceCode` is not empty |
 | `payment` | `cast call "$SETTLEMENT" "paymentOf(bytes32)(bytes32)" "$KEY" --rpc-url "$RPC"` | what `cast keccak "$(cast abi-encode 'f(address,uint256)' "$MERCHANT" "$(cast to-wei 5)")"` prints |
 | `refused` | `cast call "$SETTLEMENT" --data "$(cast tx "$HASH" input --rpc-url "$RPC")" --from "$(cast tx "$HASH" from --rpc-url "$RPC")" --rpc-url "$RPC"` | `AlreadySettled` |
 | `opcodes` | `cast rpc eth_call '{"data":"CODE"}' latest --rpc-url "$RPC"`, with `CODE` `0x5f5ff3`, `0x5f5f5f5e00`, `0x5f5f5d5f5c00`, then `0x0c` | `0x` for the first three, an error about the opcode for `0x0c` |
