@@ -880,13 +880,15 @@ fn the_keys_of_all_merchants_are_read_or_the_start_fails() {
     load().unwrap();
 
     let secret = key(1);
-    let zeros = "0".repeat(64);
+    // Nobody's keys: the second one stands in for that of a key id nobody has.
+    let [zeros, ones] = ["0", "1"].map(|digit| digit.repeat(64));
     for text in [
         "",
         "a1",
         &secret.to_uppercase(),
         &format!(" {secret}"),
         &zeros,
+        &ones,
     ] {
         shop.write_key(2, text);
         let error = load().unwrap_err();

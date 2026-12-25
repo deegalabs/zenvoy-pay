@@ -16,7 +16,9 @@ pub enum KeysError {
     Folder(SecretError),
     #[error("the key of {0}: {1}")]
     File(String, SecretError),
-    #[error("the key of {0} is not 64 lower-case hexadecimal characters, or all of them are 0")]
+    #[error(
+        "the key of {0} is not 64 lower-case hexadecimal characters, or is one that no merchant may have"
+    )]
     Text(String),
     /// What a call signs does not name the key id, so a call of one of the two would be one of the
     /// other too.
@@ -33,15 +35,18 @@ pub struct Keys {
     nobodys: Key,
 }
 
-/// The text of a key that no merchant has: nothing that verifies under it is taken.
+/// The text of the key that stands in for that of a key id nobody has. [`Keys::load`] gives it to no
+/// merchant.
 const NOBODYS: [u8; 2 * KEY_BYTES] = [b'1'; 2 * KEY_BYTES];
 
 impl Keys {
     /// Reads the key of every registered merchant: the file in `dir` that has the key id as its whole
-    /// name (`0001.sql`), with the text [`Key::from_hex`] takes. A merchant without a usable key ends
-    /// the start, and one that is registered later is known from the next start on. Whoever can change
-    /// `dir` is every merchant, so it is a directory [`Folder`] takes.
+    /// name (`0001.sql`), with the text [`Key::from_hex`] takes, but not that of the key this program
+    /// keeps for itself. A merchant without a usable key ends the start, and one that is registered
+    /// later is known from the next start on. Whoever can change `dir` is every merchant, so it is a
+    /// directory [`Folder`] takes.
     pub fn load(db: &Db, dir: &Path) -> Result<Self, KeysError> {
+        let nobodys = Key::from_hex(&NOBODYS).map_err(|_| KeysError::Text("nobody".to_owned()))?;
         let mut keys = HashMap::<String, (MerchantId, Key)>::new();
         let folder = Folder::open(dir).map_err(KeysError::Folder)?;
         for (merchant, key_id) in merchant::key_ids(db)? {
@@ -49,12 +54,14 @@ impl Keys {
                 .load(&key_id)
                 .map_err(|error| KeysError::File(key_id.clone(), error))?;
             let key = Key::from_hex(text.expose()).map_err(|_| KeysError::Text(key_id.clone()))?;
+            if key.bytes() == nobodys.bytes() {
+                return Err(KeysError::Text(key_id));
+            }
             if keys.values().any(|(_, other)| other.bytes() == key.bytes()) {
                 return Err(KeysError::Shared(key_id));
             }
             keys.insert(key_id, (merchant, key));
         }
-        let nobodys = Key::from_hex(&NOBODYS).map_err(|_| KeysError::Text("nobody".to_owned()))?;
         Ok(Self { of: keys, nobodys })
     }
 
