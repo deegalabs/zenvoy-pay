@@ -373,6 +373,24 @@ fn a_read_is_written_as_the_spec_shows_it() {
 }
 
 #[test]
+fn a_read_that_names_a_field_twice_is_refused() {
+    let decode = |text: &str| read::<ReadAnswer>(text.as_bytes());
+    let full = seen_in_full_json();
+    let text = full.to_string();
+    let twice = |field: &str, value: &Value| {
+        let rest = text.strip_prefix('{').unwrap();
+        decode(&format!("{{\"{field}\":{value},{rest}"))
+    };
+    for (field, value) in full.as_object().unwrap() {
+        assert_eq!(twice(field, value), Err(Unreadable), "{field}");
+    }
+    let none = r#"{"result":"none","result":"none"}"#;
+    assert_eq!(decode(none), Err(Unreadable));
+    // It is the second of the two that is refused, and not a field in front.
+    assert!(twice("later", &json!(1)).is_ok());
+}
+
+#[test]
 fn what_was_received_may_be_nothing_and_has_one_spelling() {
     for (good, value) in [("0", 0), ("1", 1), ("18446744073709551615", u64::MAX)] {
         let received = Received::from(value);

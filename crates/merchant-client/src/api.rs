@@ -474,7 +474,8 @@ pub struct ReadInvoice {
     pub closes_at_ms: u64,
     pub server_time_ms: u64,
     /// What the merchant is paid, in the smallest units of the settlement token, as a decimal
-    /// string: it may be above what 64 bits hold.
+    /// string: it may be above what 64 bits hold. It is the text as it is stored, and nothing here
+    /// checks that it is a number: whoever reads it does.
     pub payout_amount: String,
     /// How many of the digits of `payout_amount` are decimals.
     pub payout_decimals: u8,
