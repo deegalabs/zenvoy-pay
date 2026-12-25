@@ -596,9 +596,10 @@ fn a_call_that_takes_too_long_is_refused_and_writes_nothing() {
     shop.accepts(&call);
 }
 
-/// The end of the connection, which only the server can bring here.
+/// The end of the connection, which only the server can bring here. It comes well before the 30
+/// seconds after which the HTTP library ends one that was given no time of its own.
 fn is_closed(mut stream: TcpStream) {
-    let limit = Some(Duration::from_secs(30));
+    let limit = Some(Duration::from_secs(10));
     stream.set_read_timeout(limit).unwrap();
     std::io::copy(&mut stream, &mut std::io::sink()).unwrap();
 }
