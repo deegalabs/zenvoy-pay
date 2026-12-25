@@ -37,7 +37,13 @@ operator does one of these, with a clock that is right:
 - When that is too far away, stop the service. Write a new key for every merchant into its file in the directory of the
   keys, and give it to the merchant. Then run `UPDATE accepted SET latest_ms = 0;` on the database, and start the
   service. The keys come first: the service has let go of the ids of calls it took for old, and it may accept no call
-  twice. Rows of `seen_request` stay.
+  twice. With an old key, a call that was accepted before can be accepted again, so every key changes, not only that
+  of the merchant who asked. Rows of `seen_request` stay. Run the statement as the user of the service: the service
+  refuses at its start files that another user left in its directory.
+
+Either way, an invoice issued while the clock ran ahead keeps the time it was issued at. It counts for the daily limit
+of its merchant until a day after that time, so a merchant that issued many of them is refused new invoices until
+then.
 
 `bsc-settle` is EVM-generic: its encoding, signing and calls hold nothing that only BSC has. Another EVM test
 network that takes legacy transactions and supports the `cancun` EVM version needs a new decision record and:
