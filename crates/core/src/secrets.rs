@@ -4,13 +4,15 @@
 //! Secret files are text. The code that uses one decodes it and checks its exact length.
 
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use rustix::fs::OFlags;
+use rustix::fs::{Mode, OFlags};
 use zeroize::Zeroizing;
+
+use crate::datadir::{open_private, PrivateError};
 
 /// Larger than any key this service holds.
 const MAX_SECRET_BYTES: u64 = 4096;
@@ -44,6 +46,8 @@ impl fmt::Display for Secret {
 pub enum SecretError {
     #[error("cannot read the secret file: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Directory(#[from] PrivateError),
     #[error("the secret file is not a regular file")]
     NotAFile,
     #[error("the secret file belongs to user {0}, not to the user of this process")]
@@ -71,6 +75,36 @@ fn load_owned_by(path: &Path, uid: u32) -> Result<Secret, SecretError> {
         .read(true)
         .custom_flags(OFlags::NONBLOCK.bits() as i32)
         .open(path)?;
+    read(file, uid)
+}
+
+/// A directory of secret files that only the user of this process can read or change. A name in it is
+/// the file that lies there: a link is not followed.
+pub struct Folder {
+    held: File,
+    uid: u32,
+}
+
+impl Folder {
+    pub fn open(path: &Path) -> Result<Self, SecretError> {
+        let uid = rustix::process::geteuid().as_raw();
+        let (_, held) = open_private(path, uid)?;
+        Ok(Self { held, uid })
+    }
+
+    /// [`load`] for the file `name` of this directory. `name` is one file name, not a path.
+    pub fn load(&self, name: &str) -> Result<Secret, SecretError> {
+        if name.contains('/') {
+            return Err(SecretError::NotAFile);
+        }
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        // Looked up in the open directory, so it is the one that was checked.
+        let file = rustix::fs::openat(&self.held, name, flags, Mode::empty());
+        read(File::from(file.map_err(io::Error::from)?), self.uid)
+    }
+}
+
+fn read(file: File, uid: u32) -> Result<Secret, SecretError> {
     // Checked on the open file, so what was checked is what is read.
     let meta = file.metadata()?;
     if !meta.is_file() {

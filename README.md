@@ -4,7 +4,8 @@ An x402 facilitator: a merchant on BNB Chain takes a shielded ZEC payment and is
 Zcash testnet and BSC testnet only.
 
 **Status: foundations, testnet only. Not audited by a third party.** The rules, the pins, the checks and the settlement
-contract are here. The service that takes payments is not written yet: `facilitator` has only the command `check`
+contract are here. The service that takes payments does not run yet: its server and its watcher are libraries that no
+command starts, and `facilitator` has only the command `check`
 ([state of each crate](crates/README.md)). The pay page is a demo on fictional invoices; outside the demo it shows
 "Payments unavailable" ([pay page](pay-page/README.md)).
 

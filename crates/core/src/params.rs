@@ -217,6 +217,13 @@ impl ChainParams {
         tip <= scanned.saturating_add(MAX_TIP_ABOVE_SCAN)
     }
 
+    /// Whether a chain tip that was read at `read_ms` is young enough to issue an invoice at, at
+    /// `now_ms`: two block targets at most. A reading that the clock places after now is held to the
+    /// same distance, since the clock was then wrong at one of the two.
+    pub fn tip_is_recent(&self, read_ms: u64, now_ms: u64) -> bool {
+        now_ms.abs_diff(read_ms) <= u64::from(self.zcash.block_target_secs) * 2_000
+    }
+
     /// When the page stops asking for a payment, in Unix milliseconds. The heights above, not this
     /// clock, decide whether a payment settles.
     pub fn payment_closes_at_ms(&self, issued_ms: u64) -> u64 {
@@ -268,6 +275,22 @@ mod tests {
             (u32::MAX, u32::MAX, true),
         ] {
             assert_eq!(TESTNET.tip_fits_the_scan(scanned, tip), fits, "{tip}");
+        }
+    }
+
+    #[test]
+    fn a_tip_is_recent_for_two_blocks() {
+        let now = 1_800_000_000_000;
+        for (read, recent) in [
+            (now, true),
+            (now - 50_000, true),
+            (now - 50_001, false),
+            (now + 50_000, true),
+            (now + 50_001, false),
+            (0, false),
+            (u64::MAX, false),
+        ] {
+            assert_eq!(TESTNET.tip_is_recent(read, now), recent, "{read}");
         }
     }
 

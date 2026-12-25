@@ -1,7 +1,7 @@
 //! The states of an invoice (`spec/v1.md` section 3).
 //!
 //! `spec/vectors/states.json` holds the same table for other implementations. `crates/core/tests/invoice.rs`
-//! fails when the states, next states, payable marks or review reasons differ between this file, the vectors
+//! fails when the states, next states, marks or review reasons differ between this file, the vectors
 //! and the text.
 
 use std::fmt;
@@ -90,6 +90,20 @@ impl State {
     /// [`ChainParams::takes_payment_at`](crate::params::ChainParams::takes_payment_at).
     pub const fn is_payable(self) -> bool {
         matches!(self, Self::Created | Self::Underpaid)
+    }
+
+    /// Whether an invoice in this state may be served. The time and the payments must allow it too:
+    /// [`InvoiceHeights::accepts_proof_at`] and [`Decision::may_serve`].
+    pub const fn is_servable(self) -> bool {
+        match self {
+            Self::Seen
+            | Self::Confirmed
+            | Self::Settling
+            | Self::FailedPayout
+            | Self::Settled
+            | Self::PayoutMismatch => true,
+            Self::Created | Self::Underpaid | Self::UnderReview | Self::Expired => false,
+        }
     }
 
     /// Whether the invoice counts for the most that its merchant may have open. `decided` is the last
@@ -226,6 +240,8 @@ pub struct Decision {
     /// Whether the payment is enough to serve the request now (section 2.4). Whether the proof is
     /// still accepted and the invoice was not served before are other questions.
     pub may_serve: bool,
+    /// Which of [`Facts::payments`] is the first of those that are enough, when it may be served.
+    pub served_by: Option<usize>,
     /// The sum of the payments that count.
     pub received_zat: u64,
 }
@@ -310,9 +326,15 @@ pub fn decide(params: &ChainParams, facts: &Facts<'_>) -> Result<Decision, SumTo
     } else {
         View::Unchanged
     };
+    let may_serve = found().next().is_some() && reaches(sum_of(&serves)?);
+    let first = || {
+        let mut payments = facts.payments.iter();
+        payments.position(|p| p.is_found(heights) && serves(p.place))
+    };
     Ok(Decision {
         view,
-        may_serve: found().next().is_some() && reaches(sum_of(&serves)?),
+        may_serve,
+        served_by: may_serve.then(first).flatten(),
         received_zat,
     })
 }

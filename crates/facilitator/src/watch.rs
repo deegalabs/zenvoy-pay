@@ -16,14 +16,16 @@
 //! when the step stops there. That a payment is in another block now, or in none, is seen only when it
 //! is read.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
 use pay_core::invoice::{Place, State};
 use pay_core::memo;
 use pay_core::params::{ChainParams, InvoiceHeights};
-use rusqlite::{named_params, params, params_from_iter, OptionalExtension, Transaction};
+use rusqlite::{
+    named_params, params, params_from_iter, Connection, OptionalExtension, Transaction,
+};
 use tokio::time::{timeout_at, Instant};
 use zcash_watch::{
     AccountKeys, ChainSource, Detected, SourceError, ViewingKey, Wallet, WalletError, WalletScan,
@@ -46,6 +48,12 @@ const WHOLE: (&str, i64) = ("transaction", -1);
 /// The height from which the wallet scans each account.
 pub trait Birthdays {
     fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError>;
+}
+
+/// Whether an account that is scanned from `birthday` on is scanned for all of the time of an invoice
+/// that was issued at `issued`: the `covered` of [`invoice::apply`].
+pub(crate) fn covers(birthday: Option<u32>, issued: u32) -> bool {
+    birthday.is_some_and(|birthday| birthday <= issued)
 }
 
 impl Birthdays for Wallet {
@@ -165,7 +173,7 @@ pub fn look<W: WalletScan + AccountKeys + Birthdays>(
     wallet: &W,
 ) -> Result<Seen, StepError> {
     let scanned = wallet.fully_scanned()?;
-    let (_, decided) = heights(db)?;
+    let (_, decided) = heights(db.conn())?;
     let watched = watched(db, params, decided, None)?;
     let issued = watched.iter().map(|invoice| invoice.issued_height).min();
     let mut accounts = Accounts::default();
@@ -230,7 +238,6 @@ pub async fn step<S: ChainSource + Sync>(
         source,
         seen,
         round,
-        listed: seen.listed.iter().map(|d| (d.txid, d.height)).collect(),
         fresh: HashSet::new(),
         outcome: Outcome {
             scanned: seen.scanned,
@@ -238,7 +245,7 @@ pub async fn step<S: ChainSource + Sync>(
             ..Outcome::default()
         },
     };
-    let (scanned, decided) = heights(step.db)?;
+    let (scanned, decided) = heights(step.db.conn())?;
     // Both are empty, or lower, after the wallet was taken back or made again.
     step.write_scan(decided.min(seen.scanned))?;
     step.detections(scanned).await?;
@@ -255,7 +262,6 @@ struct Step<'a, S> {
     source: &'a S,
     seen: &'a Seen,
     round: Round,
-    listed: HashMap<[u8; TXID_BYTES], u32>,
     /// The payments this step has read and stored already: the row id of the invoice, and the
     /// transaction. One transaction can pay an invoice whose account the wallet does not have.
     fresh: HashSet<(i64, [u8; TXID_BYTES])>,
@@ -309,7 +315,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         let seen = self.seen;
         for item in &seen.listed {
             // It is read again once the wallet has an account that was missing.
-            if handled(self.db, &item.txid)? == Some((item.height, true)) {
+            if handled(self.db.conn(), &item.txid)? == Some((item.height, true)) {
                 continue;
             }
             match self.detection(item).await {
@@ -332,7 +338,11 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         let asked = self.source.transaction(&item.txid);
         let found = self.round.ask(asked).await?;
         let found = found.map_err(ReadError::from)?;
-        if !self.agrees(&item.txid, invoice::place_in(found.as_ref()))? {
+        if !agrees(
+            self.db.conn(),
+            &item.txid,
+            invoice::place_in(found.as_ref()),
+        )? {
             return Err(Why::OtherPlace.into());
         }
         let mut readings = Vec::new();
@@ -452,14 +462,14 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     fn write_scan(&mut self, decided: Option<u32>) -> Result<(), StepError> {
         let (scanned, tip) = (self.outcome.scanned, self.outcome.tip);
         let (params, now_ms) = (self.params, self.round.now_ms);
-        let (cursor, listed) = (self.seen.cursor, &self.listed);
+        let seen = self.seen;
         self.db.write(|tx| {
             tx.execute(
                 "UPDATE scan SET scanned_height = ?1, decided_height = ?2, tip = ?3, \
                 tip_read_at_ms = ?4",
                 params![scanned, decided, tip, now_ms],
             )?;
-            forget_unlisted(tx, cursor, listed)?;
+            store_list(tx, seen)?;
             invoice::step_back_all(tx, params)?;
             Ok::<_, StepError>(())
         })?;
@@ -560,36 +570,44 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         let (accounts, tip) = (&self.seen.accounts, self.outcome.tip);
         let asked = invoice::read(self.source, accounts, account, txid, number, tip);
         let reading = self.round.ask(asked).await??;
-        if !self.agrees(txid, reading.place)? {
+        if !agrees(self.db.conn(), txid, reading.place)? {
             return Err(Why::OtherPlace.into());
         }
         Ok(reading)
     }
+}
 
-    /// Whether the wallet can be right when the transaction is in this place. One that it lists is in
-    /// the block it was found in and nowhere else. One that it does not list is in no block it scanned,
-    /// or in one below the list, where no reorganisation moves it: then it has a mark
-    /// ([`forget_unlisted`]) and is in that block and nowhere else.
-    fn agrees(&self, txid: &[u8; TXID_BYTES], place: Place) -> Result<bool, DbError> {
-        let known = match self.listed.get(txid) {
-            Some(height) => Some(*height),
-            None => handled(self.db, txid)?.map(|(height, _)| height),
-        };
-        Ok(match (known, place) {
-            (Some(height), place) => place == Place::Mined(height),
-            (None, Place::Mined(height)) => {
-                self.seen.scanned.is_none_or(|scanned| height > scanned)
-            }
-            (None, _) => true,
-        })
-    }
+/// Whether the wallet can be right when the transaction is in this place. One that it lists is in the
+/// block it was found in and nowhere else. One that it does not list is in no block it scanned, or in
+/// one below the list, where no reorganisation moves it: then it has a mark ([`store_list`]) and
+/// is in that block and nowhere else.
+///
+/// The list and the scanned height are those of the last step, stored together. So this says the same
+/// to a step and to a call, whatever the watcher could read of the transaction.
+pub(crate) fn agrees(
+    conn: &Connection,
+    txid: &[u8; TXID_BYTES],
+    place: Place,
+) -> Result<bool, DbError> {
+    let (scanned, _) = heights(conn)?;
+    let sql = "SELECT height FROM listed WHERE txid = ?1";
+    let listed: Option<u32> = conn.query_row(sql, [txid], |row| row.get(0)).optional()?;
+    let known = match listed {
+        Some(height) => Some(height),
+        None => handled(conn, txid)?.map(|(height, _)| height),
+    };
+    Ok(match (known, place) {
+        (Some(height), place) => place == Place::Mined(height),
+        (None, Place::Mined(height)) => scanned.is_none_or(|scanned| height > scanned),
+        (None, _) => true,
+    })
 }
 
 impl Accounts {
     /// Whether the wallet scans `account` from the height of issue `issued` on.
     fn cover(&self, account: u32, issued: u32) -> bool {
         let birthday = self.0.get(&account).and_then(|account| account.birthday);
-        birthday.is_some_and(|birthday| birthday <= issued)
+        covers(birthday, issued)
     }
 }
 
@@ -672,7 +690,9 @@ impl Row {
     }
 }
 
-fn store_reports(
+/// Stores what the operator is to be told of an invoice, each thing once. Gives the number of rows
+/// added.
+pub(crate) fn store_reports(
     tx: &Transaction<'_>,
     applied: &Applied,
     invoice: i64,
@@ -707,32 +727,30 @@ fn payee(tx: &Transaction<'_>, nonce: &str) -> Result<Option<Payee>, DbError> {
 }
 
 /// `scanned_height` and `decided_height` as they are stored.
-fn heights(db: &Db) -> Result<(Option<u32>, Option<u32>), DbError> {
+pub(crate) fn heights(conn: &Connection) -> Result<(Option<u32>, Option<u32>), DbError> {
     let sql = "SELECT scanned_height, decided_height FROM scan";
     let row = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
-    Ok(db.conn().query_row(sql, [], row)?)
+    Ok(conn.query_row(sql, [], row)?)
 }
 
 /// The height at which the transaction was applied last.
-fn handled(db: &Db, txid: &[u8; TXID_BYTES]) -> Result<Option<(u32, bool)>, DbError> {
+fn handled(conn: &Connection, txid: &[u8; TXID_BYTES]) -> Result<Option<(u32, bool)>, DbError> {
     let sql = "SELECT height, every_account FROM detection WHERE txid = ?1";
     let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
-    Ok(db.conn().query_row(sql, [txid], read).optional()?)
+    Ok(conn.query_row(sql, [txid], read).optional()?)
 }
 
-/// Removes the mark of each transaction that would be on the wallet's list if it were still in a
-/// block. A mark that stays then says in which block below the list its transaction is.
-fn forget_unlisted(
-    tx: &Transaction<'_>,
-    cursor: u32,
-    listed: &HashMap<[u8; TXID_BYTES], u32>,
-) -> Result<(), DbError> {
-    let mut marks = tx.prepare("SELECT txid FROM detection WHERE height > ?1")?;
-    let marks = marks.query_map([cursor], |row| row.get(0))?;
-    let marks: Vec<[u8; TXID_BYTES]> = marks.collect::<Result<_, _>>()?;
-    for txid in marks.iter().filter(|txid| !listed.contains_key(*txid)) {
-        tx.execute("DELETE FROM detection WHERE txid = ?1", [txid])?;
+/// Puts the wallet's list in the place of the one before, and removes the mark of each transaction
+/// that would be on it if it were still in a block. A mark that stays then says in which block below
+/// the list its transaction is.
+fn store_list(tx: &Transaction<'_>, seen: &Seen) -> Result<(), DbError> {
+    tx.execute("DELETE FROM listed", [])?;
+    let mut insert = tx.prepare("INSERT OR REPLACE INTO listed (txid, height) VALUES (?1, ?2)")?;
+    for item in &seen.listed {
+        insert.execute(params![item.txid, item.height])?;
     }
+    let sql = "DELETE FROM detection WHERE height > ?1 AND txid NOT IN (SELECT txid FROM listed)";
+    tx.execute(sql, [seen.cursor])?;
     Ok(())
 }
 

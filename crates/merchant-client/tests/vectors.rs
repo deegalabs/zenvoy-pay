@@ -5,7 +5,7 @@
 
 use hmac::{Hmac, Mac};
 use merchant_client::digest::{self, Body, Request};
-use merchant_client::mac::{self, Call};
+use merchant_client::mac::{self, Call, Key};
 use merchant_client::Error;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -33,7 +33,7 @@ fn reason(entry: &Value) -> Error {
         "target" => Error::Target,
         "timestamp" => Error::Timestamp,
         "request_id" => Error::RequestId,
-        "key" => Error::Key,
+        "key" => Error::KeyText,
         other => unreachable!("unknown reason {other}"),
     }
 }
@@ -130,7 +130,7 @@ fn every_byte_of_a_target_is_kept_or_refused() {
         let call = Call {
             method: "GET",
             target: &target,
-            timestamp_ms: "7",
+            timestamp_ms: 7,
             request_id: "AAECAwQFBgcICQoLDA0ODw",
             body: b"",
         };
@@ -154,7 +154,7 @@ fn every_character_of_a_method_is_kept_or_refused() {
         let call = Call {
             method: &method,
             target: b"/",
-            timestamp_ms: "7",
+            timestamp_ms: 7,
             request_id: "AAECAwQFBgcICQoLDA0ODw",
             body: b"",
         };
@@ -206,13 +206,14 @@ fn every_character_of_a_time_and_of_a_request_id_is_kept_or_refused() {
             request_id,
             body: b"",
         };
-        let timed = mac::canonical(&call(&time, "AAECAwQFBgcICQoLDA0ODw"));
+        let stamp = mac::timestamp(&time);
         if byte.is_ascii_digit() {
+            let timed = mac::canonical(&call(stamp.unwrap(), "AAECAwQFBgcICQoLDA0ODw"));
             assert_eq!(lines(&timed.unwrap())[3], time.as_bytes(), "byte {byte}");
         } else {
-            assert_eq!(timed, Err(Error::Timestamp), "byte {byte}");
+            assert_eq!(stamp, Err(Error::Timestamp), "byte {byte}");
         }
-        let named = mac::canonical(&call("7", &id));
+        let named = mac::canonical(&call(7, &id));
         if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
             assert_eq!(lines(&named.unwrap())[4], id.as_bytes(), "byte {byte}");
         } else {
@@ -236,11 +237,11 @@ fn a_body_is_hashed_whole() {
     let call = |body| Call {
         method: "POST",
         target: b"/v1/invoices",
-        timestamp_ms: "7",
+        timestamp_ms: 7,
         request_id: "AAECAwQFBgcICQoLDA0ODw",
         body,
     };
-    let key = [9u8; 32];
+    let key = Key::from_hex(&[b'9'; 64]).unwrap();
     let signed = mac::tag(&key, &call(&body)).unwrap();
     assert_ne!(digest::of(&post(&body[..1 << 20])).unwrap(), whole);
     assert!(!mac::verify(&key, &call(&body[..1 << 20]), &signed));
@@ -266,20 +267,21 @@ fn a_body_that_is_part_of_the_request_changes_the_digest_even_when_empty() {
     assert!(canonical.ends_with(b"/orders\n\n"));
 }
 
-/// HMAC-SHA256 of the lines of a call as they are, with none of the rules of section 2.8.
-fn unchecked_mac(key: &[u8], call: &Call<'_>) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
-    let target = match call.target.first() {
-        None | Some(b'?') => [b"/", call.target].concat(),
-        Some(_) => call.target.to_vec(),
+/// HMAC-SHA256 of the lines of an entry as they are, with none of the rules of section 2.8.
+fn unchecked_mac(entry: &Value) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(&bytes(entry, "key_hex")).unwrap();
+    let target = text(entry, "target").as_bytes();
+    let target = match target.first() {
+        None | Some(b'?') => [b"/", target].concat(),
+        Some(_) => target.to_vec(),
     };
-    let body = hex::encode(Sha256::digest(call.body));
+    let body = hex::encode(Sha256::digest(bytes(entry, "body_hex")));
     for line in [
         mac::LABEL.as_bytes(),
-        call.method.as_bytes(),
+        text(entry, "method").as_bytes(),
         &target,
-        call.timestamp_ms.as_bytes(),
-        call.request_id.as_bytes(),
+        text(entry, "timestamp_ms").as_bytes(),
+        text(entry, "request_id").as_bytes(),
         body.as_bytes(),
     ] {
         mac.update(line);
@@ -288,14 +290,17 @@ fn unchecked_mac(key: &[u8], call: &Call<'_>) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-fn call_of<'a>(entry: &'a Value, body: &'a [u8]) -> Call<'a> {
-    Call {
+/// The key and the call of an entry, as a server reads them from a file and from headers.
+fn call_of<'a>(entry: &'a Value, body: &'a [u8]) -> Result<(Key, Call<'a>), Error> {
+    let key = Key::from_hex(text(entry, "key_hex").as_bytes())?;
+    let call = Call {
         method: text(entry, "method"),
         target: text(entry, "target").as_bytes(),
-        timestamp_ms: text(entry, "timestamp_ms"),
+        timestamp_ms: mac::timestamp(text(entry, "timestamp_ms"))?,
         request_id: text(entry, "request_id"),
         body,
-    }
+    };
+    Ok((key, call))
 }
 
 #[test]
@@ -303,10 +308,10 @@ fn the_mac_of_a_merchant_request_follows_the_vectors() {
     let file = vectors("mac");
     let accepted = file["accepted"].as_array().unwrap();
     assert_eq!(text(&file, "label"), mac::LABEL);
-    assert!(accepted.len() >= 26);
+    assert!(accepted.len() >= 22);
     for entry in accepted {
-        let (key, body) = (bytes(entry, "key_hex"), bytes(entry, "body_hex"));
-        let call = call_of(entry, &body);
+        let body = bytes(entry, "body_hex");
+        let (key, call) = call_of(entry, &body).unwrap();
         let expected = bytes(entry, "mac_hex");
         assert_eq!(
             mac::canonical(&call).unwrap(),
@@ -315,7 +320,7 @@ fn the_mac_of_a_merchant_request_follows_the_vectors() {
         );
         assert_eq!(mac::tag(&key, &call).unwrap().to_vec(), expected, "{entry}");
         assert!(mac::verify(&key, &call, &expected), "{entry}");
-        assert_eq!(unchecked_mac(&key, &call), expected, "{entry}");
+        assert_eq!(unchecked_mac(entry), expected, "{entry}");
         assert!(!mac::verify(&key, &call, &[0; 32]), "{entry}");
     }
 }
@@ -325,8 +330,8 @@ fn a_mac_verifies_only_for_its_own_key_and_call() {
     let file = vectors("mac");
     let accepted = file["accepted"].as_array().unwrap();
     for (a, entry) in accepted.iter().enumerate() {
-        let (key, body) = (bytes(entry, "key_hex"), bytes(entry, "body_hex"));
-        let call = call_of(entry, &body);
+        let body = bytes(entry, "body_hex");
+        let (key, call) = call_of(entry, &body).unwrap();
         // No entry's MAC stands for another entry: each differs in the key or in one field.
         for (b, other) in accepted.iter().enumerate() {
             assert_eq!(
@@ -358,44 +363,32 @@ fn a_mac_verifies_only_for_its_own_key_and_call() {
 fn a_call_that_cannot_be_signed_has_no_mac_and_verifies_nothing() {
     let file = vectors("mac");
     let refused = file["refused"].as_array().unwrap();
-    assert!(refused.len() >= 30);
+    assert!(refused.len() >= 34);
     let any = bytes(&file["accepted"][0], "mac_hex");
     for entry in refused {
-        let (key, body) = (bytes(entry, "key_hex"), bytes(entry, "body_hex"));
-        let call = call_of(entry, &body);
+        let body = bytes(entry, "body_hex");
+        let (key, call) = match call_of(entry, &body) {
+            Ok(read) => read,
+            // There is no such key or no such time, so nothing to sign with or to sign.
+            Err(error) => {
+                assert_eq!(error, reason(entry), "{entry}");
+                continue;
+            }
+        };
         assert_eq!(mac::tag(&key, &call).unwrap_err(), reason(entry), "{entry}");
-        if reason(entry) != Error::Key {
-            assert_eq!(mac::canonical(&call).unwrap_err(), reason(entry), "{entry}");
-        }
+        assert_eq!(mac::canonical(&call).unwrap_err(), reason(entry), "{entry}");
         assert!(!mac::verify(&key, &call, &any), "{entry}");
         // The MAC that a signer without these rules would make for the call is not accepted:
         // `verify` refuses the call itself and does not only fail to match.
-        assert!(
-            !mac::verify(&key, &call, &unchecked_mac(&key, &call)),
-            "{entry}"
-        );
+        assert!(!mac::verify(&key, &call, &unchecked_mac(entry)), "{entry}");
     }
 }
 
 #[test]
-fn a_short_key_verifies_nothing_even_with_the_mac_hmac_gives_for_it() {
-    let file = vectors("mac");
-    let entry = &file["accepted"][0];
-    let body = bytes(entry, "body_hex");
-    let call = call_of(entry, &body);
-    for len in [0, 1, 16, mac::MIN_KEY - 1, mac::MIN_KEY, 64, 65, 1000] {
-        let key = vec![7u8; len];
-        let tag = unchecked_mac(&key, &call);
-        assert_eq!(
-            mac::verify(&key, &call, &tag),
-            len >= mac::MIN_KEY,
-            "a key of {len} bytes"
-        );
-        assert_eq!(
-            mac::tag(&key, &call).is_ok(),
-            len >= mac::MIN_KEY,
-            "a key of {len} bytes"
-        );
+fn a_key_has_32_bytes_and_no_other_length() {
+    for len in [0, 1, 16, 31, 32, 33, 64, 65, 1000] {
+        let key = Key::from_hex(hex::encode(vec![7u8; len]).as_bytes());
+        assert_eq!(key.is_ok(), len == mac::KEY_BYTES, "a key of {len} bytes");
     }
 }
 
@@ -420,8 +413,8 @@ fn a_mac_verifies_for_one_spelling_of_the_call_only() {
     // call they resemble. Each is refused: nothing is trimmed, cut, padded or decoded.
     let file = vectors("mac");
     let entry = &file["accepted"][0];
-    let (key, body) = (bytes(entry, "key_hex"), bytes(entry, "body_hex"));
-    let call = call_of(entry, &body);
+    let body = bytes(entry, "body_hex");
+    let (key, call) = call_of(entry, &body).unwrap();
     let tag = mac::tag(&key, &call).unwrap();
     assert!(mac::verify(&key, &call, &tag));
     let time = call.timestamp_ms;
@@ -431,11 +424,7 @@ fn a_mac_verifies_for_one_spelling_of_the_call_only() {
         format!("{time} "),
         format!("+{time}"),
     ] {
-        let other = Call {
-            timestamp_ms: &time,
-            ..call
-        };
-        assert!(!mac::verify(&key, &other, &tag), "time {time:?}");
+        assert_eq!(mac::timestamp(&time), Err(Error::Timestamp), "{time:?}");
     }
     let id = call.request_id;
     for id in [
@@ -458,7 +447,6 @@ fn a_mac_verifies_for_one_spelling_of_the_call_only() {
         };
         assert!(!mac::verify(&key, &other, &tag), "target end {end:?}");
     }
-    assert!(!mac::verify(&key[..mac::MIN_KEY - 1], &call, &tag));
     let spaced = Call {
         target: b"/a%20b",
         ..call

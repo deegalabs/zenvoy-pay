@@ -19,6 +19,8 @@ fn a_key_is_64_lower_case_hex_characters_and_nothing_else() {
         format!("0x{}", &HEX[2..]),
         upper,
         format!("{}g", &HEX[..63]),
+        // What a file, or a variable, that nobody filled comes to be.
+        "0".repeat(64),
     ];
     // 64 characters with one that is not a hex digit, at each place.
     refused.extend((0..64).map(|at| format!("{}+{}", &HEX[..at], &HEX[at + 1..])));
@@ -50,15 +52,15 @@ fn a_key_from_its_text_signs_as_the_vectors_say() {
     let call = Call {
         method: "POST",
         target: b"/v1/invoices",
-        timestamp_ms: "1766500000000",
+        timestamp_ms: 1_766_500_000_000,
         request_id: "AAECAwQFBgcICQoLDA0ODw",
         body: &body,
     };
     assert_eq!(
-        hex::encode(mac::tag(key.bytes(), &call).unwrap()),
+        hex::encode(mac::tag(&key, &call).unwrap()),
         "631b97a8bc883c8be2350de4fcd9f48e6c2ec9b7eb2fd5f778ec35267a7e9d7c"
     );
-    assert_eq!(key.bytes().len(), mac::MIN_KEY);
+    assert_eq!(key.bytes().len(), mac::KEY_BYTES);
 }
 
 #[test]

@@ -27,7 +27,12 @@ tonic = { version = "=0.14.11", default-features = false, features = ["tls-webpk
 prost = "0.14"
 
 # Runtime / plumbing
-axum = "0.8"
+# The `json` feature stays off: a body is read once, by `merchant_client::api::read`.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+# What `axum` is built on, named by the facilitator because `axum::serve` sets no time for the head of
+# a request and no limit of open connections.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["http1", "server-graceful", "service", "tokio"] }
 # aws_lc_rs + prefer-post-quantum: the process provider offers X25519MLKEM768 first (pay-core `tls`).
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 rusqlite = "0.37" # must match zcash_client_sqlite
@@ -51,7 +56,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 thiserror = "2"
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 # Dev
 tempfile = "3"

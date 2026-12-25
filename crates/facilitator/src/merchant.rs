@@ -28,8 +28,8 @@ impl MerchantId {
 /// the account; this module stores them and does not derive them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewMerchant {
-    /// Names the merchant's request key. Lower-case letters, digits and `-`, 64 at most, and not a
-    /// `-` first: the name is also a file name and a command argument.
+    /// Names the merchant's request key, by the rule of [`merchant_client::key_id`]. The name is also
+    /// a file name and a command argument.
     pub key_id: String,
     pub account: u32,
     pub diversifier_index: u32,
@@ -39,7 +39,7 @@ pub struct NewMerchant {
     pub payee: String,
     /// Invoices that may be open at once.
     pub open_cap: u32,
-    /// Invoices per day.
+    /// Invoices it may be issued in any 24 hours.
     pub daily_count_cap: u32,
     /// The zatoshis the merchant is paid for per day. No single invoice is larger.
     pub daily_value_cap_zat: u64,
@@ -98,15 +98,7 @@ pub fn register<S: Settlement>(
     new: &NewMerchant,
     now_ms: u64,
 ) -> Result<MerchantId, MerchantError> {
-    let key_id = new.key_id.as_bytes();
-    let named = (1..=64).contains(&key_id.len())
-        && key_id[0] != b'-'
-        && key_id
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
-    if !named {
-        return Err(MerchantError::KeyId);
-    }
+    merchant_client::key_id(&new.key_id).map_err(|_| MerchantError::KeyId)?;
     let prefix = params.zcash.unified_address_prefix;
     let rest = new.address.strip_prefix(prefix).unwrap_or_default();
     if rest.is_empty()
@@ -154,6 +146,21 @@ pub fn by_id(db: &Db, id: MerchantId) -> Result<Option<Merchant>, DbError> {
     let sql = "SELECT id, key_id, account, diversifier_index, address, receiver, payee, open_cap, \
         daily_count_cap, daily_value_cap_zat, created_at_ms FROM merchant WHERE id = ?1";
     Ok(db.conn().query_row(sql, [id.0], read).optional()?)
+}
+
+/// The key id of every merchant. A key id names a file, so one that is not written by the rule is not
+/// given out.
+pub(crate) fn key_ids(db: &Db) -> Result<Vec<(MerchantId, String)>, DbError> {
+    let sql = "SELECT id, key_id FROM merchant ORDER BY id";
+    let mut statement = db.conn().prepare(sql)?;
+    let rows = statement.query_map([], |row| Ok((MerchantId(row.get(0)?), row.get(1)?)))?;
+    let mut all = Vec::new();
+    for row in rows {
+        let (id, key_id): (_, String) = row?;
+        merchant_client::key_id(&key_id).map_err(|_| DbError::Corrupt("key id"))?;
+        all.push((id, key_id));
+    }
+    Ok(all)
 }
 
 fn read(row: &Row<'_>) -> rusqlite::Result<Merchant> {

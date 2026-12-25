@@ -268,6 +268,28 @@ fn a_payment_may_be_served_from_the_mempool_while_the_tip_is_below_e() {
 }
 
 #[test]
+fn an_invoice_is_served_by_the_first_payment_that_counts_for_it() {
+    let first = |tip, payments: &[Paid]| {
+        let facts = Facts {
+            tip: Some(tip),
+            ..facts(E - 1, payments)
+        };
+        answer(&facts).served_by
+    };
+    let whole = |place| paid(AMOUNT, place);
+    assert_eq!(first(E, &[whole(Mined(E)), whole(Mined(E - 1))]), Some(0));
+    // What is dropped, late or not to be served from the mempool any more is passed over.
+    for other in [Gone, NotOnChain, Mined(E + 1), Mempool] {
+        assert_eq!(first(E, &[whole(other), whole(Mined(E))]), Some(1));
+        assert_eq!(first(E, &[whole(other)]), None);
+    }
+    // One under the amount counts, once they are enough together.
+    let part = paid(AMOUNT - 1, Mined(E));
+    assert_eq!(first(E, &[part]), None);
+    assert_eq!(first(E, &[part, paid(1, Mined(E))]), Some(0));
+}
+
+#[test]
 fn a_sum_that_does_not_fit_is_an_error() {
     let payments = [paid(u64::MAX, Mined(1_100)), paid(1, Gone)];
     assert_eq!(decide(&TESTNET, &facts(1_100, &payments)), Err(SumTooLarge));

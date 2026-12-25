@@ -4,9 +4,9 @@
 |---|---|---|
 | `core` (`pay-core`) | what more than one crate needs: chain parameters, the invoice states, the settlement trait, the secret file loader and writer, the TLS provider, the checked data directory, the rate, the memo of a payment | written |
 | `bsc-settle` | the settlement adapter for BNB Smart Chain; the only crate that may use EVM code | written |
-| `facilitator` | the service: invoices, verification, serve once, the payout queue | the command `check`, for the settler key, the BSC node and the contract; the database, merchants, issuing an invoice, and the watcher that syncs the wallet and moves invoices by what it found, as a library, with no command or API yet |
+| `facilitator` | the service: invoices, verification, serve once, the payout queue | the command `check`, for the settler key, the BSC node and the contract; the database, merchants, issuing an invoice, and the watcher that syncs the wallet and moves invoices by what it found, as a library, with no command yet; and the API for merchants, with `POST /v1/invoices` and `POST /v1/verify`, as a library that listens on a loopback address, with no command that starts it yet |
 | `zcash-watch` | view-only Zcash scanning and memo reading | a library: the wallet database, the lightwalletd client, a sync step that checks blocks before they are scanned, viewing key files and reading what one transaction pays; the watcher of `facilitator` calls it, and no command runs that yet. See [`zcash-watch/README.md`](zcash-watch/README.md) |
-| `merchant-client` | canonical bytes of the request digest and of the API MAC, and the decoder of the API key file | written; `merchant init` decodes the key with it |
+| `merchant-client` | canonical bytes of the request digest and of the API MAC, the decoder of the API key file, and the names and bodies of the API | written; `merchant init` decodes the key with it, and the API of `facilitator` reads its calls with it |
 | `merchant` | the merchant command, with the reverse proxy `merchant serve` | `merchant init` writes the configuration and the key file (mode 0600; the key is read from standard input and never printed from there, and `merchant --help` names the arguments an error prints); `serve` is not written yet |
 | `verify-evidence` | checks a published payment against its settlement | prints "not implemented yet" |
 
@@ -28,6 +28,22 @@ Known limits of the watcher in `facilitator`:
   condition for a payout covers it.
 - One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
   Before a loop runs the steps, the operator needs a way to set such a transaction aside.
+
+When the clock of the `facilitator` ran ahead and was put right, its API refuses every call, and its log holds an error
+with `accepted_ms`, the time the clock had reached, and `clock_ms`, the time now. No command helps with that yet. The
+operator does one of these, with a clock that is right:
+
+- Wait. Calls are accepted again once the clock is at most 60 seconds behind `accepted_ms`.
+- When that is too far away, stop the service. Write a new key for every merchant into its file in the directory of the
+  keys, and give it to the merchant. Then run `UPDATE accepted SET latest_ms = 0;` on the database, and start the
+  service. The keys come first: the service has let go of the ids of calls it took for old, and it may accept no call
+  twice. With an old key, a call that was accepted before can be accepted again, so every key changes, not only that
+  of the merchant who asked. Rows of `seen_request` stay. Run the statement as the user of the service: the service
+  refuses at its start files that another user left in its directory.
+
+Either way, an invoice issued while the clock ran ahead keeps the time it was issued at. It counts for the daily limit
+of its merchant until a day after that time, so a merchant that issued many of them is refused new invoices until
+then.
 
 `bsc-settle` is EVM-generic: its encoding, signing and calls hold nothing that only BSC has. Another EVM test
 network that takes legacy transactions and supports the `cancun` EVM version needs a new decision record and:

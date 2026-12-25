@@ -13,7 +13,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{bail, Context};
-use merchant_client::mac::{Key, MIN_KEY};
+use merchant_client::mac::{Key, KEY_BYTES};
 use pay_core::secrets;
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -38,7 +38,7 @@ pub struct Values {
 
 const MAX_VALUE: usize = 256;
 /// The key as text, and one line feed.
-const MAX_INPUT: usize = 2 * MIN_KEY + 1;
+const MAX_INPUT: usize = 2 * KEY_BYTES + 1;
 
 pub fn run(config: &Path, key_file: &Path, values: &Values) -> anyhow::Result<()> {
     // No message quotes a value: a key pasted there would be printed.
@@ -60,7 +60,9 @@ pub fn run(config: &Path, key_file: &Path, values: &Values) -> anyhow::Result<()
     }
     let text = read_key(stdin)?;
     if Key::from_hex(&text).is_err() {
-        bail!("the key on standard input is not 64 lower-case hexadecimal characters");
+        bail!(
+            "the key on standard input is not 64 lower-case hexadecimal characters, or all of them are 0"
+        );
     }
     // A key pasted whole into an argument would be written or printed. A part of it, or another
     // key, is not seen.

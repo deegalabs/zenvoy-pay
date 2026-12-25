@@ -9,24 +9,29 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 base64.workspace = true
 bsc-settle.workspace = true
 clap.workspace = true
+hex.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+merchant-client.workspace = true
 pay-core.workspace = true
 rand.workspace = true
 # bundled: the one SQLite of the binary, the same one zcash_client_sqlite builds. backup: the backup API.
 rusqlite = { workspace = true, features = ["bundled", "backup"] }
+serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "net", "sync", "time"] }
+tracing.workspace = true
 zcash-watch.workspace = true
 
 [dev-dependencies]
 bsc-settle = { workspace = true, features = ["fake"] }
-hex.workspace = true
 # The chain builder of the zcash-watch tests, which the tests of the watcher include.
 orchard.workspace = true
 prost.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 zcash_client_backend.workspace = true
