@@ -309,16 +309,17 @@ struct Line {
     why: Option<Why>,
 }
 
-/// The answer of the task that checks and forwards, which has logged it. For a task that ended
-/// without one, the answer to give and the line still to be logged.
-async fn ended(paid: JoinHandle<Answer>, line: Line) -> (Answer, Option<Line>) {
-    match paid.await {
-        Ok(answer) => (answer, None),
-        Err(_) => {
-            let why = Some(Why::PaidTaskFailed);
-            (unchecked(), Some(Line { why, ..line }))
-        }
-    }
+/// The answer of the task that checks and forwards, which has logged it. A task that ended without
+/// one is answered here, through `finish`, which logs it.
+async fn ended(
+    paid: JoinHandle<Answer>,
+    line: Line,
+    finish: impl FnOnce(Line, Answer) -> Answer,
+) -> Answer {
+    paid.await.unwrap_or_else(|_| {
+        let why = Some(Why::PaidTaskFailed);
+        finish(Line { why, ..line }, unchecked())
+    })
 }
 
 impl Proxy {
@@ -389,10 +390,7 @@ impl Proxy {
             let (answer, why) = proxy.paid(route, received, &verify).await;
             proxy.finish(Line { why, ..line }, answer)
         });
-        match ended(paid, line).await {
-            (answer, None) => answer,
-            (answer, Some(line)) => self.finish(line, answer),
-        }
+        ended(paid, line, |line, answer| self.finish(line, answer)).await
     }
 
     /// Marks an answer of the proxy's own or of the upstream, and logs it.
@@ -810,16 +808,19 @@ mod tests {
             started: Instant::now(),
             why: None,
         };
-        let ending = runtime.block_on(async {
+        let mut logged = None;
+        let answer = runtime.block_on(async {
             // Aborted before it runs: it ends, as one that failed does, with nothing to give.
             let paid = tokio::spawn(std::future::pending());
             paid.abort();
-            ended(paid, line).await
+            let finish = |line, answer| {
+                logged = Some(line);
+                answer
+            };
+            ended(paid, line, finish).await
         });
-        let (answer, Some(line)) = ending else {
-            panic!("there was nothing to log");
-        };
         assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let line = logged.unwrap();
         assert_eq!(line.route, Some(0));
         assert_eq!(line.why.unwrap().to_string(), "paid-task=failed");
     }
