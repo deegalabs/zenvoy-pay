@@ -11,3 +11,10 @@ WHEN NEW.refused_at_ms IS NOT OLD.refused_at_ms
 BEGIN
     SELECT RAISE(ABORT, 'an invoice is refused once, and never when it was served');
 END;
+
+CREATE TRIGGER invoice_refused_is_never_served
+BEFORE UPDATE ON invoice
+WHEN OLD.refused_at_ms IS NOT NULL AND NEW.served_at_ms IS NOT OLD.served_at_ms
+BEGIN
+    SELECT RAISE(ABORT, 'an invoice that was refused is never marked as served');
+END;

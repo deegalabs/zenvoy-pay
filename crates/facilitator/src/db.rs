@@ -1082,6 +1082,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn no_statement_marks_a_refused_invoice_as_served() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        for id in [1, 2] {
+            db.conn().execute(INVOICE, [id]).unwrap();
+        }
+        let refuse = "UPDATE invoice SET refused_at_ms = 5 WHERE id = 1";
+        db.conn().execute(refuse, []).unwrap();
+        let update = "UPDATE invoice SET served_at_ms = 6 WHERE id = ?1";
+        let upsert = format!("{INVOICE} ON CONFLICT DO UPDATE SET served_at_ms = 6");
+        for sql in [update, &upsert] {
+            let error = db.conn().execute(sql, [1]).unwrap_err().to_string();
+            assert!(error.contains("never marked as served"), "{sql}: {error}");
+            // The same statement marks one that was not refused.
+            assert_eq!(db.conn().execute(sql, [2]), Ok(1), "{sql}");
+        }
+    }
+
     /// On a connection of the service, a merchant and an invoice stay as they were written, whatever
     /// form the statement has: one that replaces a row, one that deletes it, one that names the row
     /// id by another of its names.
