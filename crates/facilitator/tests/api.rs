@@ -443,15 +443,19 @@ fn a_merchant_and_an_address_have_each_a_limit_of_calls() {
         per_peer: TWO,
         ..TIMING
     });
-    for why in [NOT_SIGNED, NOT_SIGNED, TOO_MANY, TOO_MANY] {
-        // The address is the one the connection comes from, whatever a header says.
+    for (n, why) in [NOT_SIGNED, NOT_SIGNED, TOO_MANY, TOO_MANY]
+        .iter()
+        .enumerate()
+    {
+        // The address is the one the connection comes from, whatever a header says: another one in
+        // each call.
         let mut call = ask(1, NOW);
         call.header("Zenvoy-Mac").clear();
-        let claimed = format!("192.0.2.{}", fresh_id().len() + 10);
+        let claimed = format!("192.0.2.{}", n + 10);
         call.headers.push(("X-Forwarded-For", claimed.clone()));
         call.headers.push(("X-Real-Ip", claimed.clone()));
         call.headers.push(("Forwarded", format!("for={claimed}")));
-        per_peer.refuses(&call, why);
+        per_peer.refuses(&call, *why);
     }
     per_peer.at(NOW + 60_000);
     per_peer.set_tip(Some((TIP, NOW + 60_000)));
