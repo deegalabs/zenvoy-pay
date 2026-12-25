@@ -152,8 +152,20 @@ impl Shop {
     /// A transaction that pays the invoice of the first merchant, at this place of the chain.
     fn paid(&self, invoice: &Invoice, value_zat: u64, place: Place) -> TestTransaction {
         let transaction = pay(invoice, value_zat);
-        self.chain.place(&transaction, place);
+        self.place(&transaction, place);
         transaction
+    }
+
+    /// The chain has the transaction at this place, and the watcher found it there when that is a
+    /// block.
+    fn place(&self, transaction: &TestTransaction, place: Place) {
+        self.chain.place(transaction, place);
+        if let Place::Mined(height) = place {
+            let sql = "INSERT INTO detection (txid, height, every_account) VALUES (?1, ?2, 1) \
+                ON CONFLICT (txid) DO UPDATE SET height = excluded.height";
+            let found = (transaction.txid, height);
+            self.raw().execute(sql, found).unwrap();
+        }
     }
 
     fn put(&self, invoice: &Invoice, state: State) {
@@ -430,6 +442,45 @@ fn while_asked(
 }
 
 #[test]
+fn a_place_that_the_wallet_does_not_agree_with_changes_nothing() {
+    let mut shop = shop();
+    // The wallet has read that block, and did not find the payment there.
+    shop.read_to(HEIGHT + 20);
+    let invoice = shop.issue(1);
+    let payment = pay(&invoice, AMOUNT);
+    shop.chain.place(&payment, Place::Mined(HEIGHT + 1));
+    let before = shop.rows();
+    assert_eq!(result(&shop.verify(&invoice, Some(&payment))), "not-yet");
+    assert_eq!(shop.world.state(&invoice), State::Created);
+    assert_eq!(shop.rows(), before);
+
+    // One that is stored is as one that could not be read: what else is known does not serve.
+    shop.chain.place(&payment, Place::Mempool);
+    shop.world.change("UPDATE scan SET tip_read_at_ms = 0");
+    assert_eq!(result(&shop.verify(&invoice, Some(&payment))), "not-yet");
+    shop.read_to(HEIGHT + 20);
+    let stored = shop.rows();
+    shop.chain.place(&payment, Place::Mined(HEIGHT + 1));
+    assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
+    assert_eq!(shop.world.state(&invoice), State::Seen);
+    assert_eq!(shop.rows(), stored);
+
+    // In a block the wallet has not read yet nothing speaks against it.
+    shop.chain.place(&payment, Place::Mined(HEIGHT + 21));
+    assert_eq!(shop.verify(&invoice, None), serves(&payment));
+    assert_eq!(shop.world.state(&invoice), State::Seen);
+
+    // Where the wallet found it, it counts there and nowhere else.
+    let other = shop.issue(1);
+    let found = shop.paid(&other, AMOUNT, Place::Mined(HEIGHT + 2));
+    shop.chain.place(&found, Place::Mined(HEIGHT + 3));
+    assert_eq!(result(&shop.verify(&other, Some(&found))), "not-yet");
+    shop.chain.place(&found, Place::Mined(HEIGHT + 2));
+    assert_eq!(shop.verify(&other, Some(&found)), serves(&found));
+    assert_eq!(shop.world.state(&other), State::Confirmed);
+}
+
+#[test]
 fn a_proof_for_another_request_is_refused() {
     let mut shop = shop();
     let invoice = shop.issue(1);
@@ -492,7 +543,7 @@ fn another_merchants_key_or_address_is_refused() {
     for (account, position) in [(0, 1), (1, 0)] {
         let elsewhere = to(&second, account, position, AMOUNT);
         let elsewhere = transaction(Pool::Paid, &[elsewhere]);
-        shop.chain.place(&elsewhere, Place::Mined(HEIGHT + 1));
+        shop.place(&elsewhere, Place::Mined(HEIGHT + 1));
         assert_eq!(result(&shop.verify(&second, Some(&elsewhere))), "not-yet");
     }
     assert!(shop.world.payments().is_empty());
@@ -574,9 +625,9 @@ fn a_txid_that_does_not_pay_the_invoice_changes_no_answer() {
     let pays_another = shop.paid(&another, AMOUNT, mined);
     let to_the_third = to(&of_the_third, 1, 0, AMOUNT);
     let to_the_third = transaction(Pool::Paid, &[to_the_third]);
-    shop.chain.place(&to_the_third, mined);
+    shop.place(&to_the_third, mined);
     let no_memo = transaction(Pool::Paid, &[transfer("a gift", 0, 0, AMOUNT)]);
-    shop.chain.place(&no_memo, mined);
+    shop.place(&no_memo, mined);
     // Each of these would pay the invoice.
     let unknown = pay(&invoice, AMOUNT);
     let refused = pay(&invoice, AMOUNT);
@@ -647,7 +698,7 @@ fn a_failed_check_leaves_the_nonce_unused() {
         assert_eq!(shop.answer(&other_request), no_valid_nonce());
         assert!(!shop.is_served(&invoice));
     }
-    shop.chain.place(&whole, Place::Mempool);
+    shop.place(&whole, Place::Mempool);
     // The two count together, and the little one was stored first.
     assert_eq!(shop.verify(&invoice, Some(&whole)), serves(&little));
 }
@@ -714,7 +765,7 @@ fn a_stored_payment_that_cannot_be_read_serves_nothing() {
         assert_eq!(result(&shop.verify(&invoice, named)), "not-yet");
         assert_eq!(shop.world.payments().len(), 2);
     }
-    shop.chain.place(&second, Place::Mempool);
+    shop.place(&second, Place::Mempool);
     assert_eq!(shop.verify(&invoice, Some(&third)), serves(&first));
 
     // Those that could be read are enough without it.
@@ -815,7 +866,7 @@ fn a_stored_payment_is_read_again_before_it_serves() {
     assert!(!shop.is_served(&invoice));
 
     // It is back, and the proof names another one: the first that was stored is the one named.
-    shop.chain.place(&first, Place::Mined(HEIGHT + 2));
+    shop.place(&first, Place::Mined(HEIGHT + 2));
     let second = shop.paid(&invoice, AMOUNT, Place::Mined(HEIGHT + 2));
     assert_eq!(shop.verify(&invoice, Some(&second)), serves(&first));
     // What there is to tell the operator is for the watcher to tell.

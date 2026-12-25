@@ -23,7 +23,9 @@ use std::time::Duration;
 use pay_core::invoice::{Place, State};
 use pay_core::memo;
 use pay_core::params::{ChainParams, InvoiceHeights};
-use rusqlite::{named_params, params, params_from_iter, OptionalExtension, Transaction};
+use rusqlite::{
+    named_params, params, params_from_iter, Connection, OptionalExtension, Transaction,
+};
 use tokio::time::{timeout_at, Instant};
 use zcash_watch::{
     AccountKeys, ChainSource, Detected, SourceError, ViewingKey, Wallet, WalletError, WalletScan,
@@ -171,7 +173,7 @@ pub fn look<W: WalletScan + AccountKeys + Birthdays>(
     wallet: &W,
 ) -> Result<Seen, StepError> {
     let scanned = wallet.fully_scanned()?;
-    let (_, decided) = heights(db)?;
+    let (_, decided) = heights(db.conn())?;
     let watched = watched(db, params, decided, None)?;
     let issued = watched.iter().map(|invoice| invoice.issued_height).min();
     let mut accounts = Accounts::default();
@@ -244,7 +246,7 @@ pub async fn step<S: ChainSource + Sync>(
             ..Outcome::default()
         },
     };
-    let (scanned, decided) = heights(step.db)?;
+    let (scanned, decided) = heights(step.db.conn())?;
     // Both are empty, or lower, after the wallet was taken back or made again.
     step.write_scan(decided.min(seen.scanned))?;
     step.detections(scanned).await?;
@@ -315,7 +317,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         let seen = self.seen;
         for item in &seen.listed {
             // It is read again once the wallet has an account that was missing.
-            if handled(self.db, &item.txid)? == Some((item.height, true)) {
+            if handled(self.db.conn(), &item.txid)? == Some((item.height, true)) {
                 continue;
             }
             match self.detection(item).await {
@@ -572,23 +574,35 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         Ok(reading)
     }
 
-    /// Whether the wallet can be right when the transaction is in this place. One that it lists is in
-    /// the block it was found in and nowhere else. One that it does not list is in no block it scanned,
-    /// or in one below the list, where no reorganisation moves it: then it has a mark
-    /// ([`forget_unlisted`]) and is in that block and nowhere else.
     fn agrees(&self, txid: &[u8; TXID_BYTES], place: Place) -> Result<bool, DbError> {
-        let known = match self.listed.get(txid) {
-            Some(height) => Some(*height),
-            None => handled(self.db, txid)?.map(|(height, _)| height),
-        };
-        Ok(match (known, place) {
-            (Some(height), place) => place == Place::Mined(height),
-            (None, Place::Mined(height)) => {
-                self.seen.scanned.is_none_or(|scanned| height > scanned)
-            }
-            (None, _) => true,
-        })
+        let listed = self.listed.get(txid).copied();
+        agrees(self.db.conn(), txid, listed, self.seen.scanned, place)
     }
+}
+
+/// Whether the wallet can be right when the transaction is in this place. One that it lists is in the
+/// block it was found in and nowhere else. One that it does not list is in no block it scanned, or in
+/// one below the list, where no reorganisation moves it: then it has a mark ([`forget_unlisted`]) and
+/// is in that block and nowhere else.
+///
+/// `listed` is the block of the wallet's list, for a caller that has the list. The mark says it to one
+/// that has not, once the watcher applied the transaction.
+pub(crate) fn agrees(
+    conn: &Connection,
+    txid: &[u8; TXID_BYTES],
+    listed: Option<u32>,
+    scanned: Option<u32>,
+    place: Place,
+) -> Result<bool, DbError> {
+    let known = match listed {
+        Some(height) => Some(height),
+        None => handled(conn, txid)?.map(|(height, _)| height),
+    };
+    Ok(match (known, place) {
+        (Some(height), place) => place == Place::Mined(height),
+        (None, Place::Mined(height)) => scanned.is_none_or(|scanned| height > scanned),
+        (None, _) => true,
+    })
 }
 
 impl Accounts {
@@ -713,17 +727,17 @@ fn payee(tx: &Transaction<'_>, nonce: &str) -> Result<Option<Payee>, DbError> {
 }
 
 /// `scanned_height` and `decided_height` as they are stored.
-fn heights(db: &Db) -> Result<(Option<u32>, Option<u32>), DbError> {
+pub(crate) fn heights(conn: &Connection) -> Result<(Option<u32>, Option<u32>), DbError> {
     let sql = "SELECT scanned_height, decided_height FROM scan";
     let row = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
-    Ok(db.conn().query_row(sql, [], row)?)
+    Ok(conn.query_row(sql, [], row)?)
 }
 
 /// The height at which the transaction was applied last.
-fn handled(db: &Db, txid: &[u8; TXID_BYTES]) -> Result<Option<(u32, bool)>, DbError> {
+fn handled(conn: &Connection, txid: &[u8; TXID_BYTES]) -> Result<Option<(u32, bool)>, DbError> {
     let sql = "SELECT height, every_account FROM detection WHERE txid = ?1";
     let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
-    Ok(db.conn().query_row(sql, [txid], read).optional()?)
+    Ok(conn.query_row(sql, [txid], read).optional()?)
 }
 
 /// Removes the mark of each transaction that would be on the wallet's list if it were still in a

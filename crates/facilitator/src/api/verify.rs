@@ -18,7 +18,7 @@ use zcash_watch::TXID_BYTES;
 use super::*;
 use crate::invoice::{Applied, ApplyError};
 use crate::verify::{check_digest, load_invoice, serve_once, Loaded, Reading, ReadingNumber};
-use crate::watch::covers;
+use crate::watch::{agrees, covers, heights};
 
 /// The one answer for a caller that has no valid nonce for its request, whatever it lacks.
 const NO_VALID_NONCE: VerifyAnswer = VerifyAnswer::Refused {
@@ -45,8 +45,6 @@ struct Read {
     covered: bool,
     /// Of the payments that were stored, those that could be read.
     stored: Vec<Reading>,
-    /// Whether that is all of them.
-    every: bool,
     named: Option<Reading>,
 }
 
@@ -160,7 +158,6 @@ impl Look {
         }
         Ok(Read {
             covered: covers(birthday, self.loaded.invoice.issued_height),
-            every: stored.len() == self.stored.len(),
             stored,
             named,
         })
@@ -221,18 +218,32 @@ impl Look {
         read: &Read,
     ) -> Result<Applied, Stop> {
         let nonce = &self.loaded.invoice.nonce;
+        // A place that the wallet does not agree with is no answer, as for the watcher.
+        let (scanned, _) = heights(tx)?;
+        let agreed = |reading: &Reading| agrees(tx, &reading.txid, None, scanned, reading.place);
+        let mut stored = Vec::new();
+        for reading in &read.stored {
+            if agreed(reading)? {
+                stored.push(reading.clone());
+            }
+        }
+        let named = match &read.named {
+            Some(reading) if agreed(reading)? => Some(reading),
+            _ => None,
+        };
+        let every = stored.len() == self.stored.len();
         let all = |readings: &[Reading]| {
             invoice::apply(tx, params, nonce, read.covered, self.since, readings)
         };
         let back =
             |readings: &[Reading]| invoice::step_back(tx, params, nonce, self.since, readings);
-        let known = match &read.named {
+        let known = match named {
             // Without all of the others nothing moves up, and what the proof names waits as well.
-            _ if !read.every => back(&read.stored),
-            None => all(&read.stored),
-            Some(named) => match all(&[&read.stored[..], std::slice::from_ref(named)].concat()) {
+            _ if !every => back(&stored),
+            None => all(&stored),
+            Some(named) => match all(&[&stored[..], std::slice::from_ref(named)].concat()) {
                 // As if it had not been named.
-                Err(ApplyError::Check(_)) => all(&read.stored),
+                Err(ApplyError::Check(_)) => all(&stored),
                 applied => applied,
             },
         };
