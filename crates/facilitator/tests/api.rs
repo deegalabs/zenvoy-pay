@@ -67,6 +67,8 @@ struct Shop {
     running: Option<Running>,
     tmp: tempfile::TempDir,
     clock: Arc<AtomicU64>,
+    /// How often the server looked at its clock.
+    looked: Arc<AtomicU64>,
     timing: Timing,
 }
 
@@ -86,6 +88,7 @@ fn shop_with(timing: Timing) -> Shop {
         running: None,
         tmp,
         clock: Arc::new(AtomicU64::new(NOW)),
+        looked: Arc::default(),
         timing,
     };
     let db = shop.open();
@@ -133,7 +136,7 @@ impl Shop {
     /// Starts the server on the database as it is on disk.
     fn start(&mut self) {
         let db = self.open();
-        let clock = Arc::clone(&self.clock);
+        let (clock, looked) = (Arc::clone(&self.clock), Arc::clone(&self.looked));
         let id = ChainId::new(TESTNET.settlement.chain_id).unwrap();
         let config = Config {
             params: TESTNET,
@@ -141,7 +144,10 @@ impl Shop {
             chain: NoChain,
             wallet: NoChain,
             keys: Keys::load(&db, &self.keys()).unwrap(),
-            clock: Box::new(move || clock.load(Ordering::SeqCst)),
+            clock: Box::new(move || {
+                looked.fetch_add(1, Ordering::SeqCst);
+                clock.load(Ordering::SeqCst)
+            }),
             timing: self.timing,
         };
         self.running = Some(serve(db, config));
@@ -154,6 +160,14 @@ impl Shop {
 
     fn at(&self, now_ms: u64) {
         self.clock.store(now_ms, Ordering::SeqCst);
+    }
+
+    /// Waits until a call that was sent after `looked` was read is under way: its time was checked,
+    /// which is before it waits for the database.
+    fn wait_for_a_call(&self, looked: u64) {
+        while self.looked.load(Ordering::SeqCst) == looked {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// A connection of the test's own.
@@ -546,7 +560,7 @@ fn a_head_that_is_no_request_is_answered_before_a_key_is_read() {
 
 #[test]
 fn a_call_that_takes_too_long_is_refused_and_writes_nothing() {
-    let shop = shop_with(Timing {
+    let mut shop = shop_with(Timing {
         deadline: Duration::from_secs(1),
         ..TIMING
     });
@@ -561,15 +575,19 @@ fn a_call_that_takes_too_long_is_refused_and_writes_nothing() {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
     std::thread::scope(|scope| {
+        let looked = shop.looked.load(Ordering::SeqCst);
         let first = scope.spawn(|| shop.send(&call));
-        std::thread::sleep(Duration::from_millis(100));
-        // This one waits for the first and not for the database.
+        shop.wait_for_a_call(looked);
+        // This one waits for the first and not for the database. It began later, so the time of the
+        // first is over as well when it is answered.
         shop.send(&ask(2, NOW)).is(BUSY);
         tx.commit().unwrap();
         first.join().unwrap().is(BUSY);
     });
     assert_eq!(shop.rows(), (0, 0));
-    // The answer was the truth: the same call is still good.
+    // The answer was the truth: the same call is still good. This one has time.
+    shop.timing = TIMING;
+    shop.restart();
     shop.accepts(&call);
 }
 
@@ -637,8 +655,9 @@ fn the_time_of_a_call_is_checked_when_its_turn_comes() {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
     std::thread::scope(|scope| {
+        let looked = shop.looked.load(Ordering::SeqCst);
         let waits = scope.spawn(|| shop.send(&ask(1, NOW)));
-        std::thread::sleep(Duration::from_millis(500));
+        shop.wait_for_a_call(looked);
         // Its id could be forgotten by now, so it may not be taken any more.
         shop.at(NOW + 60_001);
         tx.commit().unwrap();

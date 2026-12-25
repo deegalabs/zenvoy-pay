@@ -47,7 +47,7 @@ pub struct Source {
     pub answers: Mutex<HashMap<[u8; 32], Answer>>,
     /// The transactions that were asked for.
     pub asked: Mutex<Vec<[u8; 32]>>,
-    /// A transaction that is never answered.
+    /// A transaction that is not answered while it is here.
     pub silent: Mutex<Option<[u8; 32]>>,
     /// A block that is in no answer.
     pub missing: Option<u32>,
@@ -102,9 +102,8 @@ impl ChainSource for Source {
 
     async fn transaction(&self, txid: &[u8; 32]) -> Answer {
         self.asked.lock().unwrap().push(*txid);
-        let silent = *self.silent.lock().unwrap() == Some(*txid);
-        if silent {
-            std::future::pending::<()>().await;
+        while *self.silent.lock().unwrap() == Some(*txid) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let answer = self.answers.lock().unwrap().get(txid).cloned();
         answer.unwrap_or(Ok(None))

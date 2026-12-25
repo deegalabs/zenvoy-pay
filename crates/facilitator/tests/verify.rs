@@ -418,10 +418,7 @@ fn a_nonce_is_accepted_at_tip_l_and_refused_at_l_plus_1() {
 
 #[test]
 fn a_nonce_whose_lifetime_ends_while_the_chain_is_asked_is_refused() {
-    let mut shop = shop_with(Timing {
-        deadline: Duration::from_secs(4),
-        ..TIMING
-    });
+    let mut shop = shop();
     let invoice = shop.issue(1);
     let payment = shop.paid(&invoice, AMOUNT, Place::Mined(E));
     shop.read_to(L);
@@ -429,16 +426,15 @@ fn a_nonce_whose_lifetime_ends_while_the_chain_is_asked_is_refused() {
     shop.world.change("UPDATE scan SET tip_read_at_ms = 0");
     assert_eq!(result(&shop.verify(&invoice, Some(&payment))), "not-yet");
     shop.read_to(L);
-    // The call asks about another transaction, which nobody answers.
+    // The call asks about another transaction, which the chain does not know.
     let other = pay(&invoice, AMOUNT);
-    *shop.chain.silent.lock().unwrap() = Some(other.txid);
     let answer = while_asked(&shop, &invoice, &other, || shop.read_to(L + 1));
     assert_eq!(answer, no_valid_nonce());
     assert!(!shop.is_served(&invoice));
 }
 
-/// The answer to a proof that names `silent`, about which the chain never answers. `then` runs once
-/// the chain was asked.
+/// The answer to a proof that names `silent`. `then` runs after the chain was asked for it and before
+/// the chain answers, however long each of these takes.
 fn while_asked(
     shop: &Shop,
     invoice: &Invoice,
@@ -455,6 +451,7 @@ fn while_asked(
             std::thread::yield_now();
         }
         then();
+        *shop.chain.silent.lock().unwrap() = None;
         answer.join().unwrap()
     })
 }
@@ -631,10 +628,7 @@ fn every_case_without_a_valid_nonce_gets_the_same_bytes() {
 
 #[test]
 fn a_txid_that_does_not_pay_the_invoice_changes_no_answer() {
-    let mut shop = shop_with(Timing {
-        deadline: Duration::from_secs(1),
-        ..TIMING
-    });
+    let mut shop = shop();
     let another = shop.issue(1);
     let of_the_third = shop.issue(3);
     let invoice = shop.issue(1);
@@ -658,8 +652,6 @@ fn a_txid_that_does_not_pay_the_invoice_changes_no_answer() {
     let place = Place::Mempool;
     let found = Found { bytes, place };
     shop.chain.answer(other_bytes.txid, Ok(Some(found)));
-    let silent = pay(&invoice, AMOUNT);
-    *shop.chain.silent.lock().unwrap() = Some(silent.txid);
     let named = [
         ("pays another invoice", pays_another),
         ("pays another merchant", to_the_third),
@@ -668,7 +660,6 @@ fn a_txid_that_does_not_pay_the_invoice_changes_no_answer() {
         ("refused", refused),
         ("oversize", oversize),
         ("other bytes", other_bytes),
-        ("no answer in time", silent),
     ];
 
     let plain = shop.verify(&invoice, None);
@@ -698,6 +689,23 @@ fn a_txid_that_does_not_pay_the_invoice_changes_no_answer() {
         assert!(!shop.is_served(other));
         assert_eq!(shop.world.state(other), State::Created);
     }
+}
+
+#[test]
+fn a_transaction_that_is_not_answered_in_time_is_as_if_not_named() {
+    // Half of this passes in the call. The other half is for the rest of it.
+    let mut shop = shop_with(Timing {
+        deadline: Duration::from_secs(8),
+        ..TIMING
+    });
+    let invoice = shop.issue(1);
+    let silent = pay(&invoice, AMOUNT);
+    *shop.chain.silent.lock().unwrap() = Some(silent.txid);
+    let plain = shop.verify(&invoice, None);
+    let before = shop.rows();
+    assert_eq!(shop.verify(&invoice, Some(&silent)), plain);
+    assert_eq!(shop.chain.take_asked(), [silent.txid]);
+    assert_eq!(shop.rows(), before);
 }
 
 #[test]
@@ -1084,10 +1092,7 @@ fn why_a_transaction_was_not_read_is_logged_without_naming_it() {
 
 #[test]
 fn a_database_that_is_busy_marks_nothing_and_asks_to_come_again() {
-    let mut shop = shop_with(Timing {
-        deadline: Duration::from_secs(2),
-        ..TIMING
-    });
+    let mut shop = shop();
     let invoice = shop.issue(1);
     let payment = shop.paid(&invoice, AMOUNT, Place::Mempool);
     shop.world.change("UPDATE scan SET tip_read_at_ms = 0");
