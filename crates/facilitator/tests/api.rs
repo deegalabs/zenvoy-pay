@@ -17,7 +17,7 @@ use bsc_settle::ChainId;
 use facilitator::api::{Config, Keys, KeysError, Limit, Server, ServerError, Timing};
 use facilitator::db::{Db, FILE};
 use facilitator::merchant::{self, NewMerchant};
-use merchant_client::api::{read, InvoiceAnswer, INVOICES};
+use merchant_client::api::{read, InvoiceAnswer, INVOICES, READ};
 use merchant_client::mac::{self, Call};
 use pay_core::datadir::DataDir;
 use pay_core::params::TESTNET;
@@ -234,6 +234,12 @@ fn ask(n: u32, stamp_ms: u64) -> Ask {
     ask_with(n, stamp_ms, "POST", INVOICES, invoice_body("1000000"))
 }
 
+/// The same for a call that reads an invoice, one that nobody has.
+fn ask_read(n: u32, stamp_ms: u64) -> Ask {
+    let body = br#"{"nonce":"AAAAAAAAAAAAAAAAAAAAAA"}"#.to_vec();
+    ask_with(n, stamp_ms, "POST", READ, body)
+}
+
 #[test]
 fn a_signed_call_gets_the_invoice_that_was_stored() {
     let shop = shop();
@@ -354,10 +360,13 @@ fn a_call_is_taken_up_to_60_seconds_before_and_after_its_time() {
         (0, false),
         (u64::MAX, false),
     ] {
+        let read = ask_read(1, stamp);
         if taken {
             shop.accepts(&ask(1, stamp));
+            shop.send(&read).is((200, r#"{"result":"none"}"#));
         } else {
             shop.refuses(&ask(1, stamp), TIME);
+            shop.refuses(&read, TIME);
         }
     }
 }
@@ -469,10 +478,16 @@ fn the_limit_of_an_address_counts_the_calls_that_no_key_signed() {
     unsigned.header("Zenvoy-Mac").clear();
     let mut other_mac = ask(1, NOW);
     *other_mac.header("Zenvoy-Mac") = "0".repeat(64);
+    let mut unsigned_read = ask_read(1, NOW);
+    unsigned_read.header("Zenvoy-Mac").clear();
+    let mut other_mac_read = ask_read(1, NOW);
+    *other_mac_read.header("Zenvoy-Mac") = "0".repeat(64);
     let large = ask_with(1, NOW, "POST", INVOICES, vec![b' '; 16 * 1024 + 1]);
     for (refused, why) in [
         (unsigned, NOT_SIGNED),
         (other_mac, NOT_SIGNED),
+        (unsigned_read, NOT_SIGNED),
+        (other_mac_read, NOT_SIGNED),
         (large, TOO_LARGE),
     ] {
         let shop = shop_with(Timing {
