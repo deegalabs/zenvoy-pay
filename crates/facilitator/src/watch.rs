@@ -2,9 +2,9 @@
 //! again and applied to their invoices (`spec/v1.md` section 3).
 //!
 //! The wallet's list says which transactions to read and nothing more. What they pay is read from
-//! their bytes ([`invoice::read`]) and decided by [`invoice::apply`]. A step does not ask for the
-//! mempool: a payment is found when the wallet finds it in a block. A finder of other transactions
-//! belongs beside [`Step::detection`], with a [`Reading`] for [`Step::store`].
+//! their bytes ([`invoice::read_transaction`]) and decided by [`invoice::apply`]. A step does not
+//! ask for the mempool: a payment is found when the wallet finds it in a block. A finder of other
+//! transactions belongs beside [`Step::detection`], with a [`Reading`] for [`Step::store`].
 //!
 //! Two heights are kept. `scanned_height` is what the wallet says. `decided_height` stays below the
 //! lowest transaction of the wallet's list that was not applied, and it alone closes invoices. The
@@ -568,7 +568,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     ) -> Result<Reading, Failure> {
         let number = invoice::begin_reading(self.db)?;
         let (accounts, tip) = (&self.seen.accounts, self.outcome.tip);
-        let asked = invoice::read(self.source, accounts, account, txid, number, tip);
+        let asked = invoice::read_transaction(self.source, accounts, account, txid, number, tip);
         let reading = self.round.ask(asked).await??;
         if !agrees(self.db.conn(), txid, reading.place)? {
             return Err(Why::OtherPlace.into());

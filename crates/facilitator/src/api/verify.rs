@@ -161,7 +161,7 @@ impl Look {
         let mut named = None;
         for (txid, number) in self.stored.iter().chain(&self.named) {
             let (chain, wallet) = (&config.chain, &config.wallet);
-            let answer = invoice::read(chain, wallet, account, txid, *number, self.tip);
+            let answer = invoice::read_transaction(chain, wallet, account, txid, *number, self.tip);
             let reading = match timeout_at(until, answer).await {
                 Ok(Ok(reading)) => reading,
                 Ok(Err(error)) => {

@@ -417,7 +417,7 @@ pub enum ReadError {
 ///
 /// It takes no database: `number` is from [`begin_reading`], and what is read counts for nothing
 /// before [`apply`]. `tip` is the chain tip that was reported last.
-pub async fn read<S: ChainSource, K: AccountKeys>(
+pub async fn read_transaction<S: ChainSource, K: AccountKeys>(
     source: &S,
     keys: &K,
     account: u32,
