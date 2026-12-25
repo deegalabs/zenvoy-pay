@@ -723,6 +723,13 @@ fn an_amount_that_cannot_be_invoiced_is_refused_and_named() {
         let call = ask_with(1, NOW, "POST", INVOICES, invoice_body(amount));
         shop.refuses(&call, AMOUNT);
     }
+    // Above the merchant's own cap only, and above what the contract pays in a day only.
+    for (cap, amount) in [(999_999, 1_000_000), (50_000_001, 50_000_001)] {
+        let cap = format!("UPDATE merchant SET daily_value_cap_zat = {cap}");
+        shop.raw().execute(&cap, []).unwrap();
+        let call = ask_with(1, NOW, "POST", INVOICES, invoice_body(&amount.to_string()));
+        shop.refuses(&call, AMOUNT);
+    }
 }
 
 #[test]
