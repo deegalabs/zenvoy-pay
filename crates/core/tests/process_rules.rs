@@ -1078,13 +1078,34 @@ fn turns_a_lint_off(src: &str) -> bool {
     })
 }
 
-/// A command prints for its user: its `main.rs`, and no other file, may allow that for one item.
+/// `src` without the allows of a print that a command may have, since it prints for its user.
+///
+/// Such an allow is `#[allow(clippy::print_stdout)]` or `#[allow(clippy::print_stderr)]`, alone on its
+/// line, in a `src/main.rs`. The next line that is neither empty nor a `//` comment starts with
+/// `fn main(` or is a `{` and nothing else. Any other allow stays in the text.
 fn without_the_prints_of_a_command(path: &str, src: &str) -> String {
     if !path.ends_with("/src/main.rs") {
         return src.to_owned();
     }
-    src.replace("#[allow(clippy::print_stdout)]", "")
-        .replace("#[allow(clippy::print_stderr)]", "")
+    let allows = [
+        "#[allow(clippy::print_stdout)]",
+        "#[allow(clippy::print_stderr)]",
+    ];
+    let lines: Vec<_> = src.lines().map(str::trim).collect();
+    let is_accepted = |at: usize| {
+        let mut code = lines[at + 1..]
+            .iter()
+            .filter(|line| !line.is_empty() && !line.starts_with("//"));
+        allows.contains(&lines[at])
+            && code
+                .next()
+                .is_some_and(|line| line.starts_with("fn main(") || *line == "{")
+    };
+    let kept: Vec<_> = (0..lines.len())
+        .filter(|at| !is_accepted(*at))
+        .map(|at| lines[at])
+        .collect();
+    kept.join("\n")
 }
 
 /// The lints themselves: the table is whole, every local package is one the test above reads, and
@@ -1150,14 +1171,38 @@ fn the_workspace_lints_cannot_be_left_out() {
         assert!(!turns_a_lint_off(no), "{no}");
     }
 
-    let print = "#[allow(clippy::print_stderr)]";
-    let of = |path, src| turns_a_lint_off(&without_the_prints_of_a_command(path, src));
-    assert!(!of("crates/a/src/main.rs", print));
-    assert!(of("crates/a/src/api.rs", print));
+    let of = |path, next: &str| {
+        let src = format!("// Why.\n#[allow(clippy::print_stderr)]\n{next}\n");
+        turns_a_lint_off(&without_the_prints_of_a_command(path, &src))
+    };
+    let main = "crates/a/src/main.rs";
+    for no in [
+        "mod init;",
+        "fn run() {",
+        "fn main_loop() {",
+        "pub mod a {",
+        "use a::b;",
+        "{ a() }",
+        "#[path = \"a.rs\"]\nmod a;",
+        "",
+    ] {
+        assert!(of(main, no), "{no}");
+    }
+    for yes in [
+        "fn main() {",
+        "fn main() -> ExitCode {",
+        "\n// Why.\nfn main() {",
+        "    {",
+    ] {
+        assert!(!of(main, yes), "{yes}");
+        assert!(of("crates/a/src/api.rs", yes), "{yes}");
+    }
+    // One that is accepted says nothing of the next.
     assert!(of(
-        "crates/a/src/main.rs",
-        "#![allow(clippy::print_stderr)]"
+        main,
+        "fn main() {}\n#[allow(clippy::print_stderr)]\nmod a;"
     ));
+    assert!(of(main, "fn main() {}\n#![allow(clippy::print_stderr)]"));
 
     // Only a line of its own starts a test module.
     let text = "let a = \"#[cfg(test)]\nmod tests {\";\nb();\n}\n";
