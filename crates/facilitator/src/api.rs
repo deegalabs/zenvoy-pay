@@ -43,7 +43,7 @@ use tokio::time::{timeout_at, Instant};
 use zcash_watch::{AccountKeys, ChainSource};
 
 use crate::db::{Db, DbError};
-use crate::invoice::{self, Invoice, InvoiceError, IssuedAt, NewInvoice};
+use crate::invoice::{self, Invoice, InvoiceError, IssuedAt, NewInvoice, Unread};
 use crate::merchant::MerchantId;
 use crate::watch::Birthdays;
 
@@ -205,6 +205,8 @@ enum Stop {
     Refused(Refusal),
     /// The service failed. The text is for the log, and is one of this program's own.
     Failed(&'static str),
+    /// The same for an invoice that could not be read, with the number of its row.
+    FailedFor(&'static str, i64),
 }
 
 impl From<Refusal> for Stop {
@@ -223,6 +225,15 @@ impl From<DbError> for Stop {
             }
             DbError::Corrupt(what) => Self::Failed(what),
             _ => Self::Failed("database"),
+        }
+    }
+}
+
+impl From<Unread> for Stop {
+    fn from(unread: Unread) -> Self {
+        match (unread.error.into(), unread.row) {
+            (Self::Failed(cause), Some(row)) => Self::FailedFor(cause, row),
+            (stop, _) => stop,
         }
     }
 }
@@ -420,6 +431,10 @@ where
                 Stop::Refused(refusal) => refusal,
                 Stop::Failed(cause) => {
                     tracing::error!(cause, "a call of a merchant failed");
+                    Refusal::Internal
+                }
+                Stop::FailedFor(cause, invoice) => {
+                    tracing::error!(cause, invoice, "an invoice of a merchant cannot be read");
                     Refusal::Internal
                 }
             };

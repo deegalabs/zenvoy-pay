@@ -26,7 +26,7 @@ use zcash_watch::{ChainSource, Found, Place, SourceError};
 mod http;
 mod world;
 
-use http::{ask_with, key, serve, Answer, Ask, Running, LOG, MANY};
+use http::{ask_with, key, logged, serve, Answer, Ask, Running, LOG, MANY};
 use world::support::{blocks, transaction, Feed, Pool, TestTransaction, HEIGHT};
 use world::{pay, to, transfer, world, Said, Source, World, AMOUNT};
 
@@ -1896,6 +1896,52 @@ fn a_merchant_that_used_up_its_other_calls_still_reads() {
     }
     shop.send(&ask_invoice(2)).is(TOO_MANY);
     shop.answer(&ask_read(2, &invoice.nonce));
+}
+
+#[test]
+fn a_read_that_fails_is_logged_with_the_row_of_its_invoice_and_not_its_nonce() {
+    let mut shop = shop();
+    for trigger in ["invoice_state_moves_forward", "invoice_terms_are_fixed"] {
+        shop.world.change(&format!("DROP TRIGGER {trigger}"));
+    }
+    let mut secrets = Vec::new();
+    // Rows that no other test has, since they all write to one log.
+    let broken = [
+        (700_001, "state = 'X'", "state"),
+        (700_002, "lifetime = 1 << 40", "invoice"),
+        (700_003, "state = 'UNDER_REVIEW'", "review"),
+        (700_004, "state = 'UNDERPAID'", "database"),
+    ];
+    let invoices = broken.map(|_| shop.issue(1));
+    for ((id, broken, cause), invoice) in broken.into_iter().zip(invoices) {
+        shop.world.change(&format!(
+            "UPDATE invoice SET id = {id}, {broken} WHERE nonce = '{}'",
+            invoice.nonce
+        ));
+        if cause == "database" {
+            shop.world.change("ALTER TABLE payment RENAME TO hidden");
+        }
+        let failed = shop.send(&ask_read(1, &invoice.nonce));
+        failed.is((500, r#"{"error":"internal"}"#));
+        shop.answer(&ask_read(2, &invoice.nonce));
+        let lines = logged(&format!("invoice={id}"));
+        assert_eq!(lines.len(), 1, "{cause}");
+        assert!(
+            lines[0].contains(&format!("cause=\"{cause}\"")),
+            "{lines:?}"
+        );
+        let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        secrets.extend([
+            hex(&invoice.invoice_key),
+            hex(&invoice.nonce_hash),
+            invoice.nonce,
+        ]);
+    }
+    secrets.push(key(1));
+    let log = LOG.lock().unwrap().clone();
+    for secret in secrets {
+        assert!(!log.contains(&secret), "the log names a payment or a key");
+    }
 }
 
 #[test]

@@ -326,6 +326,13 @@ pub(crate) struct PayerView {
     pub reason: Option<ReviewReason>,
 }
 
+/// An invoice that could not be read.
+pub(crate) struct Unread {
+    /// Its row, once that was found. It names the invoice to an operator and to nobody else.
+    pub row: Option<i64>,
+    pub error: DbError,
+}
+
 /// The invoice of `nonce` as its payer may see it, when it is one of `merchant`, the one whose key
 /// signed the call (rule F8). An invoice of another merchant is not found, whatever is in its row.
 ///
@@ -335,10 +342,23 @@ pub(crate) fn read(
     params: &ChainParams,
     merchant: MerchantId,
     nonce: &str,
+) -> Result<Option<PayerView>, Unread> {
+    let mut row = None;
+    view(tx, params, merchant, nonce, &mut row).map_err(|error| Unread { row, error })
+}
+
+/// [`read`], which also says in `found_row` which row it found, whatever fails after that.
+fn view(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    merchant: MerchantId,
+    nonce: &str,
+    found_row: &mut Option<i64>,
 ) -> Result<Option<PayerView>, DbError> {
     let sql = format!("{SELECT_BY_NONCE} AND i.merchant_id = ?2");
     let found = tx.query_row(&sql, params![nonce, merchant.row_id()], |row| {
         let id: i64 = row.get("id")?;
+        *found_row = Some(id);
         Ok(from_row(row)?.map(|invoice| (id, invoice)))
     });
     let Some((id, invoice)) = one(found)? else {
