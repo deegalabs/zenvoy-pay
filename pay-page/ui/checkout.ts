@@ -1,10 +1,11 @@
 import {
   asksForPayment, canPay, endsPayment, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong, regressed, validateInvoice,
-  maxDelay, paymentWindowOpen, type Invoice, type InvoiceSource,
+  paymentWindowOpen, type Invoice, type InvoiceSource,
 } from "../core/invoice-source.ts";
 import { ConnectionTimeout, preparePayment, sendPayment } from "../core/payment.ts";
 import { WalletError, type Payment, type Wallet } from "../wallets/types.ts";
 import { div, el, notice } from "./elements.ts";
+import { frame } from "./frame.ts";
 import type { Encoder } from "./qr.ts";
 import { recovery, type Issue } from "./recovery.ts";
 import { reviewDialog, type Actions, type Notices, type Route } from "./request.ts";
@@ -64,6 +65,8 @@ export class ZenvoyCheckout extends HTMLElement {
   #latest: Invoice | null = null;
   #poll?: number;
   #deadline?: number;
+  #phone = window.matchMedia?.("(width < 48rem)");
+  #announced = new Set<number>();
   #windowClosed = false;
   #reading?: Promise<void>;
   #content = div("");
@@ -83,6 +86,8 @@ export class ZenvoyCheckout extends HTMLElement {
 
   start(options: CheckoutOptions) {
     window.clearInterval(this.#poll);
+    this.#phone?.addEventListener("change", this.#resize);
+    this.#announced.clear();
     this.#invoice = null;
     this.#quote = undefined;
     this.#stopReason = undefined;
@@ -105,7 +110,12 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#poll = window.setInterval(() => void this.#refresh(), 2000);
   }
 
+  #resize = () => {
+    if (this.#content.querySelector(".paying") && !this.#content.querySelector("dialog")?.open) this.#render();
+  };
+
   disconnectedCallback() {
+    this.#phone?.removeEventListener("change", this.#resize);
     window.clearInterval(this.#poll);
     window.clearTimeout(this.#deadline);
     this.#revision++;
@@ -127,6 +137,7 @@ export class ZenvoyCheckout extends HTMLElement {
   async #read() {
     const options = this.#options;
     const { source, nonce } = options;
+    const hadQuote = !!this.#quote;
     let invoice: Invoice | null = null;
     let issue: Issue | undefined;
     try {
@@ -173,7 +184,7 @@ export class ZenvoyCheckout extends HTMLElement {
     } else if (uncertain && invoice?.state === "EXPIRED") {
       issue = "UNKNOWN";
     } else if (uncertain && (!invoice || asksForPayment(invoice.state))) {
-      if (this.#issue === "PENDING" && this.#windowClosed) this.#render();
+      if ((!hadQuote && this.#quote) || (this.#issue === "PENDING" && this.#windowClosed)) this.#render();
       return;
     }
     // Keep the quote that was actually rendered, even if a source reuses objects.
@@ -196,11 +207,7 @@ export class ZenvoyCheckout extends HTMLElement {
 
   #feedback(message: string) {
     this.#live.textContent = message;
-    const targets = this.#content.querySelectorAll(".feedback");
-    if (!targets.length) {
-      this.#content.firstElementChild?.append(div("feedback center", message));
-    }
-    for (const target of targets) target.textContent = message;
+    this.#content.querySelector(".feedback")!.textContent = message;
   }
 
   #resume = async () => {
@@ -237,7 +244,7 @@ export class ZenvoyCheckout extends HTMLElement {
     const dialog = this.#content.querySelector("dialog");
     const focused = this.#content.contains(document.activeElement) || !!dialog?.open;
     if (dialog?.open) {
-      explanation = this.#issue === "CHANGED" ? "The invoice changed. The dialog closed. Contact the merchant."
+      explanation = this.#issue === "CHANGED" ? "The invoice changed. The dialog closed. Contact the shop."
         : this.#invoice ? "The invoice changed. The dialog closed." : "The invoice is unavailable. The dialog closed.";
       if (this.#invoice && !this.#issue && asksForPayment(this.#invoice.state) && !this.#payable(this.#invoice)) {
         explanation = "The payment window ended. The dialog closed.";
@@ -251,10 +258,10 @@ export class ZenvoyCheckout extends HTMLElement {
     if (this.#issue === "PENDING" && this.#windowClosed) this.#issue = "UNKNOWN";
     let view: HTMLElement;
     if (!invoice || this.#issue) {
-      view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume, !!this.#stopReason);
+      view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume, this.#stopped, this.#quote?.supportContact);
     } else {
       const actions: Actions = {
-        walletName, detected, encoder, check: this.#check, notices: this.#options.notices,
+        walletName, detected, phone: !!this.#phone?.matches, encoder, check: this.#check, notices: this.#options.notices,
         container: this.#content,
         href: payable ? uri(preparePayment(invoice, nonce, now)) : "",
         canRequest: () => this.#canRequest(invoice),
@@ -262,25 +269,23 @@ export class ZenvoyCheckout extends HTMLElement {
       };
       view = statusView(invoice, actions, payable);
     }
-    if (invoice && payable && (!this.#issue || this.#issue === "PENDING")) {
-      this.#deadline = window.setTimeout(() => this.#render(),
-        Math.min(maxDelay, Math.max(0, invoice.expiresAt - Date.now())));
-    }
-
     if (this.#stopReason && this.#issue === "UNKNOWN") {
       explanation = this.#stopReason === "REGRESSED"
-        ? "Payment status moved backwards. Contact the merchant. Do not send again."
-        : "This invoice changed. Contact the merchant. Do not send again.";
+        ? "Payment status moved backwards. Contact the shop. Do not send again."
+        : "This invoice changed. Contact the shop. Do not send again.";
     }
     if (explanation) view.prepend(notice(explanation));
-    this.#content.replaceChildren(view);
+    const paying = payable && !this.#issue;
+    this.#content.replaceChildren(frame(view, invoice ?? this.#quote, paying, !invoice && !this.#issue));
+
     const title = view.querySelector("h1")!;
-    document.title = (this.#options.notices ? "Demo · " : "") + title.innerText + " · Testnet · zenvoy402";
+    document.title = (this.#options.notices ? "Demo · " : "") + title.innerText + " · Testnet · ZenvoyPay";
     this.#live.textContent = "";
     if (focused) {
       title.tabIndex = -1;
       title.focus();
     }
+    if (invoice && payable && (paying || this.#issue === "PENDING")) this.#tick(invoice, now);
     // Give the mounted live region a frame before its first message. A
     // focused heading speaks for itself, so announce only additional context.
     const revision = this.#revision;
@@ -288,6 +293,28 @@ export class ZenvoyCheckout extends HTMLElement {
       if (this.#revision !== revision || this.#live.textContent) return;
       this.#live.textContent = focused ? explanation : [title.innerText, explanation].filter(Boolean).join(". ");
     });
+  }
+
+  // Update only the clock between renders. The same timer withdraws the
+  // request at the cutoff, including while wallet confirmation is pending.
+  #tick(invoice: Invoice, now = Date.now()) {
+    if (!this.#payable(invoice, now)) {
+      this.#render();
+      return;
+    }
+    const remaining = invoice.expiresAt - now;
+    const timer = this.#content.querySelector(".countdown");
+    if (timer) {
+      const seconds = Math.ceil(remaining / 1000);
+      const pad = (value: number) => String(value).padStart(2, "0");
+      if (timer.textContent && (seconds === 300 || seconds === 60) && !this.#announced.has(seconds)) {
+        this.#announced.add(seconds);
+        this.#live.textContent = seconds === 300 ? "5 minutes left" : "1 minute left";
+      }
+      timer.textContent = pad(Math.floor(seconds / 60)) + ":" + pad(seconds % 60) + " left";
+    }
+    const delay = Math.ceil(remaining % 1000 || 1000);
+    this.#deadline = window.setTimeout(() => this.#tick(invoice), delay);
   }
 
   // If this check notices the cutoff before the timer, render the closed window now.
@@ -305,12 +332,16 @@ export class ZenvoyCheckout extends HTMLElement {
       this.#render(this.#options.walletName + " unavailable. Scan the QR code or open the payment link.");
       return;
     }
-    const dialog = reviewDialog(invoice, route, this.#options.walletName, this.#options.notices?.review,
+    const dialog = reviewDialog(invoice, route, this.#options.notices?.review,
       () => this.#canRequest(invoice),
       review => void this.#handoff(invoice, route, review),
       () => {
         if (this.#invoice === invoice) this.#feedback("Cancelled. Wallet request closed.");
       });
+    const phone = this.#phone?.matches;
+    dialog.addEventListener("close", () => {
+      if (!dialog.returnValue && phone !== this.#phone?.matches) this.#resize();
+    }, { once: true });
     this.#content.append(dialog);
     dialog.showModal();
   }

@@ -5,14 +5,40 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Checkout unavailable · zenvoy402</title>
+  <title>Checkout unavailable · ZenvoyPay</title>
   <link rel="stylesheet" href="./checkout.css">
   <script type="module" src="./assets/production.js"></script>
 </head>
 <body>
-  <main id="invoice">
-    <h1>Checkout unavailable</h1>
-    <p>Return to the merchant. Do not send funds.</p>
+  <a class="skip" href="#invoice">Skip to invoice</a>
+  <header class="split mast">
+    <div class="row">
+      <div class="logo">
+        <svg width="34" height="34" viewBox="0 0 48 48" fill="none" aria-hidden="true" stroke-linecap="round">
+          <path d="M42 25V13a7 7 0 0 0-7-7H13a7 7 0 0 0-7 7v22a7 7 0 0 0 7 7h22a7 7 0 0 0 7-7" stroke="currentColor" stroke-width="2.8"/>
+          <path d="M16 18h15L16 30h29" stroke="var(--accent)" stroke-width="3.5" stroke-linejoin="round"/>
+        </svg>
+        <span>Zenvoy<span class="accent">Pay</span></span>
+      </div>
+    </div>
+    <div class="row">
+      <span class="tag">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 4h6v6H4zM14 14h6v6h-6zM10 7h7v7M7 10v7h7"/>
+        </svg>Testnet
+      </span>
+    </div>
+  </header>
+  <main id="invoice" tabindex="-1">
+    <div class="frame">
+      <div class="placeholder">Invoice unavailable</div>
+      <section class="action">
+        <div class="stack">
+          <h1>Checkout unavailable</h1>
+          <p>Do not send funds. Return to the shop for help.</p>
+        </div>
+      </section>
+    </div>
   </main>
 </body>
 </html>
