@@ -486,6 +486,11 @@ fn once<S, C, W, T>(
         if !in_time(signed.stamp_ms, now_ms) {
             return Err(Refusal::Time.into());
         }
+        let latest_ms = latest(tx)?.max(now_ms);
+        if signed.stamp_ms < oldest_kept(latest_ms) {
+            tracing::warn!("the clock is behind the time of a call that was accepted");
+            return Err(Refusal::Time.into());
+        }
         if is_remembered(tx, signed)? {
             return Err(Refusal::Repeated.into());
         }
@@ -493,9 +498,20 @@ fn once<S, C, W, T>(
             return Err(Refusal::TooMany.into());
         }
         let done = work(tx, now_ms)?;
-        remember(tx, signed, now_ms)?;
+        remember(tx, signed, latest_ms)?;
         Ok(done)
     })
+}
+
+/// The latest time of the clock at which a call was accepted.
+fn latest(tx: &Transaction<'_>) -> Result<u64, DbError> {
+    Ok(tx.query_row("SELECT latest_ms FROM accepted", [], |row| row.get(0))?)
+}
+
+/// The id of a call that is signed for an earlier time than this may have been let go, so the call is
+/// not accepted, whatever the clock says now.
+fn oldest_kept(latest_ms: u64) -> u64 {
+    latest_ms.saturating_sub(WINDOW_MS)
 }
 
 fn is_remembered(tx: &Transaction<'_>, signed: &Signed) -> Result<bool, DbError> {
@@ -505,10 +521,12 @@ fn is_remembered(tx: &Transaction<'_>, signed: &Signed) -> Result<bool, DbError>
     Ok(tx.query_row(sql, of_call, |row| row.get(0))?)
 }
 
-/// Keeps the id of this call, and lets go of those whose time is no longer accepted.
-fn remember(tx: &Transaction<'_>, signed: &Signed, now_ms: u64) -> Result<(), Stop> {
+/// Keeps the id of this call, and lets go of those whose time is no longer accepted. `latest_ms` is
+/// the latest time at which a call was accepted, this one included.
+fn remember(tx: &Transaction<'_>, signed: &Signed, latest_ms: u64) -> Result<(), Stop> {
     let ms = |time: u64| i64::try_from(time).map_err(|_| Stop::Failed("clock"));
-    let oldest = ms(now_ms.saturating_sub(WINDOW_MS))?;
+    let oldest = ms(oldest_kept(latest_ms))?;
+    tx.execute("UPDATE accepted SET latest_ms = ?1", [ms(latest_ms)?])?;
     tx.execute("DELETE FROM seen_request WHERE stamp_ms < ?1", [oldest])?;
     tx.execute(
         "INSERT INTO seen_request (merchant_id, request_id, stamp_ms) VALUES (?1, ?2, ?3)",

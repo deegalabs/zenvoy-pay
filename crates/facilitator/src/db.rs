@@ -39,6 +39,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0003.sql"),
     include_str!("../migrations/0004.sql"),
     include_str!("../migrations/0005.sql"),
+    include_str!("../migrations/0006.sql"),
 ];
 
 /// How long a statement waits for another connection of this process before it fails.
@@ -409,7 +410,8 @@ mod tests {
     }
 
     /// The tables of the version of this program.
-    const TABLES: [&str; 9] = [
+    const TABLES: [&str; 10] = [
+        "accepted",
         "detection",
         "invoice",
         "merchant",

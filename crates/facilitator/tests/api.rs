@@ -623,6 +623,29 @@ fn an_amount_that_cannot_be_invoiced_is_refused_and_named() {
 }
 
 #[test]
+fn a_clock_that_is_set_back_makes_no_old_call_new() {
+    let mut shop = shop();
+    let call = ask(1, NOW);
+    shop.accepts(&call);
+    shop.refuses(&call, REPEATED);
+
+    // Later the id of the call is forgotten, when a call of anybody is accepted.
+    shop.at(NOW + 61_000);
+    // Recent at every time of this test.
+    shop.set_tip(Some((TIP, NOW + 30_000)));
+    shop.accepts(&ask(2, NOW + 61_000));
+    shop.at(NOW + 1_000);
+    for _ in 0..2 {
+        shop.refuses(&call, TIME);
+        shop.refuses(&ask(1, NOW + 999), TIME);
+        shop.restart();
+    }
+    // What was signed later than all that was forgotten is still taken, and moves nothing back.
+    shop.accepts(&ask(1, NOW + 1_000));
+    shop.refuses(&call, TIME);
+}
+
+#[test]
 fn a_merchant_gets_no_more_invoices_in_a_day_than_it_may_have() {
     let shop = shop();
     let change = |sql: &str| shop.raw().execute(sql, []).unwrap();
