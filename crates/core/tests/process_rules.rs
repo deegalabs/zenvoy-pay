@@ -1203,6 +1203,12 @@ fn the_workspace_lints_cannot_be_left_out() {
         "fn main() {}\n#[allow(clippy::print_stderr)]\nmod a;"
     ));
     assert!(of(main, "fn main() {}\n#![allow(clippy::print_stderr)]"));
+    // Before `fn main`, only the two prints are accepted, and only on the item.
+    for attr in ["#[allow(clippy::panic)]", "#![allow(clippy::print_stderr)]"] {
+        let src = format!("{attr}\nfn main() {{}}\n");
+        let off = turns_a_lint_off(&without_the_prints_of_a_command(main, &src));
+        assert!(off, "{attr}");
+    }
 
     // Only a line of its own starts a test module.
     let text = "let a = \"#[cfg(test)]\nmod tests {\";\nb();\n}\n";
