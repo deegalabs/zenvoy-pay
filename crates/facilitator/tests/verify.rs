@@ -1898,3 +1898,52 @@ fn a_merchant_that_used_up_its_other_calls_still_reads() {
     shop.send(&ask_invoice(2)).is(TOO_MANY);
     shop.answer(&ask_read(2, &invoice.nonce));
 }
+
+#[test]
+fn what_was_received_can_be_nothing_or_the_amount_while_the_state_is_underpaid() {
+    const FIRST: u64 = 400_000;
+    for sum in [AMOUNT, AMOUNT + 1] {
+        let mut shop = shop();
+        let invoice = shop.issue(1);
+        let is_received = |shop: &Shop, sum: u64| {
+            let answer = shop.answer(&ask_read(1, &invoice.nonce));
+            assert_eq!(answer["state"], "UNDERPAID", "{sum}");
+            assert_eq!(answer["received"], json!(sum.to_string()));
+        };
+        let first = pay(&invoice, FIRST);
+        shop.world.mine(&first, HEIGHT + 1);
+        wait(shop.world.step_at(HEIGHT + 2));
+        is_received(&shop, FIRST);
+
+        // The watcher finds the rest while it cannot read the first one again. Payments that were
+        // not read together do not move the invoice.
+        let unavailable = Err(SourceError::Unavailable);
+        shop.world.source.answer(first.txid, unavailable);
+        let second = pay(&invoice, sum - FIRST);
+        shop.world.mine(&second, HEIGHT + 3);
+        wait(shop.world.step_at(HEIGHT + 4));
+        is_received(&shop, sum);
+
+        // Both left their blocks and may still be mined in time.
+        shop.world.said.listed.clear();
+        for payment in [&first, &second] {
+            shop.world.source.place(payment, Place::NotOnChain);
+        }
+        wait(shop.world.step_at(HEIGHT + 4));
+        is_received(&shop, 0);
+    }
+}
+
+#[test]
+fn a_payment_in_the_mempool_is_received_until_the_state_says_that_the_scan_passed_e() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let payment = shop.paid(&invoice, 4, Place::Mempool);
+    assert_eq!(result(&shop.verify(&invoice, Some(&payment))), "not-yet");
+    for height in [E, E + 1] {
+        shop.read_to(height);
+        let answer = shop.answer(&ask_read(1, &invoice.nonce));
+        assert_eq!(answer["state"], "UNDERPAID", "{height}");
+        assert_eq!(answer["received"], "4", "{height}");
+    }
+}

@@ -479,8 +479,9 @@ pub struct ReadInvoice {
     /// How many of the digits of `payout_amount` are decimals.
     pub payout_decimals: u8,
     pub invoice_key: Bytes32,
-    /// The sum of the payments that count, in the states in which it is under the amount or is
-    /// under review.
+    /// The sum of the payments that count, in UNDERPAID and UNDER_REVIEW. In UNDERPAID it can be 0,
+    /// and it can reach or pass the amount before the state changes: nobody is asked for a further
+    /// payment when it is not below the amount.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub received: Option<Received>,
     /// Why the invoice is under review.

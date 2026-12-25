@@ -320,7 +320,8 @@ pub(crate) struct PayerView {
     pub closes_at_ms: u64,
     pub payout_amount: String,
     pub invoice_key: [u8; 32],
-    /// What counts of the payments, in the two states in which it is not the whole amount.
+    /// The sum of the payments that count, in UNDERPAID and UNDER_REVIEW. In UNDERPAID it can be 0,
+    /// and it can reach or pass the amount before the state changes.
     pub received_zat: Option<u64>,
     pub reason: Option<ReviewReason>,
 }
@@ -369,8 +370,8 @@ pub(crate) fn read(
 }
 
 /// The sum of the payments that count, of an UNDERPAID invoice. That state says that the scan has not
-/// passed E, so the check is one that closes nothing: the scan may be past E for a moment before the
-/// state says so.
+/// passed E, so the check is one that closes nothing. The scan can be past E while the state does not
+/// say so, for as long as the payments of the invoice cannot be read.
 fn received(tx: &Transaction<'_>, params: &ChainParams, invoice: &Invoice) -> Result<u64, DbError> {
     match check(tx, params, invoice, false, ReadingNumber(0), &[]) {
         Ok((_, _, checked)) => Ok(checked.decision.received_zat),
