@@ -10,7 +10,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bsc_settle::fake::FakeSettlement;
 use bsc_settle::ChainId;
@@ -133,8 +133,8 @@ impl Shop {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    /// Starts the server on the database as it is on disk.
-    fn start(&mut self) {
+    /// What a server needs to start on the database as it is on disk.
+    fn config(&self) -> (Db, Config<FakeSettlement, NoChain, NoChain>) {
         let db = self.open();
         let (clock, looked) = (Arc::clone(&self.clock), Arc::clone(&self.looked));
         let id = ChainId::new(TESTNET.settlement.chain_id).unwrap();
@@ -150,6 +150,11 @@ impl Shop {
             }),
             timing: self.timing,
         };
+        (db, config)
+    }
+
+    fn start(&mut self) {
+        let (db, config) = self.config();
         self.running = Some(serve(db, config));
     }
 
@@ -641,7 +646,7 @@ fn a_connection_over_the_limit_waits_for_a_place() {
     stream.write_all(&invoice_body("1000000")).unwrap();
     is_closed(stream);
     // The other one still has its place, and a server that ends does not wait for it.
-    let end = std::time::Instant::now();
+    let end = Instant::now();
     drop(shop);
     assert!(end.elapsed() < Duration::from_secs(30));
     drop(open);
@@ -815,20 +820,26 @@ async fn the_server_listens_on_a_loopback_address_only() {
     let mut shop = shop();
     shop.running = None;
     for address in ["0.0.0.0:0", "192.0.2.1:0", "[::]:0", "[::ffff:127.0.0.1]:0"] {
-        let db = shop.open();
-        let id = ChainId::new(TESTNET.settlement.chain_id).unwrap();
-        let config = Config {
-            params: TESTNET,
-            settlement: FakeSettlement::new(id, CONTRACT.parse().unwrap(), 100),
-            chain: NoChain,
-            wallet: NoChain,
-            keys: Keys::load(&db, &shop.keys()).unwrap(),
-            clock: Box::new(|| NOW),
-            timing: TIMING,
-        };
+        let (db, config) = shop.config();
         let bound = Server::bind(address.parse().unwrap(), db, config).await;
         let refused = matches!(bound, Err(ServerError::NotLoopback(_)));
         assert!(refused, "{address}");
+    }
+}
+
+#[tokio::test]
+async fn a_budget_too_small_for_the_payments_of_one_invoice_is_refused_at_the_start() {
+    let mut shop = shop();
+    shop.running = None;
+    // A merchant has a quarter of it, and one invoice holds 32 payments at most.
+    for (burst, is_enough) in [(0, false), (131, false), (132, true)] {
+        shop.timing.questions = Limit { burst, every_ms: 1 };
+        let (db, config) = shop.config();
+        let bound = Server::bind("127.0.0.1:0".parse().unwrap(), db, config).await;
+        assert_eq!(bound.is_ok(), is_enough, "{burst}");
+        if let Err(error) = bound {
+            assert!(matches!(error, ServerError::Budget(_)), "{error}");
+        }
     }
 }
 

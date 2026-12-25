@@ -6,6 +6,7 @@ use std::hash::Hash;
 
 use super::Timing;
 use crate::merchant::MerchantId;
+use crate::verify::MOST_TRANSACTIONS;
 
 /// `burst` calls at once, and one more for each `every_ms` that passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,15 +97,21 @@ pub(super) struct Questions {
 }
 
 impl Questions {
-    pub(super) fn new(timing: &Timing) -> Self {
+    /// Or the questions that a merchant would have, when they are too few for an invoice that holds
+    /// [`MOST_TRANSACTIONS`]: it could never be served.
+    pub(super) fn new(timing: &Timing) -> Result<Self, u32> {
         let of_all = timing.questions.half();
-        Self {
+        let of_merchant = of_all.half();
+        if of_merchant.burst as usize <= MOST_TRANSACTIONS {
+            return Err(of_merchant.burst);
+        }
+        Ok(Self {
             of_all: Buckets::new(of_all),
-            of_merchant: Buckets::new(of_all.half()),
+            of_merchant: Buckets::new(of_merchant),
             named_of_merchant: Buckets::new(timing.named_per_merchant),
             named_of_invoice: Buckets::new(timing.named_per_invoice),
             again: timing.named_per_merchant.half().burst + 1,
-        }
+        })
     }
 
     /// Whether the `count` stored payments of an invoice may be read. All of them or none: with one

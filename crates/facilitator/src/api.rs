@@ -94,9 +94,10 @@ pub struct Timing {
     /// For each address a connection comes from, and only for the calls from there that no key of a
     /// merchant signed. A header that names another address changes nothing.
     pub per_peer: Limit,
-    /// The transactions that this program may ask its chain source for. A half is left to the watcher,
-    /// whose questions are not counted, and calls have the other half. One merchant has at most half
-    /// of that, which has to be more than the payments one invoice holds.
+    /// The transactions that this program may ask its chain source for. Calls have a half. The other
+    /// half is meant for the watcher, whose questions nothing counts or limits. One merchant has at
+    /// most half of what calls have, and the server does not start when that is not more than the
+    /// payments one invoice may hold ([`MOST_TRANSACTIONS`](crate::verify::MOST_TRANSACTIONS)).
     pub questions: Limit,
     /// Transactions that are read because a proof names them. Over one of these two limits a proof is
     /// taken as one that names none: what the wallet finds is read all the same. The last half of a
@@ -238,6 +239,12 @@ pub enum ServerError {
     NotLoopback(SocketAddr),
     #[error("cannot listen: {0}")]
     Listen(#[from] std::io::Error),
+    #[error(
+        "a merchant may ask the chain for {0} transactions at once, which is not more than the {most} \
+        payments one invoice may hold",
+        most = crate::verify::MOST_TRANSACTIONS
+    )]
+    Budget(u32),
 }
 
 /// The server, listening.
@@ -267,11 +274,15 @@ impl Server {
         let Timing {
             head, connections, ..
         } = config.timing;
-        let merchants = Buckets::new(config.timing.per_merchant);
+        let questions = Questions::new(&config.timing).map_err(ServerError::Budget)?;
+        let held = Held {
+            db,
+            merchants: Buckets::new(config.timing.per_merchant),
+        };
         let service = Arc::new(Service {
-            held: Arc::new(Mutex::new(Held { db, merchants })),
+            held: Arc::new(Mutex::new(held)),
             peers: std::sync::Mutex::new(Buckets::new(config.timing.per_peer)),
-            questions: std::sync::Mutex::new(Questions::new(&config.timing)),
+            questions: std::sync::Mutex::new(questions),
             config,
         });
         Ok(Self {
