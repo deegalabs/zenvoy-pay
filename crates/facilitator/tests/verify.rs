@@ -1603,7 +1603,8 @@ fn each_state_gives_its_own_fields_and_no_other() {
     let mut shop = shop();
     let (states, reasons) = names();
     for name in &states {
-        let state = State::from_name(name).unwrap();
+        let state =
+            State::from_name(name).unwrap_or_else(|| panic!("{name} is no state of the code"));
         let (invoice, _) = shop.paid_in_part(state);
         let key: String = invoice
             .invoice_key
