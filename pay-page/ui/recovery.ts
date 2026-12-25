@@ -1,60 +1,61 @@
-import { button, div, el, icon, label, openDialog, p, type Icon } from "./elements.ts";
 import type { WalletError } from "../wallets/types.ts";
+import { button, contact, div, el, p } from "./elements.ts";
+import { skeleton } from "./frame.ts";
 
 export type Issue = WalletError["reason"] | "REGRESSED" | "CHANGED" | "LOADING" | "EMPTY" | "INVALID_MEMO" | "INVALID" | "OFFLINE" | "PENDING" | "OPENED";
 
 function recoveryCopy(wallet: string) {
   return {
-    REGRESSED: ["warning", "Payment stopped", "Payment status moved backwards",
-      "We already saw a payment. Do not send again. Check your wallet history and contact the merchant.", ""],
-    CHANGED: ["warning", "Payment stopped", "This invoice changed",
-      "Do not use the previous QR code or payment link. Contact the merchant to verify the details.", ""],
-    LOADING: ["pending", "Loading invoice", "Retrieving your invoice",
-      "Wait for the amount and expiration time. Wallet actions stay off until the invoice loads.", ""],
-    EMPTY: ["empty", "Empty", "No invoice here",
-      "This link has no payment request. Return to the merchant and open the report again.", "check"],
-    UNKNOWN: ["offline", "Error", "Unknown outcome",
-      "This page cannot confirm your payment. You can still approve an open request in your wallet after this page's deadline, so reject it there. Check the original invoice and wallet history. Do not send again.", "check"],
-    DECLINED: ["refused", "Refused", "Wallet declined",
-      "The wallet declined this request. Check your wallet history before opening the invoice again.", "back"],
-    MISSING_WALLET: ["wallet", "Missing wallet", wallet + " unavailable",
-      "Scan the QR code with a shielded mobile wallet on testnet. Keep the memo unchanged.", "back"],
-    WRONG_NETWORK: ["network", "Wrong network", "Switch to testnet",
-      `Your wallet must confirm the Zcash testnet network before payment. Check its network settings.`, "back"],
-    INVALID_MEMO: ["warning", "Invalid memo", "Memo too long",
-      "The memo exceeds 512 bytes. Keep it intact and ask the merchant to correct the invoice before you send funds.", "check"],
-    NO_HANDLER: ["wallet", "Wallet required", "Wallet did not open",
-      "Return to the invoice to scan the QR code or choose a browser wallet on testnet.", "back"],
-    INVALID: ["warning", "Invoice error", "Invalid invoice",
-      "Do not send to this invoice. Ask the merchant to correct the payment request.", "check"],
-    OFFLINE: ["offline", "Invoice error", "Cannot check invoice status",
-      "Keep the original invoice. Check your wallet history before sending again.", "check"],
-    PENDING: ["clock", "Wallet", "Waiting for payment",
-      "Check your wallet for a confirmation request or a pending payment. Do not pay twice.", "check"],
-    OPENED: ["wallet", "Wallet", "Check your wallet",
-      "If you confirmed, wait for the invoice to update. If the wallet did not open or you cancelled, check your wallet history before returning.", "check"],
-  } satisfies Record<Issue, [Icon, string, string, string, "" | "check" | "back"]>;
+    REGRESSED: ["Payment status moved backwards",
+      "We already saw a payment. Do not send again. Check your wallet history.", ""],
+    CHANGED: ["This invoice changed",
+      "We cannot verify the new terms. Do not use the old QR code or payment link. Check your wallet history.", ""],
+    EMPTY: ["Invoice not found",
+      "This link has no payment request. If you paid, check your wallet history. Otherwise, ask the shop for a new link.", "check"],
+    UNKNOWN: ["Unknown outcome",
+      "This page cannot confirm your payment. Do not send again. Reject any open request in your wallet, even after the deadline. Check your wallet history.", "check"],
+    DECLINED: ["Wallet declined",
+      "Your wallet declined the request before sending. Check your wallet history before trying again.", "back"],
+    MISSING_WALLET: [wallet + " unavailable",
+      "No payment was sent. Go back and scan the QR code or open a wallet app.", "back"],
+    WRONG_NETWORK: ["Switch to testnet",
+      "No payment was sent. Switch your wallet to Zcash testnet before trying again.", "back"],
+    INVALID_MEMO: ["Memo too long",
+      "Do not send funds or edit the memo. Ask the shop to correct the invoice.", "check"],
+    NO_HANDLER: ["Wallet did not open",
+      "No payment was sent. Go back and scan the QR code or pay manually.", "back"],
+    INVALID: ["Invalid invoice",
+      "Do not pay this invoice. If you already paid, check your wallet history. Ask the shop to verify the details.", "check"],
+    OFFLINE: ["Cannot check invoice status",
+      "Your payment may still be pending. Do not send again. Check your wallet history.", "check"],
+    PENDING: ["Waiting for payment",
+      "Your payment may be pending. Check your wallet for a request. Do not pay twice.", "check"],
+    OPENED: ["Check your wallet",
+      "If you confirmed, wait here. Do not pay again. If you cancelled or the app did not open, check your wallet history before going back.", "check"],
+  } satisfies Record<Exclude<Issue, "LOADING">, [string, string, "" | "check" | "back"]>;
 }
 
-export function walletHelp(wallet: string, container: HTMLElement) {
-  const messages = recoveryCopy(wallet);
-  openDialog("Wallet help", [
-    p("If status is uncertain, reconcile the original invoice first."),
-    ...(["WRONG_NETWORK", "MISSING_WALLET", "NO_HANDLER", "DECLINED", "UNKNOWN"] as const).map(key => {
-      const [symbol, , title, body] = messages[key];
-      return div("stack compact rule", el("h3", "row", icon(symbol, 20), title), p(body, "small"));
-    }),
-  ], "Close", container);
-}
-
-export function recovery(issue: Issue, wallet: string, check: () => void, resume: () => void, stopped = false) {
-  const [symbol, category, title, body, action] = recoveryCopy(wallet)[issue];
-  const card = el("section", "panel stack recovery",
-    div("split", el("span", "tile", icon(symbol, 24)), label(category)),
-    el("h1", "", title), p(body));
-  if (stopped) return card;
-  if (action === "back") card.append(button("Back to invoice", resume));
-  if (action === "check") card.append(button("Check status", check));
-  if (issue === "OPENED") card.append(button("I did not send. Back to invoice", resume));
+export function recovery(issue: Issue, wallet: string, check: () => void, resume: () => void, stopped = false, email?: string) {
+  if (issue === "LOADING") return div("stack", el("h1", "", "Retrieving your invoice"), skeleton());
+  const [title, body, action] = recoveryCopy(wallet)[issue];
+  const card = div("stack", el("h1", "", title), p(body));
+  if (!stopped && action === "back") card.append(button("Back to invoice", resume));
+  if (!stopped && action === "check") card.append(button("Check status", check));
+  if (issue === "OPENED" && !stopped) card.append(button("I did not send. Back to invoice", resume, "quiet"));
+  card.append(contact(email));
   return card;
+}
+
+export function walletHelp(container: HTMLElement) {
+  const heading = el("h2", "", "Wallet help");
+  heading.id = "help-title";
+  heading.tabIndex = -1;
+  heading.autofocus = true;
+  const dialog = el("dialog", "", div("stack", heading,
+    p("Check your wallet history for the Zcash payment. Keep the memo and transaction ID if you need help from the shop. Do not pay again."),
+    button("Close", () => dialog.close())));
+  dialog.setAttribute("aria-labelledby", heading.id);
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  container.append(dialog);
+  dialog.showModal();
 }

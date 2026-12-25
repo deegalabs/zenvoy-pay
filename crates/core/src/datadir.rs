@@ -111,33 +111,7 @@ impl DataDir {
     }
 
     fn open_owned_by(path: &Path, uid: u32) -> Result<Self, DataDirError> {
-        let path = crate::folders::checked(path).map_err(|e| match e {
-            crate::folders::FolderError::Io(e) => DataDirError::Io(e),
-            refused => refused.into(),
-        })?;
-        // NOFOLLOW: a link in place of the directory is refused, whoever made it.
-        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let held = match OpenOptions::new()
-            .read(true)
-            .custom_flags(flags.bits() as i32)
-            .open(&path)
-        {
-            Ok(held) => held,
-            Err(e) if is_not_a_directory(&e) => return Err(DataDirError::NotADirectory),
-            Err(e) => return Err(e.into()),
-        };
-        // Checked on the open directory, so what was checked is what is locked.
-        let meta = held.metadata()?;
-        if !meta.is_dir() {
-            return Err(DataDirError::NotADirectory);
-        }
-        if meta.uid() != uid {
-            return Err(DataDirError::Owner(meta.uid()));
-        }
-        let mode = meta.mode() & 0o7777;
-        if mode != 0o700 {
-            return Err(DataDirError::Mode(mode));
-        }
+        let (path, held) = open_private(path, uid)?;
         match rustix::fs::flock(&held, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
             Err(rustix::io::Errno::WOULDBLOCK) => return Err(DataDirError::InUse),
@@ -251,6 +225,73 @@ impl DataDir {
     pub fn sync(&self) -> io::Result<()> {
         self.held.sync_all()
     }
+}
+
+/// Why a directory is not one of this user alone.
+#[derive(Debug, thiserror::Error)]
+pub enum PrivateError {
+    #[error("cannot read the directory: {0}")]
+    Io(#[from] io::Error),
+    #[error("it is not a directory")]
+    NotADirectory,
+    #[error("the directory belongs to user {0}, not to the user of this process")]
+    Owner(u32),
+    #[error("the directory has mode {0:04o}; it must be 0700")]
+    Mode(u32),
+    #[error(transparent)]
+    Folder(crate::folders::FolderError),
+}
+
+impl From<crate::folders::FolderError> for PrivateError {
+    fn from(error: crate::folders::FolderError) -> Self {
+        match error {
+            crate::folders::FolderError::Io(error) => Self::Io(error),
+            refused => Self::Folder(refused),
+        }
+    }
+}
+
+impl From<PrivateError> for DataDirError {
+    fn from(error: PrivateError) -> Self {
+        match error {
+            PrivateError::Io(error) => Self::Io(error),
+            PrivateError::NotADirectory => Self::NotADirectory,
+            PrivateError::Owner(uid) => Self::Owner(uid),
+            PrivateError::Mode(mode) => Self::Mode(mode),
+            PrivateError::Folder(refused) => Self::Folder(refused),
+        }
+    }
+}
+
+/// Opens a directory that nobody but the user `uid` can read or change: of that user, mode 0700 and
+/// not a link, under folders that pass [`folders::checked`](crate::folders::checked). Gives the path
+/// that was checked too.
+pub(crate) fn open_private(path: &Path, uid: u32) -> Result<(PathBuf, File), PrivateError> {
+    let path = crate::folders::checked(path)?;
+    // NOFOLLOW: a link in place of the directory is refused, whoever made it.
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let held = match OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(&path)
+    {
+        Ok(held) => held,
+        Err(e) if is_not_a_directory(&e) => return Err(PrivateError::NotADirectory),
+        Err(e) => return Err(e.into()),
+    };
+    // Checked on the open directory, so what was checked is what is held.
+    let meta = held.metadata()?;
+    if !meta.is_dir() {
+        return Err(PrivateError::NotADirectory);
+    }
+    if meta.uid() != uid {
+        return Err(PrivateError::Owner(meta.uid()));
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode != 0o700 {
+        return Err(PrivateError::Mode(mode));
+    }
+    Ok((path, held))
 }
 
 fn is_not_a_directory(error: &io::Error) -> bool {

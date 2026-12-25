@@ -181,15 +181,33 @@ fn the_tls_check_sees_each_way_to_change_a_client() {
 }
 
 const RPC: &str = "crates/bsc-settle/src/rpc.rs";
+const API: &str = "crates/facilitator/src/api.rs";
 const LIGHTWALLETD: &str = "crates/zcash-watch/src/lightwalletd.rs";
 
-/// The merchant proxy's client of the facilitator, and of the merchant's own server.
+/// The merchant's proxy: its server, its client of the facilitator and that of the merchant's own
+/// server.
+const PROXY: &str = "crates/merchant/src/serve.rs";
 const PROXY_FACILITATOR: &str = "crates/merchant/src/serve/facilitator.rs";
 const PROXY_UPSTREAM: &str = "crates/merchant/src/serve/upstream.rs";
 
-/// The only files that may name something that opens a connection, and each use they make of it,
+/// The only files that may name something that opens a connection or takes one, and each use they
+/// make of it,
 /// which appears once.
 const NETWORK_USES: &[(&str, &[&str])] = &[
+    (
+        API,
+        &[
+            "use tokio::net::TcpListener;",
+            "    listener: TcpListener,",
+            "if !address.ip().is_loopback() {
+            return Err(ServerError::NotLoopback(address));
+        }",
+            "listener: TcpListener::bind(address).await?,",
+            "use hyper_util::rt::{TokioIo, TokioTimer};",
+            "use hyper_util::server::graceful::GracefulShutdown;",
+            "use hyper_util::service::TowerToHyperService;",
+        ],
+    ),
     (
         LIGHTWALLETD,
         &[
@@ -225,8 +243,17 @@ const NETWORK_USES: &[(&str, &[&str])] = &[
         &["use reqwest::{redirect, Client, Url};"],
     ),
     (
+        PROXY,
+        &[
+            "use hyper_util::rt::{TokioIo, TokioTimer};",
+            "use tokio::net::TcpListener;",
+            "TcpListener::bind(proxy.config.listen)",
+        ],
+    ),
+    (
         PROXY_UPSTREAM,
         &[
+            "use hyper_util::rt::TokioIo;",
             "use tokio::net::TcpStream;",
             "TcpStream::connect(self.address)",
         ],
@@ -237,6 +264,7 @@ const NETWORK_USES: &[(&str, &[&str])] = &[
 /// if it can open a connection, its name goes into `NETWORK_NAMES` too.
 const DEPENDENCIES: &[&str] = &[
     "anyhow",
+    "axum",
     "base64",
     "bsc_settle",
     "clap",
@@ -262,19 +290,27 @@ const DEPENDENCIES: &[&str] = &[
     "tokio",
     "toml",
     "tonic",
+    "tracing",
     "zcash_client_backend",
     "zcash_client_sqlite",
     "zcash_keys",
     "zcash_primitives",
     "zcash_protocol",
+    "zcash_watch",
     "zeroize",
 ];
 
-/// The features of the dependencies whose features decide how a client connects or whom it trusts;
+/// The features of the dependencies whose features decide how a client connects, whom it trusts or
+/// what reads a body;
 /// `default` stands for the default ones.
 const FEATURES: &[(&str, &[&str])] = &[
+    // Without `json`, `form`, `query` and `multipart` it has no reader of bodies of its own.
+    ("axum", &["http1", "tokio"]),
     ("hyper", &["client", "http1", "server"]),
-    ("hyper_util", &["tokio"]),
+    (
+        "hyper_util",
+        &["http1", "server-graceful", "service", "tokio"],
+    ),
     ("reqwest", &["rustls-tls-webpki-roots-no-provider"]),
     ("rustix", &["default", "fs", "process"]),
     (
@@ -282,6 +318,7 @@ const FEATURES: &[(&str, &[&str])] = &[
         &["aws_lc_rs", "prefer-post-quantum", "std", "tls12"],
     ),
     ("tonic", &["tls-webpki-roots"]),
+    ("tracing", &["std"]),
     (
         "zcash_client_backend",
         &[
@@ -293,15 +330,18 @@ const FEATURES: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Crates, types and functions that open a connection, do TLS or resolve a name.
+/// Crates, types and functions that open or take a connection, do TLS or resolve a name.
 const NETWORK_NAMES: &[&str] = &[
     "CompactTxStreamerClient",
+    "TcpListener",
     "TcpSocket",
     "TcpStream",
     "UdpSocket",
     "UnixDatagram",
+    "UnixListener",
     "UnixSocket",
     "UnixStream",
+    "hyper_util",
     "lookup_host",
     "reqwest",
     "rustls",
@@ -351,10 +391,13 @@ fn the_network_check_refuses_a_client_that_is_not_listed() {
         "tonic::transport::ClientTlsConfig::new()",
         "CompactTxStreamerClient::connect(url)",
         "std::net::TcpStream::connect(address)",
+        "hyper_util::client::legacy::connect::HttpConnector::new()",
         "use tokio::net::{TcpListener, TcpStream};",
         "TcpSocket::new_v4()",
         "UdpSocket::bind(address)",
         "UnixDatagram::unbound()",
+        "UnixListener::bind(path)",
+        "tokio::net::TcpListener::bind(address)",
         "UnixSocket::new_stream()",
         "UnixStream::connect(path)",
         "tokio::net::lookup_host(name)",
@@ -366,7 +409,6 @@ fn the_network_check_refuses_a_client_that_is_not_listed() {
         assert!(!network_names_in(elsewhere, src).is_empty(), "{src}");
     }
     for src in [
-        "tokio::net::TcpListener::bind(address)",
         "use std::net::SocketAddr;",
         "tonics",
         "use std::process::ExitCode;",
@@ -380,6 +422,65 @@ fn the_network_check_refuses_a_client_that_is_not_listed() {
     assert_eq!(network_names_in(RPC, &one.repeat(2)), ["reqwest"]);
     assert_eq!(network_names_in(RPC, "reqwest::get(url)"), ["reqwest"]);
     assert_eq!(network_names_in(TLS, one), ["reqwest"]);
+}
+
+/// How the source of a server names a body that something else than `merchant_client::api::read` has
+/// read: the extractors of axum and of axum-extra, and the readers of serde_json.
+const BODY_READERS: &[&str] = &[
+    "Json",
+    "JsonDeserializer",
+    "JsonLines",
+    "Form",
+    "RawForm",
+    "Query",
+    "Multipart",
+    "Protobuf",
+    "Cbor",
+    "Msgpack",
+    "axum_extra",
+    "from_slice",
+    "from_str",
+    "from_reader",
+    "Deserialize",
+    "DeserializeOwned",
+    "Deserializer",
+    "StreamDeserializer",
+];
+
+fn body_readers_in(src: &str) -> Vec<&str> {
+    let words = src.split(|c: char| !c.is_alphanumeric() && c != '_');
+    words.filter(|w| BODY_READERS.contains(w)).collect()
+}
+
+#[test]
+fn a_body_of_the_api_has_one_reader() {
+    let mut reads = 0;
+    for (path, src) in common::product_sources() {
+        if path.starts_with("crates/facilitator/src/api") {
+            let found = body_readers_in(&src);
+            assert!(found.is_empty(), "{path} reads a body with {found:?}");
+            reads += src.matches("api::read(").count();
+        } else if path.starts_with("crates/facilitator/") {
+            assert!(!src.contains("axum"), "{path}: the server is {API}");
+        }
+    }
+    // One for each call that has a body.
+    assert_eq!(reads, 3);
+
+    for src in [
+        "async fn invoices(Json(body): Json<InvoiceRequest>)",
+        "use axum::{Json, Router};",
+        "axum::Json::from_bytes(&body)",
+        "body: axum::extract::Json<Value>",
+        "Form(body): Form<InvoiceRequest>",
+        "serde_json::from_slice(&body)",
+        "serde_json::from_str::<InvoiceRequest>(text)",
+        "InvoiceRequest::deserialize(&mut serde_json::Deserializer::from_reader(body))",
+    ] {
+        assert!(!body_readers_in(src).is_empty(), "{src}");
+    }
+    let own = "let asked: InvoiceRequest = api::read(body).map_err(|_| Refusal::Body)?;";
+    assert!(body_readers_in(own).is_empty());
 }
 
 /// How a transaction, or what authorizes one, is put together from parts. The tests of the watcher
@@ -1026,6 +1127,36 @@ fn turns_a_lint_off(src: &str) -> bool {
     })
 }
 
+/// `src` without the allows of a print that a command may have, since it prints for its user.
+///
+/// Such an allow is `#[allow(clippy::print_stdout)]` or `#[allow(clippy::print_stderr)]`, alone on its
+/// line, in a `src/main.rs`. The next line that is neither empty nor a `//` comment starts with
+/// `fn main(` or is a `{` and nothing else. Any other allow stays in the text.
+fn without_the_prints_of_a_command(path: &str, src: &str) -> String {
+    if !path.ends_with("/src/main.rs") {
+        return src.to_owned();
+    }
+    let allows = [
+        "#[allow(clippy::print_stdout)]",
+        "#[allow(clippy::print_stderr)]",
+    ];
+    let lines: Vec<_> = src.lines().map(str::trim).collect();
+    let is_accepted = |at: usize| {
+        let mut code = lines[at + 1..]
+            .iter()
+            .filter(|line| !line.is_empty() && !line.starts_with("//"));
+        allows.contains(&lines[at])
+            && code
+                .next()
+                .is_some_and(|line| line.starts_with("fn main(") || *line == "{")
+    };
+    let kept: Vec<_> = (0..lines.len())
+        .filter(|at| !is_accepted(*at))
+        .map(|at| lines[at])
+        .collect();
+    kept.join("\n")
+}
+
 /// The lints themselves: the table is whole, every local package is one the test above reads, and
 /// no shipped code turns one of them off.
 #[test]
@@ -1040,6 +1171,8 @@ fn the_workspace_lints_cannot_be_left_out() {
         todo = "deny"
         unimplemented = "deny"
         dbg_macro = "deny"
+        print_stdout = "deny"
+        print_stderr = "deny"
     "#
     .parse()
     .unwrap();
@@ -1067,6 +1200,7 @@ fn the_workspace_lints_cannot_be_left_out() {
     assert_eq!(locked, read, "a local package lies outside crates/");
 
     for (path, src) in common::product_sources() {
+        let src = without_the_prints_of_a_command(&path, &src);
         assert!(!turns_a_lint_off(&src), "{path} turns a workspace lint off");
     }
 
@@ -1084,6 +1218,45 @@ fn the_workspace_lints_cannot_be_left_out() {
         "#![allow(clippy::all)]",
     ] {
         assert!(!turns_a_lint_off(no), "{no}");
+    }
+
+    let of = |path, next: &str| {
+        let src = format!("// Why.\n#[allow(clippy::print_stderr)]\n{next}\n");
+        turns_a_lint_off(&without_the_prints_of_a_command(path, &src))
+    };
+    let main = "crates/a/src/main.rs";
+    for no in [
+        "mod init;",
+        "fn run() {",
+        "fn main_loop() {",
+        "pub mod a {",
+        "use a::b;",
+        "{ a() }",
+        "#[path = \"a.rs\"]\nmod a;",
+        "",
+    ] {
+        assert!(of(main, no), "{no}");
+    }
+    for yes in [
+        "fn main() {",
+        "fn main() -> ExitCode {",
+        "\n// Why.\nfn main() {",
+        "    {",
+    ] {
+        assert!(!of(main, yes), "{yes}");
+        assert!(of("crates/a/src/api.rs", yes), "{yes}");
+    }
+    // One that is accepted says nothing of the next.
+    assert!(of(
+        main,
+        "fn main() {}\n#[allow(clippy::print_stderr)]\nmod a;"
+    ));
+    assert!(of(main, "fn main() {}\n#![allow(clippy::print_stderr)]"));
+    // Before `fn main`, only the two prints are accepted, and only on the item.
+    for attr in ["#[allow(clippy::panic)]", "#![allow(clippy::print_stderr)]"] {
+        let src = format!("{attr}\nfn main() {{}}\n");
+        let off = turns_a_lint_off(&without_the_prints_of_a_command(main, &src));
+        assert!(off, "{attr}");
     }
 
     // Only a line of its own starts a test module.

@@ -49,7 +49,7 @@ fn nothing_reaches_the_upstream_without_serve() {
     let replayed = json!({ "x402Version": 2, "error": "payment-replayed", "accepts": [] });
     let again = json!({ "x402Version": 2, "accepts": [option()] });
     for (answer, envelope) in [
-        (json!({ "result": "not-yet", "challenge": option() }), again),
+        (not_yet(), again),
         (json!({ "result": "already-served" }), replayed),
         (
             json!({ "result": "refused", "reason": "facilitator-canary" }),
@@ -62,10 +62,8 @@ fn nothing_reaches_the_upstream_without_serve() {
         assert_eq!(response.decoded("payment-required"), envelope, "{answer}");
         assert!(response.all("payment-response").is_empty());
     }
-    let oversized = format!(
-        r#"{{"result":"serve","network":"n","txid":"{}"}}"#,
-        "a".repeat(20_000)
-    );
+    // A good answer, but longer than is read: only its length refuses it.
+    let oversized = format!("{}{}", served(), " ".repeat(20_000));
     for reply in [
         Reply::json(&json!({ "result": "serve-later" })),
         Reply::json(&json!({ "result": "serve" })),
@@ -1340,8 +1338,8 @@ fn a_price_or_network_other_than_the_route_is_not_offered() {
         let mut answer = invoice();
         answer["challenge"][field] = json!(value);
         *proxy.facilitator.invoices.lock().unwrap() = Reply::json(&answer);
-        let verify = json!({ "result": "not-yet", "challenge": answer["challenge"] });
-        *proxy.facilitator.verify.lock().unwrap() = Reply::json(&verify);
+        answer["result"] = json!("not-yet");
+        *proxy.facilitator.verify.lock().unwrap() = Reply::json(&answer);
         for response in [proxy.get("/paid", &[]), proxy.pay("GET", "/paid", b"")] {
             assert_eq!(response.status, 503, "{field} {value}");
             assert!(response.all("payment-required").is_empty());
@@ -1382,10 +1380,9 @@ fn the_log_names_why_a_facilitator_call_failed() {
 #[test]
 fn the_log_names_a_wrong_price_given_for_a_payment() {
     let proxy = Proxy::start();
-    let mut challenge = option();
-    challenge["amount"] = json!("1");
-    let not_yet = json!({ "result": "not-yet", "challenge": challenge });
-    *proxy.facilitator.verify.lock().unwrap() = Reply::json(&not_yet);
+    let mut other_price = not_yet();
+    other_price["challenge"]["amount"] = json!("1");
+    *proxy.facilitator.verify.lock().unwrap() = Reply::json(&other_price);
     assert_eq!(proxy.pay("GET", "/paid", b"").status, 503);
     let log = proxy.stop();
     assert!(log.contains("ms facilitator=wrong-price\n"), "{log}");

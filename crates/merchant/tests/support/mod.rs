@@ -216,6 +216,13 @@ pub fn served() -> Value {
     json!({ "result": "serve", "txid": TXID, "network": "zcash:testnet" })
 }
 
+/// That no payment is known yet, for an invoice that is still open.
+pub fn not_yet() -> Value {
+    let mut answer = invoice();
+    answer["result"] = json!("not-yet");
+    answer
+}
+
 pub struct Facilitator {
     pub address: SocketAddr,
     log: Log,
@@ -229,11 +236,11 @@ fn signed(seen: &Seen) -> bool {
     let call = mac::Call {
         method: seen.method(),
         target: seen.target().as_bytes(),
-        timestamp_ms: seen.header("zenvoy-timestamp"),
+        timestamp_ms: mac::timestamp(seen.header("zenvoy-timestamp")).unwrap(),
         request_id: seen.header("zenvoy-request-id"),
         body: &seen.body,
     };
-    let key = hex::decode(KEY).unwrap();
+    let key = mac::Key::from_hex(KEY.as_bytes()).unwrap();
     let tag = hex::decode(seen.header("zenvoy-mac")).unwrap();
     seen.header("zenvoy-key-id") == KEY_ID && mac::verify(&key, &call, &tag)
 }

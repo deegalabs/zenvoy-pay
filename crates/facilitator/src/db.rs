@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use pay_core::datadir::{DataDir, DataDirError};
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 /// The name of the database file in its data directory. The wallet database of the watcher is another
 /// file.
@@ -33,7 +33,15 @@ const BESIDE: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 const APPLICATION_ID: i32 = 0x7a70_6179;
 
 /// The schema, one entry per version.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001.sql"),
+    include_str!("../migrations/0002.sql"),
+    include_str!("../migrations/0003.sql"),
+    include_str!("../migrations/0004.sql"),
+    include_str!("../migrations/0005.sql"),
+    include_str!("../migrations/0006.sql"),
+    include_str!("../migrations/0007.sql"),
+];
 
 /// How long a statement waits for another connection of this process before it fails.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -163,8 +171,19 @@ impl Db {
         &self.conn
     }
 
-    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
-        &mut self.conn
+    /// Runs `work` in one transaction that holds the write lock from its start. Nothing of it stays
+    /// when `work` fails.
+    pub fn write<T, E: From<DbError>>(
+        &mut self,
+        work: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(DbError::from)?;
+        let done = work(&tx)?;
+        tx.commit().map_err(DbError::from)?;
+        Ok(done)
     }
 
     pub fn schema_version(&self) -> Result<i64, DbError> {
@@ -365,6 +384,8 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<(), DbError> {
 
 #[cfg(test)]
 mod tests {
+    use pay_core::invoice::State;
+
     use super::*;
 
     fn dir() -> (tempfile::TempDir, Arc<DataDir>) {
@@ -389,6 +410,32 @@ mod tests {
         names.map(Result::unwrap).collect()
     }
 
+    /// The tables of the version of this program.
+    const TABLES: [&str; 11] = [
+        "accepted",
+        "detection",
+        "invoice",
+        "listed",
+        "merchant",
+        "payment",
+        "reported",
+        "review",
+        "review_tx",
+        "scan",
+        "seen_request",
+    ];
+
+    /// The version after the one of this program.
+    fn later() -> Vec<&'static str> {
+        [MIGRATIONS, &[NEXT]].concat()
+    }
+
+    fn tables_later() -> Vec<&'static str> {
+        let mut names = [&TABLES[..], &["extra"]].concat();
+        names.sort_unstable();
+        names
+    }
+
     const NEXT: &str = "ALTER TABLE invoice ADD COLUMN note TEXT; CREATE TABLE extra (id INTEGER);";
 
     /// Every migration of this program, from the version before it, with rows of that version in
@@ -397,18 +444,24 @@ mod tests {
     fn each_migration_runs_from_the_version_before_it() {
         for target in 1..=MIGRATIONS.len() {
             let (_tmp, dir) = dir();
+            let mut kept = Vec::new();
             // Before the first migration there is no file.
             if target > 1 {
                 let before = Db::open_with(&dir, &MIGRATIONS[..target - 1]).unwrap();
                 assert_eq!(before.schema_version().unwrap(), target as i64 - 1);
+                before.conn().execute(MERCHANT, [1]).unwrap();
+                before.conn().execute(INVOICE, [1]).unwrap();
+                kept = rows(&before);
+                assert_eq!(kept.len(), 2);
             }
             let after = Db::open_with(&dir, &MIGRATIONS[..target]).unwrap();
             assert_eq!(after.schema_version().unwrap(), target as i64);
+            assert_eq!(rows(&after), kept);
         }
         let (_tmp, dir) = dir();
         let db = Db::open(&dir).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
-        assert_eq!(tables(&db), ["invoice", "merchant"]);
+        assert_eq!(tables(&db), TABLES);
     }
 
     #[test]
@@ -422,11 +475,10 @@ mod tests {
         db.conn().execute(merchant, []).unwrap();
         drop(db);
 
-        let two = [MIGRATIONS[0], NEXT];
         for _ in 0..2 {
-            let db = Db::open_with(&dir, &two).unwrap();
-            assert_eq!(db.schema_version().unwrap(), 2);
-            assert_eq!(tables(&db), ["extra", "invoice", "merchant"]);
+            let db = Db::open_with(&dir, &later()).unwrap();
+            assert_eq!(db.schema_version().unwrap(), later().len() as i64);
+            assert_eq!(tables(&db), tables_later());
             let kept: i64 = db
                 .conn()
                 .query_row("SELECT count(*) FROM merchant", [], |row| row.get(0))
@@ -438,14 +490,16 @@ mod tests {
     #[test]
     fn a_database_of_a_later_version_is_refused_and_left_as_it_is() {
         let (_tmp, dir) = dir();
-        drop(Db::open_with(&dir, &[MIGRATIONS[0], NEXT]).unwrap());
+        drop(Db::open_with(&dir, &later()).unwrap());
         match Db::open(&dir) {
-            Err(DbError::NewerSchema { found: 2, known }) => assert_eq!(known, MIGRATIONS.len()),
+            Err(DbError::NewerSchema { found, known }) => {
+                assert_eq!((found, known), (later().len() as i64, MIGRATIONS.len()));
+            }
             other => panic!("{other:?}"),
         }
-        let db = Db::open_with(&dir, &[MIGRATIONS[0], NEXT]).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
-        assert_eq!(tables(&db), ["extra", "invoice", "merchant"]);
+        let db = Db::open_with(&dir, &later()).unwrap();
+        assert_eq!(db.schema_version().unwrap(), later().len() as i64);
+        assert_eq!(tables(&db), tables_later());
     }
 
     #[test]
@@ -453,11 +507,37 @@ mod tests {
         let (_tmp, dir) = dir();
         drop(Db::open(&dir).unwrap());
         let broken = "CREATE TABLE extra (id INTEGER); INSERT INTO missing VALUES (1);";
-        let failed = Db::open_with(&dir, &[MIGRATIONS[0], broken]);
+        let failed = Db::open_with(&dir, &[MIGRATIONS, &[broken]].concat());
         assert!(matches!(failed, Err(DbError::Sqlite(_))));
         let db = Db::open(&dir).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
-        assert_eq!(tables(&db), ["invoice", "merchant"]);
+        assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
+        assert_eq!(tables(&db), TABLES);
+    }
+
+    #[test]
+    fn a_request_id_is_kept_once_for_each_merchant() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        for id in [1, 2] {
+            db.conn().execute(MERCHANT, [id]).unwrap();
+        }
+        let seen = |merchant: i64, id: &str| {
+            let sql =
+                "INSERT INTO seen_request (merchant_id, request_id, stamp_ms) VALUES (?1, ?2, 5)";
+            db.conn().execute(sql, (merchant, id))
+        };
+        let (one, other) = ("a".repeat(22), "b".repeat(64));
+        assert_eq!(seen(1, &one), Ok(1));
+        assert!(is_unique_violation(&seen(1, &one).unwrap_err()));
+        assert_eq!(seen(1, &other), Ok(1));
+        assert_eq!(seen(2, &one), Ok(1));
+        // The lengths of the canonical string, and a merchant that exists.
+        assert!(seen(1, &"a".repeat(21)).is_err());
+        assert!(seen(1, &"a".repeat(65)).is_err());
+        assert!(seen(3, &one).is_err());
+        // Forgetting one is a plain delete.
+        let forgotten = db.conn().execute("DELETE FROM seen_request", []);
+        assert_eq!(forgotten, Ok(3));
     }
 
     /// What is in a directory, by name and bytes.
@@ -624,7 +704,7 @@ mod tests {
         let (tmp, dir) = self::dir();
         put(&tmp.path().join(format!("{FILE}-journal")), b"");
         let db = Db::open(&dir).unwrap();
-        assert_eq!(tables(&db), ["invoice", "merchant"]);
+        assert_eq!(tables(&db), TABLES);
     }
 
     /// The locks of this process on the database file, as the kernel lists them for its own open
@@ -712,7 +792,7 @@ mod tests {
                 })
                 .collect();
             for opened in opening {
-                assert_eq!(opened.join().unwrap(), ["invoice", "merchant"]);
+                assert_eq!(opened.join().unwrap(), TABLES);
             }
         }
     }
@@ -761,7 +841,7 @@ mod tests {
     #[test]
     fn a_database_of_a_later_version_is_not_written() {
         let (tmp, dir) = dir();
-        drop(Db::open_with(&dir, &[MIGRATIONS[0], NEXT]).unwrap());
+        drop(Db::open_with(&dir, &later()).unwrap());
         let before = files(tmp.path());
         assert!(matches!(Db::open(&dir), Err(DbError::NewerSchema { .. })));
         assert!(files(tmp.path()) == before);
@@ -782,7 +862,7 @@ mod tests {
         assert!(untouched(&conn).unwrap());
         drop(conn);
         assert_eq!(head(&dir), b"");
-        assert_eq!(tables(&Db::open(&dir).unwrap()), ["invoice", "merchant"]);
+        assert_eq!(tables(&Db::open(&dir).unwrap()), TABLES);
 
         // Cut short after the mark.
         let (_tmp, dir) = self::dir();
@@ -793,7 +873,7 @@ mod tests {
         drop(conn);
         assert_eq!(head(&dir)[68..72], APPLICATION_ID.to_be_bytes());
         assert!(refuse_foreign_bytes(&dir).is_ok());
-        assert_eq!(tables(&Db::open(&dir).unwrap()), ["invoice", "merchant"]);
+        assert_eq!(tables(&Db::open(&dir).unwrap()), TABLES);
 
         // A file the library made and nothing was written to: it has a first page and no mark.
         let (_tmp, dir) = self::dir();
@@ -803,7 +883,7 @@ mod tests {
         assert_eq!(head(&dir).len(), 100);
         assert!(refuse_foreign_bytes(&dir).is_ok());
         let db = Db::open(&dir).unwrap();
-        assert_eq!(tables(&db), ["invoice", "merchant"]);
+        assert_eq!(tables(&db), TABLES);
         drop(db);
         assert_eq!(head(&dir)[68..72], APPLICATION_ID.to_be_bytes());
     }
@@ -887,6 +967,26 @@ mod tests {
         rows.map(Result::unwrap).collect()
     }
 
+    #[test]
+    fn the_time_an_invoice_was_served_at_is_written_once() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        db.conn().execute(INVOICE, [1]).unwrap();
+        let set = |time: Option<i64>| {
+            let sql = "UPDATE invoice SET served_at_ms = ?1 WHERE id = 1";
+            db.conn().execute(sql, [time])
+        };
+        set(Some(5)).unwrap();
+        for time in [None, Some(4), Some(6)] {
+            let error = set(time).unwrap_err().to_string();
+            assert!(error.contains("served once"), "{time:?}: {error}");
+        }
+        // The rest of the row moves on.
+        let paid = "UPDATE invoice SET state = 'SEEN' WHERE id = 1";
+        db.conn().execute(paid, []).unwrap();
+    }
+
     /// On a connection of the service, a merchant and an invoice stay as they were written, whatever
     /// form the statement has: one that replaces a row, one that deletes it, one that names the row
     /// id by another of its names.
@@ -968,6 +1068,137 @@ mod tests {
     }
 
     /// A database held under a foreign connection, for the backups that must fail.
+    /// The states on the way from CREATED to `to`, by the moves of `State`.
+    fn way_to(to: State) -> Vec<State> {
+        let mut ways = vec![vec![State::Created]];
+        while let Some(way) = ways.iter().find(|way| way.last() != Some(&to)).cloned() {
+            ways.retain(|other| *other != way);
+            let next = way.last().unwrap().next().iter();
+            for state in next.filter(|state| !way.contains(state)) {
+                if *state == to {
+                    return [way, vec![to]].concat();
+                }
+                ways.push([way.clone(), vec![*state]].concat());
+            }
+        }
+        ways.remove(0)
+    }
+
+    #[test]
+    fn the_database_moves_a_state_only_as_the_table_of_states_does() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        let set = |id: i64, state: State| {
+            let sql = "UPDATE invoice SET state = ?2 WHERE id = ?1";
+            db.conn().execute(sql, (id, state.name()))
+        };
+        let mut id = 0;
+        for from in State::ALL {
+            for to in State::ALL {
+                id += 1;
+                db.conn().execute(INVOICE, [id]).unwrap();
+                for state in way_to(*from) {
+                    set(id, state).unwrap();
+                }
+                let moved = set(id, *to);
+                if from == to || from.can_become(*to) {
+                    assert_eq!(moved, Ok(1), "{from} to {to}");
+                } else {
+                    let error = moved.unwrap_err().to_string();
+                    assert!(error.contains("does not move this way"), "{error}");
+                }
+            }
+        }
+        assert_eq!(id, 100);
+        for no_state in ["PAID_TWICE", "created", ""] {
+            let sql = "UPDATE invoice SET state = ?1 WHERE id = 1";
+            assert!(db.conn().execute(sql, [no_state]).is_err(), "{no_state}");
+        }
+    }
+
+    #[test]
+    fn an_invoice_is_inserted_only_as_created() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        for (id, state) in State::ALL.iter().enumerate() {
+            let insert = INVOICE.replace("'CREATED'", &format!("'{state}'"));
+            // A row of its own for each, so that nothing but the state is in the way.
+            match db.conn().execute(&insert, [id as i64 + 1]) {
+                Ok(_) => assert_eq!(*state, State::Created),
+                Err(e) => assert!(e.to_string().contains("starts as CREATED"), "{state}: {e}"),
+            }
+        }
+        assert_eq!(rows(&db).len(), 2);
+    }
+
+    /// What the tables of version 2 refuse, whoever writes them.
+    #[test]
+    fn the_tables_of_payments_refuse_rows_that_say_two_things() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        for id in [1, 2] {
+            db.conn().execute(INVOICE, [id]).unwrap();
+        }
+        let payment = |values: &str| {
+            let sql = format!(
+                "INSERT INTO payment (invoice_id, txid, value_zat, place, mined_height, seen_mined, \
+                reading) VALUES ({values})"
+            );
+            db.conn().execute(&sql, []).is_ok()
+        };
+        assert!(payment("1, zeroblob(32), 5, 'mined', 7, 1, 1"));
+        assert!(!payment("1, zeroblob(32), 5, 'mined', 7, 1, 1"));
+        // One transaction may pay two invoices.
+        assert!(payment("2, zeroblob(32), 5, 'mempool', NULL, 0, 1"));
+        for refused in [
+            "1, randomblob(32), 5, 'mined', NULL, 1, 1",
+            "1, randomblob(32), 5, 'mempool', 7, 0, 1",
+            "1, randomblob(32), 5, 'gone', 7, 1, 1",
+            "1, randomblob(32), 5, 'mined', 7, 0, 1",
+            "1, randomblob(32), 5, 'elsewhere', NULL, 0, 1",
+            "1, randomblob(32), 0, 'mempool', NULL, 0, 1",
+            "1, randomblob(31), 5, 'mempool', NULL, 0, 1",
+            "9, randomblob(32), 5, 'mempool', NULL, 0, 1",
+        ] {
+            assert!(!payment(refused), "{refused}");
+        }
+
+        let report = |values: &str| {
+            let sql = format!(
+                "INSERT INTO reported (txid, pool, action, reason, invoice_id, at_ms) \
+                VALUES (zeroblob(32), {values}, 0)"
+            );
+            db.conn().execute(&sql, []).is_ok()
+        };
+        assert!(report("'transaction', -1, 'why', NULL"));
+        assert!(!report("'transaction', -1, 'why', NULL"));
+        // For each invoice it concerns, once.
+        assert!(report("'transaction', -1, 'why', 1"));
+        assert!(report("'transaction', -1, 'why', 2"));
+        assert!(!report("'transaction', -1, 'why', 2"));
+        assert!(!report("'transaction', 0, 'why', NULL"));
+        assert!(!report("'orchard', -1, 'why', NULL"));
+        assert!(!report("NULL, 0, 'why', NULL"));
+
+        // One row of the scan, which starts empty.
+        let heights = "SELECT count(*) = 1 AND count(scanned_height) + count(decided_height) \
+            + count(tip) = 0 FROM scan";
+        let empty: bool = db.conn().query_row(heights, [], |row| row.get(0)).unwrap();
+        assert!(empty);
+        let scan = |set: &str| db.conn().execute(&format!("UPDATE scan SET {set}"), []);
+        assert!(scan("scanned_height = 5, decided_height = 6").is_err());
+        assert!(scan("decided_height = 6").is_err());
+        assert!(scan("tip = 6").is_err());
+        assert_eq!(scan("scanned_height = 5, decided_height = 5"), Ok(1));
+        assert!(db
+            .conn()
+            .execute("INSERT INTO scan (id) VALUES (2)", [])
+            .is_err());
+    }
+
     fn foreign(sql: &str) -> (tempfile::TempDir, Db) {
         let (tmp, dir) = dir();
         other_database(&dir, sql);
@@ -1075,7 +1306,7 @@ mod tests {
             assert_eq!((written, told), (1, 1), "{ended:?}");
             let names: Vec<String> = files(to_tmp.path()).into_iter().map(|f| f.0).collect();
             assert_eq!(names, [FILE]);
-            assert_eq!(tables(&Db::open(&to).unwrap()), ["invoice", "merchant"]);
+            assert_eq!(tables(&Db::open(&to).unwrap()), TABLES);
         }
     }
 }

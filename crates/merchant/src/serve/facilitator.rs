@@ -82,18 +82,19 @@ impl Facilitator {
     ) -> Result<A, Failed> {
         let body = serde_json::to_vec(body).map_err(|_| Failed::Call)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let timestamp = now.map_err(|_| Failed::Call)?.as_millis().to_string();
+        let now = now.map_err(|_| Failed::Call)?.as_millis();
+        let timestamp_ms = u64::try_from(now).map_err(|_| Failed::Call)?;
         let mut id = [0; 16];
         SysRng.try_fill_bytes(&mut id).map_err(|_| Failed::Call)?;
         let id = URL_SAFE_NO_PAD.encode(id);
-        let tag = sign(&self.key, path, &timestamp, &id, &body).map_err(|_| Failed::Call)?;
+        let tag = sign(&self.key, path, timestamp_ms, &id, &body).map_err(|_| Failed::Call)?;
 
         let request = self
             .client
             .post(format!("{}{path}", self.origin))
             .header("content-type", "application/json")
             .header(api::KEY_ID, &self.key_id)
-            .header(api::TIMESTAMP, timestamp)
+            .header(api::TIMESTAMP, timestamp_ms)
             .header(api::REQUEST_ID, id)
             .header(api::MAC, tag)
             .body(body);
@@ -113,7 +114,7 @@ impl Facilitator {
             }
             answer.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&answer).map_err(|_| Failed::Answer)
+        api::read(&answer).map_err(|_| Failed::Answer)
     }
 }
 
@@ -121,7 +122,7 @@ impl Facilitator {
 fn sign(
     key: &mac::Key,
     path: &str,
-    timestamp_ms: &str,
+    timestamp_ms: u64,
     request_id: &str,
     body: &[u8],
 ) -> Result<String, merchant_client::Error> {
@@ -132,7 +133,7 @@ fn sign(
         request_id,
         body,
     };
-    Ok(hex::encode(mac::tag(key.bytes(), &call)?))
+    Ok(hex::encode(mac::tag(key, &call)?))
 }
 
 #[cfg(test)]
@@ -157,11 +158,7 @@ mod tests {
         let vectors = include_str!("../../../../spec/vectors/mac.json");
         let vectors: serde_json::Value = serde_json::from_str(vectors).unwrap();
         let posts = vectors["accepted"].as_array().unwrap().iter();
-        // A key file holds 32 bytes; the vectors also sign with longer keys.
-        let held = |v: &&serde_json::Value| {
-            v["method"] == "POST" && v["key_hex"].as_str().is_some_and(|k| k.len() == 64)
-        };
-        let posts: Vec<_> = posts.filter(held).collect();
+        let posts: Vec<_> = posts.filter(|v| v["method"] == "POST").collect();
         assert!(!posts.is_empty());
         for vector in posts {
             let text = |name: &str| vector[name].as_str().unwrap();
@@ -170,7 +167,7 @@ mod tests {
             let tag = sign(
                 &key,
                 text("target"),
-                text("timestamp_ms"),
+                mac::timestamp(text("timestamp_ms")).unwrap(),
                 text("request_id"),
                 &hex::decode(text("body_hex")).unwrap(),
             );

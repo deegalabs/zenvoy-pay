@@ -25,7 +25,7 @@ use hyper::http::request::Parts;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use merchant_client::api::{self, Challenge, Nonce, VerifyAnswer};
+use merchant_client::api::{self, Challenge, Digest, Nonce, Txid, VerifyAnswer};
 use merchant_client::{digest, mac};
 use pay_core::{folders, params};
 use rustix::process::getrlimit;
@@ -487,7 +487,7 @@ impl Proxy {
         in_time.unwrap_or_else(|_| Err(refused(StatusCode::REQUEST_TIMEOUT)))
     }
 
-    async fn invoice(&self, route: &Route, request_digest: String) -> Outcome {
+    async fn invoice(&self, route: &Route, request_digest: Digest) -> Outcome {
         let none = || {
             text(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -497,9 +497,13 @@ impl Proxy {
         if !self.invoices.take() {
             return (none(), Some(Why::Cap("max_invoices_per_second")));
         }
+        // Never 0: the configuration refuses it.
+        let Ok(amount) = api::Amount::try_from(route.amount_zat) else {
+            return (none(), Some(Why::WrongPrice));
+        };
         let request = api::InvoiceRequest {
             request_digest,
-            amount: route.amount_zat.to_string(),
+            amount,
         };
         let call = self.facilitator.call(api::INVOICES, &request);
         match call.await {
@@ -532,7 +536,7 @@ impl Proxy {
                 let mut answer = forward(&self.upstream, open, route, received).await;
                 let paid = Settlement {
                     success: true,
-                    txid: &txid,
+                    txid: txid.as_str(),
                     network: &network,
                 };
                 if let Some(value) = encoded(&paid) {
@@ -540,7 +544,7 @@ impl Proxy {
                 }
                 answer
             }
-            Ok(VerifyAnswer::NotYet { challenge: c }) if priced(route, &c) => {
+            Ok(VerifyAnswer::NotYet { challenge: c, .. }) if priced(route, &c) => {
                 challenge(None, Some(c))
             }
             Ok(VerifyAnswer::NotYet { .. }) => return (unchecked(), Some(Why::WrongPrice)),
@@ -556,7 +560,7 @@ impl Proxy {
 /// Whether the option the facilitator gave asks what the route costs, on the network of this
 /// service.
 fn priced(route: &Route, option: &Challenge) -> bool {
-    option.amount == route.amount_zat.to_string() && option.network == params::TESTNET.zcash.caip2
+    option.amount.zatoshis() == route.amount_zat && option.network == params::TESTNET.zcash.caip2
 }
 
 /// The route of exactly this method and path.
@@ -578,8 +582,8 @@ fn plain_path(path: &str) -> bool {
     !coded && !path.contains('\\') && (rest.is_empty() || rest.split('/').all(segment))
 }
 
-/// The request digest of what arrived, in hex.
-fn digest(received: &Received, body_in_digest: bool) -> Result<String, merchant_client::Error> {
+/// The request digest of what arrived.
+fn digest(received: &Received, body_in_digest: bool) -> Result<Digest, merchant_client::Error> {
     let body = if body_in_digest {
         digest::Body::Bytes(&received.body)
     } else {
@@ -591,11 +595,11 @@ fn digest(received: &Received, body_in_digest: bool) -> Result<String, merchant_
         target: received.target.as_bytes(),
         body,
     };
-    Ok(hex::encode(digest::of(&request)?))
+    Ok(Digest::from(digest::of(&request)?))
 }
 
 /// The nonce and the transaction id of the one proof a request carries.
-fn proof(headers: &HeaderMap) -> Option<(Nonce, Option<String>)> {
+fn proof(headers: &HeaderMap) -> Option<(Nonce, Option<Txid>)> {
     #[derive(Deserialize)]
     struct Proof {
         accepted: Accepted,
@@ -618,7 +622,7 @@ fn proof(headers: &HeaderMap) -> Option<(Nonce, Option<String>)> {
     #[derive(Deserialize, Default)]
     struct Payload {
         #[serde(default)]
-        txid: Option<String>,
+        txid: Option<Txid>,
     }
 
     let mut values = headers.get_all(PAYMENT_SIGNATURE).iter();

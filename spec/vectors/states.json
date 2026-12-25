@@ -1,15 +1,15 @@
 {
   "states": {
-    "CREATED": { "payable": true, "next": ["UNDERPAID", "SEEN", "UNDER_REVIEW", "EXPIRED"] },
-    "UNDERPAID": { "payable": true, "next": ["SEEN", "UNDER_REVIEW"] },
-    "SEEN": { "payable": false, "next": ["CONFIRMED", "UNDER_REVIEW"] },
-    "CONFIRMED": { "payable": false, "next": ["SETTLING", "SEEN", "UNDER_REVIEW"] },
-    "UNDER_REVIEW": { "payable": false, "next": ["SEEN"] },
-    "SETTLING": { "payable": false, "next": ["SETTLED", "FAILED_PAYOUT", "PAYOUT_MISMATCH"] },
-    "FAILED_PAYOUT": { "payable": false, "next": ["SETTLING"] },
-    "SETTLED": { "payable": false, "next": [] },
-    "PAYOUT_MISMATCH": { "payable": false, "next": [] },
-    "EXPIRED": { "payable": false, "next": [] }
+    "CREATED": { "payable": true, "servable": false, "counts_for_cap": "always", "watched": "always", "next": ["UNDERPAID", "SEEN", "UNDER_REVIEW", "EXPIRED"] },
+    "UNDERPAID": { "payable": true, "servable": false, "counts_for_cap": "always", "watched": "always", "next": ["SEEN", "UNDER_REVIEW"] },
+    "SEEN": { "payable": false, "servable": true, "counts_for_cap": "always", "watched": "always", "next": ["CONFIRMED", "UNDER_REVIEW"] },
+    "CONFIRMED": { "payable": false, "servable": true, "counts_for_cap": "never", "watched": "always", "next": ["SETTLING", "SEEN", "UNDER_REVIEW"] },
+    "UNDER_REVIEW": { "payable": false, "servable": false, "counts_for_cap": "until_l", "watched": "until_l_plus_k", "next": ["SEEN"] },
+    "SETTLING": { "payable": false, "servable": true, "counts_for_cap": "never", "watched": "never", "next": ["SETTLED", "FAILED_PAYOUT", "PAYOUT_MISMATCH"] },
+    "FAILED_PAYOUT": { "payable": false, "servable": true, "counts_for_cap": "never", "watched": "never", "next": ["SETTLING"] },
+    "SETTLED": { "payable": false, "servable": true, "counts_for_cap": "never", "watched": "never", "next": [] },
+    "PAYOUT_MISMATCH": { "payable": false, "servable": true, "counts_for_cap": "never", "watched": "never", "next": [] },
+    "EXPIRED": { "payable": false, "servable": false, "counts_for_cap": "never", "watched": "never", "next": [] }
   },
   "review_reasons": ["late", "dropped", "underpaid"]
 }

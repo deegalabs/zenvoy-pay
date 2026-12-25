@@ -34,6 +34,6 @@ export async function renderQr(href: string, encode: Encoder) {
   svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
   svg.setAttribute("shape-rendering", "crispEdges");
   svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", "Testnet ZIP-321 payment request. The full payment link follows the code.");
+  svg.setAttribute("aria-label", "Zcash payment request. The payment link is under Pay manually.");
   return svg;
 }

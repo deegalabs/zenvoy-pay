@@ -11,30 +11,37 @@ use crate::{line, Error};
 /// First line of the canonical string. A change of the string is a new label.
 pub const LABEL: &str = "zenvoy-pay-mac-v1";
 
-/// A key shorter than this signs nothing and verifies nothing.
-pub const MIN_KEY: usize = 32;
+/// How long a key is. There is no other length.
+pub const KEY_BYTES: usize = 32;
 const MIN_REQUEST_ID: usize = 22;
 const MAX_REQUEST_ID: usize = 64;
 
 /// A merchant's API key as its file holds it: 32 bytes written as 64 lower-case hex characters.
 /// The proxy and the facilitator decode it here alone. It prints nothing of itself, and its memory
 /// is cleared on drop. Reading the file is `pay_core::secrets`' part.
-pub struct Key(Box<Zeroizing<[u8; MIN_KEY]>>);
+///
+/// A call is signed and verified under this type and under no other bytes, so what [`Key::from_hex`]
+/// refuses is never a key.
+pub struct Key(Box<Zeroizing<[u8; KEY_BYTES]>>);
 
 impl Key {
-    /// The key of this text, which is the whole content: no prefix, space or line feed.
+    /// The key of this text, which is the whole content: no prefix, space or line feed. A key of
+    /// zeros is refused: it is what a place for a key holds when nobody put one there.
     pub fn from_hex(text: &[u8]) -> Result<Self, Error> {
         let digit = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-        if text.len() != 2 * MIN_KEY || !text.iter().all(digit) {
+        if text.len() != 2 * KEY_BYTES || !text.iter().all(digit) {
+            return Err(Error::KeyText);
+        }
+        if text.iter().all(|b| *b == b'0') {
             return Err(Error::KeyText);
         }
         // On the heap before the key is in it, so moving `Key` copies no key bytes.
-        let mut key = Box::new(Zeroizing::new([0; MIN_KEY]));
+        let mut key = Box::new(Zeroizing::new([0; KEY_BYTES]));
         hex::decode_to_slice(text, key.as_mut_slice()).map_err(|_| Error::KeyText)?;
         Ok(Self(key))
     }
 
-    /// The bytes, for [`tag`] and [`verify`]. Never log or format them.
+    /// The bytes. Never log or format them.
     pub fn bytes(&self) -> &[u8] {
         self.0.as_slice()
     }
@@ -52,8 +59,8 @@ pub struct Call<'a> {
     pub method: &'a str,
     /// The path and the query, as sent.
     pub target: &'a [u8],
-    /// Milliseconds since the Unix epoch, as the header carries them.
-    pub timestamp_ms: &'a str,
+    /// Milliseconds since the Unix epoch. A header's text becomes one through [`timestamp`].
+    pub timestamp_ms: u64,
     pub request_id: &'a str,
     pub body: &'a [u8],
 }
@@ -62,7 +69,7 @@ pub struct Call<'a> {
 pub fn canonical(call: &Call<'_>) -> Result<Vec<u8>, Error> {
     let method = line::method(call.method)?;
     let target = line::target(call.target)?;
-    let timestamp = timestamp(call.timestamp_ms)?;
+    let timestamp = call.timestamp_ms.to_string();
     let request_id = request_id(call.request_id)?;
     let body = line::sha256_hex(call.body);
     let mut out = Vec::with_capacity(method.len() + target.len() + request_id.len() + 90);
@@ -80,15 +87,15 @@ pub fn canonical(call: &Call<'_>) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// A `u64` in decimal with no sign, space or leading zero, so one moment has one spelling.
-fn timestamp(text: &str) -> Result<&str, Error> {
+/// The time that this text says: a `u64` in decimal with no sign, space or leading zero, so one
+/// moment has one spelling, which is the one that is signed.
+pub fn timestamp(text: &str) -> Result<u64, Error> {
     let digits = text.bytes().all(|b| b.is_ascii_digit());
     let one_spelling = text == "0" || !text.starts_with('0');
-    if digits && one_spelling && text.parse::<u64>().is_ok() {
-        Ok(text)
-    } else {
-        Err(Error::Timestamp)
+    if !digits || !one_spelling {
+        return Err(Error::Timestamp);
     }
+    text.parse().map_err(|_| Error::Timestamp)
 }
 
 /// 22 to 64 characters of the base64url alphabet, taken as text and never decoded. That it
@@ -102,23 +109,20 @@ fn request_id(id: &str) -> Result<&str, Error> {
     }
 }
 
-fn keyed(key: &[u8], call: &Call<'_>) -> Result<Hmac<Sha256>, Error> {
-    if key.len() < MIN_KEY {
-        return Err(Error::Key);
-    }
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| Error::Key)?;
+fn keyed(key: &Key, call: &Call<'_>) -> Result<Hmac<Sha256>, Error> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.bytes()).map_err(|_| Error::KeyText)?;
     mac.update(&canonical(call)?);
     Ok(mac)
 }
 
 /// The MAC of a call under a merchant's key.
-pub fn tag(key: &[u8], call: &Call<'_>) -> Result<[u8; 32], Error> {
+pub fn tag(key: &Key, call: &Call<'_>) -> Result<[u8; 32], Error> {
     Ok(keyed(key, call)?.finalize().into_bytes().into())
 }
 
-/// Whether `tag` is the MAC of the call under the key, compared in constant time. A call or a
-/// key that cannot be signed verifies nothing.
+/// Whether `tag` is the MAC of the call under the key, compared in constant time. A call that
+/// cannot be signed verifies nothing.
 #[must_use]
-pub fn verify(key: &[u8], call: &Call<'_>, tag: &[u8]) -> bool {
+pub fn verify(key: &Key, call: &Call<'_>, tag: &[u8]) -> bool {
     keyed(key, call).is_ok_and(|mac| mac.verify_slice(tag).is_ok())
 }

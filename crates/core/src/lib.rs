@@ -4,6 +4,7 @@ pub mod datadir;
 pub mod endpoint;
 pub mod folders;
 pub mod invoice;
+pub mod memo;
 pub mod params;
 pub mod rate;
 pub mod secrets;

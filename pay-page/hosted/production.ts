@@ -2,8 +2,7 @@ import { HttpInvoiceSource, paymentNetwork } from "../core/invoice-source.ts";
 import "../ui/checkout.ts";
 import type { ZenvoyCheckout } from "../ui/checkout.ts";
 import { encodeQr } from "../ui/qr.ts";
-import { noirProvider, noirWallet } from "../wallets/noir.ts";
-import { paymentUri, zip321Wallet } from "../wallets/zip321.ts";
+import { noirProvider, noirWallet, paymentUri, zip321Wallet } from "../wallets/index.ts";
 
 // The static pages omit the checkout until the invoice service is wired.
 const checkout = document.querySelector<ZenvoyCheckout>("zenvoy-checkout");

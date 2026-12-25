@@ -125,13 +125,14 @@ fn the_key_file_is_0600_and_never_printed() {
 
 #[test]
 fn a_key_that_is_not_the_api_format_is_refused_and_not_echoed() {
-    let why = "the key on standard input is not 64 lower-case hexadecimal characters";
+    let why = "the key on standard input is not 64 lower-case hexadecimal characters, or all of them are 0";
     for stdin in [
         CANARY.to_owned(),
         KEY.to_uppercase(),
         format!("{KEY}\n\n"),
         format!("{KEY} "),
         format!("{KEY}\r\n"),
+        "0".repeat(64),
         String::new(),
     ] {
         let f = files();
@@ -546,7 +547,7 @@ fn init_stops_reading_after_one_key_and_a_line_feed() {
     let out = child.wait_with_output().unwrap();
     refused(
         &out,
-        "the key on standard input is not 64 lower-case hexadecimal characters",
+        "the key on standard input is not 64 lower-case hexadecimal characters, or all of them are 0",
     );
     assert!(!f.key.exists() && !f.config.exists());
 }

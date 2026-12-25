@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { test } from "node:test";
+import ts from "typescript";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -27,6 +28,37 @@ test("wallet SDK references stay inside wallets", () => {
     }
   }
   inspect(root);
+});
+
+function moduleSpecifier(node: ts.Node) {
+  if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return node.moduleSpecifier;
+  if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) return node.arguments[0];
+  if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) return node.argument.literal;
+  if (ts.isExternalModuleReference(node)) return node.expression;
+}
+
+test("page code imports wallets only through the entry and interface", () => {
+  const wallets = join(root, "wallets") + sep;
+  const allowed = [join(wallets, "index.ts"), join(wallets, "types.ts")];
+  const options = { moduleResolution: ts.ModuleResolutionKind.Bundler };
+  const files = ts.sys.readDirectory(root, [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
+    ["node_modules", ".check", "wallets", "test"]);
+  for (const file of files) {
+    const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
+    function visit(node: ts.Node) {
+      const specifier = moduleSpecifier(node);
+      if (specifier && ts.isStringLiteralLike(specifier)) {
+        const name = specifier.text.split(/[?#]/, 1)[0];
+        const { resolvedModule } = ts.resolveModuleName(name, file, options, ts.sys);
+        if (resolvedModule) {
+          const target = resolve(resolvedModule.resolvedFileName);
+          if (target.startsWith(wallets)) assert.ok(allowed.includes(target), `${file} imports ${specifier.text}`);
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+  }
 });
 
 test("the hosted page uses local scripts and styles under a restrictive CSP", () => {
@@ -61,6 +93,28 @@ test("Node 24 and registry integrity are pinned for clean installs", () => {
     assert.equal(new URL(entry.resolved).origin, "https://registry.npmjs.org", path);
     assert.match(entry.integrity, /^sha512-[A-Za-z0-9+/]{86}==$/, path);
   }
+});
+
+function checkLicenses(packages: Record<string, { license?: unknown }>) {
+  const allowed = ["MIT", "Apache-2.0"];
+  for (const [path, { license }] of Object.entries(packages)) {
+    if (!path) continue; // Local project
+    assert.ok(typeof license === "string" && allowed.includes(license),
+      `${path} has missing or unsupported license ${JSON.stringify(license)}`);
+  }
+}
+
+test("all locked dependencies declare an allowed license", () => {
+  checkLicenses(JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8")).packages);
+});
+
+test("the license check requires a single allowed string", () => {
+  const adapter = "node_modules/@rhea-finance/zcash-wallet-adapter";
+  assert.throws(() => checkLicenses({ [adapter]: {} }), /@rhea-finance/);
+  for (const license of ["Unknown", ["MIT"], { type: "MIT" }]) {
+    assert.throws(() => checkLicenses({ "node_modules/example": { license } }), /unsupported license/);
+  }
+  checkLicenses({ "node_modules/example": { license: "MIT" } });
 });
 
 test("Vercel covers every hosted path with the page policy and framing protections", () => {
@@ -108,6 +162,28 @@ test("production includes the wallet binding and excludes the labelled demo", as
   assert.match(result.outputFiles[0].text, /Payments unavailable/);
   assert.match(result.outputFiles[0].text, /zcash_requestAccounts/);
   assert.doesNotMatch(result.outputFiles[0].text, /FakeInvoiceSource|demoOptions|simulatePayment|report-7J4D-6TW3/);
+});
+
+test("checkout uses the new accent, wordmark and titles", () => {
+  const violations: string[] = [];
+  for (const dir of ["hosted", "ui"]) {
+    for (const file of ts.sys.readDirectory(join(root, dir))) {
+      const source = readFileSync(file, "utf8");
+      if (/#bd9af{2}/i.test(source)) violations.push(file + " accent");
+      if (/<title>[^<]*zenvoy402|document\.title\s*=[^;]*zenvoy402/i.test(source)) violations.push(file + " title");
+      const logo = source.match(/class=["']logo["'][^>]*>(.*?)<\/div>/is)?.[1] ?? "";
+      if (/zenvoy\s*402/i.test(logo.replace(/<[^>]+>/g, ""))) violations.push(file + " logo");
+    }
+  }
+  assert.deepEqual(violations, []);
+});
+
+test("every hosted page has the gold tab icon", () => {
+  for (const name of ["index", "demo", "production"]) {
+    const page = readFileSync(join(root, `hosted/${name}.html`), "utf8");
+    assert.match(page, /<link rel="icon" href="\.\/icon\.svg" type="image\/svg\+xml">/, name);
+  }
+  assert.match(readFileSync(join(root, "hosted/icon.svg"), "utf8"), /#f4b728/);
 });
 
 test("the hosted masthead has no board-specific desktop label", () => {

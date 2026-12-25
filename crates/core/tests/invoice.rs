@@ -119,6 +119,48 @@ fn every_pair_of_states_follows_the_vectors() {
     }
 }
 
+/// The marks that depend on how far the chain was read, at each height where one of them may turn.
+#[test]
+fn the_cap_and_the_watch_follow_the_vectors() {
+    let states = &vectors("states")["states"];
+    let heights = TESTNET.invoice_heights(1_000);
+    let (l, k) = (heights.lifetime, TESTNET.zcash.confirmations);
+    let read_to = [
+        None,
+        Some(heights.deadline),
+        Some(l - 1),
+        Some(l),
+        Some(l + k - 1),
+        Some(l + k),
+        Some(u32::MAX),
+    ];
+    for state in State::ALL {
+        let holds = |mark: &str, read: Option<u32>| match &*text(&states[state.name()][mark]) {
+            "always" => true,
+            "never" => false,
+            "until_l" => read.is_none_or(|read| read < l),
+            "until_l_plus_k" => read.is_none_or(|read| read < l + k),
+            other => panic!("{state} is {other:?}"),
+        };
+        for read in read_to {
+            let counts = state.counts_for_cap(&heights, read);
+            assert_eq!(counts, holds("counts_for_cap", read), "{state} at {read:?}");
+            let watched = state.is_watched(&TESTNET, &heights, read);
+            assert_eq!(watched, holds("watched", read), "{state} at {read:?}");
+        }
+    }
+}
+
+/// Every state, those that are not servable too.
+#[test]
+fn the_states_that_can_be_served_follow_the_vectors() {
+    let states = &vectors("states")["states"];
+    for state in State::ALL {
+        let servable = states[state.name()]["servable"].as_bool().unwrap();
+        assert_eq!(state.is_servable(), servable, "{state}");
+    }
+}
+
 #[test]
 fn payment_is_never_reopened() {
     let mut table = published();

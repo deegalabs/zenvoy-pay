@@ -115,6 +115,12 @@ impl Shop {
         Connection::open(self.tmp.path().join(FILE)).unwrap()
     }
 
+    /// For a test that issues more than its merchant may have open.
+    fn raise_open_cap(&self) {
+        let raised = "UPDATE merchant SET open_cap = 1000000, daily_count_cap = 1000000";
+        self.raw().execute(raised, []).unwrap();
+    }
+
     fn invoices(&self) -> i64 {
         let raw = self.raw();
         raw.query_row("SELECT count(*) FROM invoice", [], |row| row.get(0))
@@ -185,6 +191,7 @@ impl TryCryptoRng for Broken {}
 #[test]
 fn nonces_have_128_random_bits_and_a_unique_index() {
     let mut shop = shop();
+    shop.raise_open_cap();
 
     // The nonce is the generator's 16 bytes and nothing else: no counter, no clock, no fixed part.
     let bytes: Vec<u8> = (0..16).map(|i| 0xf0 + i).collect();
@@ -342,7 +349,7 @@ fn the_rate_is_fixed_and_stored_in_the_invoice() {
 }
 
 /// Every column an invoice is issued with refuses a change, by this service and by any connection
-/// with the settings of one; the state is the one column that moves.
+/// with the settings of one. Only the state moves, and the time it was served at is written once.
 #[test]
 fn the_terms_of_an_issued_invoice_cannot_be_changed() {
     let mut shop = shop();
@@ -356,8 +363,8 @@ fn the_terms_of_an_issued_invoice_cannot_be_changed() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(columns.len(), 18);
-    for column in &columns {
+    assert_eq!(columns.len(), 19);
+    for column in columns.iter().filter(|column| *column != "served_at_ms") {
         // Another value of the kind the column holds, so that only the rule refuses it.
         let kind: String = raw
             .query_row(
@@ -378,8 +385,6 @@ fn the_terms_of_an_issued_invoice_cannot_be_changed() {
         let changed = raw.execute(&format!("UPDATE invoice SET {column} = {other}"), []);
         if column == "state" {
             assert_eq!(changed, Ok(1));
-            raw.execute("UPDATE invoice SET state = 'CREATED'", [])
-                .unwrap();
         } else {
             let refused = changed.unwrap_err().to_string();
             assert!(refused.contains("never change"), "{column}: {refused}");
@@ -388,9 +393,13 @@ fn the_terms_of_an_issued_invoice_cannot_be_changed() {
     let refused = raw.execute("DELETE FROM invoice", []).unwrap_err();
     assert!(refused.to_string().contains("never deleted"), "{refused}");
     drop(raw);
+    let moved = Invoice {
+        state: State::Expired,
+        ..issued
+    };
     assert_eq!(
-        invoice::by_nonce(&shop.db, &issued.nonce).unwrap(),
-        Some(issued)
+        invoice::by_nonce(&shop.db, &moved.nonce).unwrap(),
+        Some(moved)
     );
 }
 
@@ -726,8 +735,10 @@ fn a_row_that_was_damaged_is_not_read_as_an_invoice() {
         let mut shop = shop();
         let issued = shop.issue(1_000);
         let raw = shop.raw();
-        raw.execute_batch("DROP TRIGGER invoice_terms_are_fixed")
-            .unwrap();
+        raw.execute_batch(
+            "DROP TRIGGER invoice_terms_are_fixed; DROP TRIGGER invoice_state_moves_forward",
+        )
+        .unwrap();
         assert_eq!(raw.execute(damage, []), Ok(1), "{damage}");
         drop(raw);
         let read = invoice::by_nonce(&shop.db, &issued.nonce);
@@ -740,8 +751,7 @@ fn a_row_that_was_damaged_is_not_read_as_an_invoice() {
 
 /// The rules the schema itself keeps, for a connection with the settings of the service. (One that
 /// leaves recursive triggers off can still replace a row: the schema cannot refuse that.)
-/// The names of the states are not among them: they have one owner, `pay_core::invoice::State`, and a
-/// row with another name is refused when it is read.
+/// The states and their moves are tested in `db.rs`, against `pay_core::invoice::State`.
 #[test]
 fn the_schema_refuses_rows_that_break_its_rules() {
     let mut shop = shop();
@@ -808,6 +818,7 @@ fn the_schema_refuses_rows_that_break_its_rules() {
         ("amount_zat = 'ten'", "cannot store"),
         ("nonce = 5", "CHECK"),
         ("payout_amount = NULL", "NOT NULL"),
+        ("state = 'SEEN'", "starts as CREATED"),
     ];
     for (change, why) in refused {
         let Err(error) = copy(change) else {
@@ -851,6 +862,7 @@ fn every_connection_has_the_required_settings() {
 #[test]
 fn a_backup_taken_while_the_service_writes_opens_whole() {
     let mut shop = shop();
+    shop.raise_open_cap();
     let kept = shop.issue(1_000);
     let stop = Arc::new(AtomicBool::new(false));
     let (began, has_begun) = std::sync::mpsc::channel();
@@ -940,6 +952,7 @@ fn a_backup_taken_while_the_service_writes_opens_whole() {
 #[test]
 fn invoices_issued_at_once_from_many_connections_are_all_stored() {
     let shop = shop();
+    shop.raise_open_cap();
     let issuing: Vec<_> = (0..8)
         .map(|_| {
             let (dir, merchant) = (Arc::clone(&shop.dir), shop.merchant);
@@ -1070,4 +1083,92 @@ fn the_debug_text_of_a_request_for_an_invoice_holds_no_digest() {
     for digest in ["171", "ab, ab", "abab", "0xab"] {
         assert!(!text.contains(digest), "{text}");
     }
+}
+
+/// Moves an invoice through `states`, as the watcher does over time.
+fn move_to(shop: &Shop, invoice: &Invoice, states: &[State]) {
+    let sql = "UPDATE invoice SET state = ?1 WHERE nonce = ?2";
+    for state in states {
+        let moved = shop.raw().execute(sql, (state.name(), &invoice.nonce));
+        assert_eq!(moved, Ok(1), "{}", state.name());
+    }
+}
+
+#[test]
+fn a_merchant_at_its_open_cap_gets_no_further_invoice() {
+    let mut shop = shop();
+    let other = register(&shop.db, &new_merchant(2)).unwrap();
+    let cap = usize::try_from(new_merchant(1).open_cap).unwrap();
+    let issued: Vec<_> = (0..cap).map(|_| shop.issue(1_000)).collect();
+    let full = |shop: &mut Shop| {
+        let before = shop.invoices();
+        let refused = shop.issue_with(&TESTNET, &mut SysRng, 1_000);
+        assert!(matches!(refused, Err(InvoiceError::OpenCap)), "{refused:?}");
+        assert_eq!(shop.invoices(), before);
+    };
+    full(&mut shop);
+
+    // The cap is each merchant's own.
+    let elsewhere = NewInvoice {
+        merchant: other,
+        ..shop.asks(1_000)
+    };
+    let issue = |shop: &mut Shop, new: &NewInvoice| {
+        invoice::issue(&mut shop.db, &TESTNET, &shop.chain, &mut SysRng, AT, new)
+    };
+    issue(&mut shop, &elsewhere).unwrap();
+    full(&mut shop);
+
+    // A paid invoice counts until it is confirmed, and gives its place then.
+    move_to(&shop, &issued[0], &[State::Underpaid]);
+    full(&mut shop);
+    move_to(&shop, &issued[0], &[State::Seen]);
+    full(&mut shop);
+    move_to(&shop, &issued[0], &[State::Confirmed]);
+    shop.issue(1_000);
+    full(&mut shop);
+
+    // One in review counts until every payment up to the end of its life was applied.
+    move_to(&shop, &issued[1], &[State::UnderReview]);
+    let lifetime = issued[1].heights.lifetime;
+    let decided = "UPDATE scan SET scanned_height = ?1, decided_height = ?2";
+    full(&mut shop);
+    shop.raw()
+        .execute(decided, (lifetime, lifetime - 1))
+        .unwrap();
+    full(&mut shop);
+    shop.raw().execute(decided, (lifetime, lifetime)).unwrap();
+    shop.issue(1_000);
+    full(&mut shop);
+
+    // The cap is read from the row at each issue.
+    let raised = "UPDATE merchant SET open_cap = open_cap + 1 WHERE key_id = 'shop-1'";
+    shop.raw().execute(raised, []).unwrap();
+    shop.issue(1_000);
+    full(&mut shop);
+}
+
+/// Whoever counts and whoever writes hold the same lock, so calls at once do not pass the cap.
+#[test]
+fn invoices_asked_for_at_once_do_not_pass_the_open_cap() {
+    let shop = shop();
+    let asking: Vec<_> = (0..8)
+        .map(|_| {
+            let (dir, new) = (Arc::clone(&shop.dir), shop.asks(1_000));
+            std::thread::spawn(move || {
+                let mut db = Db::open(&dir).unwrap();
+                let chain = chain(CONTRACT);
+                for _ in 0..5 {
+                    match invoice::issue(&mut db, &TESTNET, &chain, &mut SysRng, AT, &new) {
+                        Ok(_) | Err(InvoiceError::OpenCap) => {}
+                        Err(other) => panic!("{other}"),
+                    }
+                }
+            })
+        })
+        .collect();
+    for one in asking {
+        one.join().unwrap();
+    }
+    assert_eq!(shop.invoices(), i64::from(new_merchant(1).open_cap));
 }

@@ -42,9 +42,7 @@ pub enum Error {
     Timestamp,
     #[error("the request id is not 22 to 64 characters of the base64url alphabet")]
     RequestId,
-    #[error("the key is shorter than 32 bytes")]
-    Key,
-    #[error("the key is not 64 lower-case hexadecimal characters")]
+    #[error("the key is not 64 lower-case hexadecimal characters, or all of them are 0")]
     KeyText,
     #[error(
         "the key id is not 1 to 64 of lower-case letters, digits and '-', not starting with '-'"
