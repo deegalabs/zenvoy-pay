@@ -438,7 +438,7 @@ fn a_body_of_the_api_has_one_reader() {
         }
     }
     // One for each call that has a body.
-    assert_eq!(reads, 2);
+    assert_eq!(reads, 3);
 
     for src in [
         "async fn invoices(Json(body): Json<InvoiceRequest>)",
@@ -1078,6 +1078,36 @@ fn turns_a_lint_off(src: &str) -> bool {
     })
 }
 
+/// `src` without the allows of a print that a command may have, since it prints for its user.
+///
+/// Such an allow is `#[allow(clippy::print_stdout)]` or `#[allow(clippy::print_stderr)]`, alone on its
+/// line, in a `src/main.rs`. The next line that is neither empty nor a `//` comment starts with
+/// `fn main(` or is a `{` and nothing else. Any other allow stays in the text.
+fn without_the_prints_of_a_command(path: &str, src: &str) -> String {
+    if !path.ends_with("/src/main.rs") {
+        return src.to_owned();
+    }
+    let allows = [
+        "#[allow(clippy::print_stdout)]",
+        "#[allow(clippy::print_stderr)]",
+    ];
+    let lines: Vec<_> = src.lines().map(str::trim).collect();
+    let is_accepted = |at: usize| {
+        let mut code = lines[at + 1..]
+            .iter()
+            .filter(|line| !line.is_empty() && !line.starts_with("//"));
+        allows.contains(&lines[at])
+            && code
+                .next()
+                .is_some_and(|line| line.starts_with("fn main(") || *line == "{")
+    };
+    let kept: Vec<_> = (0..lines.len())
+        .filter(|at| !is_accepted(*at))
+        .map(|at| lines[at])
+        .collect();
+    kept.join("\n")
+}
+
 /// The lints themselves: the table is whole, every local package is one the test above reads, and
 /// no shipped code turns one of them off.
 #[test]
@@ -1092,6 +1122,8 @@ fn the_workspace_lints_cannot_be_left_out() {
         todo = "deny"
         unimplemented = "deny"
         dbg_macro = "deny"
+        print_stdout = "deny"
+        print_stderr = "deny"
     "#
     .parse()
     .unwrap();
@@ -1119,6 +1151,7 @@ fn the_workspace_lints_cannot_be_left_out() {
     assert_eq!(locked, read, "a local package lies outside crates/");
 
     for (path, src) in common::product_sources() {
+        let src = without_the_prints_of_a_command(&path, &src);
         assert!(!turns_a_lint_off(&src), "{path} turns a workspace lint off");
     }
 
@@ -1136,6 +1169,45 @@ fn the_workspace_lints_cannot_be_left_out() {
         "#![allow(clippy::all)]",
     ] {
         assert!(!turns_a_lint_off(no), "{no}");
+    }
+
+    let of = |path, next: &str| {
+        let src = format!("// Why.\n#[allow(clippy::print_stderr)]\n{next}\n");
+        turns_a_lint_off(&without_the_prints_of_a_command(path, &src))
+    };
+    let main = "crates/a/src/main.rs";
+    for no in [
+        "mod init;",
+        "fn run() {",
+        "fn main_loop() {",
+        "pub mod a {",
+        "use a::b;",
+        "{ a() }",
+        "#[path = \"a.rs\"]\nmod a;",
+        "",
+    ] {
+        assert!(of(main, no), "{no}");
+    }
+    for yes in [
+        "fn main() {",
+        "fn main() -> ExitCode {",
+        "\n// Why.\nfn main() {",
+        "    {",
+    ] {
+        assert!(!of(main, yes), "{yes}");
+        assert!(of("crates/a/src/api.rs", yes), "{yes}");
+    }
+    // One that is accepted says nothing of the next.
+    assert!(of(
+        main,
+        "fn main() {}\n#[allow(clippy::print_stderr)]\nmod a;"
+    ));
+    assert!(of(main, "fn main() {}\n#![allow(clippy::print_stderr)]"));
+    // Before `fn main`, only the two prints are accepted, and only on the item.
+    for attr in ["#[allow(clippy::panic)]", "#![allow(clippy::print_stderr)]"] {
+        let src = format!("{attr}\nfn main() {{}}\n");
+        let off = turns_a_lint_off(&without_the_prints_of_a_command(main, &src));
+        assert!(off, "{attr}");
     }
 
     // Only a line of its own starts a test module.

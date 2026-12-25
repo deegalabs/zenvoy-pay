@@ -28,7 +28,10 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
-use merchant_client::api::{self, Challenge, Extra, InvoiceAnswer, InvoiceRequest, MemoBinding};
+use merchant_client::api::{
+    self, Challenge, Extra, InvoiceAnswer, InvoiceRequest, MemoBinding, ReadAnswer, ReadInvoice,
+    ReadRequest,
+};
 use merchant_client::mac::{self, Call};
 use pay_core::params::ChainParams;
 use pay_core::settlement::Settlement;
@@ -40,7 +43,7 @@ use tokio::time::{timeout_at, Instant};
 use zcash_watch::{AccountKeys, ChainSource};
 
 use crate::db::{Db, DbError};
-use crate::invoice::{self, Invoice, InvoiceError, IssuedAt, NewInvoice};
+use crate::invoice::{self, Invoice, InvoiceError, IssuedAt, NewInvoice, Unread};
 use crate::merchant::MerchantId;
 use crate::watch::Birthdays;
 
@@ -96,7 +99,11 @@ pub struct Timing {
     pub head: Duration,
     /// How many connections are open at once. One more waits for a place.
     pub connections: usize,
+    /// For each merchant, all its calls but those that read an invoice.
     pub per_merchant: Limit,
+    /// For each merchant, its calls that read an invoice, apart from the others: how often payers look
+    /// at their invoices takes nothing from the calls that issue and verify.
+    pub reads_per_merchant: Limit,
     /// For each address a connection comes from, and only for the calls from there that no key of a
     /// merchant signed. A header that names another address changes nothing.
     pub per_peer: Limit,
@@ -121,6 +128,10 @@ impl Default for Timing {
             per_merchant: Limit {
                 burst: 30,
                 every_ms: 1_000,
+            },
+            reads_per_merchant: Limit {
+                burst: 60,
+                every_ms: 100,
             },
             per_peer: Limit {
                 burst: 120,
@@ -194,6 +205,8 @@ enum Stop {
     Refused(Refusal),
     /// The service failed. The text is for the log, and is one of this program's own.
     Failed(&'static str),
+    /// The same for an invoice that could not be read, with the number of its row.
+    FailedFor(&'static str, i64),
 }
 
 impl From<Refusal> for Stop {
@@ -212,6 +225,15 @@ impl From<DbError> for Stop {
             }
             DbError::Corrupt(what) => Self::Failed(what),
             _ => Self::Failed("database"),
+        }
+    }
+}
+
+impl From<Unread> for Stop {
+    fn from(unread: Unread) -> Self {
+        match (unread.error.into(), unread.row) {
+            (Self::Failed(cause), Some(row)) => Self::FailedFor(cause, row),
+            (stop, _) => stop,
         }
     }
 }
@@ -284,6 +306,7 @@ impl Server {
         let held = Held {
             db,
             merchants: Buckets::new(config.timing.per_merchant),
+            reads: Buckets::new(config.timing.reads_per_merchant),
             behind: Buckets::new(ONCE_A_MINUTE),
         };
         let service = Arc::new(Service {
@@ -377,6 +400,8 @@ impl<S, C, W> Service<S, C, W> {
 struct Held {
     db: Db,
     merchants: Buckets<MerchantId>,
+    /// The same for the calls that read an invoice, which take nothing from `merchants`.
+    reads: Buckets<MerchantId>,
     /// When it was last told that the clock is behind an accepted call.
     behind: Buckets<()>,
 }
@@ -406,6 +431,10 @@ where
                 Stop::Refused(refusal) => refusal,
                 Stop::Failed(cause) => {
                     tracing::error!(cause, "a call of a merchant failed");
+                    Refusal::Internal
+                }
+                Stop::FailedFor(cause, invoice) => {
+                    tracing::error!(cause, invoice, "an invoice of a merchant cannot be read");
                     Refusal::Internal
                 }
             };
@@ -456,9 +485,15 @@ where
     let of_call = Arc::clone(&service);
     let written = tokio::task::spawn_blocking(move || {
         let held = &mut *held;
-        once(&of_call.config, held, &signed, deadline, |tx, now_ms| {
-            handle(&of_call, tx, &signed, now_ms, &head, &body)
-        })
+        let asked = Asked::of(&head);
+        once(
+            &of_call.config,
+            held,
+            &signed,
+            asked,
+            deadline,
+            |tx, now_ms| handle(&of_call, tx, &signed, now_ms, asked, &body),
+        )
     });
     match written.await.map_err(|_| Stop::Failed("task"))?? {
         Next::Answer(body) => Ok(body),
@@ -553,18 +588,43 @@ fn in_time(stamp_ms: u64, now_ms: u64) -> bool {
     now_ms.abs_diff(stamp_ms) <= WINDOW_MS
 }
 
+/// What a call asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Invoice,
+    Read,
+    Verify,
+    /// What no call does.
+    Unknown,
+}
+
+impl Asked {
+    /// By its method and path alone.
+    fn of(head: &Parts) -> Self {
+        let target = head.uri.path_and_query().map(|target| target.as_str());
+        match (&head.method, target) {
+            (&Method::POST, Some(api::INVOICES)) => Self::Invoice,
+            (&Method::POST, Some(api::READ)) => Self::Read,
+            (&Method::POST, Some(api::VERIFY)) => Self::Verify,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Runs `work` for a call that was not accepted before, and remembers the call with what `work`
 /// wrote.
 fn once<S, C, W, T>(
     config: &Config<S, C, W>,
     held: &mut Held,
     signed: &Signed,
+    asked: Asked,
     deadline: Instant,
     work: impl FnOnce(&Transaction<'_>, u64) -> Result<T, Stop>,
 ) -> Result<T, Stop> {
     let Held {
         db,
         merchants,
+        reads,
         behind,
     } = held;
     db.write(|tx| {
@@ -591,7 +651,11 @@ fn once<S, C, W, T>(
         if is_remembered(tx, signed)? {
             return Err(Refusal::Repeated.into());
         }
-        if !merchants.take(signed.merchant, now_ms) {
+        let calls = match asked {
+            Asked::Read => reads,
+            Asked::Invoice | Asked::Verify | Asked::Unknown => merchants,
+        };
+        if !calls.take(signed.merchant, now_ms) {
             return Err(Refusal::TooMany.into());
         }
         let done = work(tx, now_ms)?;
@@ -636,29 +700,36 @@ fn remember(tx: &Transaction<'_>, signed: &Signed, latest_ms: u64) -> Result<(),
     Ok(())
 }
 
-/// What a call of a merchant does, by its method and path.
+/// What a call of a merchant does.
 fn handle<S: Settlement, C, W>(
     service: &Service<S, C, W>,
     tx: &Transaction<'_>,
     signed: &Signed,
     now_ms: u64,
-    head: &Parts,
+    asked: Asked,
     body: &Bytes,
 ) -> Result<Next, Stop> {
     let config = &service.config;
-    let target = head.uri.path_and_query().map(|target| target.as_str());
-    match (&head.method, target) {
-        (&Method::POST, Some(api::INVOICES)) => {
+    match asked {
+        Asked::Invoice => {
             let answer = invoices(config, tx, signed.merchant, now_ms, body)?;
-            let body = serde_json::to_vec(&answer);
-            Ok(Next::Answer(body.map_err(|_| Stop::Failed("answer"))?))
+            Ok(Next::Answer(written(serde_json::to_vec(&answer))?))
         }
-        (&Method::POST, Some(api::VERIFY)) => {
+        Asked::Read => {
+            let answer = read(&config.params, tx, signed.merchant, now_ms, body)?;
+            Ok(Next::Answer(written(serde_json::to_vec(&answer))?))
+        }
+        Asked::Verify => {
             let questions = &mut service.questions();
             verify::look(config, tx, signed.merchant, now_ms, body, questions)
         }
-        _ => Err(Refusal::NoSuchCall.into()),
+        Asked::Unknown => Err(Refusal::NoSuchCall.into()),
     }
+}
+
+/// The bytes of an answer. What the encoder said about one that has none is not kept.
+fn written(answer: serde_json::Result<Vec<u8>>) -> Result<Vec<u8>, Stop> {
+    answer.map_err(|_| Stop::Failed("answer"))
 }
 
 /// The chain tip that was read last, and when that was.
@@ -703,30 +774,82 @@ fn invoices<S: Settlement, C, W>(
     answer(&config.params, issued, issued_at_ms)
 }
 
+/// `POST /v1/invoices/read`. What a payer may see is chosen by [`invoice::read`]; here it is only
+/// written as the API spells it.
+fn read(
+    params: &ChainParams,
+    tx: &Transaction<'_>,
+    merchant: MerchantId,
+    now_ms: u64,
+    body: &[u8],
+) -> Result<ReadAnswer, Stop> {
+    let asked: ReadRequest = api::read(body).map_err(|_| Refusal::Body)?;
+    let Some(seen) = invoice::read(tx, params, merchant, asked.nonce.as_str())? else {
+        return Ok(ReadAnswer::None);
+    };
+    let challenge = challenge(
+        params,
+        seen.network,
+        seen.address,
+        seen.amount_zat,
+        seen.nonce,
+    )?;
+    Ok(ReadAnswer::Invoice(Box::new(ReadInvoice {
+        state: seen.state.name().to_owned(),
+        challenge,
+        closes_at_ms: seen.closes_at_ms,
+        server_time_ms: now_ms,
+        payout_amount: seen.payout_amount,
+        payout_decimals: params.settlement.token_decimals,
+        invoice_key: seen.invoice_key.into(),
+        received: seen.received_zat.map(Into::into),
+        reason: seen.reason.map(|reason| reason.name().to_owned()),
+        // No payout is stored yet, so there is no hash to give.
+        payout_tx: None,
+    })))
+}
+
 /// The answer for an invoice, from its row, at `server_time_ms`.
 fn answer(
     params: &ChainParams,
     invoice: Invoice,
     server_time_ms: u64,
 ) -> Result<InvoiceAnswer, Stop> {
-    let corrupt = |_| Stop::Failed("invoice");
     Ok(InvoiceAnswer {
-        challenge: Challenge {
-            scheme: SCHEME.to_owned(),
-            network: invoice.network,
-            asset: ASSET.to_owned(),
-            amount: invoice.amount_zat.try_into().map_err(corrupt)?,
-            pay_to: invoice.address,
-            max_timeout_seconds: params.invoice.max_timeout_secs.into(),
-            extra: Extra {
-                memo_binding: MemoBinding {
-                    version: MEMO_VERSION,
-                    nonce: invoice.nonce.try_into().map_err(corrupt)?,
-                },
-            },
-        },
+        challenge: challenge(
+            params,
+            invoice.network,
+            invoice.address,
+            invoice.amount_zat,
+            invoice.nonce,
+        )?,
         closes_at_ms: invoice.closes_at_ms,
         server_time_ms,
+    })
+}
+
+/// The payment option of an invoice. It is the same in every answer about it.
+fn challenge(
+    params: &ChainParams,
+    network: String,
+    address: String,
+    amount_zat: u64,
+    nonce: String,
+) -> Result<Challenge, Stop> {
+    let corrupt = |_| Stop::Failed("invoice");
+    Ok(Challenge {
+        scheme: SCHEME.to_owned(),
+        network,
+        asset: ASSET.to_owned(),
+        amount: amount_zat.try_into().map_err(corrupt)?,
+        pay_to: address,
+        max_timeout_seconds: params.invoice.max_timeout_secs.into(),
+        extra: Extra {
+            memo_binding: MemoBinding {
+                version: MEMO_VERSION,
+                nonce: nonce.try_into().map_err(corrupt)?,
+            },
+        },
     })
 }
 

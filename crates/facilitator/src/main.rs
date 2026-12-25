@@ -29,6 +29,8 @@ enum Command {
     },
 }
 
+// The one line a user reads when it fails.
+#[allow(clippy::print_stderr)]
 fn main() -> ExitCode {
     let tls = pay_core::tls::install_tls_provider();
     match tls.context("TLS provider").and_then(|()| run(Cli::parse())) {
@@ -53,7 +55,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 .build()?;
             let connecting = BscSettlement::connect(&TESTNET.settlement, &url, &key);
             let settlement = runtime.block_on(connecting).context("settlement")?;
-            println!("settlement through {}: ok", settlement.deployment());
+            // What the command was asked for.
+            #[allow(clippy::print_stdout)]
+            {
+                println!("settlement through {}: ok", settlement.deployment());
+            }
         }
     }
     Ok(())

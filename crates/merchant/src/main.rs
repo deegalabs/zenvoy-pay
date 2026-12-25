@@ -54,6 +54,8 @@ enum Command {
     Other(Vec<OsString>),
 }
 
+// The one line a user reads when it fails.
+#[allow(clippy::print_stderr)]
 fn main() -> ExitCode {
     let tls = pay_core::tls::install_tls_provider();
     match tls.context("TLS provider").and_then(|()| run(Cli::parse())) {

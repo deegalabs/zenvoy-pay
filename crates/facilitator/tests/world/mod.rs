@@ -47,6 +47,8 @@ pub struct Source {
     pub answers: Mutex<HashMap<[u8; 32], Answer>>,
     /// The transactions that were asked for.
     pub asked: Mutex<Vec<[u8; 32]>>,
+    /// The kind of every question, also of those that are not about a transaction.
+    questions: Mutex<Vec<&'static str>>,
     /// A transaction that is not answered while it is here.
     pub silent: Mutex<Option<[u8; 32]>>,
     /// A block that is in no answer.
@@ -64,6 +66,7 @@ impl Source {
             next: Mutex::default(),
             answers: Mutex::default(),
             asked: Mutex::default(),
+            questions: Mutex::default(),
             silent: Mutex::default(),
             missing: None,
             open: Semaphore::new(1_000_000),
@@ -88,10 +91,20 @@ impl Source {
     pub fn take_asked(&self) -> Vec<[u8; 32]> {
         std::mem::take(&mut self.asked.lock().unwrap())
     }
+
+    /// The kind of each question since the last call.
+    pub fn take_questions(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.questions.lock().unwrap())
+    }
+
+    fn question(&self, kind: &'static str) {
+        self.questions.lock().unwrap().push(kind);
+    }
 }
 
 impl ChainSource for Source {
     async fn tip(&self) -> Result<u32, SourceError> {
+        self.question("tip");
         self.open.acquire().await.unwrap().forget();
         assert!(!std::mem::take(&mut *self.panics.lock().unwrap()));
         match self.next() {
@@ -101,6 +114,7 @@ impl ChainSource for Source {
     }
 
     async fn transaction(&self, txid: &[u8; 32]) -> Answer {
+        self.question("transaction");
         self.asked.lock().unwrap().push(*txid);
         while *self.silent.lock().unwrap() == Some(*txid) {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -110,12 +124,14 @@ impl ChainSource for Source {
     }
 
     async fn mempool(&self) -> Result<Vec<[u8; 32]>, SourceError> {
+        self.question("mempool");
         Ok(Vec::new())
     }
 }
 
 impl BlockFeed for Source {
     async fn blocks(&self, heights: RangeInclusive<u32>) -> Result<Vec<CompactBlock>, SourceError> {
+        self.question("blocks");
         if self.missing.is_some_and(|height| heights.contains(&height)) {
             return Err(SourceError::Unavailable);
         }
@@ -126,6 +142,7 @@ impl BlockFeed for Source {
     }
 
     async fn tree_state(&self, height: u32) -> Result<TreeState, SourceError> {
+        self.question("tree state");
         match self.next() {
             Some(feed) => feed.tree_state(height).await,
             None => self.feed.tree_state(height).await,
@@ -136,6 +153,7 @@ impl BlockFeed for Source {
         &self,
         heights: RangeInclusive<u32>,
     ) -> Result<Vec<(u32, [u8; 32])>, SourceError> {
+        self.question("hashes");
         match self.next() {
             Some(feed) => feed.hashes(heights).await,
             None => self.feed.hashes(heights).await,
