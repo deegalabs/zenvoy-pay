@@ -19,12 +19,15 @@ record.
   While they are all held, the resident size of the process (`VmRSS` in `/proc/<pid>/status`) is read, within
   seconds and before `body_timeout_ms` ends the bodies.
 
+The runs were made on the branch before it was rebased. The table names the commits it has now, whose crates and
+`Cargo.lock` are the same as those that ran.
+
 | Run | Commit | Sent on each connection | Resident size |
 |---|---|---|---|
-| 1 | `7c7185a` | all but the last byte, with `Content-Length` or as one chunk | 90 to 144 MiB (11 MiB idle) |
-| 2 | `7c7185a` | all but the last byte | 115.6 MiB over the idle size |
-| 3 | `0e3509b` | all but the last byte | 83.4 MiB |
-| 3 | `0e3509b` | the first 528 KiB | 135.3 MiB |
+| 1 | `5a2476a` | all but the last byte, with `Content-Length` or as one chunk | 90 to 144 MiB (11 MiB idle) |
+| 2 | `5a2476a` | all but the last byte | 115.6 MiB over the idle size |
+| 3 | `1aeced7` | all but the last byte | 83.4 MiB |
+| 3 | `1aeced7` | the first 528 KiB | 135.3 MiB |
 
 The largest figure is 2.3 times the body budget. In run 3, bodies sent about half way held more memory than
 bodies sent nearly whole.
