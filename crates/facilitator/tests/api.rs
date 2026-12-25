@@ -57,6 +57,7 @@ const TIMING: Timing = Timing {
     head: Duration::from_secs(60),
     connections: 256,
     per_merchant: MANY,
+    reads_per_merchant: MANY,
     per_peer: MANY,
     questions: MANY,
     named_per_merchant: MANY,

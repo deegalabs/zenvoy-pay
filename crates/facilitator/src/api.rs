@@ -99,7 +99,11 @@ pub struct Timing {
     pub head: Duration,
     /// How many connections are open at once. One more waits for a place.
     pub connections: usize,
+    /// For each merchant, all its calls but those that read an invoice.
     pub per_merchant: Limit,
+    /// For each merchant, its calls that read an invoice, apart from the others: how often payers look
+    /// at their invoices takes nothing from the calls that issue and verify.
+    pub reads_per_merchant: Limit,
     /// For each address a connection comes from, and only for the calls from there that no key of a
     /// merchant signed. A header that names another address changes nothing.
     pub per_peer: Limit,
@@ -124,6 +128,10 @@ impl Default for Timing {
             per_merchant: Limit {
                 burst: 30,
                 every_ms: 1_000,
+            },
+            reads_per_merchant: Limit {
+                burst: 60,
+                every_ms: 100,
             },
             per_peer: Limit {
                 burst: 120,
@@ -287,6 +295,7 @@ impl Server {
         let held = Held {
             db,
             merchants: Buckets::new(config.timing.per_merchant),
+            reads: Buckets::new(config.timing.reads_per_merchant),
             behind: Buckets::new(ONCE_A_MINUTE),
         };
         let service = Arc::new(Service {
@@ -380,6 +389,8 @@ impl<S, C, W> Service<S, C, W> {
 struct Held {
     db: Db,
     merchants: Buckets<MerchantId>,
+    /// The same for the calls that read an invoice, which take nothing from `merchants`.
+    reads: Buckets<MerchantId>,
     /// When it was last told that the clock is behind an accepted call.
     behind: Buckets<()>,
 }
@@ -459,9 +470,15 @@ where
     let of_call = Arc::clone(&service);
     let written = tokio::task::spawn_blocking(move || {
         let held = &mut *held;
-        once(&of_call.config, held, &signed, deadline, |tx, now_ms| {
-            handle(&of_call, tx, &signed, now_ms, &head, &body)
-        })
+        let asked = Asked::of(&head);
+        once(
+            &of_call.config,
+            held,
+            &signed,
+            asked,
+            deadline,
+            |tx, now_ms| handle(&of_call, tx, &signed, now_ms, asked, &body),
+        )
     });
     match written.await.map_err(|_| Stop::Failed("task"))?? {
         Next::Answer(body) => Ok(body),
@@ -556,18 +573,43 @@ fn in_time(stamp_ms: u64, now_ms: u64) -> bool {
     now_ms.abs_diff(stamp_ms) <= WINDOW_MS
 }
 
+/// What a call asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Invoice,
+    Read,
+    Verify,
+    /// What no call does.
+    Unknown,
+}
+
+impl Asked {
+    /// By its method and path alone.
+    fn of(head: &Parts) -> Self {
+        let target = head.uri.path_and_query().map(|target| target.as_str());
+        match (&head.method, target) {
+            (&Method::POST, Some(api::INVOICES)) => Self::Invoice,
+            (&Method::POST, Some(api::READ)) => Self::Read,
+            (&Method::POST, Some(api::VERIFY)) => Self::Verify,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Runs `work` for a call that was not accepted before, and remembers the call with what `work`
 /// wrote.
 fn once<S, C, W, T>(
     config: &Config<S, C, W>,
     held: &mut Held,
     signed: &Signed,
+    asked: Asked,
     deadline: Instant,
     work: impl FnOnce(&Transaction<'_>, u64) -> Result<T, Stop>,
 ) -> Result<T, Stop> {
     let Held {
         db,
         merchants,
+        reads,
         behind,
     } = held;
     db.write(|tx| {
@@ -594,7 +636,11 @@ fn once<S, C, W, T>(
         if is_remembered(tx, signed)? {
             return Err(Refusal::Repeated.into());
         }
-        if !merchants.take(signed.merchant, now_ms) {
+        let calls = match asked {
+            Asked::Read => reads,
+            Asked::Invoice | Asked::Verify | Asked::Unknown => merchants,
+        };
+        if !calls.take(signed.merchant, now_ms) {
             return Err(Refusal::TooMany.into());
         }
         let done = work(tx, now_ms)?;
@@ -639,31 +685,30 @@ fn remember(tx: &Transaction<'_>, signed: &Signed, latest_ms: u64) -> Result<(),
     Ok(())
 }
 
-/// What a call of a merchant does, by its method and path.
+/// What a call of a merchant does.
 fn handle<S: Settlement, C, W>(
     service: &Service<S, C, W>,
     tx: &Transaction<'_>,
     signed: &Signed,
     now_ms: u64,
-    head: &Parts,
+    asked: Asked,
     body: &Bytes,
 ) -> Result<Next, Stop> {
     let config = &service.config;
-    let target = head.uri.path_and_query().map(|target| target.as_str());
-    match (&head.method, target) {
-        (&Method::POST, Some(api::INVOICES)) => {
+    match asked {
+        Asked::Invoice => {
             let answer = invoices(config, tx, signed.merchant, now_ms, body)?;
             Ok(Next::Answer(written(serde_json::to_vec(&answer))?))
         }
-        (&Method::POST, Some(api::READ)) => {
+        Asked::Read => {
             let answer = read(&config.params, tx, signed.merchant, now_ms, body)?;
             Ok(Next::Answer(written(serde_json::to_vec(&answer))?))
         }
-        (&Method::POST, Some(api::VERIFY)) => {
+        Asked::Verify => {
             let questions = &mut service.questions();
             verify::look(config, tx, signed.merchant, now_ms, body, questions)
         }
-        _ => Err(Refusal::NoSuchCall.into()),
+        Asked::Unknown => Err(Refusal::NoSuchCall.into()),
     }
 }
 

@@ -16,7 +16,7 @@ use bsc_settle::ChainId;
 use facilitator::api::{Config, Keys, Limit, Timing};
 use facilitator::db::{Db, FILE};
 use facilitator::invoice::Invoice;
-use merchant_client::api::{READ, VERIFY};
+use merchant_client::api::{INVOICES, READ, VERIFY};
 use pay_core::invoice::State;
 use pay_core::params::TESTNET;
 use rusqlite::Connection;
@@ -52,6 +52,7 @@ const TIMING: Timing = Timing {
     head: Duration::from_secs(60),
     connections: 256,
     per_merchant: MANY,
+    reads_per_merchant: MANY,
     per_peer: MANY,
     questions: MANY,
     named_per_merchant: MANY,
@@ -1835,17 +1836,65 @@ fn a_read_changes_no_row() {
     assert!(shop.chain.take_asked().is_empty(), "the chain was asked");
 }
 
+/// The call of merchant `n` for an invoice.
+fn ask_invoice(n: u32) -> Ask {
+    let body = json!({ "request_digest": DIGEST, "amount": AMOUNT.to_string() });
+    ask_with(n, NOW, "POST", INVOICES, body.to_string().into_bytes())
+}
+
+const TOO_MANY: (u16, &str) = (429, r#"{"error":"too-many-calls"}"#);
+
 #[test]
-fn a_read_counts_as_any_other_call_of_its_merchant() {
+fn a_merchant_that_used_up_its_reads_still_verifies_and_gets_invoices() {
+    let mut shop = shop_with(Timing {
+        deadline: TIMING.deadline,
+        ..Timing::default()
+    });
+    let invoice = shop.issue(1);
+    let read = |n| shop.send(&ask_read(n, &invoice.nonce));
+    let Limit { burst, every_ms } = Timing::default().reads_per_merchant;
+    let default = format!("{burst} at once, then {} per second", 1_000 / every_ms);
+    assert!(
+        include_str!("../../../spec/v1.md").contains(&default),
+        "{default}"
+    );
+    for _ in 0..burst {
+        assert_eq!(read(1).status, 200);
+    }
+    read(1).is(TOO_MANY);
+    assert_eq!(shop.send(&ask_invoice(1)).status, 200);
+    assert_eq!(shop.send(&proof(1, &invoice.nonce, None)).status, 200);
+    // The reads of another merchant are its own.
+    assert_eq!(read(2).status, 200);
+
+    // One more comes with time, and a read that is refused for its body takes it as well.
+    shop.clock.store(NOW + every_ms - 1, Ordering::SeqCst);
+    read(1).is(TOO_MANY);
+    shop.clock.store(NOW + every_ms, Ordering::SeqCst);
+    let unread = ask_with(1, NOW, "POST", READ, b"{}".to_vec());
+    shop.send(&unread).is((400, r#"{"error":"body"}"#));
+    read(1).is(TOO_MANY);
+}
+
+#[test]
+fn a_merchant_that_used_up_its_other_calls_still_reads() {
     let mut shop = shop_with(Timing {
         per_merchant: TWO,
         ..TIMING
     });
     let invoice = shop.issue(1);
-    shop.answer(&ask_read(1, &invoice.nonce));
+    assert_eq!(shop.send(&ask_invoice(1)).status, 200);
     shop.verify(&invoice, None);
-    let too_many = (429, r#"{"error":"too-many-calls"}"#);
-    shop.send(&ask_read(1, &invoice.nonce)).is(too_many);
-    shop.send(&proof(1, &invoice.nonce, None)).is(too_many);
-    shop.answer(&ask_read(2, NOBODYS));
+    shop.send(&ask_invoice(1)).is(TOO_MANY);
+    shop.send(&proof(1, &invoice.nonce, None)).is(TOO_MANY);
+    shop.answer(&ask_read(1, &invoice.nonce));
+
+    // Only the call that reads is a read. One that nobody has counts with the others.
+    let query = format!("{READ}?");
+    for (method, target) in [("GET", READ), ("POST", query.as_str())] {
+        let call = ask_with(2, NOW, method, target, Vec::new());
+        shop.send(&call).is((404, r#"{"error":"no-such-call"}"#));
+    }
+    shop.send(&ask_invoice(2)).is(TOO_MANY);
+    shop.answer(&ask_read(2, &invoice.nonce));
 }
