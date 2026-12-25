@@ -154,5 +154,8 @@ What you must know before you run it:
 - An answer of your server over 10 MiB is not passed on: the buyer gets 502.
 - A path with a `.` or `..` segment, an empty segment (a trailing `/` too), a `\` or an encoded dot, slash or
   backslash is refused, on every route.
+- An invoice whose time to pay is over is not offered again. A buyer whose payment is still on its way then gets
+  503, with `facilitator=closed-invoice` in the log, and not a 402 to pay a second time. It sends the same proof
+  again: a payment mined in time is still served.
 - When the facilitator has said `serve` and your server then fails, the payment is spent: the buyer gets 502
   with the payment answer.

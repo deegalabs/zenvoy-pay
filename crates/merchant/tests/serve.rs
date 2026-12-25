@@ -1348,6 +1348,34 @@ fn a_price_or_network_other_than_the_route_is_not_offered() {
 }
 
 #[test]
+fn an_invoice_that_has_closed_is_not_offered() {
+    let proxy = Proxy::start();
+    // Both times are the facilitator's and far from the clock of this machine, which decides nothing.
+    for (closes, now, status) in [(1000, 999, 402), (1000, 1000, 503), (1000, 1001, 503)] {
+        let mut answer = invoice();
+        answer["closes_at_ms"] = json!(closes);
+        answer["server_time_ms"] = json!(now);
+        *proxy.facilitator.invoices.lock().unwrap() = Reply::json(&answer);
+        answer["result"] = json!("not-yet");
+        *proxy.facilitator.verify.lock().unwrap() = Reply::json(&answer);
+        for response in [proxy.get("/paid", &[]), proxy.pay("GET", "/paid", b"")] {
+            assert_eq!(response.status, status, "{now} of {closes}");
+            let offers = response.all("payment-required").len();
+            assert_eq!(offers, usize::from(status == 402), "{now} of {closes}");
+        }
+    }
+    assert_eq!(proxy.upstream.log.count(), 0);
+    let log = proxy.stop();
+    let named = log.matches("status=503").count();
+    assert_eq!(named, 4, "{log}");
+    assert_eq!(
+        log.matches("ms facilitator=closed-invoice\n").count(),
+        4,
+        "{log}"
+    );
+}
+
+#[test]
 fn the_log_names_why_a_facilitator_call_failed() {
     let proxy = Proxy::with("facilitator_timeout_ms = 500", ROUTES);
     let mut other_price = invoice();

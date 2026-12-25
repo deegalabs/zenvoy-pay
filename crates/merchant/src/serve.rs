@@ -138,6 +138,8 @@ enum Why {
     UnknownAnswer,
     /// Its amount or network is not the route's.
     WrongPrice,
+    /// The time to pay it is over.
+    ClosedInvoice,
     UpstreamUnreachable,
     /// The task that checks and forwards ended without an answer.
     PaidTaskFailed,
@@ -151,6 +153,7 @@ impl std::fmt::Display for Why {
             Self::Call(failed) => write!(f, "facilitator={failed}"),
             Self::UnknownAnswer => f.write_str("facilitator=unknown-answer"),
             Self::WrongPrice => f.write_str("facilitator=wrong-price"),
+            Self::ClosedInvoice => f.write_str("facilitator=closed-invoice"),
             Self::UpstreamUnreachable => f.write_str("upstream=unreachable"),
             Self::PaidTaskFailed => f.write_str("paid-task=failed"),
             Self::Cap(cap) => write!(f, "cap={cap}"),
@@ -507,10 +510,14 @@ impl Proxy {
         };
         let call = self.facilitator.call(api::INVOICES, &request);
         match call.await {
-            Ok(api::InvoiceAnswer { challenge: c, .. }) if priced(route, &c) => {
-                (challenge(None, Some(c)), None)
-            }
-            Ok(_) => (none(), Some(Why::WrongPrice)),
+            Ok(api::InvoiceAnswer {
+                challenge,
+                closes_at_ms,
+                server_time_ms,
+            }) => match offer(route, challenge, closes_at_ms, server_time_ms) {
+                Ok(answer) => (answer, None),
+                Err(why) => (none(), Some(why)),
+            },
             Err(failed) => (none(), Some(Why::Call(failed))),
         }
     }
@@ -544,10 +551,14 @@ impl Proxy {
                 }
                 answer
             }
-            Ok(VerifyAnswer::NotYet { challenge: c, .. }) if priced(route, &c) => {
-                challenge(None, Some(c))
-            }
-            Ok(VerifyAnswer::NotYet { .. }) => return (unchecked(), Some(Why::WrongPrice)),
+            Ok(VerifyAnswer::NotYet {
+                challenge,
+                closes_at_ms,
+                server_time_ms,
+            }) => match offer(route, challenge, closes_at_ms, server_time_ms) {
+                Ok(answer) => answer,
+                Err(why) => return (unchecked(), Some(why)),
+            },
             Ok(VerifyAnswer::AlreadyServed) => refusal("payment-replayed"),
             Ok(VerifyAnswer::Refused { .. }) => refusal("invalid-payload"),
             Ok(VerifyAnswer::Unknown) => return (unchecked(), Some(Why::UnknownAnswer)),
@@ -557,10 +568,26 @@ impl Proxy {
     }
 }
 
-/// Whether the option the facilitator gave asks what the route costs, on the network of this
-/// service.
-fn priced(route: &Route, option: &Challenge) -> bool {
-    option.amount.zatoshis() == route.amount_zat && option.network == params::TESTNET.zcash.caip2
+/// The 402 that offers the option the facilitator gave, or why it is not one to offer: it must ask
+/// what the route costs, on the network of this service, and its time to pay must not be over. Both
+/// times are the facilitator's: this machine's clock may be wrong and decides nothing.
+fn offer(
+    route: &Route,
+    option: Challenge,
+    closes_at_ms: u64,
+    server_time_ms: u64,
+) -> Result<Answer, Why> {
+    let priced = option.amount.zatoshis() == route.amount_zat
+        && option.network == params::TESTNET.zcash.caip2;
+    if !priced {
+        return Err(Why::WrongPrice);
+    }
+    // From that time on the option only names the invoice (`spec/v1.md` section 4): a payer that
+    // was shown it could pay too late.
+    if server_time_ms >= closes_at_ms {
+        return Err(Why::ClosedInvoice);
+    }
+    Ok(challenge(None, Some(option)))
 }
 
 /// The route of exactly this method and path.
