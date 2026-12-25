@@ -92,6 +92,8 @@ To report a vulnerability: [`SECURITY.md`](SECURITY.md).
 
 The commit rules, the pull request checklist and how AI use is disclosed: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
+News: [@Zenvoy402 on X](https://x.com/Zenvoy402).
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. `contracts/` is
