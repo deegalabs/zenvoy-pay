@@ -6,12 +6,13 @@
 
 mod support;
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use support::*;
@@ -39,6 +40,30 @@ fn the_digest_is_of_the_request_received() {
     assert_eq!(proxy.send(raw).status, 402);
     let last = proxy.facilitator.calls().pop().unwrap().json();
     assert_eq!(last["request_digest"], digest_of("GET", "/paid", b""));
+}
+
+#[test]
+fn each_call_is_signed_at_its_own_time_and_with_an_id_of_its_own() {
+    let now = || {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        u64::try_from(since.as_millis()).unwrap()
+    };
+    let proxy = Proxy::start();
+    let mut ids = HashSet::new();
+    for done in 0..4 {
+        let before = now();
+        if done % 2 == 0 {
+            proxy.get("/paid", &[]);
+        } else {
+            proxy.pay("GET", "/paid", b"");
+        }
+        let after = now();
+        let call = proxy.facilitator.calls().pop().unwrap();
+        let signed: u64 = call.header("zenvoy-timestamp").parse().unwrap();
+        assert!((before..=after).contains(&signed), "{signed}");
+        ids.insert(call.header("zenvoy-request-id").to_owned());
+    }
+    assert_eq!(ids.len(), 4);
 }
 
 #[test]
@@ -70,6 +95,8 @@ fn nothing_reaches_the_upstream_without_serve() {
         Reply::of(500, served().to_string().as_bytes()),
         Reply::of(201, served().to_string().as_bytes()),
         Reply::of(200, b"not json"),
+        // The fields of a `serve` in their order, with no names: a derived reader alone takes it.
+        Reply::json(&json!(["serve", TXID, "zcash:testnet"])),
         Reply::of(200, oversized.as_bytes()),
         Reply::json(&served()).after(Duration::from_secs(3)),
     ] {
@@ -91,7 +118,7 @@ fn nothing_reaches_the_upstream_without_serve() {
         json!({ "success": true, "txid": TXID, "network": "zcash:testnet" })
     );
     assert_eq!(proxy.upstream.log.count(), 1);
-    assert_eq!(proxy.facilitator.calls().len(), 11);
+    assert_eq!(proxy.facilitator.calls().len(), 12);
 }
 
 #[test]
@@ -970,8 +997,8 @@ fn what_a_client_sends_after_its_answer_does_not_cut_it() {
     *proxy.upstream.reply.lock().unwrap() = Reply::of(200, &vec![b'a'; size]);
     let mut stream = connect(proxy.address, &paid_get());
     // Sends a while apart, all after the proxy has closed its side.
-    for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(400));
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(100));
         // A proxy that has let go may fail the write: the length below tells.
         let _ = stream.write_all(b"a");
     }
@@ -1379,8 +1406,16 @@ fn a_price_or_network_other_than_the_route_is_not_offered() {
 #[test]
 fn an_invoice_that_has_closed_is_not_offered() {
     let proxy = Proxy::start();
-    // Both times are the facilitator's and far from the clock of this machine, which decides nothing.
-    for (closes, now, status) in [(1000, 999, 402), (1000, 1000, 503), (1000, 1001, 503)] {
+    // Both times are the facilitator's, long before or after the clock of this machine, which decides
+    // nothing.
+    let far = 100_000_000_000_000_u64;
+    for (closes, now, status) in [
+        (1000, 999, 402),
+        (1000, 1000, 503),
+        (1000, 1001, 503),
+        (far, far - 1, 402),
+        (far, far, 503),
+    ] {
         let mut answer = invoice();
         answer["closes_at_ms"] = json!(closes);
         answer["server_time_ms"] = json!(now);
@@ -1396,10 +1431,10 @@ fn an_invoice_that_has_closed_is_not_offered() {
     assert_eq!(proxy.upstream.log.count(), 0);
     let log = proxy.stop();
     let named = log.matches("status=503").count();
-    assert_eq!(named, 4, "{log}");
+    assert_eq!(named, 6, "{log}");
     assert_eq!(
         log.matches("ms facilitator=closed-invoice\n").count(),
-        4,
+        6,
         "{log}"
     );
 }
