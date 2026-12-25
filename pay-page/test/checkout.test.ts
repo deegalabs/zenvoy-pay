@@ -639,7 +639,31 @@ for (const state of ["CREATED", "UNDERPAID"]) {
   }
 }
 
-test("hosted checkout keeps ZIP-321 available and contacts Noir only after review", async t => {
+test("reloading the demo after a sample payment resets only the sample invoice", async () => {
+  const { startDemo } = await import("../hosted/demo.ts");
+  const load = async () => {
+    const checkout = new ZenvoyCheckout();
+    await startDemo(checkout, new URLSearchParams());
+    await setImmediate();
+    return checkout as unknown as ElementStub;
+  };
+  const view = await load();
+  view.clickButton("Pay with NoirWallet");
+  view.clickButton("Continue to wallet");
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Payment found");
+  const marker = "zenvoy:pending:" + sampleNonce;
+  assert.equal(session.get(marker), "1");
+  session.set("zenvoy:pending:other", "1");
+
+  const reload = await load();
+  assert.equal(reload.querySelector("h1").textContent, "Pay with Zcash");
+  assert.ok(reload.querySelector(".pay-control"));
+  assert.equal(session.has(marker), false);
+  assert.equal(session.get("zenvoy:pending:other"), "1");
+});
+
+test("hosted checkout keeps ZIP-321 available, contacts Noir only after review and blocks a second payment on reload", async t => {
   const source = new FakeInvoiceSource();
   const invoice = (await source.get(sampleNonce))!;
   t.mock.method(HttpInvoiceSource.prototype, "get", source.get.bind(source));
@@ -696,6 +720,15 @@ test("hosted checkout keeps ZIP-321 available and contacts Noir only after revie
   await setImmediate();
   assert.deepEqual(request.mock.calls.map(call => call.arguments[0].method),
     ["zcash_requestAccounts", "zcash_sendTransaction"]);
+
+  checkout = Object.assign(new ZenvoyCheckout(), { dataset: { nonce: sampleNonce } });
+  await import("../hosted/production.ts?reload");
+  await setImmediate();
+  const reload = checkout as unknown as ElementStub;
+  assert.equal(reload.querySelector("h1").textContent, "Unknown outcome");
+  assert.deepEqual(reload.querySelectorAll("button").map(button => button.textContent), ["Check status"]);
+  assert.equal(reload.querySelector(".qr"), undefined);
+  assert.equal(session.get("zenvoy:pending:" + sampleNonce), "1");
 });
 
 test("an unavailable browser wallet leaves the QR and protocol routes enabled", async () => {
@@ -1733,7 +1766,7 @@ test("all invoice, recovery and loading views share the frame and only show vali
     const view = checkout as unknown as ElementStub;
     assertFrame(view, !["LOADING", "EMPTY", "INVALID", "INVALID_MEMO", "OFFLINE"].includes(state));
     if (state === "LOADING") assert.equal(view.querySelectorAll(".skeleton").length, 2);
-    assert.ok(view.querySelectorAll(".primary").length <= 1, state);
+    assert.equal(view.querySelectorAll(".primary").length, view.querySelector(".pay-control") ? 1 : 0, state);
   }
 });
 

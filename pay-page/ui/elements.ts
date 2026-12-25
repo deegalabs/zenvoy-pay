@@ -13,8 +13,8 @@ export function el<K extends keyof HTMLElementTagNameMap>(
 export const div = (classes: string, ...children: Child[]) => el("div", classes, ...children);
 export const p = (text: string, classes = "") => el("p", classes, text);
 
-export function button(text: string, action: () => void, classes = "btn") {
-  const node = el("button", classes, text);
+export function button(text: string, action: () => void, look: "primary" | "secondary" | "quiet" = "secondary") {
+  const node = el("button", look, text);
   node.type = "button";
   node.addEventListener("click", action);
   return node;
@@ -26,6 +26,7 @@ const paths = {
   warning: "M10.4 4a1.85 1.85 0 0 1 3.2 0l8.1 14a1.85 1.85 0 0 1-1.6 2.8H3.9A1.85 1.85 0 0 1 2.3 18zM12 9v4.5M12 17h.01",
   check: "m4 12 5 5L20 6",
   external: "M6 18 18 6M7 6h11v11",
+  chevron: "m6 9 6 6 6-6",
   pending: "M21 12a9 9 0 1 1-9-9m4 1 .5.2M20 7l.3.5",
   circle: "M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18",
   wallet: "M19 8V4H6a3 3 0 0 0-3 3v11a2 2 0 0 0 2 2h16V8H6a2 2 0 0 1-2-2m17 6h-5v4h5",
@@ -45,12 +46,14 @@ export function icon(name: Icon, size = 16) {
   return node;
 }
 
+export const controlIcon = (name: Icon) => icon(name, 18);
+
 export function notice(text: string) {
   return div("notice small", icon("warning", 20), p(text));
 }
 
 export function disclosure(title: string, ...children: Child[]) {
-  return el("details", "", el("summary", "", title), div("stack compact", ...children));
+  return el("details", "", el("summary", "", title, controlIcon("chevron")), div("stack compact", ...children));
 }
 
 export function contact(email?: string) {

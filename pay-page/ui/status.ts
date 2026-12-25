@@ -1,6 +1,6 @@
 import { isFinal, payoutExplorer, type Invoice, type ReviewReason } from "../core/invoice-source.ts";
 import { amountZec } from "../core/zip321.ts";
-import { button, contact, disclosure, div, el, icon, p } from "./elements.ts";
+import { button, contact, controlIcon, disclosure, div, el, icon, p } from "./elements.ts";
 import { walletHelp } from "./recovery.ts";
 import { checkout, copyField, expiry, field, type Actions } from "./request.ts";
 
@@ -29,8 +29,8 @@ function progress(invoice: Invoice, actions: Actions) {
   const memo = copyField("Memo", invoice.memo, { kind: "memo" });
   if (invoice.state !== "SETTLED") {
     view.append(disclosure("Payment details", memo),
-      div("split small", button("Check status", actions.check, "link"),
-        button("Wallet help", () => walletHelp(actions.container), "link")));
+      div("split small", button("Check status", actions.check, "quiet"),
+        button("Wallet help", () => walletHelp(actions.container), "quiet")));
     return view;
   }
   const { payout } = invoice;
@@ -38,7 +38,7 @@ function progress(invoice: Invoice, actions: Actions) {
     field("Shop received on " + payout.chain, payout.amount, "payout")));
   const url = payoutExplorer(invoice);
   if (url) {
-    const explorer = el("a", "link small", "View payout on BscScan", el("bdi", "sr-only", url.host), icon("external"));
+    const explorer = el("a", "quiet", "View payout on BscScan", el("bdi", "sr-only", url.host), controlIcon("external"));
     explorer.href = url.href;
     explorer.referrerPolicy = "no-referrer";
     view.append(explorer);
@@ -70,7 +70,7 @@ const reviewReason: Record<ReviewReason, string> = {
 
 function attention(invoice: Invoice, actions: Actions, title: string, ...content: Node[]) {
   const view = div("stack", el("h1", "", title), ...content);
-  if (!isFinal(invoice.state)) view.append(button("Check status", actions.check, "btn primary"));
+  if (!isFinal(invoice.state)) view.append(button("Check status", actions.check));
   view.append(contact(invoice.supportContact), disclosure("Payment details",
     copyField("Memo", invoice.memo, { kind: "memo" }), p("Payment deadline " + expiry(invoice), "small")));
   return view;

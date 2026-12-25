@@ -1,6 +1,6 @@
 import { due, type Invoice } from "../core/invoice-source.ts";
 import { amountZec } from "../core/zip321.ts";
-import { button, disclosure, div, el, icon, notice, p } from "./elements.ts";
+import { button, controlIcon, disclosure, div, el, notice, p } from "./elements.ts";
 import { renderQr, type Encoder } from "./qr.ts";
 
 export type Route = "mobile" | "browser";
@@ -48,7 +48,7 @@ export function copyField(title: string, value: string, options: CopyOptions) {
   });
   const feedback = div("copy-result small");
   feedback.setAttribute("role", "status");
-  const toggle = shorten && button("Show all", () => show(text.textContent !== value), "link");
+  const toggle = shorten && button("Show all", () => show(text.textContent !== value), "quiet");
   function show(full: boolean) {
     if (!toggle) return;
     text.textContent = full ? value : value.slice(0, 12) + "…" + value.slice(-8);
@@ -77,7 +77,7 @@ export function copyField(title: string, value: string, options: CopyOptions) {
         feedback.textContent = "Clipboard unavailable. Select and copy the text below.";
       }
     }
-  }, "link");
+  }, "quiet");
   controls?.append(copy);
   return el("dl", "copy-field small", el("dt", "split", el("b", "", title), ...(controls ? [] : [copy])),
     el("dd", "", feedback, div("split", text, ...(toggle ? [toggle] : []))));
@@ -93,7 +93,7 @@ function manual(invoice: Invoice, actions: Actions) {
     copyField("Payment link", href, { kind: "payment link", canRequest, shorten: true }));
   // Keep the other adapter reachable, including extensions installed after load.
   if (!detected) {
-    details.append(button("Check for " + walletName, () => review("browser"), "link small"));
+    details.append(button("Check for " + walletName, () => review("browser"), "quiet"));
   } else {
     details.append(payControl(phone ? "Pay with " + walletName : "Open in a wallet app",
       () => review(phone ? "browser" : "mobile"), false));
@@ -102,8 +102,8 @@ function manual(invoice: Invoice, actions: Actions) {
 }
 
 function payControl(label: string, action: () => void, primary = true) {
-  const control = button(label, action, primary ? "btn primary" : "btn");
-  control.prepend(icon("wallet", 20));
+  const control = button(label, action, primary ? "primary" : "secondary");
+  control.prepend(controlIcon("wallet"));
   control.setAttribute("aria-haspopup", "dialog");
   return div("row pay-control", control, el("span", "tag", "Testnet"));
 }
@@ -137,7 +137,7 @@ export function checkout(invoice: Invoice, actions: Actions, ...intro: Node[]) {
         p(payout.assetLabel + " on " + payout.chain + ". The shop and payout amount are public.", "small"),
         p("Your address, amount and memo are shielded on Zcash. The facilitator sees each payment.", "small"),
         p("Expires " + expiry(invoice), "small"))),
-    div("check small", "Already paid? ", button("Check status", actions.check, "link")));
+    div("check small", "Already paid? ", button("Check status", actions.check, "quiet")));
 }
 
 export function reviewDialog(
@@ -153,7 +153,7 @@ export function reviewDialog(
     submit.ariaDisabled = "true";
     submit.textContent = "Checking invoice…";
     proceed(dialog);
-  }, "btn primary");
+  }, "primary");
   const controls = div("split small");
   const dialog = el("dialog", "", div("stack", title,
     div("split", el("b", "value", amountZec(due(invoice)) + " ZEC"), el("b", "", invoice.merchant)),

@@ -13,6 +13,12 @@ const scenes = [...states, "LOADING", "OFFLINE", "EMPTY", "CLOSED", "INVALID", "
 const wallets = ["testnet", "missing", "mainnet", "declined", "unknown", "no-handler"];
 
 export async function startDemo(checkout: ZenvoyCheckout, params: URLSearchParams) {
+  // Each load creates a new sample invoice with the same nonce.
+  try {
+    window.sessionStorage.removeItem("zenvoy:pending:" + sampleNonce);
+  } catch {
+    // Leave the checkout's storage safeguards in place.
+  }
   const initialIssue = exceptions.find(value => value === params.get("state"));
   const options = demoOptions(params);
   const start = () => checkout.start(options);
