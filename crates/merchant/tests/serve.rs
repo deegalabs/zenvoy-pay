@@ -376,6 +376,10 @@ fn a_proof_that_cannot_be_read_gets_the_fixed_refusal_and_no_call() {
                 .as_bytes(),
         )
     };
+    let txid = |t: Value| {
+        let value = json!({ "accepted": option(), "payload": { "txid": t } });
+        proof_of(value.to_string().as_bytes())
+    };
     let good = support::proof();
     for headers in [
         vec!["PAYMENT-SIGNATURE: ".to_owned()],
@@ -386,6 +390,10 @@ fn a_proof_that_cannot_be_read_gets_the_fixed_refusal_and_no_call() {
         vec![nonce(json!(""))],
         vec![nonce(json!("a/b"))],
         vec![nonce(json!("a".repeat(65)))],
+        vec![txid(json!(""))],
+        vec![txid(json!(TXID.to_uppercase()))],
+        vec![txid(json!(TXID[1..]))],
+        vec![txid(json!(1))],
         vec![good.clone(), good],
     ] {
         let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
@@ -398,9 +406,11 @@ fn a_proof_that_cannot_be_read_gets_the_fixed_refusal_and_no_call() {
     }
     assert!(proxy.facilitator.calls().is_empty());
     // A proof without a transaction id is one the facilitator is asked about.
-    assert_eq!(proxy.get("/paid", &[&nonce(json!("abc"))]).status, 200);
-    let call = proxy.facilitator.calls().remove(0).json();
-    assert_eq!(call.get("txid"), None);
+    for without in [nonce(json!("abc")), txid(json!(null))] {
+        assert_eq!(proxy.get("/paid", &[&without]).status, 200);
+        let call = proxy.facilitator.calls().pop().unwrap().json();
+        assert_eq!(call.get("txid"), None);
+    }
 }
 
 #[test]
@@ -959,9 +969,9 @@ fn what_a_client_sends_after_its_answer_does_not_cut_it() {
     let size = 1024 * 1024;
     *proxy.upstream.reply.lock().unwrap() = Reply::of(200, &vec![b'a'; size]);
     let mut stream = connect(proxy.address, &paid_get());
-    // Two sends a while apart, both after the proxy has closed its side.
-    for _ in 0..2 {
-        std::thread::sleep(Duration::from_millis(500));
+    // Sends a while apart, all after the proxy has closed its side.
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(400));
         // A proxy that has let go may fail the write: the length below tells.
         let _ = stream.write_all(b"a");
     }
@@ -980,6 +990,25 @@ fn a_client_that_never_closes_gives_its_place_back() {
     let started = Instant::now();
     assert_eq!(proxy.get("/paid", &[]).status, 402);
     assert!(started.elapsed() < Duration::from_secs(6));
+}
+
+#[test]
+fn a_client_that_keeps_sending_after_its_answer_gives_its_place_back() {
+    let proxy = Proxy::with("max_connections = 1", ROUTES);
+    let mut first = connect(proxy.address, &raw("GET", "/paid", &[], b""));
+    // Each send comes well before the proxy stops reading, counted from the send before it.
+    let sender = std::thread::spawn(move || {
+        for _ in 0..16 {
+            std::thread::sleep(Duration::from_millis(500));
+            if first.write_all(b"a").is_err() {
+                return;
+            }
+        }
+    });
+    let started = Instant::now();
+    assert_eq!(proxy.get("/paid", &[]).status, 402);
+    assert!(started.elapsed() < Duration::from_secs(6));
+    sender.join().unwrap();
 }
 
 #[test]
