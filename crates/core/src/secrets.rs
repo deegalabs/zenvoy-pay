@@ -327,6 +327,26 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_of_secrets_below_a_folder_others_may_change_is_refused() {
+        let top = tempfile::tempdir().unwrap();
+        let shared = top.path().join("shared");
+        let keys = shared.join("keys");
+        fs::create_dir_all(&keys).unwrap();
+        fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(Folder::open(&keys).is_ok());
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let refused = Folder::open(&keys).err();
+        assert!(
+            matches!(
+                refused,
+                Some(SecretError::Directory(PrivateError::Folder(_)))
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
     fn create_writes_no_empty_or_large_value() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("key");
