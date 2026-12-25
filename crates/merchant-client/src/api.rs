@@ -21,6 +21,8 @@ pub const MAC: &str = "Zenvoy-Mac";
 pub const INVOICES: &str = "/v1/invoices";
 /// `POST`: a merchant asks whether a request may be served.
 pub const VERIFY: &str = "/v1/verify";
+/// `POST`: a merchant asks what the payer of a nonce may see of its invoice.
+pub const READ: &str = "/v1/invoices/read";
 
 const MAX_NONCE: usize = 64;
 const HEX_OF_32_BYTES: usize = 64;
@@ -36,6 +38,10 @@ pub enum Invalid {
     Digest,
     #[error("a transaction id is 64 lower-case hexadecimal characters")]
     Txid,
+    #[error("what was received is a whole number of zatoshis from 0 to 2^64 - 1, in decimal digits with no leading zero")]
+    Received,
+    #[error("32 bytes of the settlement chain are 0x and 64 lower-case hexadecimal characters")]
+    Bytes32,
 }
 
 /// A body that is not one of this API's. The text is fixed, so what was sent is in no error:
@@ -87,6 +93,15 @@ fn is_hex_of_32_bytes(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A whole number in its one spelling: decimal digits, no leading zero, at most 2^64 - 1.
+fn whole_number(text: &str) -> Option<u64> {
+    let digits = text.bytes().all(|b| b.is_ascii_digit());
+    if text.is_empty() || !digits || (text.len() > 1 && text.starts_with('0')) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// A nonce: 1 to 64 of `[A-Za-z0-9_-]` (section 2.2). It is not printed: it names a payment.
@@ -153,17 +168,44 @@ impl TryFrom<String> for Amount {
     type Error = Invalid;
 
     fn try_from(text: String) -> Result<Self, Invalid> {
-        let digits = text.bytes().all(|b| b.is_ascii_digit());
-        if text.is_empty() || !digits || text.starts_with('0') {
-            return Err(Invalid::Amount);
-        }
-        text.parse().map(Self).map_err(|_| Invalid::Amount)
+        whole_number(&text).ok_or(Invalid::Amount)?.try_into()
     }
 }
 
 impl From<Amount> for String {
     fn from(amount: Amount) -> Self {
         amount.0.to_string()
+    }
+}
+
+/// Zatoshis that were received, written like an [`Amount`] but for one thing: it may be `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Received(u64);
+
+impl Received {
+    pub const fn zatoshis(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for Received {
+    fn from(zatoshis: u64) -> Self {
+        Self(zatoshis)
+    }
+}
+
+impl TryFrom<String> for Received {
+    type Error = Invalid;
+
+    fn try_from(text: String) -> Result<Self, Invalid> {
+        whole_number(&text).map(Self).ok_or(Invalid::Received)
+    }
+}
+
+impl From<Received> for String {
+    fn from(received: Received) -> Self {
+        received.0.to_string()
     }
 }
 
@@ -243,6 +285,51 @@ impl From<Txid> for String {
 impl std::fmt::Debug for Txid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Txid(..)")
+    }
+}
+
+/// 32 bytes as the settlement chain writes them, an invoice key or the hash of a payout's
+/// transaction: `0x` and 64 lower-case hexadecimal characters. They are not printed: each names
+/// a payout.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Bytes32([u8; 32]);
+
+impl Bytes32 {
+    pub const fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for Bytes32 {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl TryFrom<String> for Bytes32 {
+    type Error = Invalid;
+
+    fn try_from(text: String) -> Result<Self, Invalid> {
+        let digits = text.strip_prefix("0x").ok_or(Invalid::Bytes32)?;
+        let mut bytes = [0; 32];
+        if is_hex_of_32_bytes(digits) && hex::decode_to_slice(digits, &mut bytes).is_ok() {
+            Ok(Self(bytes))
+        } else {
+            Err(Invalid::Bytes32)
+        }
+    }
+}
+
+impl From<Bytes32> for String {
+    fn from(word: Bytes32) -> Self {
+        format!("0x{}", hex::encode(word.0))
+    }
+}
+
+impl std::fmt::Debug for Bytes32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Bytes32(..)")
     }
 }
 
@@ -351,6 +438,57 @@ pub enum VerifyAnswer {
     /// Any tag this side does not know. It is read and cannot be written.
     #[serde(other, skip_serializing)]
     Unknown,
+}
+
+/// The body of `POST /v1/invoices/read`. The nonce is in the body and never in the path, since
+/// paths are written to logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadRequest {
+    pub nonce: Nonce,
+}
+
+/// The answer to `POST /v1/invoices/read`. A field that this side does not know is passed over,
+/// the option inside it aside.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "kebab-case")]
+pub enum ReadAnswer {
+    /// The nonce is not one of the calling merchant's invoices. Whose it is, if anyone's, is not
+    /// told.
+    None,
+    Invoice(Box<ReadInvoice>),
+    /// Any tag this side does not know. It is read and cannot be written.
+    #[serde(other, skip_serializing)]
+    Unknown,
+}
+
+/// What the holder of a nonce may see of its invoice, all of it. The names in `state` and `reason`
+/// are those of `spec/vectors/states.json`; one this side does not know is carried as it came.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadInvoice {
+    pub state: String,
+    /// The option the invoice was issued with. It names the invoice and may be no offer to pay
+    /// any more.
+    pub challenge: Challenge,
+    /// The two times are those of [`InvoiceAnswer`].
+    pub closes_at_ms: u64,
+    pub server_time_ms: u64,
+    /// What the merchant is paid, in the smallest units of the settlement token, as a decimal
+    /// string: it may be above what 64 bits hold.
+    pub payout_amount: String,
+    /// How many of the digits of `payout_amount` are decimals.
+    pub payout_decimals: u8,
+    pub invoice_key: Bytes32,
+    /// The sum of the payments that count, in the states in which it is under the amount or is
+    /// under review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<Received>,
+    /// Why the invoice is under review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The hash of the transaction that paid the merchant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payout_tx: Option<Bytes32>,
 }
 
 macro_rules! reasons {

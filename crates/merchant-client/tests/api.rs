@@ -7,9 +7,9 @@
 use std::collections::BTreeSet;
 
 use merchant_client::api::{
-    read, Amount, Challenge, Digest, Extra, InvoiceAnswer, InvoiceRequest, MemoBinding, Nonce,
-    Reason, Txid, Unreadable, VerifyAnswer, VerifyRequest, INVOICES, KEY_ID, MAC, PREFIX,
-    REQUEST_ID, TIMESTAMP, VERIFY,
+    read, Amount, Bytes32, Challenge, Digest, Extra, InvoiceAnswer, InvoiceRequest, MemoBinding,
+    Nonce, ReadAnswer, ReadInvoice, ReadRequest, Reason, Received, Txid, Unreadable, VerifyAnswer,
+    VerifyRequest, INVOICES, KEY_ID, MAC, PREFIX, READ, REQUEST_ID, TIMESTAMP, VERIFY,
 };
 use serde_json::{json, Value};
 
@@ -106,6 +106,53 @@ fn answers() -> Vec<(VerifyAnswer, Value)> {
     ]
 }
 
+/// What a read answers for an invoice that has only the fields every state has.
+fn seen() -> ReadInvoice {
+    ReadInvoice {
+        state: "SEEN".to_owned(),
+        challenge: challenge(),
+        closes_at_ms: 1_800_000_300_000,
+        server_time_ms: 1_800_000_000_000,
+        payout_amount: "4000000000000000000".to_owned(),
+        payout_decimals: 18,
+        invoice_key: Bytes32::from([0xef; 32]),
+        received: None,
+        reason: None,
+        payout_tx: None,
+    }
+}
+
+fn seen_json() -> Value {
+    json!({
+        "result": "invoice",
+        "state": "SEEN",
+        "challenge": challenge_json(),
+        "closes_at_ms": 1_800_000_300_000_u64,
+        "server_time_ms": 1_800_000_000_000_u64,
+        "payout_amount": "4000000000000000000",
+        "payout_decimals": 18,
+        "invoice_key": format!("0x{}", "ef".repeat(32))
+    })
+}
+
+/// A read with every field the answer has, which no one state gives.
+fn seen_in_full() -> ReadInvoice {
+    ReadInvoice {
+        received: Some(Received::from(0)),
+        reason: Some("late".to_owned()),
+        payout_tx: Some(Bytes32::from([0xcd; 32])),
+        ..seen()
+    }
+}
+
+fn seen_in_full_json() -> Value {
+    let mut full = seen_json();
+    full["received"] = json!("0");
+    full["reason"] = json!("late");
+    full["payout_tx"] = json!(format!("0x{}", "cd".repeat(32)));
+    full
+}
+
 fn nonce(text: &str) -> Nonce {
     Nonce::try_from(text.to_owned()).unwrap()
 }
@@ -173,12 +220,30 @@ fn the_names_of_the_api_are_those_of_the_spec() {
         let fields: BTreeSet<_> = fields.filter(|key| *key != "result").cloned().collect();
         assert_eq!(fields_of(result), fields, "{result}");
     }
+    // The table of the read is the list of its fields, `result` among them.
+    let read_fields: BTreeSet<_> = seen_in_full_json()
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    let of_read = part("`POST /v1/invoices/read` asks", "\n- Tests:");
+    let listed: BTreeSet<_> = of_read
+        .lines()
+        .filter_map(|line| line.strip_prefix("| `")?.split_once("` |"))
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    assert_eq!(listed, read_fields);
+    for name in ["nonce", r#"{"result":"none"}"#, "invoice"] {
+        assert!(of_read.contains(&format!("`{name}`")), "{name}");
+    }
+    names.extend(read_fields);
     // The tables of the section hold these names and no other: a row nobody writes, or a
     // reason the code does not have, fails here as a missing one does.
     assert_eq!(kinds, BTreeSet::from([0, 1, 2, 3]));
     assert_eq!(rows(), names);
 
-    for call in [INVOICES, VERIFY] {
+    for call in [INVOICES, VERIFY, READ] {
         assert!(section().contains(&format!("`POST {call}`")), "{call}");
     }
     let invoice = InvoiceRequest {
@@ -261,6 +326,92 @@ fn each_body_of_the_api_is_written_as_the_spec_shows_it() {
             read::<VerifyAnswer>(text.to_string().as_bytes()),
             Ok(answer)
         );
+    }
+}
+
+#[test]
+fn a_read_is_written_as_the_spec_shows_it() {
+    let request = ReadRequest {
+        nonce: nonce("AAECAwQFBgcICQoLDA0ODw"),
+    };
+    assert_eq!(
+        serde_json::to_string(&request).unwrap(),
+        r#"{"nonce":"AAECAwQFBgcICQoLDA0ODw"}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&ReadAnswer::None).unwrap(),
+        r#"{"result":"none"}"#
+    );
+    // A field that a state does not have is absent and not null.
+    for (invoice, text) in [(seen(), seen_json()), (seen_in_full(), seen_in_full_json())] {
+        let answer = ReadAnswer::Invoice(Box::new(invoice));
+        assert_eq!(serde_json::to_value(&answer).unwrap(), text);
+        assert_eq!(read::<ReadAnswer>(text.to_string().as_bytes()), Ok(answer));
+    }
+    let decode = |text: &Value| read::<ReadAnswer>(text.to_string().as_bytes());
+    assert_eq!(decode(&json!({ "result": "none" })), Ok(ReadAnswer::None));
+    assert_eq!(
+        decode(&json!({ "result": "later" })),
+        Ok(ReadAnswer::Unknown)
+    );
+    // Every field that every state has is asked for, and none of them has a second spelling.
+    for field in seen_json().as_object().unwrap().keys() {
+        let mut without = seen_json();
+        without.as_object_mut().unwrap().remove(field);
+        assert_eq!(decode(&without), Err(Unreadable), "{field}");
+    }
+    for (field, bad) in [
+        ("invoice_key", json!("ef".repeat(32))),
+        ("received", json!(0)),
+        ("payout_tx", json!("cd".repeat(32))),
+        ("payout_decimals", json!("18")),
+    ] {
+        let mut text = seen_in_full_json();
+        text[field] = bad;
+        assert_eq!(decode(&text), Err(Unreadable), "{field}");
+    }
+}
+
+#[test]
+fn what_was_received_may_be_nothing_and_has_one_spelling() {
+    for (good, value) in [("0", 0), ("1", 1), ("18446744073709551615", u64::MAX)] {
+        let received = Received::from(value);
+        assert_eq!(serde_json::to_value(received).unwrap(), json!(good));
+        assert_eq!(Received::try_from(good.to_owned()), Ok(received));
+        assert_eq!(received.zatoshis(), value);
+    }
+    for bad in [
+        "",
+        "00",
+        "01",
+        "+1",
+        "-0",
+        "0.0",
+        " 0",
+        "18446744073709551616",
+    ] {
+        assert!(Received::try_from(bad.to_owned()).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_key_and_a_payout_transaction_are_0x_and_64_lower_case_hex_characters() {
+    let hex = "0123456789abcdef".repeat(4);
+    let good = format!("0x{hex}");
+    let word = Bytes32::try_from(good.clone()).unwrap();
+    assert_eq!(hex::encode(word.bytes()), hex);
+    assert_eq!(String::from(word), good);
+    for bad in [
+        String::new(),
+        hex.clone(),
+        format!("0X{hex}"),
+        format!("0x{}", hex.to_uppercase()),
+        format!("0x{}", &hex[..62]),
+        format!("0x{hex}00"),
+        format!("0x{}g", &hex[..63]),
+        format!("0x0x{}", &hex[..62]),
+    ] {
+        assert!(Bytes32::try_from(bad.clone()).is_err(), "{bad:?}");
     }
 }
 
@@ -583,12 +734,20 @@ fn a_body_with_a_field_nobody_asked_for_is_refused() {
     let verify = json!({ "nonce": "abc", "request_digest": hex });
     assert!(serde_json::from_value::<VerifyRequest>(verify.clone()).is_ok());
 
+    let asks = json!({ "nonce": "abc" });
+    assert!(serde_json::from_value::<ReadRequest>(asks.clone()).is_ok());
+    // The bounds of a nonce are asked of the body too, before any row is looked for.
+    for bad in ["", &"a".repeat(65), "a b"] {
+        assert!(serde_json::from_value::<ReadRequest>(json!({ "nonce": bad })).is_err());
+    }
+
     let with = |mut body: Value, field: &str| {
         body[field] = json!("x");
         body
     };
     assert!(serde_json::from_value::<InvoiceRequest>(with(invoice, "pay_to")).is_err());
     assert!(serde_json::from_value::<VerifyRequest>(with(verify, "amount")).is_err());
+    assert!(serde_json::from_value::<ReadRequest>(with(asks, "txid")).is_err());
     assert!(serde_json::from_value::<Challenge>(with(challenge_json(), "payee")).is_err());
     let mut in_extra = challenge_json();
     in_extra["extra"]["memo"] = json!("x");
@@ -620,7 +779,11 @@ fn what_names_a_payment_or_a_request_is_not_printed() {
         server_time_ms: 1,
     };
     let printed = format!(
-        "{request:?} {invoice:?} {answer:?} {:?} {:?}",
+        "{request:?} {invoice:?} {answer:?} {:?} {:?} {:?} {:?}",
+        ReadRequest {
+            nonce: nonce("AAECAwQFBgcICQoLDA0ODw")
+        },
+        ReadAnswer::Invoice(Box::new(seen_in_full())),
         VerifyAnswer::NotYet {
             challenge: challenge(),
             closes_at_ms: 2,
@@ -636,6 +799,7 @@ fn what_names_a_payment_or_a_request_is_not_printed() {
         "AAECAwQFBgcICQoLDA0ODw",
         &"ab".repeat(32),
         &"cd".repeat(32),
+        &"ef".repeat(32),
         "utest1example",
     ] {
         assert!(!printed.contains(secret), "{printed}");
@@ -644,6 +808,7 @@ fn what_names_a_payment_or_a_request_is_not_printed() {
     assert_eq!(format!("{:?}", Digest::from([0xab; 32])), "Digest(..)");
     assert_eq!(format!("{:?}", nonce("abc")), "Nonce(..)");
     assert_eq!(format!("{:?}", txid()), "Txid(..)");
+    assert_eq!(format!("{:?}", Bytes32::from([0xef; 32])), "Bytes32(..)");
     assert!(printed.contains("100000"), "{printed}");
     assert!(format!("{:?}", challenge()).contains("100000"));
 }
