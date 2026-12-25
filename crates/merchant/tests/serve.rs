@@ -1025,8 +1025,8 @@ fn a_client_that_keeps_sending_after_its_answer_gives_its_place_back() {
     let mut first = connect(proxy.address, &raw("GET", "/paid", &[], b""));
     // Each send comes well before the proxy stops reading, counted from the send before it.
     let sender = std::thread::spawn(move || {
-        for _ in 0..16 {
-            std::thread::sleep(Duration::from_millis(500));
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(100));
             if first.write_all(b"a").is_err() {
                 return;
             }
