@@ -4,6 +4,8 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::io::Write;
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +54,8 @@ const TWO: Limit = Limit {
 };
 const TIMING: Timing = Timing {
     deadline: Duration::from_secs(60),
+    head: Duration::from_secs(60),
+    connections: 256,
     per_merchant: MANY,
     per_peer: MANY,
     questions: MANY,
@@ -543,6 +547,62 @@ fn a_call_that_takes_too_long_is_refused_and_writes_nothing() {
     assert_eq!(shop.rows(), (0, 0));
     // The answer was the truth: the same call is still good.
     shop.accepts(&call);
+}
+
+/// The end of the connection, which only the server can bring here.
+fn is_closed(mut stream: TcpStream) {
+    let limit = Some(Duration::from_secs(30));
+    stream.set_read_timeout(limit).unwrap();
+    std::io::copy(&mut stream, &mut std::io::sink()).unwrap();
+}
+
+#[test]
+fn a_connection_that_sends_no_request_is_closed() {
+    let shop = shop_with(Timing {
+        head: Duration::from_millis(500),
+        ..TIMING
+    });
+    let address = shop.server().address;
+    let said = |text: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.write_all(text.as_bytes()).unwrap();
+        stream
+    };
+    let call = ask(1, NOW).head().replace("Connection: close\r\n", "");
+    let half = &call[..call.len() - 2];
+    let answered = call.replace("Zenvoy-Mac", "X") + &"x".repeat(invoice_body("1000000").len());
+    for stream in ["", half, &answered].map(said) {
+        is_closed(stream);
+    }
+}
+
+#[test]
+fn a_connection_over_the_limit_waits_for_a_place() {
+    let shop = shop_with(Timing {
+        connections: 2,
+        ..TIMING
+    });
+    let address = shop.server().address;
+    let open = [(); 2].map(|()| TcpStream::connect(address).unwrap());
+    std::thread::scope(|scope| {
+        let (tell, told) = std::sync::mpsc::channel();
+        let shop = &shop;
+        scope.spawn(move || tell.send(shop.send(&ask(1, NOW)).status).unwrap());
+        assert!(told.recv_timeout(Duration::from_millis(500)).is_err());
+        open[0].shutdown(Shutdown::Both).unwrap();
+        assert_eq!(told.recv().unwrap(), 200);
+    });
+    // A connection carries one call, also when its client would send more.
+    let call = ask(1, NOW).head().replace("Connection: close\r\n", "");
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.write_all(call.as_bytes()).unwrap();
+    stream.write_all(&invoice_body("1000000")).unwrap();
+    is_closed(stream);
+    // The other one still has its place, and a server that ends does not wait for it.
+    let end = std::time::Instant::now();
+    drop(shop);
+    assert!(end.elapsed() < Duration::from_secs(30));
+    drop(open);
 }
 
 #[test]

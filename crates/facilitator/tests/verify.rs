@@ -48,6 +48,8 @@ const TWO: Limit = Limit {
 };
 const TIMING: Timing = Timing {
     deadline: Duration::from_secs(60),
+    head: Duration::from_secs(60),
+    connections: 256,
     per_merchant: MANY,
     per_peer: MANY,
     questions: MANY,

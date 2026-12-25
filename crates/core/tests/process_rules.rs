@@ -197,6 +197,9 @@ const NETWORK_USES: &[(&str, &[&str])] = &[
             return Err(ServerError::NotLoopback(address));
         }",
             "listener: TcpListener::bind(address).await?,",
+            "use hyper_util::rt::{TokioIo, TokioTimer};",
+            "use hyper_util::server::graceful::GracefulShutdown;",
+            "use hyper_util::service::TowerToHyperService;",
         ],
     ),
     (
@@ -241,6 +244,8 @@ const DEPENDENCIES: &[&str] = &[
     "clap",
     "hex",
     "hmac",
+    "hyper",
+    "hyper_util",
     "merchant_client",
     "pay_core",
     "prost",
@@ -274,6 +279,11 @@ const DEPENDENCIES: &[&str] = &[
 const FEATURES: &[(&str, &[&str])] = &[
     // Without `json`, `form`, `query` and `multipart` it has no reader of bodies of its own.
     ("axum", &["http1", "tokio"]),
+    ("hyper", &["http1", "server"]),
+    (
+        "hyper_util",
+        &["http1", "server-graceful", "service", "tokio"],
+    ),
     ("reqwest", &["rustls-tls-webpki-roots-no-provider"]),
     ("rustix", &["default", "fs", "process"]),
     (
@@ -304,6 +314,7 @@ const NETWORK_NAMES: &[&str] = &[
     "UnixListener",
     "UnixSocket",
     "UnixStream",
+    "hyper_util",
     "lookup_host",
     "reqwest",
     "rustls",
@@ -353,6 +364,7 @@ fn the_network_check_refuses_a_client_that_is_not_listed() {
         "tonic::transport::ClientTlsConfig::new()",
         "CompactTxStreamerClient::connect(url)",
         "std::net::TcpStream::connect(address)",
+        "hyper_util::client::legacy::connect::HttpConnector::new()",
         "use tokio::net::{TcpListener, TcpStream};",
         "TcpSocket::new_v4()",
         "UdpSocket::bind(address)",

@@ -858,6 +858,8 @@ dependencies = [
  "bsc-settle",
  "clap",
  "hex",
+ "hyper",
+ "hyper-util",
  "merchant-client",
  "orchard",
  "pay-core",

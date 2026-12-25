@@ -8,9 +8,11 @@
 //! An answer to a refused call is one fixed text for each kind. Neither an answer nor a log line
 //! holds a key, a MAC, a nonce or what a decoder said about a body.
 
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::pin;
 use std::sync::{Arc, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
@@ -19,7 +21,12 @@ use axum::http::header::{HeaderMap, HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
-use axum::Router;
+use axum::serve::Listener;
+use axum::{Extension, Router};
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
 use merchant_client::api::{self, Challenge, Extra, InvoiceAnswer, InvoiceRequest, MemoBinding};
 use merchant_client::mac::{self, Call};
 use pay_core::params::ChainParams;
@@ -27,7 +34,7 @@ use pay_core::settlement::Settlement;
 use rand::rngs::SysRng;
 use rusqlite::{params, ErrorCode, Transaction};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{timeout_at, Instant};
 use zcash_watch::{AccountKeys, ChainSource};
 
@@ -77,6 +84,11 @@ pub struct Config<S, C, W> {
 pub struct Timing {
     /// For the whole call up to the moment it holds the database. What it writes then is never cut.
     pub deadline: Duration,
+    /// For the head of a request, from the moment the server waits for it. A connection that has not
+    /// sent it by then is closed, so one that says nothing keeps no place.
+    pub head: Duration,
+    /// How many connections are open at once. One more waits for a place.
+    pub connections: usize,
     pub per_merchant: Limit,
     /// For each address a connection comes from, and only for the calls from there that no key of a
     /// merchant signed. A header that names another address changes nothing.
@@ -96,6 +108,8 @@ impl Default for Timing {
     fn default() -> Self {
         Self {
             deadline: Duration::from_secs(10),
+            head: Duration::from_secs(10),
+            connections: 256,
             per_merchant: Limit {
                 burst: 30,
                 every_ms: 1_000,
@@ -229,6 +243,8 @@ pub enum ServerError {
 pub struct Server {
     listener: TcpListener,
     router: Router,
+    head: Duration,
+    connections: usize,
 }
 
 impl Server {
@@ -247,6 +263,9 @@ impl Server {
         if !address.ip().is_loopback() {
             return Err(ServerError::NotLoopback(address));
         }
+        let Timing {
+            head, connections, ..
+        } = config.timing;
         let merchants = Buckets::new(config.timing.per_merchant);
         let service = Arc::new(Service {
             held: Arc::new(Mutex::new(Held { db, merchants })),
@@ -257,6 +276,8 @@ impl Server {
         Ok(Self {
             listener: TcpListener::bind(address).await?,
             router: Router::new().fallback(front::<S, C, W>).with_state(service),
+            head,
+            connections,
         })
     }
 
@@ -265,13 +286,40 @@ impl Server {
     }
 
     /// Answers calls until `stop` ends, and then those that are under way.
-    pub async fn run(self, stop: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()> {
-        let service = self
-            .router
-            .into_make_service_with_connect_info::<SocketAddr>();
-        axum::serve(self.listener, service)
-            .with_graceful_shutdown(stop)
-            .await
+    ///
+    /// A connection carries one call. So it keeps its place for the time of a head and of a call at
+    /// most, whatever its client sends or does not read.
+    pub async fn run(mut self, stop: impl Future<Output = ()>) {
+        let mut http = http1::Builder::new();
+        http.timer(TokioTimer::new())
+            .header_read_timeout(self.head)
+            .keep_alive(false);
+        let places = Arc::new(Semaphore::new(self.connections));
+        let open = GracefulShutdown::new();
+        let mut stop = pin!(stop);
+        loop {
+            let mut next = pin!(async {
+                let place = Arc::clone(&places).acquire_owned().await;
+                (place, Listener::accept(&mut self.listener).await)
+            });
+            let next = poll_fn(|cx| match stop.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(None),
+                Poll::Pending => next.as_mut().poll(cx).map(Some),
+            });
+            let Some((place, (stream, peer))) = next.await else {
+                break;
+            };
+            let router = self.router.clone().layer(Extension(ConnectInfo(peer)));
+            let service = TowerToHyperService::new(router);
+            let connection = open.watch(http.serve_connection(TokioIo::new(stream), service));
+            tokio::spawn(async move {
+                // An error is the client's: it left, or sent no request in time.
+                let _ = connection.await;
+                drop(place);
+            });
+        }
+        drop(self.listener);
+        open.shutdown().await;
     }
 }
 

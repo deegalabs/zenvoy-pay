@@ -62,7 +62,7 @@ where
             let server = Server::bind(any_port, db, config).await.unwrap();
             tell.send(server.address().unwrap()).unwrap();
             let stopped = async move { drop(stopped.await) };
-            server.run(stopped).await.unwrap();
+            server.run(stopped).await;
         });
     });
     Running {
