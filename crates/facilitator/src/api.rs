@@ -42,8 +42,8 @@ mod txid;
 mod verify;
 
 pub use keys::{Keys, KeysError};
-use limits::Buckets;
 pub use limits::Limit;
+use limits::{Buckets, Questions};
 
 /// The largest body that is read, for any call.
 const MAX_BODY: usize = 16 * 1024;
@@ -81,8 +81,13 @@ pub struct Timing {
     /// For each address a connection comes from, and only for the calls from there that no key of a
     /// merchant signed. A header that names another address changes nothing.
     pub per_peer: Limit,
+    /// The transactions that this program may ask its chain source for. A half is left to the watcher,
+    /// whose questions are not counted, and calls have the other half. One merchant has at most half
+    /// of that, which has to be more than the payments one invoice holds.
+    pub questions: Limit,
     /// Transactions that are read because a proof names them. Over one of these two limits a proof is
-    /// taken as one that names none: what the wallet finds is read all the same.
+    /// taken as one that names none: what the wallet finds is read all the same. The last half of a
+    /// merchant's is for invoices for which none was read a short while ago.
     pub named_per_merchant: Limit,
     pub named_per_invoice: Limit,
 }
@@ -99,9 +104,13 @@ impl Default for Timing {
                 burst: 120,
                 every_ms: 250,
             },
+            questions: Limit {
+                burst: 240,
+                every_ms: 125,
+            },
             named_per_merchant: Limit {
-                burst: 15,
-                every_ms: 2_000,
+                burst: 30,
+                every_ms: 1_000,
             },
             named_per_invoice: Limit {
                 burst: 5,
@@ -240,10 +249,7 @@ impl Server {
         let service = Arc::new(Service {
             held: Arc::new(Mutex::new(Held { db, merchants })),
             peers: std::sync::Mutex::new(Buckets::new(config.timing.per_peer)),
-            named: std::sync::Mutex::new(Named {
-                merchants: Buckets::new(config.timing.named_per_merchant),
-                invoices: Buckets::new(config.timing.named_per_invoice),
-            }),
+            questions: std::sync::Mutex::new(Questions::new(&config.timing)),
             config,
         });
         Ok(Self {
@@ -272,14 +278,7 @@ struct Service<S, C, W> {
     held: Arc<Mutex<Held>>,
     /// Apart from `held`, for which a call waits.
     peers: std::sync::Mutex<Buckets<IpAddr>>,
-    named: std::sync::Mutex<Named>,
-}
-
-/// The transactions that proofs named.
-struct Named {
-    merchants: Buckets<MerchantId>,
-    /// By the row of the invoice.
-    invoices: Buckets<i64>,
+    questions: std::sync::Mutex<Questions>,
 }
 
 impl<S, C, W> Service<S, C, W> {
@@ -288,10 +287,10 @@ impl<S, C, W> Service<S, C, W> {
         self.peers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether one more transaction that a proof names may be read for this invoice of the merchant.
-    fn may_look(&self, merchant: MerchantId, invoice: i64, now_ms: u64) -> bool {
-        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
-        named.invoices.take(invoice, now_ms) && named.merchants.take(merchant, now_ms)
+    fn questions(&self) -> MutexGuard<'_, Questions> {
+        self.questions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -539,9 +538,8 @@ fn handle<S: Settlement, C, W>(
             Ok(Next::Answer(body.map_err(|_| Stop::Failed("answer"))?))
         }
         (&Method::POST, Some(api::VERIFY)) => {
-            verify::look(tx, signed.merchant, body, |merchant, invoice| {
-                service.may_look(merchant, invoice, now_ms)
-            })
+            let questions = &mut service.questions();
+            verify::look(config, tx, signed.merchant, now_ms, body, questions)
         }
         _ => Err(Refusal::NoSuchCall.into()),
     }

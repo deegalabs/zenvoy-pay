@@ -1,8 +1,11 @@
-//! How many calls a merchant, and an address that calls, may make. Counted in this process: a
-//! restart forgets it.
+//! How many calls a merchant, and an address that calls, may make, and how often a call may ask the
+//! chain. Counted in this process: a restart forgets it.
 
 use std::collections::HashMap;
 use std::hash::Hash;
+
+use super::Timing;
+use crate::merchant::MerchantId;
 
 /// `burst` calls at once, and one more for each `every_ms` that passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +19,14 @@ impl Limit {
     fn whole_ms(self) -> u64 {
         u64::from(self.burst).saturating_mul(self.every_ms)
     }
+
+    /// Half as many, at once and with time.
+    fn half(self) -> Self {
+        Self {
+            burst: self.burst / 2,
+            every_ms: self.every_ms.saturating_mul(2),
+        }
+    }
 }
 
 /// For each caller, when its bucket is full again.
@@ -24,7 +35,7 @@ pub(super) struct Buckets<K> {
     full_at_ms: HashMap<K, u64>,
 }
 
-impl<K: Eq + Hash> Buckets<K> {
+impl<K: Copy + Eq + Hash> Buckets<K> {
     pub(super) fn new(limit: Limit) -> Self {
         Self {
             limit,
@@ -34,6 +45,29 @@ impl<K: Eq + Hash> Buckets<K> {
 
     /// Takes one call of `key`, or nothing when it has none left.
     pub(super) fn take(&mut self, key: K, now_ms: u64) -> bool {
+        self.take_all(key, 1, now_ms)
+    }
+
+    /// Whether `key` has `count` left.
+    fn has(&mut self, key: K, count: u32, now_ms: u64) -> bool {
+        self.after(key, count, now_ms).is_some()
+    }
+
+    /// Takes `count` of `key`, or nothing when it has fewer left.
+    fn take_all(&mut self, key: K, count: u32, now_ms: u64) -> bool {
+        let Some(after) = self.after(key, count, now_ms) else {
+            return false;
+        };
+        // A full bucket is the same as none.
+        self.full_at_ms.retain(|_, full| *full > now_ms);
+        if after > now_ms {
+            self.full_at_ms.insert(key, after);
+        }
+        true
+    }
+
+    /// When the bucket of `key` is full again after `count` more, or `None` when it has fewer.
+    fn after(&mut self, key: K, count: u32, now_ms: u64) -> Option<u64> {
         let latest = now_ms.saturating_add(self.limit.whole_ms());
         let full = self.full_at_ms.get_mut(&key).map_or(now_ms, |full| {
             // Never more than a whole bucket away, and kept so: a clock that was set back blocks
@@ -41,14 +75,62 @@ impl<K: Eq + Hash> Buckets<K> {
             *full = latest.min(*full);
             now_ms.max(*full)
         });
-        let after = full.saturating_add(self.limit.every_ms);
-        if after > latest {
-            return false;
+        let taken = u64::from(count).saturating_mul(self.limit.every_ms);
+        Some(full.saturating_add(taken)).filter(|after| *after <= latest)
+    }
+}
+
+/// The questions about transactions that calls may ask the chain. Each one comes from here, before it
+/// is asked.
+pub(super) struct Questions {
+    /// The half of [`Timing::questions`] that is not left to the watcher.
+    of_all: Buckets<()>,
+    /// One merchant has at most half of that, so its calls leave some for every other.
+    of_merchant: Buckets<MerchantId>,
+    named_of_merchant: Buckets<MerchantId>,
+    /// By the row of the invoice.
+    named_of_invoice: Buckets<i64>,
+    /// What an invoice needs left in its merchant's bucket when a transaction was read for it before:
+    /// the half below it is for the first one of each invoice.
+    again: u32,
+}
+
+impl Questions {
+    pub(super) fn new(timing: &Timing) -> Self {
+        let of_all = timing.questions.half();
+        Self {
+            of_all: Buckets::new(of_all),
+            of_merchant: Buckets::new(of_all.half()),
+            named_of_merchant: Buckets::new(timing.named_per_merchant),
+            named_of_invoice: Buckets::new(timing.named_per_invoice),
+            again: timing.named_per_merchant.half().burst + 1,
         }
-        // A full bucket is the same as none.
-        self.full_at_ms.retain(|_, full| *full > now_ms);
-        self.full_at_ms.insert(key, after);
-        true
+    }
+
+    /// Whether the `count` stored payments of an invoice may be read. All of them or none: with one
+    /// that is not read nothing is served.
+    pub(super) fn take_stored(&mut self, merchant: MerchantId, count: usize, now_ms: u64) -> bool {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        let is_there =
+            self.of_merchant.has(merchant, count, now_ms) && self.of_all.has((), count, now_ms);
+        is_there
+            && self.of_merchant.take_all(merchant, count, now_ms)
+            && self.of_all.take_all((), count, now_ms)
+    }
+
+    /// Whether one more transaction that a proof names may be read for this invoice of the merchant.
+    /// A limit that refuses it takes nothing from another.
+    pub(super) fn take_named(&mut self, merchant: MerchantId, invoice: i64, now_ms: u64) -> bool {
+        let is_first =
+            self.named_of_invoice
+                .has(invoice, self.named_of_invoice.limit.burst, now_ms);
+        let left = if is_first { 1 } else { self.again };
+        let is_there = self.named_of_merchant.has(merchant, left, now_ms)
+            && self.named_of_invoice.has(invoice, 1, now_ms);
+        is_there
+            && self.take_stored(merchant, 1, now_ms)
+            && self.named_of_merchant.take(merchant, now_ms)
+            && self.named_of_invoice.take(invoice, now_ms)
     }
 }
 

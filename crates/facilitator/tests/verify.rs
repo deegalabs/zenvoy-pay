@@ -50,6 +50,7 @@ const TIMING: Timing = Timing {
     deadline: Duration::from_secs(60),
     per_merchant: MANY,
     per_peer: MANY,
+    questions: MANY,
     named_per_merchant: MANY,
     named_per_invoice: MANY,
 };
@@ -165,6 +166,18 @@ impl Shop {
                 ON CONFLICT (txid) DO UPDATE SET height = excluded.height";
             let found = (transaction.txid, height);
             self.raw().execute(sql, found).unwrap();
+        }
+    }
+
+    /// Stores `count` payments of the least amount.
+    fn stored(&self, invoice: &Invoice, count: usize) {
+        let sql = "INSERT INTO payment (invoice_id, txid, value_zat, place, seen_mined, \
+            first_seen_decided, reading, tried) VALUES (?1, ?2, 1, 'mempool', 0, ?3, 1, 1)";
+        let id = self.world.id(invoice);
+        for _ in 0..count {
+            let payment = self.paid(invoice, 1, Place::Mempool);
+            let row = (id, payment.txid, HEIGHT);
+            self.raw().execute(sql, row).unwrap();
         }
     }
 
@@ -913,6 +926,112 @@ fn the_transactions_that_proofs_name_are_read_only_so_often() {
     let ask = proof(3, &third.nonce, Some(&pay(&third, 1)));
     assert_eq!(result(&of_merchant.answer(&ask)), "not-yet");
     assert_eq!(of_merchant.chain.take_asked().len(), 1);
+}
+
+#[test]
+fn the_questions_of_all_calls_come_from_one_budget() {
+    let mut shop = shop_with(Timing {
+        deadline: TIMING.deadline,
+        ..Timing::default()
+    });
+    let invoice = shop.issue(1);
+    shop.stored(&invoice, 16);
+    let mut reads = Vec::new();
+    for _ in 0..30 {
+        assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
+        reads.push(shop.chain.take_asked().len());
+    }
+    // One merchant has a half of what there is for all.
+    let sum: usize = reads.iter().sum();
+    assert!((16..=60).contains(&sum), "{sum} questions");
+    // All of the payments are read or none.
+    assert!(reads.iter().all(|read| [0, 16].contains(read)), "{reads:?}");
+}
+
+#[test]
+fn a_call_without_a_question_left_serves_nothing_and_changes_nothing() {
+    let mut shop = shop_with(Timing {
+        deadline: TIMING.deadline,
+        per_merchant: MANY,
+        ..Timing::default()
+    });
+    let paid = shop.issue(1);
+    let payment = shop.paid(&paid, AMOUNT, Place::Mined(HEIGHT + 1));
+    shop.world.change("UPDATE scan SET tip_read_at_ms = 0");
+    assert_eq!(result(&shop.verify(&paid, Some(&payment))), "not-yet");
+    shop.read_to(HEIGHT + 20);
+    let (review, more) = (shop.issue(1), shop.issue(1));
+    let little = shop.paid(&review, 1, Place::Mempool);
+    assert_eq!(result(&shop.verify(&review, Some(&little))), "not-yet");
+    shop.put(&review, State::UnderReview);
+    shop.put(&paid, State::Confirmed);
+    shop.stored(&more, 1);
+    for _ in 0..60 {
+        shop.verify(&more, None);
+    }
+
+    shop.chain.take_asked();
+    let before = shop.rows();
+    let named = pay(&paid, 1);
+    assert_eq!(result(&shop.verify(&paid, None)), "not-yet");
+    assert_eq!(result(&shop.verify(&paid, Some(&named))), "not-yet");
+    assert_eq!(result(&shop.verify(&review, None)), "under-review");
+    assert!(shop.chain.take_asked().is_empty());
+    assert_eq!(shop.rows(), before);
+
+    // Another merchant has its own part of the budget.
+    let other = shop.issue(3);
+    let there = transaction(Pool::Paid, &[to(&other, 1, 0, AMOUNT)]);
+    shop.place(&there, Place::Mempool);
+    let ask = proof(3, &other.nonce, Some(&there));
+    assert_eq!(shop.answer(&ask), serves(&there));
+    // The questions come back with time.
+    shop.clock.store(NOW + 10_000, Ordering::SeqCst);
+    assert_eq!(shop.verify(&paid, None), serves(&payment));
+}
+
+#[test]
+fn each_invoice_has_its_first_named_transaction_read() {
+    let mut shop = shop_with(Timing {
+        deadline: TIMING.deadline,
+        ..Timing::default()
+    });
+    let invoices: Vec<_> = (0..15).map(|_| shop.issue(1)).collect();
+    let other = shop.issue(1);
+    for invoice in &invoices {
+        shop.verify(invoice, Some(&pay(invoice, 1)));
+    }
+    let payment = shop.paid(&other, AMOUNT, Place::Mempool);
+    assert_eq!(shop.verify(&other, Some(&payment)), serves(&payment));
+}
+
+#[test]
+fn a_named_transaction_that_one_limit_refuses_takes_nothing_from_the_other() {
+    let limit = |burst, every_ms| Limit { burst, every_ms };
+    let named = |shop: &Shop, invoice: &Invoice| {
+        shop.chain.take_asked();
+        shop.verify(invoice, Some(&pay(invoice, 1)));
+        shop.chain.take_asked().len()
+    };
+    let mut shop = shop_with(Timing {
+        named_per_merchant: limit(1, 60_000),
+        named_per_invoice: limit(1, 600_000),
+        ..TIMING
+    });
+    let (one, two) = (shop.issue(1), shop.issue(1));
+    assert_eq!([&one, &two, &two].map(|i| named(&shop, i)), [1, 0, 0]);
+    shop.clock.store(NOW + 60_000, Ordering::SeqCst);
+    assert_eq!(named(&shop, &two), 1);
+
+    let mut shop = shop_with(Timing {
+        named_per_merchant: limit(4, 60_000),
+        named_per_invoice: TWO,
+        ..TIMING
+    });
+    let [a, b, c, d] = [1; 4].map(|n| shop.issue(n));
+    let asked = [&a, &a, &a, &a, &b, &b, &c, &d].map(|i| named(&shop, i));
+    // The last half is for invoices for which nothing was read yet.
+    assert_eq!(asked, [1, 1, 0, 0, 1, 0, 1, 0]);
 }
 
 #[test]

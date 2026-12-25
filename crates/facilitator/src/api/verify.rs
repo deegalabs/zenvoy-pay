@@ -25,6 +25,10 @@ const NO_VALID_NONCE: VerifyAnswer = VerifyAnswer::Refused {
     reason: Reason::NoValidNonce,
 };
 
+const UNDER_REVIEW: VerifyAnswer = VerifyAnswer::Refused {
+    reason: Reason::UnderReview,
+};
+
 /// A transaction to be read, with the number of that reading.
 type Question = ([u8; TXID_BYTES], ReadingNumber);
 
@@ -52,13 +56,14 @@ fn written(answer: &VerifyAnswer) -> Result<Vec<u8>, Stop> {
     serde_json::to_vec(answer).map_err(|_| Stop::Failed("answer"))
 }
 
-/// The first part. `may_look` says whether one more transaction that a proof names may be read, for
-/// this merchant and the row of this invoice.
-pub(super) fn look(
+/// The first part. What is to be asked is taken from `questions` here.
+pub(super) fn look<S, C, W>(
+    config: &Config<S, C, W>,
     tx: &Transaction<'_>,
     merchant: MerchantId,
+    now_ms: u64,
     body: &[u8],
-    may_look: impl FnOnce(MerchantId, i64) -> bool,
+    questions: &mut Questions,
 ) -> Result<Next, Stop> {
     let asked: VerifyRequest = api::read(body).map_err(|_| Refusal::Body)?;
     // Before the nonce is looked for, so that no answer for want of a tip says anything of it.
@@ -72,15 +77,26 @@ pub(super) fn look(
         return Ok(Next::Answer(written(&VerifyAnswer::AlreadyServed)?));
     }
 
+    let payments = invoice::stored_payments(tx, loaded.id)?;
+    if !questions.take_stored(merchant, payments.len(), now_ms) {
+        // The rows stay as they are, and they serve nothing.
+        let answer = match loaded.invoice.state {
+            State::UnderReview => written(&UNDER_REVIEW)?,
+            _ => not_yet(config, &loaded.invoice)?,
+        };
+        return Ok(Next::Answer(answer));
+    }
     let since = invoice::next_reading(tx)?;
     let mut stored = Vec::new();
-    for payment in invoice::stored_payments(tx, loaded.id)? {
+    for payment in payments {
         stored.push((payment.txid, invoice::next_reading(tx)?));
     }
     let named = asked.txid.as_ref().and_then(txid::stored);
     let named = named.filter(|txid| !stored.iter().any(|(known, _)| known == txid));
     let named = match named {
-        Some(txid) if may_look(merchant, loaded.id) => Some((txid, invoice::next_reading(tx)?)),
+        Some(txid) if questions.take_named(merchant, loaded.id, now_ms) => {
+            Some((txid, invoice::next_reading(tx)?))
+        }
         _ => None,
     };
     Ok(Next::Look(Box::new(Look {
@@ -188,8 +204,7 @@ impl Look {
 
         let applied = self.apply(tx, &config.params, read)?;
         if applied.state == State::UnderReview {
-            let reason = Reason::UnderReview;
-            return written(&VerifyAnswer::Refused { reason });
+            return written(&UNDER_REVIEW);
         }
         let served_by = applied.served_by.filter(|_| {
             applied.state.is_servable() && config.params.tip_is_recent(tip_read_ms, now_ms)
@@ -254,14 +269,18 @@ impl Look {
     }
 
     fn not_yet<S, C, W>(&self, config: &Config<S, C, W>) -> Result<Vec<u8>, Stop> {
-        let now_ms = (config.clock)();
-        let offer = answer(&config.params, self.loaded.invoice.clone(), now_ms)?;
-        written(&VerifyAnswer::NotYet {
-            challenge: offer.challenge,
-            closes_at_ms: offer.closes_at_ms,
-            server_time_ms: offer.server_time_ms,
-        })
+        not_yet(config, &self.loaded.invoice)
     }
+}
+
+fn not_yet<S, C, W>(config: &Config<S, C, W>, invoice: &Invoice) -> Result<Vec<u8>, Stop> {
+    let now_ms = (config.clock)();
+    let offer = answer(&config.params, invoice.clone(), now_ms)?;
+    written(&VerifyAnswer::NotYet {
+        challenge: offer.challenge,
+        closes_at_ms: offer.closes_at_ms,
+        server_time_ms: offer.server_time_ms,
+    })
 }
 
 impl From<ApplyError> for Stop {

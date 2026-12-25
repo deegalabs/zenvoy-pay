@@ -53,6 +53,7 @@ const TIMING: Timing = Timing {
     deadline: Duration::from_secs(60),
     per_merchant: MANY,
     per_peer: MANY,
+    questions: MANY,
     named_per_merchant: MANY,
     named_per_invoice: MANY,
 };
