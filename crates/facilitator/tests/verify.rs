@@ -1948,6 +1948,45 @@ fn a_read_that_fails_is_logged_with_the_row_of_its_invoice_and_not_its_nonce() {
 }
 
 #[test]
+fn a_verify_of_a_row_that_cannot_be_read_is_logged_with_the_row_and_not_its_nonce() {
+    let mut shop = shop();
+    let nobodys = bytes(&shop.send(&proof(1, NOBODYS, None)));
+    for trigger in ["invoice_state_moves_forward", "invoice_terms_are_fixed"] {
+        shop.world.change(&format!("DROP TRIGGER {trigger}"));
+    }
+    // Rows that no other test has, since they all write to one log.
+    let broken = [
+        (800_001, "state = 'X'", "state"),
+        (800_002, "lifetime = 1 << 40", "invoice"),
+    ];
+    let invoices = broken.map(|_| shop.issue(1));
+    let mut secrets = vec![key(1)];
+    for ((id, broken, cause), invoice) in broken.into_iter().zip(invoices) {
+        shop.world.change(&format!(
+            "UPDATE invoice SET id = {id}, {broken} WHERE nonce = '{}'",
+            invoice.nonce
+        ));
+        assert_eq!(bytes(&shop.send(&proof(1, &invoice.nonce, None))), nobodys);
+        let lines = logged(&format!("invoice={id}"));
+        assert_eq!(lines.len(), 1, "{cause}");
+        assert!(
+            lines[0].contains(&format!("cause=\"{cause}\"")),
+            "{lines:?}"
+        );
+        let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        secrets.extend([
+            hex(&invoice.invoice_key),
+            hex(&invoice.nonce_hash),
+            invoice.nonce,
+        ]);
+    }
+    let log = LOG.lock().unwrap().clone();
+    for secret in secrets {
+        assert!(!log.contains(&secret), "the log names a payment or a key");
+    }
+}
+
+#[test]
 fn what_was_received_can_be_nothing_or_the_amount_while_the_state_is_underpaid() {
     const FIRST: u64 = 400_000;
     for sum in [AMOUNT, AMOUNT + 1] {

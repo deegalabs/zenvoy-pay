@@ -209,7 +209,7 @@ pub(crate) struct Loaded {
 ///
 /// The row of another merchant's invoice is not read: whatever is in it, the answer is the one for a
 /// nonce that nobody has. A row of the merchant's own that this program would not have written is
-/// none either, and the operator is told.
+/// none either, and the log tells the operator the number of the row, never the nonce.
 pub(crate) fn load_invoice(
     tx: &Transaction<'_>,
     merchant: MerchantId,
@@ -228,7 +228,7 @@ pub(crate) fn load_invoice(
         Ok(Some(invoice)) => invoice,
         Ok(None) => return Ok(None),
         Err(DbError::Corrupt(cause)) => {
-            tracing::error!(cause, "the row of an invoice cannot be read");
+            tracing::error!(cause, invoice = id, "the row of an invoice cannot be read");
             return Ok(None);
         }
         Err(error) => return Err(error),
