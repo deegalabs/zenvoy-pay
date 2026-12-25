@@ -4,8 +4,8 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -300,18 +300,16 @@ fn a_call_that_its_key_did_not_sign_is_refused_in_one_way() {
     // A key id that nobody has, with a MAC under a key that anybody knows.
     let mut call = ask(1, NOW);
     *call.header("Zenvoy-Key-Id") = "shop-9".to_owned();
-    let (stamp, id) = (
-        call.header("Zenvoy-Timestamp").clone(),
-        call.header("Zenvoy-Request-Id").clone(),
-    );
+    let id = call.header("Zenvoy-Request-Id").clone();
     let signed = Call {
         method: "POST",
         target: INVOICES.as_bytes(),
-        timestamp_ms: &stamp,
+        timestamp_ms: NOW,
         request_id: &id,
         body: &call.body,
     };
-    let tag = mac::tag(&[0; 32], &signed).unwrap();
+    let known = mac::Key::from_hex(&[b'1'; 64]).unwrap();
+    let tag = mac::tag(&known, &signed).unwrap();
     let text = tag.iter().map(|byte| format!("{byte:02x}")).collect();
     *call.header("Zenvoy-Mac") = text;
     shop.refuses(&call, NOT_SIGNED);
@@ -702,6 +700,34 @@ async fn the_server_listens_on_a_loopback_address_only() {
 }
 
 #[test]
+fn the_keys_are_read_from_a_directory_that_only_the_service_can_change() {
+    let mut shop = shop();
+    shop.running = None;
+    let db = shop.open();
+    let load = |dir: &Path| Keys::load(&db, dir).map(drop);
+    let dir = shop.keys();
+    load(&dir).unwrap();
+    for mode in [0o777, 0o770, 0o755, 0o750, 0o711, 0o701, 0o500, 0o1700] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(load(&dir).is_err(), "{mode:o}");
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    load(&dir).unwrap();
+
+    let link = shop.tmp.path().join("link");
+    symlink(&dir, &link).unwrap();
+    assert!(load(&link).is_err());
+    assert!(load(&dir.join("shop-1")).is_err());
+    assert!(load(&shop.tmp.path().join("missing")).is_err());
+
+    // A file is the one that lies there, and never one that its name leads to.
+    let elsewhere = shop.tmp.path().join("elsewhere");
+    std::fs::rename(dir.join("shop-2"), &elsewhere).unwrap();
+    symlink(&elsewhere, dir.join("shop-2")).unwrap();
+    assert!(matches!(load(&dir), Err(KeysError::File(id, _)) if id == "shop-2"));
+}
+
+#[test]
 fn the_keys_of_all_merchants_are_read_or_the_start_fails() {
     let mut shop = shop();
     shop.running = None;
@@ -710,7 +736,14 @@ fn the_keys_of_all_merchants_are_read_or_the_start_fails() {
     load().unwrap();
 
     let secret = key(1);
-    for text in ["", "a1", &secret.to_uppercase(), &format!(" {secret}")] {
+    let zeros = "0".repeat(64);
+    for text in [
+        "",
+        "a1",
+        &secret.to_uppercase(),
+        &format!(" {secret}"),
+        &zeros,
+    ] {
         shop.write_key(2, text);
         let error = load().unwrap_err();
         assert!(error.to_string().contains("shop-2"), "{error}");

@@ -424,7 +424,7 @@ enum Next {
 /// not to know one.
 fn signed(keys: &Keys, head: &Parts, body: &Bytes) -> Option<Signed> {
     let key_id = only(&head.headers, api::KEY_ID)?;
-    let timestamp_ms = only(&head.headers, api::TIMESTAMP)?;
+    let timestamp_ms = mac::timestamp(only(&head.headers, api::TIMESTAMP)?).ok()?;
     let request_id = only(&head.headers, api::REQUEST_ID)?;
     let tag = tag(only(&head.headers, api::MAC)?)?;
     let call = Call {
@@ -436,13 +436,12 @@ fn signed(keys: &Keys, head: &Parts, body: &Bytes) -> Option<Signed> {
     };
     let Some((merchant, key)) = keys.get(key_id) else {
         // As much work as for a key id that is known, so the time taken does not name them.
-        let _ = mac::verify(&[0; mac::MIN_KEY], &call, &tag);
+        let _ = mac::verify(keys.nobodys(), &call, &tag);
         return None;
     };
-    mac::verify(key.bytes(), &call, &tag).then(|| Signed {
+    mac::verify(key, &call, &tag).then(|| Signed {
         merchant,
-        // A call that was verified has a time that can be read.
-        stamp_ms: timestamp_ms.parse().unwrap_or(0),
+        stamp_ms: timestamp_ms,
         request_id: request_id.to_owned(),
     })
 }

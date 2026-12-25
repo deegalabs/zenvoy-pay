@@ -211,17 +211,17 @@ impl Ask {
 
     pub fn sign(&mut self, n: u32) {
         let mut of = |name| self.header(name).clone();
-        let (timestamp_ms, request_id) = (of("Zenvoy-Timestamp"), of("Zenvoy-Request-Id"));
+        let (stamp, request_id) = (of("Zenvoy-Timestamp"), of("Zenvoy-Request-Id"));
         let call = Call {
             method: self.method,
             target: self.target.as_bytes(),
-            timestamp_ms: &timestamp_ms,
+            timestamp_ms: mac::timestamp(&stamp).unwrap(),
             request_id: &request_id,
             body: &self.body,
         };
         let key = mac::Key::from_hex(key(n).as_bytes()).unwrap();
         let mut text = String::new();
-        for byte in mac::tag(key.bytes(), &call).unwrap() {
+        for byte in mac::tag(&key, &call).unwrap() {
             write!(text, "{byte:02x}").unwrap();
         }
         *self.header("Zenvoy-Mac") = text;
