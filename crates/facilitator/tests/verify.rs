@@ -1855,6 +1855,7 @@ fn a_merchant_that_used_up_its_reads_still_verifies_and_gets_invoices() {
     let invoice = shop.issue(1);
     let read = |n| shop.send(&ask_read(n, &invoice.nonce));
     let Limit { burst, every_ms } = Timing::default().reads_per_merchant;
+    assert_eq!(1_000 % every_ms, 0, "the rate is a whole number a second");
     let default = format!("{burst} at once, then {} per second", 1_000 / every_ms);
     assert!(
         include_str!("../../../spec/v1.md").contains(&default),
