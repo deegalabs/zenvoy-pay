@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use bsc_settle::BscSettlement;
 use clap::{Parser, Subcommand};
+use facilitator::restore;
 use pay_core::params::TESTNET;
 use pay_core::secrets;
 use pay_core::settlement::Settlement;
@@ -26,6 +28,16 @@ enum Command {
         /// File with the URL of the BSC node, mode 0600: a provider's URL often holds a key.
         #[arg(long, value_name = "PATH")]
         bsc_rpc_url_file: PathBuf,
+    },
+    /// Run it only after a restore of the database: it refuses every invoice that was not served yet.
+    ///
+    /// The restored file does not hold what was served after the backup, so none of its unserved
+    /// invoices is served from now on. This cannot be taken back. Prints the row and the state of each
+    /// invoice that it refused, and their number.
+    Restored {
+        /// The data directory of the service, mode 0700. The service must be stopped.
+        #[arg(long, value_name = "PATH")]
+        data_dir: PathBuf,
     },
 }
 
@@ -59,6 +71,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             #[allow(clippy::print_stdout)]
             {
                 println!("settlement through {}: ok", settlement.deployment());
+            }
+        }
+        Command::Restored { data_dir } => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let now_ms = i64::try_from(now.context("clock")?.as_millis()).context("clock")?;
+            let refused = restore::run(&data_dir, now_ms).context("no invoice was refused")?;
+            // What the command was asked for.
+            #[allow(clippy::print_stdout)]
+            {
+                for invoice in &refused {
+                    println!("invoice {}: {}", invoice.row, invoice.state);
+                }
+                println!("invoices refused: {}", refused.len());
             }
         }
     }
