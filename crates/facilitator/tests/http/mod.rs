@@ -98,7 +98,7 @@ impl Running {
         Self::talk(stream, head, body)
     }
 
-    fn talk(mut stream: TcpStream, head: &str, body: &[u8]) -> Answer {
+    pub fn talk(mut stream: TcpStream, head: &str, body: &[u8]) -> Answer {
         stream
             .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();

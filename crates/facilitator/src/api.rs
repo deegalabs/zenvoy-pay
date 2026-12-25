@@ -15,8 +15,9 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body, Bytes};
-use axum::extract::{ConnectInfo, Request, State};
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::header::{HeaderMap, HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
@@ -442,10 +443,18 @@ async fn admit(
     body: Body,
     deadline: Instant,
 ) -> Result<(Bytes, Signed), Refusal> {
-    let body = timeout_at(deadline, to_bytes(body, MAX_BODY))
+    let mut body = Request::new(body);
+    DefaultBodyLimit::max(MAX_BODY).apply(&mut body);
+    let body = timeout_at(deadline, Bytes::from_request(body, &()))
         .await
         .map_err(|_| Refusal::BodyTooSlow)?
-        .map_err(|_| Refusal::BodyTooLarge)?;
+        .map_err(|error| match error {
+            BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_)) => {
+                Refusal::BodyTooLarge
+            }
+            // It broke off, or its framing is wrong.
+            _ => Refusal::Body,
+        })?;
     let signed = signed(keys, head, &body).ok_or(Refusal::NotSigned)?;
     Ok((body, signed))
 }

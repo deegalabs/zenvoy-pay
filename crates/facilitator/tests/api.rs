@@ -521,6 +521,30 @@ fn a_body_above_16_kib_is_refused_before_anything_is_read() {
 }
 
 #[test]
+fn a_body_that_cannot_be_read_to_its_end_is_a_bad_body() {
+    let shop = shop();
+    let head = "POST /v1/invoices HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n";
+    let chunked = head.to_owned() + "Transfer-Encoding: chunked\r\n\r\n";
+    shop.server().send_raw(&chunked, b"no size\r\n").is(BODY);
+    // The client ends in the middle.
+    let mut stream = TcpStream::connect(shop.server().address).unwrap();
+    let cut = head.to_owned() + "Content-Length: 9\r\n\r\n{";
+    stream.write_all(cut.as_bytes()).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    Running::talk(stream, "", b"").is(BODY);
+}
+
+#[test]
+fn a_head_that_is_no_request_is_answered_before_a_key_is_read() {
+    let shop = shop();
+    let long = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "x".repeat(1 << 20));
+    for (head, status) in [("nonsense\r\n\r\n", 400), (&long, 431)] {
+        let answer = shop.server().send_raw(head, b"");
+        assert_eq!((answer.status, answer.body.as_str()), (status, ""));
+    }
+}
+
+#[test]
 fn a_call_that_takes_too_long_is_refused_and_writes_nothing() {
     let shop = shop_with(Timing {
         deadline: Duration::from_secs(1),
