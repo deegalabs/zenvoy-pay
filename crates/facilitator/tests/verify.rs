@@ -1011,22 +1011,85 @@ fn the_transactions_that_proofs_name_are_read_only_so_often() {
 
 #[test]
 fn the_questions_of_all_calls_come_from_one_budget() {
+    // For the payments that are stored, and for the ones that proofs name.
+    for is_named in [false, true] {
+        let mut shop = shop_with(Timing {
+            deadline: TIMING.deadline,
+            per_merchant: MANY,
+            named_per_merchant: MANY,
+            named_per_invoice: MANY,
+            ..Timing::default()
+        });
+        let invoices = [1, 2, 3].map(|n| shop.issue(n));
+        let mut asked = [0; 3];
+        for (n, invoice) in invoices.iter().enumerate() {
+            if !is_named {
+                shop.stored(invoice, 1);
+            }
+            let named = is_named.then(|| pay(invoice, 1));
+            for _ in 0..62 {
+                shop.answer(&proof(n as u32 + 1, &invoice.nonce, named.as_ref()));
+            }
+            asked[n] = shop.chain.take_asked().len();
+        }
+        // One merchant has a half of the 120 for all. The other half is for the first 17 of each.
+        assert_eq!(asked, [60, 17, 17], "named: {is_named}");
+    }
+}
+
+#[test]
+fn the_payments_of_an_invoice_are_all_read_or_none() {
     let mut shop = shop_with(Timing {
         deadline: TIMING.deadline,
         ..Timing::default()
     });
     let invoice = shop.issue(1);
     shop.stored(&invoice, 16);
-    let mut reads = Vec::new();
-    for _ in 0..30 {
+    let read = || {
         assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
-        reads.push(shop.chain.take_asked().len());
+        shop.chain.take_asked().len()
+    };
+    assert_eq!([(); 5].map(|()| read()), [16, 16, 16, 0, 0]);
+}
+
+#[test]
+fn two_merchants_that_ask_all_the_time_leave_questions_for_a_third() {
+    let mut shop = shop_with(Timing {
+        deadline: TIMING.deadline,
+        ..Timing::default()
+    });
+    let busy = [1, 2].map(|n| (n as u32, shop.issue(n)));
+    for (_, invoice) in &busy {
+        shop.stored(invoice, 4);
     }
-    // One merchant has a half of what there is for all.
-    let sum: usize = reads.iter().sum();
-    assert!((16..=60).contains(&sum), "{sum} questions");
-    // All of the payments are read or none.
-    assert!(reads.iter().all(|read| [0, 16].contains(read)), "{reads:?}");
+    let ask_at = |n, invoice: &Invoice, named: Option<&TestTransaction>, now: u64| {
+        let mut ask = proof(n, &invoice.nonce, named);
+        *ask.header("Zenvoy-Timestamp") = now.to_string();
+        ask.sign(n);
+        ask
+    };
+    let mut served = 0;
+    for second in 0..120 {
+        let now = NOW + second * 1_000;
+        shop.clock.store(now, Ordering::SeqCst);
+        let tip = format!("UPDATE scan SET tip_read_at_ms = {now}");
+        shop.world.change(&tip);
+        for (n, invoice) in &busy {
+            shop.answer(&ask_at(*n, invoice, None, now));
+        }
+        // A question without an answer is a question all the same, and is quick.
+        for txid in shop.chain.take_asked() {
+            shop.chain.answer(txid, Err(SourceError::Unavailable));
+        }
+        if second % 8 == 7 {
+            let invoice = shop.issue(3);
+            let payment = transaction(Pool::Paid, &[to(&invoice, 1, 0, AMOUNT)]);
+            shop.place(&payment, Place::Mempool);
+            let answer = shop.answer(&ask_at(3, &invoice, Some(&payment), now));
+            served += usize::from(answer == serves(&payment));
+        }
+    }
+    assert_eq!(served, 15);
 }
 
 #[test]

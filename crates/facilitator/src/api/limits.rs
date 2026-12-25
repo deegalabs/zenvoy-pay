@@ -6,7 +6,11 @@ use std::hash::Hash;
 
 use super::Timing;
 use crate::merchant::MerchantId;
-use crate::verify::MOST_TRANSACTIONS;
+use crate::verify::{MAX_TRANSACTIONS, MOST_TRANSACTIONS};
+
+/// What one look at an invoice asks for: its payments, as far as each may be of any amount, and one
+/// transaction that a proof names.
+const ONE_LOOK: u32 = MAX_TRANSACTIONS as u32 + 1;
 
 /// `burst` calls at once, and one more for each `every_ms` that passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +92,11 @@ pub(super) struct Questions {
     of_all: Buckets<()>,
     /// One merchant has at most half of that, so its calls leave some for every other.
     of_merchant: Buckets<MerchantId>,
+    /// What each merchant may take out of the last half of `of_all`, which is kept for the ones that
+    /// ask seldom: enough for one look, and then a fourth of what the merchant has with time. So two
+    /// merchants that ask all the time leave some for a third.
+    of_reserve: Buckets<MerchantId>,
+    reserve: u32,
     named_of_merchant: Buckets<MerchantId>,
     /// By the row of the invoice.
     named_of_invoice: Buckets<i64>,
@@ -105,9 +114,15 @@ impl Questions {
         if of_merchant.burst as usize <= MOST_TRANSACTIONS {
             return Err(of_merchant.burst);
         }
+        let of_reserve = Limit {
+            burst: ONE_LOOK,
+            every_ms: of_merchant.every_ms.saturating_mul(4),
+        };
         Ok(Self {
             of_all: Buckets::new(of_all),
             of_merchant: Buckets::new(of_merchant),
+            of_reserve: Buckets::new(of_reserve),
+            reserve: of_all.half().burst,
             named_of_merchant: Buckets::new(timing.named_per_merchant),
             named_of_invoice: Buckets::new(timing.named_per_invoice),
             again: timing.named_per_merchant.half().burst + 1,
@@ -115,12 +130,18 @@ impl Questions {
     }
 
     /// Whether the `count` stored payments of an invoice may be read. All of them or none: with one
-    /// that is not read nothing is served.
+    /// that is not read nothing is served. A budget that refuses them takes nothing from another.
     pub(super) fn take_stored(&mut self, merchant: MerchantId, count: usize, now_ms: u64) -> bool {
         let count = u32::try_from(count).unwrap_or(u32::MAX);
+        if count == 0 {
+            return true;
+        }
+        let above = count.saturating_add(self.reserve);
         let is_there =
             self.of_merchant.has(merchant, count, now_ms) && self.of_all.has((), count, now_ms);
         is_there
+            && (self.of_all.has((), above, now_ms)
+                || self.of_reserve.take_all(merchant, count, now_ms))
             && self.of_merchant.take_all(merchant, count, now_ms)
             && self.of_all.take_all((), count, now_ms)
     }
@@ -174,6 +195,25 @@ mod tests {
         let back = NOW - 86_400_000;
         assert!(!limit.take(1, back));
         assert!(limit.take(1, back + 2_000));
+    }
+
+    #[test]
+    fn a_budget_that_refuses_takes_nothing_from_another() {
+        let mut questions = Questions::new(&Timing::default()).unwrap();
+        let merchant = MerchantId::from_row_id;
+        let mut taken = |n: i64, now: u64| {
+            let of = merchant(n);
+            (0..61)
+                .filter(|_| questions.take_stored(of, 1, now))
+                .count()
+        };
+        let first: Vec<_> = (1..=6).map(|n| taken(n, NOW)).collect();
+        assert_eq!(first, [60, 17, 17, 17, 9, 0]);
+        // The one that got nothing has all of its own left.
+        assert!(questions.of_merchant.has(merchant(6), 60, NOW));
+        assert!(questions.of_reserve.has(merchant(6), ONE_LOOK, NOW));
+        // Nothing to read needs nothing.
+        assert!(questions.take_stored(merchant(6), 0, NOW));
     }
 
     #[test]
