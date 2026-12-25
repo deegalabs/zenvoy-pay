@@ -208,7 +208,8 @@ pub(crate) struct Loaded {
 /// chain tip is at `tip` (rules V1 and F5). `merchant` is the one whose key signed the call.
 ///
 /// The row of another merchant's invoice is not read: whatever is in it, the answer is the one for a
-/// nonce that nobody has.
+/// nonce that nobody has. A row of the merchant's own that this program would not have written is
+/// none either, and the operator is told.
 pub(crate) fn load_invoice(
     tx: &Transaction<'_>,
     merchant: MerchantId,
@@ -223,7 +224,15 @@ pub(crate) fn load_invoice(
     let Some((id, account, is_served)) = found.optional()? else {
         return Ok(None);
     };
-    let invoice = invoice::find(tx, nonce)?.ok_or(DbError::Corrupt("invoice"))?;
+    let invoice = match invoice::find(tx, nonce) {
+        Ok(Some(invoice)) => invoice,
+        Ok(None) => return Ok(None),
+        Err(DbError::Corrupt(cause)) => {
+            tracing::error!(cause, "the row of an invoice cannot be read");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let loaded = Loaded {
         id,
         account,

@@ -289,8 +289,18 @@ pub fn by_nonce(db: &Db, nonce: &str) -> Result<Option<Invoice>, DbError> {
 
 /// [`by_nonce`] for a caller that is in a transaction.
 pub(crate) fn find(conn: &Connection, nonce: &str) -> Result<Option<Invoice>, DbError> {
-    let found = conn.query_row(SELECT_BY_NONCE, [nonce], from_row);
-    found.optional()?.transpose()
+    use rusqlite::Error::{FromSqlConversionFailure, IntegralValueOutOfRange, InvalidColumnType};
+
+    match conn
+        .query_row(SELECT_BY_NONCE, [nonce], from_row)
+        .optional()
+    {
+        Ok(found) => found.transpose(),
+        Err(FromSqlConversionFailure(..) | IntegralValueOutOfRange(..) | InvalidColumnType(..)) => {
+            Err(DbError::Corrupt("invoice"))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 impl Invoice {

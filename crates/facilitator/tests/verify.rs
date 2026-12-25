@@ -1105,6 +1105,27 @@ fn a_database_that_is_busy_marks_nothing_and_asks_to_come_again() {
 }
 
 #[test]
+fn an_invoice_whose_row_cannot_be_read_answers_like_an_unknown_one() {
+    let mut shop = shop();
+    let nobodys = bytes(&shop.send(&proof(1, NOBODYS, None)));
+    shop.world
+        .change("DROP TRIGGER invoice_state_moves_forward");
+    shop.world.change("DROP TRIGGER invoice_terms_are_fixed");
+    for (broken, cause) in [("state = 'X'", "state"), ("lifetime = 1 << 40", "invoice")] {
+        let invoice = shop.issue(1);
+        let sql = format!(
+            "UPDATE invoice SET {broken} WHERE nonce = '{}'",
+            invoice.nonce
+        );
+        shop.world.change(&sql);
+        assert_eq!(bytes(&shop.send(&proof(1, &invoice.nonce, None))), nobodys);
+        let log = LOG.lock().unwrap().clone();
+        assert!(log.contains(&format!("cause=\"{cause}\"")), "{cause}");
+        assert!(!log.contains(&invoice.nonce));
+    }
+}
+
+#[test]
 fn no_log_line_holds_what_a_proof_carried() {
     let mut shop = shop();
     let invoice = shop.issue(1);
