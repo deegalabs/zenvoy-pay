@@ -12,7 +12,6 @@
 //! to it is open: closing any other handle of a file drops the locks the library holds on it, and
 //! another program would then take the database for unused and remove its log.
 
-use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -142,21 +141,20 @@ pub struct Db {
 impl Db {
     /// Opens the database of `dir`, creating or migrating it to the version of this program.
     pub fn open(dir: &Arc<DataDir>) -> Result<Self, DbError> {
-        Self::open_with(dir, MIGRATIONS)
+        Self::open_with(dir, MIGRATIONS, false)
     }
 
-    /// As [`Db::open`], and never creates the database: a file that is missing or empty is refused, and
-    /// the directory stays as it was.
+    /// As [`Db::open`], and never creates the database. A file that is missing, or in which this service
+    /// never made a table, is refused, and the directory stays as it was.
     pub fn open_existing(dir: &Arc<DataDir>) -> Result<Self, DbError> {
-        match dir.file(FILE)?.symlink_metadata() {
-            Ok(file) if file.len() > 0 => Self::open(dir),
-            Ok(_) => Err(DbError::NoDatabase),
-            Err(e) if e.kind() == ErrorKind::NotFound => Err(DbError::NoDatabase),
-            Err(e) => Err(DataDirError::Io(e).into()),
-        }
+        Self::open_with(dir, MIGRATIONS, true)
     }
 
-    fn open_with(dir: &Arc<DataDir>, migrations: &[&str]) -> Result<Self, DbError> {
+    fn open_with(
+        dir: &Arc<DataDir>,
+        migrations: &[&str],
+        must_exist: bool,
+    ) -> Result<Self, DbError> {
         let mut live = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
         dir.check_files()?;
         refuse_lone_log(dir)?;
@@ -164,15 +162,23 @@ impl Db {
             // No connection of this process is open on the file, so its bytes may be read.
             refuse_foreign_bytes(dir)?;
         }
-        let mut conn = open_file(dir, FILE)?;
+        if must_exist && !dir.file(FILE)?.try_exists().map_err(DataDirError::Io)? {
+            return Err(DbError::NoDatabase);
+        }
+        let mut conn = open_file(dir, FILE, must_exist)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         if untouched(&conn)? {
+            if must_exist {
+                return Err(DbError::NoDatabase);
+            }
             // Into the file itself, before it has a write-ahead log: from its first commit on, the
             // file says whose it is.
             conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         }
         // Before the first setting: the journal mode is written into the file.
-        recognise(&conn, migrations.len())?;
+        if recognise(&conn, migrations.len())? == 0 && must_exist {
+            return Err(DbError::NoDatabase);
+        }
         configure(&conn)?;
         migrate(&mut conn, migrations)?;
         // After the last step that can fail: an entry is removed only by the connection it is for.
@@ -249,7 +255,7 @@ impl Db {
     }
 
     fn copy_to(&self, to: &DataDir, tries: u32, wait: Duration) -> Result<(), DbError> {
-        let mut copy = open_file(to, PARTIAL)?;
+        let mut copy = open_file(to, PARTIAL, false)?;
         {
             let backup = Backup::new(&self.conn, &mut copy)?;
             let mut tried = 0;
@@ -314,15 +320,16 @@ pub(crate) fn is_unique_violation(error: &rusqlite::Error) -> bool {
             || e.extended_code == SQLITE_CONSTRAINT_PRIMARYKEY)
 }
 
-/// The one call that opens a database file, for the service and for a backup of it.
-fn open_file(dir: &DataDir, name: &str) -> Result<Connection, DbError> {
+/// The one call that opens a database file, for the service and for a backup of it. A file that is
+/// missing is created, unless it `must_exist`.
+fn open_file(dir: &DataDir, name: &str, must_exist: bool) -> Result<Connection, DbError> {
     // The path of a data directory is absolute, so the library reads it as a path and as nothing
     // else. NOFOLLOW: no part of it is a link; the links of its parents were followed when the
     // directory was opened.
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    flags.set(OpenFlags::SQLITE_OPEN_CREATE, !must_exist);
     Ok(Connection::open_with_flags(dir.file(name)?, flags)?)
 }
 
@@ -493,7 +500,7 @@ mod tests {
             let mut kept = Vec::new();
             // Before the first migration there is no file.
             if target > 1 {
-                let before = Db::open_with(&dir, &MIGRATIONS[..target - 1]).unwrap();
+                let before = Db::open_with(&dir, &MIGRATIONS[..target - 1], false).unwrap();
                 assert_eq!(before.schema_version().unwrap(), target as i64 - 1);
                 before.conn().execute(MERCHANT, [1]).unwrap();
                 before.conn().execute(INVOICE, [1]).unwrap();
@@ -506,7 +513,7 @@ mod tests {
                 kept = rows(&before);
                 assert_eq!(kept.len(), if target > 4 { 3 } else { 2 });
             }
-            let after = Db::open_with(&dir, &MIGRATIONS[..target]).unwrap();
+            let after = Db::open_with(&dir, &MIGRATIONS[..target], false).unwrap();
             assert_eq!(after.schema_version().unwrap(), target as i64);
             assert_eq!(rows(&after), kept);
             if target == 8 {
@@ -535,7 +542,7 @@ mod tests {
         drop(db);
 
         for _ in 0..2 {
-            let db = Db::open_with(&dir, &later()).unwrap();
+            let db = Db::open_with(&dir, &later(), false).unwrap();
             assert_eq!(db.schema_version().unwrap(), later().len() as i64);
             assert_eq!(tables(&db), tables_later());
             let kept: i64 = db
@@ -549,14 +556,14 @@ mod tests {
     #[test]
     fn a_database_of_a_later_version_is_refused_and_left_as_it_is() {
         let (_tmp, dir) = dir();
-        drop(Db::open_with(&dir, &later()).unwrap());
+        drop(Db::open_with(&dir, &later(), false).unwrap());
         match Db::open(&dir) {
             Err(DbError::NewerSchema { found, known }) => {
                 assert_eq!((found, known), (later().len() as i64, MIGRATIONS.len()));
             }
             other => panic!("{other:?}"),
         }
-        let db = Db::open_with(&dir, &later()).unwrap();
+        let db = Db::open_with(&dir, &later(), false).unwrap();
         assert_eq!(db.schema_version().unwrap(), later().len() as i64);
         assert_eq!(tables(&db), tables_later());
     }
@@ -566,7 +573,7 @@ mod tests {
         let (_tmp, dir) = dir();
         drop(Db::open(&dir).unwrap());
         let broken = "CREATE TABLE extra (id INTEGER); INSERT INTO missing VALUES (1);";
-        let failed = Db::open_with(&dir, &[MIGRATIONS, &[broken]].concat());
+        let failed = Db::open_with(&dir, &[MIGRATIONS, &[broken]].concat(), false);
         assert!(matches!(failed, Err(DbError::Sqlite(_))));
         let db = Db::open(&dir).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
@@ -805,7 +812,7 @@ mod tests {
         assert!(locks(&dir) >= held);
         // A failed open leaves it too.
         assert!(matches!(
-            Db::open_with(&dir, &[]),
+            Db::open_with(&dir, &[], false),
             Err(DbError::NewerSchema { .. })
         ));
         assert!(locks(&dir) >= held);
@@ -892,7 +899,7 @@ mod tests {
         let target = elsewhere.path().join(FILE);
         put(&target, b"");
         std::os::unix::fs::symlink(&target, tmp.path().join(FILE)).unwrap();
-        assert!(open_file(&dir, FILE).is_err());
+        assert!(open_file(&dir, FILE, false).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"");
     }
 
@@ -900,7 +907,7 @@ mod tests {
     #[test]
     fn a_database_of_a_later_version_is_not_written() {
         let (tmp, dir) = dir();
-        drop(Db::open_with(&dir, &later()).unwrap());
+        drop(Db::open_with(&dir, &later(), false).unwrap());
         let before = files(tmp.path());
         assert!(matches!(Db::open(&dir), Err(DbError::NewerSchema { .. })));
         assert!(files(tmp.path()) == before);
@@ -917,7 +924,7 @@ mod tests {
         };
         // Cut short after the file was made.
         let (_tmp, dir) = dir();
-        let conn = open_file(&dir, FILE).unwrap();
+        let conn = open_file(&dir, FILE, false).unwrap();
         assert!(untouched(&conn).unwrap());
         drop(conn);
         assert_eq!(head(&dir), b"");
@@ -925,7 +932,7 @@ mod tests {
 
         // Cut short after the mark.
         let (_tmp, dir) = self::dir();
-        let conn = open_file(&dir, FILE).unwrap();
+        let conn = open_file(&dir, FILE, false).unwrap();
         conn.pragma_update(None, "application_id", APPLICATION_ID)
             .unwrap();
         assert!(!untouched(&conn).unwrap());
@@ -936,7 +943,7 @@ mod tests {
 
         // A file the library made and nothing was written to: it has a first page and no mark.
         let (_tmp, dir) = self::dir();
-        let conn = open_file(&dir, FILE).unwrap();
+        let conn = open_file(&dir, FILE, false).unwrap();
         conn.pragma_update(None, "journal_mode", "wal").unwrap();
         drop(conn);
         assert_eq!(head(&dir).len(), 100);
@@ -951,7 +958,7 @@ mod tests {
     #[test]
     fn a_connection_is_given_every_required_setting() {
         let (_tmp, dir) = dir();
-        let conn = open_file(&dir, FILE).unwrap();
+        let conn = open_file(&dir, FILE, false).unwrap();
         conn.busy_timeout(Duration::ZERO).unwrap();
         conn.execute_batch(
             "PRAGMA synchronous = OFF; PRAGMA foreign_keys = OFF; PRAGMA trusted_schema = ON; \

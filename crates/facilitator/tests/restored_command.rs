@@ -14,7 +14,7 @@ use rusqlite::Connection;
 
 mod world;
 
-use world::support::{data_dir, HEIGHT};
+use world::support::{data_dir, put, HEIGHT};
 use world::{world, World};
 
 /// Runs the command, and gives whether it succeeded and all that it printed.
@@ -77,30 +77,53 @@ fn a_data_directory_that_is_in_use_is_refused_and_nothing_is_marked() {
     assert_eq!(refused(dir.path()), 0);
 }
 
-/// A wrong path would otherwise look like a restore with nothing to refuse. An empty file holds no
-/// database either: it is what a copy that failed can leave.
+/// The names and the bytes of the files in a directory.
+fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let entries = std::fs::read_dir(dir).unwrap().map(|entry| {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        (name, std::fs::read(entry.path()).unwrap())
+    });
+    let mut files: Vec<_> = entries.collect();
+    files.sort();
+    files
+}
+
+/// A wrong path would otherwise look like a restore with nothing to refuse. A file in which the
+/// service never made a table holds no database either: a copy that failed can leave an empty one, and
+/// a first start that was cut short the others.
 #[test]
 fn a_data_directory_without_a_database_is_refused_and_stays_as_it_was() {
-    for files in [&[][..], &[FILE][..]] {
+    let marked = format!("PRAGMA application_id = {}", 0x7a70_6179);
+    // What is run on the file, when there is one, and whether it has bytes after that.
+    let cases = [
+        (None, false),
+        (Some(""), false),
+        (Some("PRAGMA journal_mode = wal"), true),
+        (Some(marked.as_str()), true),
+    ];
+    for (made, has_bytes) in cases {
         let (tmp, dir) = data_dir();
         drop(dir);
-        for name in files {
-            std::fs::write(tmp.path().join(name), "").unwrap();
+        let path = tmp.path().join(FILE);
+        if let Some(sql) = made {
+            put(&path, b"", 0o600);
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(sql).unwrap();
         }
+        let before = files(tmp.path());
+        assert_eq!(before.len(), usize::from(made.is_some()), "{made:?}");
+        assert_eq!(before.iter().any(|(_, bytes)| !bytes.is_empty()), has_bytes);
+
         let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
         command.arg("restored").arg("--data-dir").arg(tmp.path());
         let out = command.output().unwrap();
         let why = "facilitator: no invoice was refused: \
             no database was found in the data directory\n";
-        assert_eq!(String::from_utf8(out.stderr).unwrap(), why, "{files:?}");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), why, "{made:?}");
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "");
         assert!(!out.status.success());
-        let left = std::fs::read_dir(tmp.path()).unwrap().map(|entry| {
-            let entry = entry.unwrap();
-            assert_eq!(entry.metadata().unwrap().len(), 0);
-            entry.file_name().into_string().unwrap()
-        });
-        assert_eq!(left.collect::<Vec<_>>(), files);
+        assert!(files(tmp.path()) == before, "{made:?}");
     }
 }
 
