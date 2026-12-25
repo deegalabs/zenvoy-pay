@@ -21,6 +21,9 @@ of each invoice that it refused, and how many they are. Some of them may be paid
 are not served by the service any more. Do not run it on a database that was not restored: it cannot tell, and it
 refuses the invoices that payers are about to use.
 
+A refused invoice still counts as an open invoice of its merchant until its state ends by itself, and a paid one that
+was refused reads as `none`, so the operator settles it with the merchant from the list that the command printed.
+
 Restore in this order, as the user of the service:
 
 1. Stop the service.
