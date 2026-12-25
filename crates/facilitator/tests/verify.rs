@@ -332,7 +332,8 @@ fn a_mempool_payment_is_served_and_queues_no_payout() {
     assert!(shop.is_served(&invoice));
     // Being served changes nothing of when it is paid out: not from this state.
     assert_eq!(shop.world.state(&invoice), State::Seen);
-    assert!(!State::Seen.can_become(State::Settling));
+    let settle = "UPDATE invoice SET state = 'SETTLING'";
+    assert!(shop.raw().execute(settle, []).is_err());
     assert_eq!(shop.world.payments(), [format!("mempool - {AMOUNT}")]);
 }
 
@@ -1257,6 +1258,16 @@ fn a_named_transaction_that_one_limit_refuses_takes_nothing_from_the_other() {
     let asked = [&a, &a, &a, &a, &b, &b, &c, &d].map(|i| named(&shop, i));
     // The last half is for invoices for which nothing was read yet.
     assert_eq!(asked, [1, 1, 0, 0, 1, 0, 1, 0]);
+
+    // An invoice over its limit takes nothing of its merchant, however often it is asked for.
+    let mut shop = shop_with(Timing {
+        named_per_merchant: limit(10, 60_000),
+        named_per_invoice: TWO,
+        ..TIMING
+    });
+    let [a, b] = [1; 2].map(|n| shop.issue(n));
+    let asked = [&a, &a, &a, &a, &a, &a, &b, &b].map(|i| named(&shop, i));
+    assert_eq!(asked, [1, 1, 0, 0, 0, 0, 1, 1]);
 }
 
 #[test]

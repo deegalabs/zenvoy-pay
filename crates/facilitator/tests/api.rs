@@ -525,7 +525,7 @@ fn every_loopback_address_is_one_address() {
 }
 
 #[test]
-fn a_body_above_16_kib_is_refused_before_anything_is_read() {
+fn a_body_above_16_kib_is_refused_before_any_other_check() {
     let shop = shop();
     let plain = |length: usize| ask_with(1, NOW, "POST", INVOICES, vec![b' '; length]);
     // The largest one gets as far as the reader of bodies.
