@@ -178,6 +178,14 @@ test("checkout uses the new accent, wordmark and titles", () => {
   assert.deepEqual(violations, []);
 });
 
+test("every hosted page has the gold tab icon", () => {
+  for (const name of ["index", "demo", "production"]) {
+    const page = readFileSync(join(root, `hosted/${name}.html`), "utf8");
+    assert.match(page, /<link rel="icon" href="\.\/icon\.svg" type="image\/svg\+xml">/, name);
+  }
+  assert.match(readFileSync(join(root, "hosted/icon.svg"), "utf8"), /#f4b728/);
+});
+
 test("the hosted masthead has no board-specific desktop label", () => {
   const page = readFileSync(join(root, "hosted/demo.html"), "utf8");
   assert.doesNotMatch(page, /\bDesktop\b/);
