@@ -289,17 +289,93 @@ pub fn by_nonce(db: &Db, nonce: &str) -> Result<Option<Invoice>, DbError> {
 
 /// [`by_nonce`] for a caller that is in a transaction.
 pub(crate) fn find(conn: &Connection, nonce: &str) -> Result<Option<Invoice>, DbError> {
+    one(conn.query_row(SELECT_BY_NONCE, [nonce], from_row))
+}
+
+/// What a query for one invoice gave. A value that a column of it cannot hold is a row that this
+/// program would not have written.
+fn one<T>(found: rusqlite::Result<Result<T, DbError>>) -> Result<Option<T>, DbError> {
     use rusqlite::Error::{FromSqlConversionFailure, IntegralValueOutOfRange, InvalidColumnType};
 
-    match conn
-        .query_row(SELECT_BY_NONCE, [nonce], from_row)
-        .optional()
-    {
+    match found.optional() {
         Ok(found) => found.transpose(),
         Err(FromSqlConversionFailure(..) | IntegralValueOutOfRange(..) | InvalidColumnType(..)) => {
             Err(DbError::Corrupt("invoice"))
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+/// What the holder of a nonce may see of its invoice, all of it (rule F8). What is not here is shown
+/// to no payer: the transactions, the digest of the request, the payee, the rate and the heights.
+///
+/// It has no `Debug`: the nonce and the key name the payout.
+pub(crate) struct PayerView {
+    pub state: State,
+    /// With `network`, `address` and `amount_zat`, the offer the invoice was issued with.
+    pub nonce: String,
+    pub network: String,
+    pub address: String,
+    pub amount_zat: u64,
+    pub closes_at_ms: u64,
+    pub payout_amount: String,
+    pub invoice_key: [u8; 32],
+    /// What counts of the payments, in the two states in which it is not the whole amount.
+    pub received_zat: Option<u64>,
+    pub reason: Option<ReviewReason>,
+}
+
+/// The invoice of `nonce` as its payer may see it, when it is one of `merchant`, the one whose key
+/// signed the call (rule F8). An invoice of another merchant is not found, whatever is in its row.
+///
+/// It reads what is stored and nothing else, at any time: a receipt outlives the nonce.
+pub(crate) fn read(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    merchant: MerchantId,
+    nonce: &str,
+) -> Result<Option<PayerView>, DbError> {
+    let sql = format!("{SELECT_BY_NONCE} AND i.merchant_id = ?2");
+    let found = tx.query_row(&sql, params![nonce, merchant.row_id()], |row| {
+        let id: i64 = row.get("id")?;
+        Ok(from_row(row)?.map(|invoice| (id, invoice)))
+    });
+    let Some((id, invoice)) = one(found)? else {
+        return Ok(None);
+    };
+    let (received_zat, reason) = match invoice.state {
+        State::Underpaid => (Some(received(tx, params, &invoice)?), None),
+        State::UnderReview => {
+            let sql = "SELECT received_zat FROM review WHERE invoice_id = ?1";
+            let received_zat = tx.query_row(sql, [id], |row| row.get(0));
+            let received_zat: Option<u64> = received_zat.optional()?;
+            let received_zat = received_zat.ok_or(DbError::Corrupt("review"))?;
+            (Some(received_zat), Some(stored_reason(tx, id)?))
+        }
+        _ => (None, None),
+    };
+    Ok(Some(PayerView {
+        state: invoice.state,
+        nonce: invoice.nonce,
+        network: invoice.network,
+        address: invoice.address,
+        amount_zat: invoice.amount_zat,
+        closes_at_ms: invoice.closes_at_ms,
+        payout_amount: invoice.payout_amount,
+        invoice_key: invoice.invoice_key,
+        received_zat,
+        reason,
+    }))
+}
+
+/// The sum of the payments that count, of an UNDERPAID invoice. That state says that the scan has not
+/// passed E, so the check is one that closes nothing: the scan may be past E for a moment before the
+/// state says so.
+fn received(tx: &Transaction<'_>, params: &ChainParams, invoice: &Invoice) -> Result<u64, DbError> {
+    match check(tx, params, invoice, false, ReadingNumber(0), &[]) {
+        Ok((_, _, checked)) => Ok(checked.decision.received_zat),
+        Err(ApplyError::Db(error)) => Err(error),
+        Err(ApplyError::Check(_) | ApplyError::NoInvoice) => Err(DbError::Corrupt("payment")),
     }
 }
 
@@ -319,7 +395,7 @@ impl Invoice {
     }
 }
 
-const SELECT_BY_NONCE: &str = "SELECT i.nonce, i.merchant_id, m.address, i.request_digest, \
+const SELECT_BY_NONCE: &str = "SELECT i.id, i.nonce, i.merchant_id, m.address, i.request_digest, \
     i.amount_zat, i.network, i.rate, i.payout_amount, i.payee, i.deployment, i.nonce_hash, \
     i.invoice_key, i.issued_height, i.deadline, i.lifetime, i.issued_at_ms, i.closes_at_ms, i.state \
     FROM invoice i JOIN merchant m ON m.id = i.merchant_id WHERE i.nonce = ?1";
@@ -544,10 +620,29 @@ fn judge(
     moves: Moves,
 ) -> Result<Applied, ApplyError> {
     let invoice = find(tx, nonce)?.ok_or(ApplyError::NoInvoice)?;
+    let (id, scan, checked) = check(tx, params, &invoice, covered, since, readings)?;
+    for payment in &checked.payments {
+        if readings.iter().any(|reading| reading.txid == payment.txid) {
+            store_payment(tx, id, payment)?;
+        }
+    }
+    transition(tx, id, &invoice, &scan, checked, moves)
+}
+
+/// What the stored payments of an invoice and these readings say together, with the id of its row and
+/// the scan they were checked against. It writes nothing.
+fn check(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    invoice: &Invoice,
+    covered: bool,
+    since: ReadingNumber,
+    readings: &[Reading],
+) -> Result<(i64, Scan, Checked), ApplyError> {
     let (id, receiver): (i64, [u8; 43]) = tx.query_row(
         "SELECT i.id, m.receiver FROM invoice i JOIN merchant m ON m.id = i.merchant_id \
         WHERE i.nonce = ?1",
-        [nonce],
+        [&invoice.nonce],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let scan = tx.query_row(
@@ -578,12 +673,7 @@ fn judge(
     };
     let stored = stored_payments(tx, id)?;
     let checked = check_payment(params, &terms, &scan, stored, since, readings)?;
-    for payment in &checked.payments {
-        if readings.iter().any(|reading| reading.txid == payment.txid) {
-            store_payment(tx, id, payment)?;
-        }
-    }
-    transition(tx, id, &invoice, &scan, checked, moves)
+    Ok((id, scan, checked))
 }
 
 /// What a state does with a view.

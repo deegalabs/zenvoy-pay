@@ -1,10 +1,11 @@
-//! `POST /v1/verify` over HTTP on the loopback address (`spec/v1.md` section 4), with the database on
+//! `POST /v1/verify` and `POST /v1/invoices/read` over HTTP on the loopback address (`spec/v1.md` section 4), with the database on
 //! disk, transactions that are built here and are valid on no network, and a chain and a wallet that
 //! say what a test sets.
 
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use bsc_settle::ChainId;
 use facilitator::api::{Config, Keys, Limit, Timing};
 use facilitator::db::{Db, FILE};
 use facilitator::invoice::Invoice;
-use merchant_client::api::VERIFY;
+use merchant_client::api::{READ, VERIFY};
 use pay_core::invoice::State;
 use pay_core::params::TESTNET;
 use rusqlite::Connection;
@@ -234,6 +235,68 @@ impl Shop {
         )
     }
 
+    /// Every value of every row, the tables in `except` aside.
+    fn everything(&self, except: &[&str]) -> Vec<String> {
+        let raw = self.raw();
+        let mut rows = Vec::new();
+        let tables = "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name";
+        for table in self.world.texts(tables) {
+            if except.contains(&table.as_str()) {
+                continue;
+            }
+            let mut statement = raw.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns = statement.column_count();
+            let mut found = statement.query([]).unwrap();
+            while let Some(row) = found.next().unwrap() {
+                let value = |at| format!("{:?}", row.get_ref(at).unwrap());
+                let values: Vec<_> = (0..columns).map(value).collect();
+                rows.push(format!("{table} {}", values.join(" ")));
+            }
+        }
+        rows
+    }
+
+    /// Stores a payment of the invoice as a reading placed it, and gives its id. No transaction is
+    /// built for it: that takes long, and only its row is read.
+    fn store(
+        &self,
+        invoice: &Invoice,
+        value_zat: u64,
+        place: &str,
+        mined: Option<u32>,
+    ) -> [u8; 32] {
+        let count = "SELECT count(*) FROM payment";
+        let stored: u8 = self.raw().query_row(count, [], |row| row.get(0)).unwrap();
+        let txid = std::array::from_fn(|at| stored + at as u8);
+        let sql = "INSERT INTO payment (invoice_id, txid, value_zat, place, mined_height, \
+            seen_mined, first_seen_decided, reading) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)";
+        let id = self.world.id(invoice);
+        let row = (id, txid, value_zat, place, mined, mined.is_some(), HEIGHT);
+        self.raw().execute(sql, row).unwrap();
+        txid
+    }
+
+    /// An invoice of the first merchant in this state, with payments that count and ones that do
+    /// not, and the ids of them all.
+    fn paid_in_part(&mut self, state: State) -> (Invoice, Vec<[u8; 32]>) {
+        let invoice = self.issue(1);
+        let payments = vec![
+            self.store(&invoice, 30, "mined", Some(E)),
+            self.store(&invoice, 4, "mempool", None),
+            self.store(&invoice, 500, "mined", Some(E + 1)),
+            self.store(&invoice, 6000, "gone", None),
+        ];
+        self.put(&invoice, state);
+        if state == State::UnderReview {
+            let id = self.world.id(&invoice);
+            for txid in &payments {
+                let sql = "INSERT INTO review_tx (invoice_id, txid) VALUES (?1, ?2)";
+                self.raw().execute(sql, (id, txid)).unwrap();
+            }
+        }
+        (invoice, payments)
+    }
+
     fn is_served(&self, invoice: &Invoice) -> bool {
         let sql = "SELECT served_at_ms IS NOT NULL FROM invoice WHERE nonce = ?1";
         let served = self.raw();
@@ -305,6 +368,12 @@ fn already_served() -> Value {
 
 fn no_valid_nonce() -> Value {
     json!({ "result": "refused", "reason": "no-valid-nonce" })
+}
+
+/// The question of merchant `n` for what the payer of `nonce` may see.
+fn ask_read(n: u32, nonce: &str) -> Ask {
+    let body = json!({ "nonce": nonce }).to_string();
+    ask_with(n, NOW, "POST", READ, body.into_bytes())
 }
 
 /// What a caller learns, without the values of an offer.
@@ -1456,4 +1525,327 @@ fn no_log_line_holds_what_a_proof_carried() {
     for secret in secrets {
         assert!(!log.contains(&secret), "the log holds a value of a call");
     }
+}
+
+/// The states and the reasons of a review as `spec/vectors/states.json` names them.
+fn names() -> (Vec<String>, Vec<String>) {
+    let vectors = include_str!("../../../spec/vectors/states.json");
+    let vectors: Value = serde_json::from_str(vectors).unwrap();
+    let states = vectors["states"].as_object().unwrap();
+    let reasons = vectors["review_reasons"].as_array().unwrap();
+    let reasons = reasons.iter().map(|name| name.as_str().unwrap().to_owned());
+    (states.keys().cloned().collect(), reasons.collect())
+}
+
+#[test]
+fn a_read_without_the_key_or_with_a_wrong_mac_is_refused_and_records_nothing() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let good = ask_read(1, &invoice.nonce);
+    let before = shop.everything(&[]);
+    let changes: [&dyn Fn(&mut Ask); 7] = [
+        &|call| call.headers.retain(|(name, _)| *name != "Zenvoy-Mac"),
+        &|call| call.headers.retain(|(name, _)| *name != "Zenvoy-Key-Id"),
+        &|call| call.header("Zenvoy-Mac").clear(),
+        &|call| *call.header("Zenvoy-Mac") = "0".repeat(64),
+        &|call| call.sign(2),
+        &|call| *call.header("Zenvoy-Key-Id") = "shop-9".to_owned(),
+        &|call| call.body = json!({ "nonce": NOBODYS }).to_string().into_bytes(),
+    ];
+    for change in changes {
+        let mut call = good.clone();
+        change(&mut call);
+        shop.send(&call).is((401, r#"{"error":"not-signed"}"#));
+    }
+    assert_eq!(shop.everything(&[]), before);
+    // The call itself was a good one, and its id was not used up.
+    assert_eq!(shop.answer(&good)["result"], "invoice");
+}
+
+#[test]
+fn another_merchant_gets_no_nonce_and_no_key() {
+    let mut shop = shop();
+    let nobodys = bytes(&shop.send(&ask_read(2, NOBODYS)));
+    assert_eq!(
+        (nobodys.0, nobodys.2.as_str()),
+        (200, r#"{"result":"none"}"#)
+    );
+
+    shop.chain.take_asked();
+    for state in State::ALL {
+        let (invoice, _) = shop.paid_in_part(*state);
+        // The second merchant has the account of the first one, the third another.
+        for n in [2, 3] {
+            let answer = shop.send(&ask_read(n, &invoice.nonce));
+            assert_eq!(bytes(&answer), nobodys, "{state}");
+        }
+        assert_eq!(
+            shop.answer(&ask_read(1, &invoice.nonce))["result"],
+            "invoice"
+        );
+    }
+    assert!(shop.chain.take_asked().is_empty(), "the chain was asked");
+
+    // Not even that the row is broken is told to another merchant.
+    let invoice = shop.issue(1);
+    shop.world.change("DROP TRIGGER invoice_terms_are_fixed");
+    let id = shop.world.id(&invoice);
+    let sql = format!("UPDATE invoice SET lifetime = 1 << 40 WHERE id = {id}");
+    shop.world.change(&sql);
+    assert_eq!(bytes(&shop.send(&ask_read(2, &invoice.nonce))), nobodys);
+    let internal = (500, r#"{"error":"internal"}"#);
+    shop.send(&ask_read(1, &invoice.nonce)).is(internal);
+}
+
+#[test]
+fn each_state_gives_its_own_fields_and_no_other() {
+    let mut shop = shop();
+    let (states, reasons) = names();
+    for name in &states {
+        let state = State::from_name(name).unwrap();
+        let (invoice, _) = shop.paid_in_part(state);
+        let key: String = invoice
+            .invoice_key
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let offer = json!({
+            "scheme": "exact",
+            "network": NETWORK,
+            "asset": "ZEC",
+            "amount": AMOUNT.to_string(),
+            "payTo": invoice.address,
+            "maxTimeoutSeconds": TESTNET.invoice.max_timeout_secs,
+            "extra": { "memoBinding": { "version": 1, "nonce": invoice.nonce } }
+        });
+        let every_state = json!({
+            "result": "invoice",
+            "state": name,
+            "challenge": offer,
+            "closes_at_ms": invoice.closes_at_ms,
+            "server_time_ms": NOW,
+            "payout_amount": invoice.payout_amount,
+            "payout_decimals": 18,
+            "invoice_key": format!("0x{key}")
+        });
+        // One row for each state: a state added to the file fails here until it has its own.
+        let own = match name.as_str() {
+            "CREATED" | "SEEN" | "CONFIRMED" | "SETTLING" | "FAILED_PAYOUT" | "PAYOUT_MISMATCH"
+            | "EXPIRED" => vec![json!({})],
+            // The field `payout_tx` waits for the column that holds it.
+            "SETTLED" => vec![json!({})],
+            // What was mined up to E and what waits, and not what came late or is gone.
+            "UNDERPAID" => vec![json!({ "received": "34" })],
+            "UNDER_REVIEW" => reasons
+                .iter()
+                .flat_map(|reason| {
+                    [0, 1, AMOUNT - 1, AMOUNT]
+                        .map(|sum| json!({ "received": sum.to_string(), "reason": reason }))
+                })
+                .collect(),
+            _ => panic!("{name} has no row here"),
+        };
+        for own in own {
+            if let Some(reason) = own["reason"].as_str() {
+                let sum = own["received"].as_str().unwrap();
+                shop.world.change(&format!(
+                    "UPDATE review SET reason = '{reason}', received_zat = {sum} \
+                    WHERE invoice_id = {}",
+                    shop.world.id(&invoice)
+                ));
+            }
+            let mut wanted = every_state.clone();
+            for (field, value) in own.as_object().unwrap() {
+                wanted[field] = value.clone();
+            }
+            let answer = shop.answer(&ask_read(1, &invoice.nonce));
+            assert_eq!(answer, wanted, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_read_answer_holds_no_txid_digest_payee_or_list() {
+    fn keys(value: &Value, into: &mut BTreeSet<String>) {
+        assert!(!value.is_array(), "a list");
+        for (key, inner) in value.as_object().into_iter().flatten() {
+            into.insert(key.clone());
+            keys(inner, into);
+        }
+    }
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let may_be_shown: BTreeSet<_> = [
+        "result",
+        "state",
+        "challenge",
+        "closes_at_ms",
+        "server_time_ms",
+        "payout_amount",
+        "payout_decimals",
+        "invoice_key",
+        "received",
+        "reason",
+        "payout_tx",
+        "scheme",
+        "network",
+        "asset",
+        "amount",
+        "payTo",
+        "maxTimeoutSeconds",
+        "extra",
+        "memoBinding",
+        "version",
+        "nonce",
+    ]
+    .map(str::to_owned)
+    .into();
+    let mut shop = shop();
+    for state in State::ALL {
+        let (invoice, payments) = shop.paid_in_part(*state);
+        let answer = shop.send(&ask_read(1, &invoice.nonce));
+        let mut written = BTreeSet::new();
+        keys(&read_answer(&answer), &mut written);
+        let more: Vec<_> = written.difference(&may_be_shown).collect();
+        assert!(more.is_empty(), "{state}: {more:?}");
+
+        let body = answer.body.to_ascii_lowercase();
+        let mut hidden = vec![
+            DIGEST.to_owned(),
+            invoice.payee.to_ascii_lowercase(),
+            invoice.deployment.to_ascii_lowercase(),
+            hex(&invoice.nonce_hash),
+        ];
+        for mut txid in payments {
+            hidden.push(hex(&txid));
+            txid.reverse();
+            hidden.push(hex(&txid));
+        }
+        for value in hidden {
+            assert!(!body.contains(&value), "{state} shows {value}");
+        }
+    }
+}
+
+#[test]
+fn the_nonce_is_in_no_target_and_no_log() {
+    let mut shop = shop();
+    let (invoice, _) = shop.paid_in_part(State::Underpaid);
+    let call = ask_read(1, &invoice.nonce);
+    assert!(!call.head().contains(&invoice.nonce));
+    assert_eq!(shop.answer(&call)["result"], "invoice");
+    // There is no second way to ask, in which a log on the way would hold the nonce.
+    for method in ["GET", "POST"] {
+        for target in [
+            format!("{READ}/{}", invoice.nonce),
+            format!("{READ}?nonce={}", invoice.nonce),
+            format!("/v1/invoices/{}", invoice.nonce),
+        ] {
+            let call = ask_with(1, NOW, method, &target, call.body.clone());
+            shop.send(&call).is((404, r#"{"error":"no-such-call"}"#));
+        }
+    }
+    shop.answer(&ask_read(2, &invoice.nonce));
+    let unread = ask_with(1, NOW, "POST", READ, invoice.nonce.clone().into_bytes());
+    shop.send(&unread).is((400, r#"{"error":"body"}"#));
+    // A call that fails, which is what is logged.
+    shop.world.change("ALTER TABLE payment RENAME TO hidden");
+    let failed = shop.send(&ask_read(1, &invoice.nonce));
+    failed.is((500, r#"{"error":"internal"}"#));
+    let key: String = invoice
+        .invoice_key
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let log = LOG.lock().unwrap().clone();
+    assert!(log.contains("cause=\"database\""), "{log}");
+    for secret in [invoice.nonce, key] {
+        assert!(!log.contains(&secret), "the log names a payment");
+    }
+}
+
+#[test]
+fn a_replayed_read_is_refused() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    // Its id is used also when there was nothing to show.
+    for nonce in [&invoice.nonce, NOBODYS] {
+        let call = ask_read(1, nonce);
+        shop.answer(&call);
+        shop.send(&call).is((409, r#"{"error":"repeated"}"#));
+    }
+}
+
+#[test]
+fn a_read_asks_for_a_nonce_and_for_nothing_else() {
+    let shop = shop();
+    let send = |body: Value| {
+        let body = body.to_string().into_bytes();
+        shop.send(&ask_with(1, NOW, "POST", READ, body))
+    };
+    for body in [
+        json!({}),
+        json!({ "nonce": NOBODYS, "txid": DIGEST }),
+        json!({ "nonce": NOBODYS, "merchant": 2 }),
+        json!({ "nonce": null }),
+        json!({ "nonce": [NOBODYS] }),
+        json!({ "nonce": "" }),
+        json!({ "nonce": "a".repeat(65) }),
+        json!({ "nonce": "AAAAAAAAAAAAAAAAAAAAA=" }),
+    ] {
+        send(body).is((400, r#"{"error":"body"}"#));
+    }
+    for length in [1, 22, 64] {
+        let body = json!({ "nonce": "a".repeat(length) });
+        send(body).is((200, r#"{"result":"none"}"#));
+    }
+}
+
+#[test]
+fn a_read_after_the_lifetime_still_answers() {
+    let mut shop = shop();
+    let (invoice, _) = shop.paid_in_part(State::Settled);
+    let before = shop.answer(&ask_read(1, &invoice.nonce));
+    assert_eq!(before["state"], "SETTLED");
+    shop.read_to(L + 1);
+    assert_eq!(shop.verify(&invoice, None), no_valid_nonce());
+    assert_eq!(shop.answer(&ask_read(1, &invoice.nonce)), before);
+    // Nor does it wait for a tip.
+    let sql = "UPDATE scan SET tip = NULL, tip_read_at_ms = NULL";
+    shop.world.change(sql);
+    assert_eq!(shop.answer(&ask_read(1, &invoice.nonce)), before);
+}
+
+#[test]
+fn a_read_changes_no_row() {
+    let mut shop = shop();
+    let invoices: Vec<_> = State::ALL
+        .iter()
+        .map(|state| shop.paid_in_part(*state).0)
+        .collect();
+    // What the call itself leaves: its id, and the time of the last accepted call.
+    let of_the_call = ["seen_request", "accepted"];
+    let before = shop.everything(&of_the_call);
+    assert!(before.iter().any(|row| row.starts_with("payment ")));
+    for invoice in &invoices {
+        for n in 1..=3 {
+            shop.answer(&ask_read(n, &invoice.nonce));
+        }
+    }
+    assert_eq!(shop.everything(&of_the_call), before);
+    assert!(shop.chain.take_asked().is_empty(), "the chain was asked");
+}
+
+#[test]
+fn a_read_counts_as_any_other_call_of_its_merchant() {
+    let mut shop = shop_with(Timing {
+        per_merchant: TWO,
+        ..TIMING
+    });
+    let invoice = shop.issue(1);
+    shop.answer(&ask_read(1, &invoice.nonce));
+    shop.verify(&invoice, None);
+    let too_many = (429, r#"{"error":"too-many-calls"}"#);
+    shop.send(&ask_read(1, &invoice.nonce)).is(too_many);
+    shop.send(&proof(1, &invoice.nonce, None)).is(too_many);
+    shop.answer(&ask_read(2, NOBODYS));
 }

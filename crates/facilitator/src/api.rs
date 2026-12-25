@@ -28,7 +28,10 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
-use merchant_client::api::{self, Challenge, Extra, InvoiceAnswer, InvoiceRequest, MemoBinding};
+use merchant_client::api::{
+    self, Challenge, Extra, InvoiceAnswer, InvoiceRequest, MemoBinding, ReadAnswer, ReadInvoice,
+    ReadRequest,
+};
 use merchant_client::mac::{self, Call};
 use pay_core::params::ChainParams;
 use pay_core::settlement::Settlement;
@@ -650,8 +653,11 @@ fn handle<S: Settlement, C, W>(
     match (&head.method, target) {
         (&Method::POST, Some(api::INVOICES)) => {
             let answer = invoices(config, tx, signed.merchant, now_ms, body)?;
-            let body = serde_json::to_vec(&answer);
-            Ok(Next::Answer(body.map_err(|_| Stop::Failed("answer"))?))
+            Ok(Next::Answer(written(serde_json::to_vec(&answer))?))
+        }
+        (&Method::POST, Some(api::READ)) => {
+            let answer = read(&config.params, tx, signed.merchant, now_ms, body)?;
+            Ok(Next::Answer(written(serde_json::to_vec(&answer))?))
         }
         (&Method::POST, Some(api::VERIFY)) => {
             let questions = &mut service.questions();
@@ -659,6 +665,11 @@ fn handle<S: Settlement, C, W>(
         }
         _ => Err(Refusal::NoSuchCall.into()),
     }
+}
+
+/// The bytes of an answer. What the encoder said about one that has none is not kept.
+fn written(answer: serde_json::Result<Vec<u8>>) -> Result<Vec<u8>, Stop> {
+    answer.map_err(|_| Stop::Failed("answer"))
 }
 
 /// The chain tip that was read last, and when that was.
@@ -703,30 +714,82 @@ fn invoices<S: Settlement, C, W>(
     answer(&config.params, issued, issued_at_ms)
 }
 
+/// `POST /v1/invoices/read`. What a payer may see is chosen by [`invoice::read`]; here it is only
+/// written as the API spells it.
+fn read(
+    params: &ChainParams,
+    tx: &Transaction<'_>,
+    merchant: MerchantId,
+    now_ms: u64,
+    body: &[u8],
+) -> Result<ReadAnswer, Stop> {
+    let asked: ReadRequest = api::read(body).map_err(|_| Refusal::Body)?;
+    let Some(seen) = invoice::read(tx, params, merchant, asked.nonce.as_str())? else {
+        return Ok(ReadAnswer::None);
+    };
+    let challenge = challenge(
+        params,
+        seen.network,
+        seen.address,
+        seen.amount_zat,
+        seen.nonce,
+    )?;
+    Ok(ReadAnswer::Invoice(Box::new(ReadInvoice {
+        state: seen.state.name().to_owned(),
+        challenge,
+        closes_at_ms: seen.closes_at_ms,
+        server_time_ms: now_ms,
+        payout_amount: seen.payout_amount,
+        payout_decimals: params.settlement.token_decimals,
+        invoice_key: seen.invoice_key.into(),
+        received: seen.received_zat.map(Into::into),
+        reason: seen.reason.map(|reason| reason.name().to_owned()),
+        // No payout is stored yet, so there is no hash to give.
+        payout_tx: None,
+    })))
+}
+
 /// The answer for an invoice, from its row, at `server_time_ms`.
 fn answer(
     params: &ChainParams,
     invoice: Invoice,
     server_time_ms: u64,
 ) -> Result<InvoiceAnswer, Stop> {
-    let corrupt = |_| Stop::Failed("invoice");
     Ok(InvoiceAnswer {
-        challenge: Challenge {
-            scheme: SCHEME.to_owned(),
-            network: invoice.network,
-            asset: ASSET.to_owned(),
-            amount: invoice.amount_zat.try_into().map_err(corrupt)?,
-            pay_to: invoice.address,
-            max_timeout_seconds: params.invoice.max_timeout_secs.into(),
-            extra: Extra {
-                memo_binding: MemoBinding {
-                    version: MEMO_VERSION,
-                    nonce: invoice.nonce.try_into().map_err(corrupt)?,
-                },
-            },
-        },
+        challenge: challenge(
+            params,
+            invoice.network,
+            invoice.address,
+            invoice.amount_zat,
+            invoice.nonce,
+        )?,
         closes_at_ms: invoice.closes_at_ms,
         server_time_ms,
+    })
+}
+
+/// The payment option of an invoice. It is the same in every answer about it.
+fn challenge(
+    params: &ChainParams,
+    network: String,
+    address: String,
+    amount_zat: u64,
+    nonce: String,
+) -> Result<Challenge, Stop> {
+    let corrupt = |_| Stop::Failed("invoice");
+    Ok(Challenge {
+        scheme: SCHEME.to_owned(),
+        network,
+        asset: ASSET.to_owned(),
+        amount: amount_zat.try_into().map_err(corrupt)?,
+        pay_to: address,
+        max_timeout_seconds: params.invoice.max_timeout_secs.into(),
+        extra: Extra {
+            memo_binding: MemoBinding {
+                version: MEMO_VERSION,
+                nonce: nonce.try_into().map_err(corrupt)?,
+            },
+        },
     })
 }
 

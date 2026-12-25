@@ -53,7 +53,7 @@ struct Read {
 }
 
 fn written(answer: &VerifyAnswer) -> Result<Vec<u8>, Stop> {
-    serde_json::to_vec(answer).map_err(|_| Stop::Failed("answer"))
+    super::written(serde_json::to_vec(answer))
 }
 
 /// The first part. What is to be asked is taken from `questions` here.

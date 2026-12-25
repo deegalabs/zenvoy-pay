@@ -438,7 +438,7 @@ fn a_body_of_the_api_has_one_reader() {
         }
     }
     // One for each call that has a body.
-    assert_eq!(reads, 2);
+    assert_eq!(reads, 3);
 
     for src in [
         "async fn invoices(Json(body): Json<InvoiceRequest>)",
