@@ -12,8 +12,9 @@ use pay_core::datadir::DataDir;
 use crate::db::{refuse_unserved, Db, DbError, Refused};
 
 /// Refuses every invoice in the database of `data_dir` that was not served, and gives those that were
-/// not refused before. The directory is held for as long as this runs, so no service uses it.
+/// not refused before. The directory is held for as long as this runs, so no service uses it. One
+/// without a database is refused: its path is wrong, or the backup is not in place.
 pub fn run(data_dir: &Path, now_ms: i64) -> Result<Vec<Refused>, DbError> {
     let dir = Arc::new(DataDir::open(data_dir)?);
-    Db::open(&dir)?.write(|tx| refuse_unserved(tx, now_ms))
+    Db::open_existing(&dir)?.write(|tx| refuse_unserved(tx, now_ms))
 }

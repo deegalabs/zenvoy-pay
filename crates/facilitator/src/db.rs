@@ -12,6 +12,7 @@
 //! to it is open: closing any other handle of a file drops the locks the library holds on it, and
 //! another program would then take the database for unused and remove its log.
 
+use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -89,6 +90,8 @@ pub enum DbError {
     NotOurs,
     #[error("there is a log of a database and no database: restore the file it belongs to")]
     LogAlone,
+    #[error("no database was found in the data directory")]
+    NoDatabase,
     #[error("the database did not take the setting {0}")]
     Setting(&'static str),
     #[error("the database holds a {0} this program did not write")]
@@ -140,6 +143,17 @@ impl Db {
     /// Opens the database of `dir`, creating or migrating it to the version of this program.
     pub fn open(dir: &Arc<DataDir>) -> Result<Self, DbError> {
         Self::open_with(dir, MIGRATIONS)
+    }
+
+    /// As [`Db::open`], and never creates the database: a file that is missing or empty is refused, and
+    /// the directory stays as it was.
+    pub fn open_existing(dir: &Arc<DataDir>) -> Result<Self, DbError> {
+        match dir.file(FILE)?.symlink_metadata() {
+            Ok(file) if file.len() > 0 => Self::open(dir),
+            Ok(_) => Err(DbError::NoDatabase),
+            Err(e) if e.kind() == ErrorKind::NotFound => Err(DbError::NoDatabase),
+            Err(e) => Err(DataDirError::Io(e).into()),
+        }
     }
 
     fn open_with(dir: &Arc<DataDir>, migrations: &[&str]) -> Result<Self, DbError> {

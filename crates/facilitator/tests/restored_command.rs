@@ -14,7 +14,7 @@ use rusqlite::Connection;
 
 mod world;
 
-use world::support::HEIGHT;
+use world::support::{data_dir, HEIGHT};
 use world::{world, World};
 
 /// Runs the command, and gives whether it succeeded and all that it printed.
@@ -75,6 +75,33 @@ fn a_data_directory_that_is_in_use_is_refused_and_nothing_is_marked() {
     assert_eq!(restored(dir.path()), (false, why.to_owned()));
     drop(held);
     assert_eq!(refused(dir.path()), 0);
+}
+
+/// A wrong path would otherwise look like a restore with nothing to refuse. An empty file holds no
+/// database either: it is what a copy that failed can leave.
+#[test]
+fn a_data_directory_without_a_database_is_refused_and_stays_as_it_was() {
+    for files in [&[][..], &[FILE][..]] {
+        let (tmp, dir) = data_dir();
+        drop(dir);
+        for name in files {
+            std::fs::write(tmp.path().join(name), "").unwrap();
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
+        command.arg("restored").arg("--data-dir").arg(tmp.path());
+        let out = command.output().unwrap();
+        let why = "facilitator: no invoice was refused: \
+            no database was found in the data directory\n";
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), why, "{files:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "");
+        assert!(!out.status.success());
+        let left = std::fs::read_dir(tmp.path()).unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            assert_eq!(entry.metadata().unwrap().len(), 0);
+            entry.file_name().into_string().unwrap()
+        });
+        assert_eq!(left.collect::<Vec<_>>(), files);
+    }
 }
 
 #[test]

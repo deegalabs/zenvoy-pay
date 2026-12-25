@@ -27,8 +27,8 @@ Restore in this order, as the user of the service:
 2. Move `invoices.sqlite` and the files `invoices.sqlite-wal`, `invoices.sqlite-shm` and `invoices.sqlite-journal`,
    those that are there, out of the data directory. A log that stays behind belongs to another file.
 3. Copy the backup in, with its `-wal` file when it has one.
-4. Run the command. It refuses to run while the service holds the directory, and when the directory or the
-   database is open to other users.
+4. Run the command. It refuses to run while the service holds the directory, when the directory or the
+   database is open to other users, and when there is no database in the directory.
 5. Start the service.
 
 What a restore also loses, and the command cannot bring back:
