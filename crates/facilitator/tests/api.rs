@@ -170,7 +170,9 @@ impl Shop {
     /// Waits until a call that was sent after `looked` was read is under way: its time was checked,
     /// which is before it waits for the database.
     fn wait_for_a_call(&self, looked: u64) {
+        let end = Instant::now() + Duration::from_secs(30);
         while self.looked.load(Ordering::SeqCst) == looked {
+            assert!(Instant::now() < end, "no call came as far as its time");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -586,6 +588,7 @@ fn a_call_that_takes_too_long_is_refused_and_writes_nothing() {
         // This one waits for the first and not for the database. It began later, so the time of the
         // first is over as well when it is answered.
         shop.send(&ask(2, NOW)).is(BUSY);
+        assert!(!first.is_finished(), "it waited longer than its own time");
         tx.commit().unwrap();
         first.join().unwrap().is(BUSY);
     });
@@ -661,18 +664,22 @@ fn a_connection_over_the_limit_waits_for_a_place() {
 fn the_time_of_a_call_is_checked_when_its_turn_comes() {
     let shop = shop();
     let mut raw = shop.raw();
-    let tx = raw
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .unwrap();
-    std::thread::scope(|scope| {
-        let looked = shop.looked.load(Ordering::SeqCst);
-        let waits = scope.spawn(|| shop.send(&ask(1, NOW)));
-        shop.wait_for_a_call(looked);
-        // Its id could be forgotten by now, so it may not be taken any more.
-        shop.at(NOW + 60_001);
-        tx.commit().unwrap();
-        waits.join().unwrap().is(TIME);
-    });
+    // Its id could be forgotten by the first of these times. By the second it is of a time that is
+    // still to come.
+    for then in [NOW + 60_001, NOW - 60_001] {
+        shop.at(NOW);
+        let tx = raw
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        std::thread::scope(|scope| {
+            let looked = shop.looked.load(Ordering::SeqCst);
+            let waits = scope.spawn(|| shop.send(&ask(1, NOW)));
+            shop.wait_for_a_call(looked);
+            shop.at(then);
+            tx.commit().unwrap();
+            waits.join().unwrap().is(TIME);
+        });
+    }
     assert_eq!(shop.rows(), (0, 0));
 }
 

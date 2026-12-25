@@ -842,6 +842,87 @@ fn two_requests_with_one_nonce_are_served_once() {
 }
 
 #[test]
+fn an_invoice_served_while_a_call_asks_the_chain_is_already_served() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let payment = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    let answer = while_asked(&shop, &invoice, &payment, || {
+        shop.world.change("UPDATE invoice SET served_at_ms = 1");
+        // So the call has found nothing that it could serve.
+        shop.chain.answer(payment.txid, Ok(None));
+    });
+    assert_eq!(answer, already_served());
+}
+
+#[test]
+fn a_chain_that_does_not_answer_leaves_the_time_to_serve_without_it() {
+    let mut shop = shop_with(Timing {
+        deadline: Duration::from_secs(4),
+        ..TIMING
+    });
+    let invoice = shop.issue(1);
+    let little = shop.paid(&invoice, 1, Place::Mempool);
+    let whole = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    shop.world.change("UPDATE scan SET tip_read_at_ms = 0");
+    for payment in [&little, &whole] {
+        assert_eq!(result(&shop.verify(&invoice, Some(payment))), "not-yet");
+    }
+    shop.read_to(HEIGHT + 1);
+    // Named, and never answered for.
+    let silent = pay(&invoice, AMOUNT);
+    *shop.chain.silent.lock().unwrap() = Some(silent.txid);
+    assert_eq!(shop.verify(&invoice, Some(&silent)), serves(&little));
+}
+
+#[test]
+fn nothing_is_served_after_the_time_of_the_call() {
+    let mut shop = shop_with(Timing {
+        deadline: Duration::from_secs(2),
+        ..TIMING
+    });
+    let invoice = shop.issue(1);
+    let payment = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    let raw = shop.raw();
+    let answer = while_asked(&shop, &invoice, &payment, || {
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // The payment is found, and the time is over before it can be stored.
+        *shop.chain.silent.lock().unwrap() = None;
+        std::thread::sleep(Duration::from_millis(2_100));
+        raw.execute_batch("ROLLBACK").unwrap();
+    });
+    assert_eq!(result(&answer), "not-yet");
+    assert!(!shop.is_served(&invoice));
+    assert!(shop.world.payments().is_empty());
+}
+
+#[test]
+fn a_call_that_asked_the_chain_waits_for_another_no_longer_than_its_time() {
+    let mut shop = shop_with(Timing {
+        deadline: Duration::from_secs(2),
+        ..TIMING
+    });
+    let [invoice, other] = [1; 2].map(|n| shop.issue(n));
+    let payment = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    let raw = shop.raw();
+    let next = proof(1, &other.nonce, None);
+    let server = shop.server();
+    std::thread::scope(|scope| {
+        let mut second = None;
+        let answer = while_asked(&shop, &invoice, &payment, || {
+            raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+            // This one has the server's connection and waits for the other writer.
+            second = Some(scope.spawn(|| server.send(&next)));
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        assert_eq!(result(&answer), "not-yet");
+        let second = second.unwrap();
+        assert!(!second.is_finished(), "it waited longer than its own time");
+        raw.execute_batch("ROLLBACK").unwrap();
+        second.join().unwrap();
+    });
+}
+
+#[test]
 fn a_stored_payment_that_cannot_be_read_serves_nothing() {
     let mut shop = shop();
     let invoice = shop.issue(1);
