@@ -9,7 +9,7 @@
 //! holds a key, a MAC, a nonce or what a decoder said about a body.
 
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -78,8 +78,8 @@ pub struct Timing {
     /// For the whole call up to the moment it holds the database. What it writes then is never cut.
     pub deadline: Duration,
     pub per_merchant: Limit,
-    /// For each address a connection comes from, and for every call from there, also one that is
-    /// refused. A header that names another address changes nothing.
+    /// For each address a connection comes from, and only for the calls from there that no key of a
+    /// merchant signed. A header that names another address changes nothing.
     pub per_peer: Limit,
     /// Transactions that are read because a proof names them. Over one of these two limits a proof is
     /// taken as one that names none: what the wallet finds is read all the same.
@@ -354,16 +354,17 @@ where
     W: AccountKeys + Birthdays + Send + Sync + 'static,
 {
     let deadline = Instant::now() + service.config.timing.deadline;
-    let now_ms = (service.config.clock)();
-    if !service.peers().take(peer.ip(), now_ms) {
-        return Err(Refusal::TooMany.into());
-    }
     let (head, body) = request.into_parts();
-    let body = timeout_at(deadline, to_bytes(body, MAX_BODY))
-        .await
-        .map_err(|_| Refusal::BodyTooSlow)?
-        .map_err(|_| Refusal::BodyTooLarge)?;
-    let signed = signed(&service.config.keys, &head, &body).ok_or(Refusal::NotSigned)?;
+    let (body, signed) = match admit(&service.config.keys, &head, body, deadline).await {
+        Ok(admitted) => admitted,
+        // Counted here and nowhere else, so that a merchant's calls count for that merchant only.
+        Err(refusal) => {
+            let is_within = service
+                .peers()
+                .take(address_of(peer.ip()), (service.config.clock)());
+            return Err(if is_within { refusal } else { Refusal::TooMany }.into());
+        }
+    };
     // Asked again once the database is held. Here it keeps an old call from waiting for that.
     if !in_time(signed.stamp_ms, (service.config.clock)()) {
         return Err(Refusal::Time.into());
@@ -383,6 +384,31 @@ where
         Next::Answer(body) => Ok(body),
         Next::Look(look) => look.finish(service, deadline).await,
     }
+}
+
+/// The body of a call and the merchant that signed it.
+async fn admit(
+    keys: &Keys,
+    head: &Parts,
+    body: Body,
+    deadline: Instant,
+) -> Result<(Bytes, Signed), Refusal> {
+    let body = timeout_at(deadline, to_bytes(body, MAX_BODY))
+        .await
+        .map_err(|_| Refusal::BodyTooSlow)?
+        .map_err(|_| Refusal::BodyTooLarge)?;
+    let signed = signed(keys, head, &body).ok_or(Refusal::NotSigned)?;
+    Ok((body, signed))
+}
+
+/// The address that the calls of `ip` count for. This machine has many loopback addresses and is one
+/// caller.
+fn address_of(ip: IpAddr) -> IpAddr {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return Ipv4Addr::LOCALHOST.into();
+    }
+    ip
 }
 
 /// What the transaction that accepted a call leaves to do.

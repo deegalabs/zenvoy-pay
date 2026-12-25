@@ -418,48 +418,81 @@ fn a_merchant_and_an_address_have_each_a_limit_of_calls() {
         per_peer: TWO,
         ..TIMING
     });
-    for (n, taken) in [(1, true), (2, true), (1, false), (2, false)] {
+    for why in [NOT_SIGNED, NOT_SIGNED, TOO_MANY, TOO_MANY] {
         // The address is the one the connection comes from, whatever a header says.
-        let mut call = ask(n, NOW);
-        let claimed = format!("192.0.2.{}", per_peer.rows().0 + 10);
+        let mut call = ask(1, NOW);
+        call.header("Zenvoy-Mac").clear();
+        let claimed = format!("192.0.2.{}", fresh_id().len() + 10);
         call.headers.push(("X-Forwarded-For", claimed.clone()));
         call.headers.push(("X-Real-Ip", claimed.clone()));
         call.headers.push(("Forwarded", format!("for={claimed}")));
-        if taken {
-            per_peer.accepts(&call);
-        } else {
-            per_peer.refuses(&call, TOO_MANY);
-        }
+        per_peer.refuses(&call, why);
     }
     per_peer.at(NOW + 60_000);
     per_peer.set_tip(Some((TIP, NOW + 60_000)));
-    per_peer.accepts(&ask(1, NOW));
+    per_peer.refuses(&unsigned, NOT_SIGNED);
 }
 
 #[test]
-fn the_limit_of_an_address_counts_every_call() {
+fn the_limit_of_an_address_counts_the_calls_that_no_key_signed() {
     let mut unsigned = ask(1, NOW);
     unsigned.header("Zenvoy-Mac").clear();
     let mut other_mac = ask(1, NOW);
     *other_mac.header("Zenvoy-Mac") = "0".repeat(64);
     let large = ask_with(1, NOW, "POST", INVOICES, vec![b' '; 16 * 1024 + 1]);
-    let old = ask(1, NOW - 60_001);
     for (refused, why) in [
         (unsigned, NOT_SIGNED),
         (other_mac, NOT_SIGNED),
         (large, TOO_LARGE),
-        (old, TIME),
     ] {
         let shop = shop_with(Timing {
             per_peer: TWO,
             ..TIMING
         });
+        // What a key signed takes nothing from the address, also when it is refused.
+        let good = ask(1, NOW);
+        shop.accepts(&good);
+        for _ in 0..3 {
+            shop.refuses(&good, REPEATED);
+            shop.refuses(&ask(1, NOW - 60_001), TIME);
+        }
         shop.refuses(&refused, why);
         shop.refuses(&refused, why);
-        // Whoever calls next from there, signed or not, is told the same before anything is read.
-        shop.refuses(&ask(1, NOW), TOO_MANY);
         shop.refuses(&refused, TOO_MANY);
+        // And an address that has used up its limit keeps no merchant out.
+        shop.accepts(&ask(1, NOW));
+        shop.accepts(&ask(2, NOW));
     }
+}
+
+#[test]
+fn the_calls_of_one_merchant_count_for_that_merchant_only() {
+    let shop = shop_with(Timing {
+        deadline: TIMING.deadline,
+        ..Timing::default()
+    });
+    let raw = shop.raw();
+    raw.execute("UPDATE merchant SET open_cap = 1000", [])
+        .unwrap();
+    let statuses: Vec<_> = (0..121).map(|_| shop.send(&ask(1, NOW)).status).collect();
+    assert_eq!(statuses.iter().filter(|s| **s == 200).count(), 30);
+    assert_eq!(statuses.iter().filter(|s| **s == 429).count(), 91);
+    shop.accepts(&ask(2, NOW));
+}
+
+#[test]
+fn every_loopback_address_is_one_address() {
+    let shop = shop_with(Timing {
+        per_peer: TWO,
+        ..TIMING
+    });
+    let mut unsigned = ask(1, NOW);
+    unsigned.header("Zenvoy-Mac").clear();
+    let from = |address: &str| shop.server().send_from(address, &unsigned);
+    from("127.0.0.1").is(NOT_SIGNED);
+    from("127.0.0.2").is(NOT_SIGNED);
+    from("127.9.8.7").is(TOO_MANY);
+    from("127.0.0.1").is(TOO_MANY);
 }
 
 #[test]

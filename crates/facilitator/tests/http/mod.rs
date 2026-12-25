@@ -77,8 +77,28 @@ impl Running {
         self.send_raw(&ask.head(), &ask.body)
     }
 
+    /// As `send`, from another address of this machine.
+    pub fn send_from(&self, from: &str, ask: &Ask) -> Answer {
+        let runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = { runtime }.enable_all().build().unwrap();
+        let stream = runtime.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket
+                .bind(SocketAddr::new(from.parse().unwrap(), 0))
+                .unwrap();
+            let stream = socket.connect(self.address).await.unwrap();
+            stream.into_std().unwrap()
+        });
+        stream.set_nonblocking(false).unwrap();
+        Self::talk(stream, &ask.head(), &ask.body)
+    }
+
     pub fn send_raw(&self, head: &str, body: &[u8]) -> Answer {
-        let mut stream = TcpStream::connect(self.address).unwrap();
+        let stream = TcpStream::connect(self.address).unwrap();
+        Self::talk(stream, head, body)
+    }
+
+    fn talk(mut stream: TcpStream, head: &str, body: &[u8]) -> Answer {
         stream
             .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
