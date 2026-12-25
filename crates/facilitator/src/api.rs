@@ -306,8 +306,9 @@ impl Server {
 
     /// Answers calls until `stop` ends, and then those that are under way.
     ///
-    /// A connection carries one call. So it keeps its place for the time of a head and of a call at
-    /// most, whatever its client sends or does not read.
+    /// A connection carries one call, and only two times are limited: the one until its head is there,
+    /// and the one until its call holds the database. What is written then and the sending of the
+    /// answer have no limit of their own.
     pub async fn run(mut self, stop: impl Future<Output = ()>) {
         let mut http = http1::Builder::new();
         http.timer(TokioTimer::new())
@@ -316,8 +317,17 @@ impl Server {
         let places = Arc::new(Semaphore::new(self.connections));
         let open = GracefulShutdown::new();
         let mut stop = pin!(stop);
+        let mut full = Buckets::new(ONCE_A_MINUTE);
+        let begin = Instant::now();
         loop {
             let mut next = pin!(async {
+                if places.available_permits() == 0 {
+                    let now_ms = begin.elapsed().as_millis();
+                    if full.take((), u64::try_from(now_ms).unwrap_or(u64::MAX)) {
+                        let places = self.connections;
+                        tracing::warn!(places, "every place for a connection is taken");
+                    }
+                }
                 let place = Arc::clone(&places).acquire_owned().await;
                 (place, Listener::accept(&mut self.listener).await)
             });

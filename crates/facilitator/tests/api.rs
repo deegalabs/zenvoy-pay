@@ -650,6 +650,10 @@ fn a_connection_over_the_limit_waits_for_a_place() {
     drop(shop);
     assert!(end.elapsed() < Duration::from_secs(30));
     drop(open);
+    // A place was missing more than once. That is said, and not for each time.
+    let said = logged("places=2");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("WARN "), "{said:?}");
 }
 
 #[test]
