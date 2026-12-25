@@ -25,7 +25,6 @@ const ONCE: &[(&str, &[&str])] = &[
     ("UPDATEinvoiceSETstate", &[INVOICE]),
     ("UPDATEinvoiceSETserved_at_ms", &[VERIFY]),
     ("UPDATEinvoiceSETrefused_at_ms", &[DB]),
-    ("refused_at_msIS", &[DB]),
     ("INTOreported", &[WATCH]),
     ("INTOdetection", &[WATCH]),
     ("DELETEFROMdetection", &[WATCH]),
@@ -34,6 +33,24 @@ const ONCE: &[(&str, &[&str])] = &[
     ("UPDATEscanSETscanned_height", &[WATCH]),
 ];
 
+/// As [`ONCE`], for a condition on a column: it is also found after the name of a table, and in any
+/// case. The text is in lower case.
+const CONDITION_ONCE: &[(&str, &[&str])] = &[("refused_at_msis", &[DB])];
+
+/// The file of each place where `text` stands in `sources`, but not right after one of `skipped`.
+fn found<'a>(sources: &'a [(String, String)], text: &str, skipped: &[&str]) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    for (path, code) in sources {
+        for (at, _) in code.match_indices(text) {
+            let before = &code[..at];
+            if !skipped.iter().any(|other| before.ends_with(other)) {
+                found.push(path.as_str());
+            }
+        }
+    }
+    found
+}
+
 #[test]
 fn a_payment_is_checked_and_applied_in_one_place() {
     let sources: Vec<(String, String)> = common::product_sources()
@@ -41,17 +58,14 @@ fn a_payment_is_checked_and_applied_in_one_place() {
         .map(|(path, source)| (path, source.split_whitespace().collect()))
         .collect();
     for (text, places) in ONCE {
-        let mut found = Vec::new();
-        for (path, code) in &sources {
-            for (at, _) in code.match_indices(text) {
-                let before = &code[..at];
-                // A definition, or a longer name.
-                let other = before.ends_with("fn") || before.ends_with(['_', '.']);
-                if !other {
-                    found.push(path.as_str());
-                }
-            }
-        }
-        assert_eq!(found, *places, "{text}");
+        // A definition, or a longer name.
+        assert_eq!(found(&sources, text, &["fn", "_", "."]), *places, "{text}");
+    }
+    let in_lower_case: Vec<_> = sources
+        .into_iter()
+        .map(|(path, code)| (path, code.to_lowercase()))
+        .collect();
+    for (text, places) in CONDITION_ONCE {
+        assert_eq!(found(&in_lower_case, text, &["_"]), *places, "{text}");
     }
 }
