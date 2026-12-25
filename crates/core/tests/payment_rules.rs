@@ -9,22 +9,24 @@ const INVOICE: &str = "crates/facilitator/src/invoice.rs";
 const VERIFY: &str = "crates/facilitator/src/verify.rs";
 const WATCH: &str = "crates/facilitator/src/watch.rs";
 
-/// What the shipped code may hold once, and where. The text is looked for without white space.
-const ONCE: &[(&str, &str)] = &[
-    ("check_payment(", INVOICE),
-    ("transition(", INVOICE),
-    ("memo::pays(", VERIFY),
-    ("==*terms.receiver", VERIFY),
-    ("decide(", VERIFY),
-    ("INTOpayment", INVOICE),
-    ("UPDATEpayment", INVOICE),
-    ("INTOreview(", INVOICE),
-    ("UPDATEinvoiceSETstate", INVOICE),
-    ("UPDATEinvoiceSETserved_at_ms", VERIFY),
-    ("INTOreported", WATCH),
-    ("INTOdetection", WATCH),
-    ("DELETEFROMdetection", WATCH),
-    ("UPDATEscanSETscanned_height", WATCH),
+/// What the shipped code may hold, and the files that hold it once each. The text is looked for
+/// without white space.
+const ONCE: &[(&str, &[&str])] = &[
+    ("check_payment(", &[INVOICE]),
+    ("transition(", &[INVOICE]),
+    ("memo::pays(", &[VERIFY]),
+    ("==*terms.receiver", &[VERIFY]),
+    ("decide(", &[VERIFY]),
+    ("INTOpayment", &[INVOICE]),
+    ("UPDATEpayment", &[INVOICE]),
+    ("INTOreview(", &[INVOICE]),
+    ("UPDATEinvoice", &[INVOICE, VERIFY]),
+    ("UPDATEinvoiceSETstate", &[INVOICE]),
+    ("UPDATEinvoiceSETserved_at_ms", &[VERIFY]),
+    ("INTOreported", &[WATCH]),
+    ("INTOdetection", &[WATCH]),
+    ("DELETEFROMdetection", &[WATCH]),
+    ("UPDATEscanSETscanned_height", &[WATCH]),
 ];
 
 #[test]
@@ -33,7 +35,7 @@ fn a_payment_is_checked_and_applied_in_one_place() {
         .into_iter()
         .map(|(path, source)| (path, source.split_whitespace().collect()))
         .collect();
-    for (text, place) in ONCE {
+    for (text, places) in ONCE {
         let mut found = Vec::new();
         for (path, code) in &sources {
             for (at, _) in code.match_indices(text) {
@@ -45,6 +47,6 @@ fn a_payment_is_checked_and_applied_in_one_place() {
                 }
             }
         }
-        assert_eq!(found, [*place], "{text}");
+        assert_eq!(found, *places, "{text}");
     }
 }

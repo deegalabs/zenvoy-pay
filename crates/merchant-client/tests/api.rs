@@ -42,6 +42,20 @@ fn rows() -> BTreeSet<String> {
         .collect()
 }
 
+/// The part of the section between two texts that it holds once each.
+fn part(from: &str, to: &str) -> &'static str {
+    let (_, rest) = section().split_once(from).unwrap();
+    rest.split_once(to).unwrap().0
+}
+
+/// The names in the last cell of the row for this `result`, next to which it is written.
+fn fields_of(result: &str) -> BTreeSet<String> {
+    let row = part(&format!("\n| `{result}` |"), " |\n");
+    let (_, cell) = row.rsplit_once(" | ").unwrap();
+    let names = cell.split('`').skip(1).step_by(2);
+    names.map(str::to_owned).collect()
+}
+
 /// Every key a body is written with, at any depth.
 fn keys(value: &Value, into: &mut BTreeSet<String>) {
     if let Value::Object(map) = value {
@@ -141,7 +155,6 @@ fn the_names_of_the_api_are_those_of_the_spec() {
     for reason in Reason::ALL {
         names.insert(reason.name().to_owned());
     }
-    let mut written = BTreeSet::new();
     let mut kinds = BTreeSet::new();
     for (answer, _) in answers() {
         // A kind of answer added later does not compile until it is named here, which is
@@ -154,8 +167,11 @@ fn the_names_of_the_api_are_those_of_the_spec() {
             VerifyAnswer::Unknown => 4,
         });
         let value = serde_json::to_value(&answer).unwrap();
-        names.insert(value["result"].as_str().unwrap().to_owned());
-        keys(&value, &mut written);
+        let result = value["result"].as_str().unwrap();
+        names.insert(result.to_owned());
+        let fields = value.as_object().unwrap().keys();
+        let fields: BTreeSet<_> = fields.filter(|key| *key != "result").cloned().collect();
+        assert_eq!(fields_of(result), fields, "{result}");
     }
     // The tables of the section hold these names and no other: a row nobody writes, or a
     // reason the code does not have, fails here as a missing one does.
@@ -179,11 +195,18 @@ fn the_names_of_the_api_are_those_of_the_spec() {
         closes_at_ms: 2,
         server_time_ms: 1,
     };
-    keys(&serde_json::to_value(&invoice).unwrap(), &mut written);
-    keys(&serde_json::to_value(&verify).unwrap(), &mut written);
-    keys(&serde_json::to_value(&answer).unwrap(), &mut written);
-    for key in written {
-        assert!(section().contains(&format!("`{key}`")), "{key}");
+    let asks = "`POST /v1/verify` asks";
+    let of_invoices = part("`POST /v1/invoices` asks", asks);
+    for (text, body) in [
+        (of_invoices, serde_json::to_value(&invoice)),
+        (of_invoices, serde_json::to_value(&answer)),
+        (part(asks, "\n|"), serde_json::to_value(&verify)),
+    ] {
+        let mut written = BTreeSet::new();
+        keys(&body.unwrap(), &mut written);
+        for key in written {
+            assert!(text.contains(&format!("`{key}`")), "{key}");
+        }
     }
 }
 

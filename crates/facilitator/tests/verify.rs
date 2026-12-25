@@ -1105,6 +1105,37 @@ fn a_database_that_is_busy_marks_nothing_and_asks_to_come_again() {
 }
 
 #[test]
+fn a_call_closes_an_invoice_only_when_the_account_is_scanned_since_the_issue() {
+    for (birthday, state) in [(HEIGHT, State::Expired), (HEIGHT + 1, State::Created)] {
+        let mut shop = shop();
+        shop.world.said.accounts.get_mut(&0).unwrap().1 = birthday;
+        shop.start();
+        let invoice = shop.issue(1);
+        shop.read_to(L);
+        assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
+        assert_eq!(shop.world.state(&invoice), state);
+    }
+}
+
+#[test]
+fn a_named_transaction_that_pays_more_than_a_row_holds_is_as_if_not_named() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let most = i64::MAX as u64;
+    let outputs = [to(&invoice, 0, 0, most), to(&invoice, 0, 0, 1)];
+    let too_much = transaction(Pool::Paid, &outputs);
+    shop.place(&too_much, Place::Mempool);
+    assert_eq!(result(&shop.verify(&invoice, Some(&too_much))), "not-yet");
+    assert!(shop.world.payments().is_empty());
+    // The payment that is stored serves next to it.
+    let payment = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    shop.world.change("UPDATE scan SET tip_read_at_ms = 0");
+    assert_eq!(result(&shop.verify(&invoice, Some(&payment))), "not-yet");
+    shop.read_to(HEIGHT + 1);
+    assert_eq!(shop.verify(&invoice, Some(&too_much)), serves(&payment));
+}
+
+#[test]
 fn an_invoice_whose_row_cannot_be_read_answers_like_an_unknown_one() {
     let mut shop = shop();
     let nobodys = bytes(&shop.send(&proof(1, NOBODYS, None)));
