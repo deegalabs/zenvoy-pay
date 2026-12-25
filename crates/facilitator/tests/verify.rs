@@ -258,7 +258,11 @@ fn way(from: State, to: State) -> Vec<State> {
 /// The answer of a call that is not refused.
 #[track_caller]
 fn answer_of(server: &Running, ask: &Ask) -> Value {
-    let answer = server.send(ask);
+    read_answer(&server.send(ask))
+}
+
+#[track_caller]
+fn read_answer(answer: &Answer) -> Value {
     assert_eq!(answer.status, 200, "{}", answer.body);
     answer.has_the_headers_of_every_answer();
     serde_json::from_str(&answer.body).unwrap()
@@ -441,11 +445,21 @@ fn while_asked(
     silent: &TestTransaction,
     then: impl FnOnce(),
 ) -> Value {
+    let ask = proof(1, &invoice.nonce, Some(silent));
+    read_answer(&sent_while_asked(shop, &ask, silent, then))
+}
+
+fn sent_while_asked(
+    shop: &Shop,
+    ask: &Ask,
+    silent: &TestTransaction,
+    then: impl FnOnce(),
+) -> Answer {
     *shop.chain.silent.lock().unwrap() = Some(silent.txid);
     shop.chain.take_asked();
-    let (server, ask) = (shop.server(), proof(1, &invoice.nonce, Some(silent)));
+    let server = shop.server();
     std::thread::scope(|scope| {
-        let answer = scope.spawn(|| answer_of(server, &ask));
+        let answer = scope.spawn(|| server.send(ask));
         while !shop.chain.asked.lock().unwrap().contains(&silent.txid) {
             assert!(!answer.is_finished(), "answered without asking the chain");
             std::thread::yield_now();
@@ -1159,6 +1173,36 @@ fn an_invoice_whose_row_cannot_be_read_answers_like_an_unknown_one() {
         assert!(log.contains(&format!("cause=\"{cause}\"")), "{cause}");
         assert!(!log.contains(&invoice.nonce));
     }
+}
+
+#[test]
+fn a_verify_that_was_accepted_keeps_its_id_whatever_follows() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let payment = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    let call = proof(1, &invoice.nonce, Some(&payment));
+    let repeated = (409, r#"{"error":"repeated"}"#);
+
+    // Refused by its first step: it stores nothing, and the same call may come again.
+    shop.world
+        .change("UPDATE scan SET tip = NULL, tip_read_at_ms = NULL");
+    for _ in 0..2 {
+        shop.send(&call).is((503, r#"{"error":"chain-tip"}"#));
+    }
+    shop.read_to(HEIGHT + 1);
+    // Failed after it was accepted.
+    let rename = |from, to| {
+        shop.world
+            .change(&format!("ALTER TABLE {from} RENAME TO {to}"))
+    };
+    let failed = sent_while_asked(&shop, &call, &payment, || rename("payment", "gone"));
+    failed.is((500, r#"{"error":"internal"}"#));
+    rename("gone", "payment");
+    shop.send(&call).is(repeated);
+    // A new id asks again.
+    let again = proof(1, &invoice.nonce, Some(&payment));
+    assert_eq!(shop.answer(&again), serves(&payment));
+    shop.send(&again).is(repeated);
 }
 
 #[test]

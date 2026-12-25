@@ -2,8 +2,8 @@
 //!
 //! Every call goes through `front`, whatever its method and path: who asks is known before
 //! anything else is, and a path that exists is told from one that does not only to a merchant. What
-//! a call does, and that it was made, are written in one transaction. A call that is refused leaves
-//! no row.
+//! a call does, and that it was made, are written in one transaction, and a call that is refused in it
+//! leaves no row. A verify writes what it read from the chain in one more, after it was accepted.
 //!
 //! An answer to a refused call is one fixed text for each kind. Neither an answer nor a log line
 //! holds a key, a MAC, a nonce or what a decoder said about a body.
