@@ -25,7 +25,7 @@ use rusqlite::Connection;
 
 mod http;
 
-use http::{ask_with, fresh_id, key, serve, Answer, Ask, NoChain, Running, LOG, MANY};
+use http::{ask_with, fresh_id, key, logged, serve, Answer, Ask, NoChain, Running, LOG, MANY};
 
 const CONTRACT: &str = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 const PAYEE: &str = "0x00000000000000000000000000000000000A11cE";
@@ -758,6 +758,38 @@ fn a_clock_that_is_set_back_makes_no_old_call_new() {
     // What was signed later than all that was forgotten is still taken, and moves nothing back.
     shop.accepts(&ask(1, NOW + 1_000));
     shop.refuses(&call, TIME);
+}
+
+#[test]
+fn a_clock_that_is_behind_an_accepted_call_is_told_once_in_a_while() {
+    let mut shop = shop();
+    let ahead = NOW + 7_777_000;
+    shop.at(ahead);
+    shop.set_tip(Some((TIP, ahead)));
+    shop.accepts(&ask(1, ahead));
+    let told = || logged(&format!("accepted_ms={ahead}"));
+    assert!(told().is_empty());
+    for (now, lines) in [(NOW, 1), (NOW + 59_999, 1), (NOW + 60_000, 2)] {
+        shop.at(now);
+        for n in [1, 2] {
+            shop.refuses(&ask(n, now), TIME);
+        }
+        assert_eq!(told().len(), lines, "{:?}", told());
+    }
+    // It names the two times and nothing of the call.
+    let line = &told()[0];
+    assert!(line.starts_with("ERROR message="), "{line}");
+    let fields = format!(" accepted_ms={ahead} clock_ms={NOW}");
+    assert!(line.ends_with(&fields) && !line.contains("shop"), "{line}");
+
+    // What the operator does when the time is too far away.
+    shop.running = None;
+    shop.raw()
+        .execute("UPDATE accepted SET latest_ms = 0", [])
+        .unwrap();
+    shop.start();
+    shop.set_tip(Some((TIP, NOW + 60_000)));
+    shop.accepts(&ask(1, NOW + 60_000));
 }
 
 #[test]

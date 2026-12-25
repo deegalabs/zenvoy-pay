@@ -60,6 +60,12 @@ const MAX_BODY: usize = 16 * 1024;
 /// id of an accepted call is remembered after its time.
 const WINDOW_MS: u64 = 60_000;
 
+/// How often one line of the log may come back while its reason stays.
+const ONCE_A_MINUTE: Limit = Limit {
+    burst: 1,
+    every_ms: 60_000,
+};
+
 /// The payment option of every invoice: an exact amount, in the coin of the network, tied to the
 /// invoice by the memo of `pay_core::memo`, which is version 1.
 const SCHEME: &str = "exact";
@@ -278,6 +284,7 @@ impl Server {
         let held = Held {
             db,
             merchants: Buckets::new(config.timing.per_merchant),
+            behind: Buckets::new(ONCE_A_MINUTE),
         };
         let service = Arc::new(Service {
             held: Arc::new(Mutex::new(held)),
@@ -360,6 +367,8 @@ impl<S, C, W> Service<S, C, W> {
 struct Held {
     db: Db,
     merchants: Buckets<MerchantId>,
+    /// When it was last told that the clock is behind an accepted call.
+    behind: Buckets<()>,
 }
 
 /// A call whose MAC was checked, with the merchant its key belongs to.
@@ -543,7 +552,11 @@ fn once<S, C, W, T>(
     deadline: Instant,
     work: impl FnOnce(&Transaction<'_>, u64) -> Result<T, Stop>,
 ) -> Result<T, Stop> {
-    let Held { db, merchants } = held;
+    let Held {
+        db,
+        merchants,
+        behind,
+    } = held;
     db.write(|tx| {
         // The wait for another writer of the database is over here.
         if Instant::now() >= deadline {
@@ -556,7 +569,13 @@ fn once<S, C, W, T>(
         }
         let latest_ms = latest(tx)?.max(now_ms);
         if signed.stamp_ms < oldest_kept(latest_ms) {
-            tracing::warn!("the clock is behind the time of a call that was accepted");
+            if behind.take((), now_ms) {
+                tracing::error!(
+                    accepted_ms = latest_ms,
+                    clock_ms = now_ms,
+                    "the clock is behind the latest time at which a call was accepted"
+                );
+            }
             return Err(Refusal::Time.into());
         }
         if is_remembered(tx, signed)? {

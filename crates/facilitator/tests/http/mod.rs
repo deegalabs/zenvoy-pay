@@ -238,13 +238,22 @@ impl Ask {
     }
 }
 
+/// One line for each event: its level and its fields.
 pub static LOG: Mutex<String> = Mutex::new(String::new());
 
 pub struct Collect;
 
-impl tracing::field::Visit for Collect {
+struct Line(String);
+
+impl tracing::field::Visit for Line {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        writeln!(LOG.lock().unwrap(), "{field}={value:?}").unwrap();
+        write!(self.0, " {field}={value:?}").unwrap();
+    }
+}
+
+impl Line {
+    fn log(self) {
+        writeln!(LOG.lock().unwrap(), "{}", self.0).unwrap();
     }
 }
 
@@ -253,18 +262,31 @@ impl tracing::Subscriber for Collect {
         true
     }
     fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        span.record(&mut Self);
+        let mut line = Line("span".to_owned());
+        span.record(&mut line);
+        line.log();
         tracing::span::Id::from_u64(1)
     }
     fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
-        values.record(&mut Self);
+        let mut line = Line("span".to_owned());
+        values.record(&mut line);
+        line.log();
     }
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        event.record(&mut Self);
+        let mut line = Line(event.metadata().level().to_string());
+        event.record(&mut line);
+        line.log();
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The lines so far that hold this field.
+pub fn logged(field: &str) -> Vec<String> {
+    let log = LOG.lock().unwrap();
+    let holds = |line: &&str| line.split(' ').any(|part| part == field);
+    log.lines().filter(holds).map(str::to_owned).collect()
 }
 
 pub fn collect_the_log() {

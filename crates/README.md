@@ -29,6 +29,16 @@ Known limits of the watcher in `facilitator`:
 - One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
   Before a loop runs the steps, the operator needs a way to set such a transaction aside.
 
+When the clock of the `facilitator` ran ahead and was put right, its API refuses every call, and its log holds an error
+with `accepted_ms`, the time the clock had reached, and `clock_ms`, the time now. No command helps with that yet. The
+operator does one of these, with a clock that is right:
+
+- Wait. Calls are accepted again once the clock is at most 60 seconds behind `accepted_ms`.
+- When that is too far away, stop the service. Write a new key for every merchant into its file in the directory of the
+  keys, and give it to the merchant. Then run `UPDATE accepted SET latest_ms = 0;` on the database, and start the
+  service. The keys come first: the service has let go of the ids of calls it took for old, and it may accept no call
+  twice. Rows of `seen_request` stay.
+
 `bsc-settle` is EVM-generic: its encoding, signing and calls hold nothing that only BSC has. Another EVM test
 network that takes legacy transactions and supports the `cancun` EVM version needs a new decision record and:
 
