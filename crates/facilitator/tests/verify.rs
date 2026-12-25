@@ -1572,7 +1572,7 @@ fn another_merchant_gets_no_nonce_and_no_key() {
         (200, r#"{"result":"none"}"#)
     );
 
-    shop.chain.take_asked();
+    shop.chain.take_questions();
     for state in State::ALL {
         let (invoice, _) = shop.paid_in_part(*state);
         // The second merchant has the account of the first one, the third another.
@@ -1585,7 +1585,7 @@ fn another_merchant_gets_no_nonce_and_no_key() {
             "invoice"
         );
     }
-    assert!(shop.chain.take_asked().is_empty(), "the chain was asked");
+    assert_eq!(shop.chain.take_questions(), [""; 0]);
 
     // Not even that the row is broken is told to another merchant.
     let invoice = shop.issue(1);
@@ -1809,10 +1809,12 @@ fn a_read_after_the_lifetime_still_answers() {
     shop.read_to(L + 1);
     assert_eq!(shop.verify(&invoice, None), no_valid_nonce());
     assert_eq!(shop.answer(&ask_read(1, &invoice.nonce)), before);
-    // Nor does it wait for a tip.
+    // Nor does it wait for a tip, or ask for one.
+    shop.chain.take_questions();
     let sql = "UPDATE scan SET tip = NULL, tip_read_at_ms = NULL";
     shop.world.change(sql);
     assert_eq!(shop.answer(&ask_read(1, &invoice.nonce)), before);
+    assert_eq!(shop.chain.take_questions(), [""; 0]);
 }
 
 #[test]
@@ -1832,7 +1834,7 @@ fn a_read_changes_no_row() {
         }
     }
     assert_eq!(shop.everything(&of_the_call), before);
-    assert!(shop.chain.take_asked().is_empty(), "the chain was asked");
+    assert_eq!(shop.chain.take_questions(), [""; 0]);
 }
 
 /// The call of merchant `n` for an invoice.
