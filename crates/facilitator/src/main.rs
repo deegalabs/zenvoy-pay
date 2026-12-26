@@ -85,6 +85,9 @@ enum Command {
         /// The directory with the new key of every merchant, mode 0700.
         #[arg(long, value_name = "PATH")]
         merchant_keys_dir: PathBuf,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
     },
     /// Puts the viewing keys that `bootstrap keys` made into the wallet of the service.
     ///
@@ -245,7 +248,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::ClockReset {
             data_dir,
             merchant_keys_dir,
+            rest,
         } => {
+            if !rest.is_empty() {
+                anyhow::bail!("clock-reset takes no other argument; nothing was reset");
+            }
             // As above.
             let reset = clock_reset::run(&data_dir, &merchant_keys_dir, now_ms()?)
                 .map_err(|e| anyhow::anyhow!("nothing was reset: {e}"))?;
@@ -467,6 +474,7 @@ mod tests {
             "restored rest",
             "clock-reset data_dir",
             "clock-reset merchant_keys_dir",
+            "clock-reset rest",
             "import-accounts data_dir",
             "import-accounts keys_from",
             "import-accounts lightwalletd_url_file",
