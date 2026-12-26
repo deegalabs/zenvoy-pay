@@ -161,7 +161,7 @@ export class ZenvoyCheckout extends HTMLElement {
     const state = this.#pending.state;
     if (this.#stopReason || this.#pending.invalid) return "none";
     if (this.#pending.unavailable) {
-      if (this.#pending.marked) return "none";
+      if (this.#pending.marked || this.#withdrawAdvice) return "none";
       return !state || (state === "CREATED" && !this.#windowClosed) ? "other-browser" : "none";
     }
     // A malformed answer can establish expiry without establishing the invoice terms.

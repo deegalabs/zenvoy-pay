@@ -87,9 +87,9 @@ export class Pending {
 
   #sync() {
     if (!this.#progressKey || this.unavailable) return;
-    const value = window.localStorage.getItem(this.#progressKey);
-    this.#take(progress(value));
-    return value !== null;
+    const stored = progress(window.localStorage.getItem(this.#progressKey));
+    this.#take(stored);
+    return stored !== undefined;
   }
 
   #take(stored: ReturnType<typeof progress>) {
@@ -127,6 +127,8 @@ export class Pending {
     try {
       const stored = progress(window.localStorage.getItem(event.key));
       if (stored === undefined) return "missing";
+      // Another write may have replaced the reported record. Take both, the stored one last.
+      this.#take(reported);
       this.#take(stored);
     } catch {
       this.unavailable = true;

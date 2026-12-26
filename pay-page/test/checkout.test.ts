@@ -3565,6 +3565,58 @@ test("a missing progress record after a live event cannot leave the original req
   assert.equal(encoded.length, 1);
 });
 
+test("a reported payment withdraws other browser advice even when its record is gone", async t => {
+  t.mock.method(globals.window.localStorage, "setItem", () => { throw Error("quota"); });
+  const { view } = await mount();
+  assert.match(view.textContent, /another browser/i);
+  const [notify] = storageListeners;
+  notify({ key: progressKey(), newValue: Date.now() + ":SEEN:0" } as StorageEvent);
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.doesNotMatch(view.textContent, /another browser|new invoice/i);
+  noRequest(view);
+});
+
+test("a reported payment is not forgotten when an older record has replaced it", async () => {
+  const { view } = await mount("state=UNDERPAID");
+  assert.ok(view.querySelector(".qr"));
+  assert.match(local.get(progressKey()) ?? "", /:UNDERPAID:/);
+  const [notify] = storageListeners;
+  notify({ key: progressKey(), newValue: Date.now() + ":SEEN:0" } as StorageEvent);
+  await setImmediate();
+  // The shop still answers UNDERPAID, which would ask for the difference.
+  noRequest(view);
+});
+
+test("an invalid stored record blocks payment at once, whatever the event reports", async () => {
+  const { view } = await mount("state=UNDERPAID");
+  assert.ok(view.querySelector(".qr"));
+  local.set(progressKey(), "broken");
+  const [notify] = storageListeners;
+  notify({ key: progressKey(), newValue: Date.now() + ":UNDERPAID:4000000" } as StorageEvent);
+  noRequest(view);
+});
+
+test("an unreadable record in an event withdraws other browser advice", async t => {
+  const { view } = await mount();
+  t.mock.method(globals.window.localStorage, "getItem", () => { throw Error("storage"); });
+  const [notify] = storageListeners;
+  notify({ key: progressKey(), newValue: "broken" } as StorageEvent);
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.doesNotMatch(view.textContent, /another browser|new invoice/i);
+  noRequest(view);
+});
+
+test("known progress is saved again when its record has expired", async () => {
+  const { view } = await mount("state=UNDERPAID");
+  local.set(progressKey(), Date.now() - 86_400_000 + ":UNDERPAID:4000000");
+  view.clickButton("Check status");
+  await setImmediate();
+  const [written] = (local.get(progressKey()) ?? "").split(":");
+  assert.ok(Date.now() - Number(written) < 60_000);
+});
+
 test("an expired progress event preserves the warning for unreadable corrupt storage", async t => {
   local.set(progressKey(), "broken");
   const store = globals.window.localStorage;
