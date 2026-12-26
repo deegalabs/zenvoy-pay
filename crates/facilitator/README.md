@@ -49,22 +49,41 @@ again.
 The states in the list are those of the restored file. Any invoice in the list may have been paid since the backup,
 and any of them may already have been served before the loss, whatever its state. So look at all of them again after
 the watcher has caught up with the chain, and once more when the lifetimes of these invoices have ended. Stop the
-service for this, and run the query as the user of the service. It changes no row, and it shows the key id of the
-merchant beside the row numbers:
+service for this, and run the query as the user of the service. It changes no row:
 
 ```
-sqlite3 -readonly <PATH>/invoices.sqlite "SELECT invoice.id, merchant_id, key_id, state FROM invoice
-  JOIN merchant ON merchant.id = merchant_id WHERE refused_at_ms IS NOT NULL ORDER BY invoice.id"
+sqlite3 -readonly -header <PATH>/invoices.sqlite "SELECT invoice.id, merchant_id, key_id, amount_zat,
+  datetime(issued_at_ms / 1000, 'unixepoch') AS issued_utc, lifetime, state, refused_at_ms
+  FROM invoice JOIN merchant ON merchant.id = merchant_id
+  WHERE refused_at_ms IS NOT NULL ORDER BY invoice.id"
 ```
 
-Before you serve or refund anything by hand, compare with the file that was moved away, if it can still be read, and
-with the merchant's own records. The payout of a paid invoice still follows by its state, so do not also pay the
-merchant by hand.
+`key_id` names the merchant. `amount_zat` is in zatoshis, `lifetime` is a block height, and `refused_at_ms` is in Unix
+milliseconds: it tells the invoices of one run of the command from those of another.
+
+Before you serve or refund anything by hand, compare with the merchant's own records, and with the file that was moved
+away, if it can still be read. This query shows what that file knows. It also works on a file of an older version, which
+has no `refused_at_ms`:
+
+```
+sqlite3 -readonly -header <OLD PATH>/invoices.sqlite "SELECT invoice.id, merchant_id, key_id, amount_zat,
+  datetime(issued_at_ms / 1000, 'unixepoch') AS issued_utc, lifetime, state, served_at_ms
+  FROM invoice JOIN merchant ON merchant.id = merchant_id ORDER BY issued_at_ms, invoice.id"
+```
+
+An invoice with a `served_at_ms` was served. Match the invoices by merchant, time and amount, not by row number: row
+numbers are used again after a restore, so a number in the old file or in an older log may name another invoice.
+
+No payout runs in this version. The state of a refused invoice still moves with its payments. When payouts exist, a
+refused invoice that was paid is paid out by its state, like any other: from `CONFIRMED`, and not from every state. One
+that stays in `UNDER_REVIEW`, for example, is not paid out. So there are two ways to pay twice:
+
+- Do not pay the merchant by hand. A payout may follow later.
+- Before you refund a payer by hand, remember that the merchant may still be paid for that invoice later. Settle it with
+  both, the payer and the merchant.
 
 A refused invoice reads as `none` for its merchant, also when it is paid. It still counts as an open invoice of its
 merchant until its state ends by itself.
-
-Row numbers are used again after a restore, so a number in an older log may name another invoice.
 
 ### Steps
 
