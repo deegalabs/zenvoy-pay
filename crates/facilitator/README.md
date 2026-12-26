@@ -98,7 +98,8 @@ Restore in this order, as the user of the service:
 5. Register the merchants again that the restore lost, each with the same account and address as before. See the next
    section. No command registers a merchant yet.
 6. If the clock had run ahead before the restore, also change the key of every merchant, as the clock recovery in
-   [`crates/README.md`](../README.md) says.
+   [`crates/README.md`](../README.md) says. The command `clock-reset` cannot check this here: the restored file does not
+   know the keys that were used after the backup.
 7. Start the service.
 
 ### What a restore also loses
@@ -115,6 +116,8 @@ The command cannot bring this back:
   older value. Check the merchants before you start the service.
 - The ids of the calls accepted after the backup, and the latest time at which a call was accepted. A call that was
   recorded can be accepted once more while its time is within 60 seconds of the clock.
+- Which keys were used after the backup, and that the clock was reset since. The service may then start with a key that
+  a clock reset had replaced. Check that every key file holds the present key of its merchant.
 
 A new merchant can get the row number of a lost one, so a merchant number in an older log may name another merchant.
 
