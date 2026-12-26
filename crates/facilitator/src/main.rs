@@ -402,7 +402,7 @@ mod tests {
     }
 
     /// Every option of the service, the hidden ones and those without a name too. A new one is added
-    /// here after a look at what it asks for: never a seed and never the key of a shop's owner.
+    /// here after a look at what it asks for: never a seed and never the owner key of the payout contract.
     #[test]
     fn no_option_of_the_service_asks_for_a_seed() {
         let mut all = Vec::new();

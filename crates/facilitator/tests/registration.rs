@@ -282,8 +282,10 @@ fn a_generator_that_does_not_work_gives_no_shop() {
         assert!(matches!(refused, Err(RegistrationError::Generator)));
     }
     assert_eq!(host.all(), (Vec::new(), Vec::new()));
-    let done = host.register_with(&mut Fixed([1, 0, 0, 0]), &new("shop-1"));
-    assert_eq!(done.unwrap().shop.diversifier_index, 1);
+    // The position is the number the generator gave. One that is counted would give the address of a
+    // shop that a restore lost to the next shop.
+    let done = host.register_with(&mut Fixed([7, 0, 0, 0]), &new("shop-1"));
+    assert_eq!(done.unwrap().shop.diversifier_index, 7);
 }
 
 #[test]
