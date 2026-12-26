@@ -4,6 +4,9 @@ import { fileURLToPath } from "node:url";
 import { join, resolve, sep } from "node:path";
 import { test } from "node:test";
 import ts from "typescript";
+import { bundles, buildPage } from "../build.mjs";
+import { registry } from "../core/registry.ts";
+import { sampleAddress } from "../hosted/fake-source.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -117,15 +120,21 @@ test("the license check requires a single allowed string", () => {
   checkLicenses({ "node_modules/example": { license: "MIT" } });
 });
 
-test("Vercel covers every hosted path with the page policy and framing protections", () => {
+test("Vercel covers every hosted path with the page policy and framing protections", async () => {
   const config = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8"));
-  assert.equal(config.outputDirectory, "hosted");
+  assert.equal(config.outputDirectory, "dist");
   const rule = config.headers.find(rule => rule.source === "/(.*)");
   const headers = Object.fromEntries(rule.headers.map(({ key, value }) => [key, value]));
+  const fixed = "script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'";
+  assert.equal(headers["Content-Security-Policy"], fixed + "; frame-ancestors 'none'");
+  const shop = { origin: "https://shop.example", name: "Shop", address: sampleAddress };
+  const injected = registry({ one: shop, two: { ...shop, origin: "https://other.example" }, three: shop });
   for (const name of ["index.html", "production.html", "demo.html"]) {
-    const page = readFileSync(join(root, "hosted", name), "utf8");
-    const policy = page.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1];
-    assert.equal(headers["Content-Security-Policy"], policy + "; frame-ancestors 'none'", name);
+    for (const shops of [registry(), injected]) {
+      const expected = name === "demo.html" ? "'none'" : [...new Set(Array.from(shops.values(), s => s.origin))].join(" ") || "'none'";
+      const policy = (await buildPage(name, shops)).match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1];
+      assert.equal(policy, "default-src 'none'; connect-src " + expected + "; " + fixed);
+    }
   }
   assert.equal(headers["X-Frame-Options"], "DENY");
   assert.equal(headers["Referrer-Policy"], "no-referrer");
@@ -140,28 +149,22 @@ test("production includes the wallet binding and excludes the labelled demo", as
   assert.match(readFileSync(join(root, "README.md"), "utf8"), /^# .*demo/im);
   const production = readFileSync(join(root, "hosted/production.html"), "utf8");
   assert.match(production, /assets\/production\.js/);
-  const { build } = await import("esbuild");
   const { scripts } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  // Build production alone for the import check. Reject any unaccounted deploy flag.
-  const entry = "hosted/production.ts";
-  const format = "esm", target = "es2022";
-  assert.deepEqual(scripts.build.split(/\s+/), [
-    "esbuild", "hosted/main.ts", entry, "--bundle", "--minify-whitespace",
-    `--format=${format}`, `--target=${target}`, "--outdir=hosted/assets",
-  ]);
-  const result = await build({
-    absWorkingDir: root, entryPoints: [entry], bundle: true, minifyWhitespace: true,
-    format, target, write: false, metafile: true,
-  });
-  const bytes = result.outputFiles[0].contents.length;
+  assert.equal(scripts.build, "node build.mjs");
+  const result = await bundles();
+  const bundle = result.outputFiles.find(file => file.path.endsWith("/production.js"))!;
+  const bytes = bundle.contents.length;
   assert.ok(bytes <= 100 * 1024, `Production bundle exceeds 100 KiB (${bytes} bytes)`);
-  // Catch even tree-shaken imports of the demo or its fixtures.
-  for (const input of Object.keys(result.metafile.inputs)) {
+  // No demo module contributes code to production.
+  for (const input of Object.keys(result.metafile.outputs["dist/assets/production.js"].inputs)) {
     assert.doesNotMatch(input, /^hosted\/(?:demo|main|fake-source)\.ts$/);
   }
-  assert.match(result.outputFiles[0].text, /Payments unavailable/);
-  assert.match(result.outputFiles[0].text, /zcash_requestAccounts/);
-  assert.doesNotMatch(result.outputFiles[0].text, /FakeInvoiceSource|demoOptions|simulatePayment|report-7J4D-6TW3/);
+  assert.match(bundle.text, /\.zenvoy\/v1\/invoice/);
+  for (const file of result.outputFiles) {
+    assert.doesNotMatch(file.text, /zenvoy-(?:mac|key-id|timestamp|request-id)|private.key|api.key|secret|begin .*private key|[a-f0-9]{64}/i);
+  }
+  assert.match(bundle.text, /zcash_requestAccounts/);
+  assert.doesNotMatch(bundle.text, /FakeInvoiceSource|demoOptions|simulatePayment|report-7J4D-6TW3/);
 });
 
 test("checkout uses the new accent, wordmark and titles", () => {
@@ -191,7 +194,7 @@ test("the hosted masthead has no board-specific desktop label", () => {
   assert.doesNotMatch(page, /\bDesktop\b/);
 });
 
-test("the deploy root uses the disabled production entry and cannot simulate a receipt", () => {
+test("the deploy root uses the production entry and cannot simulate a receipt", () => {
   const rootPage = readFileSync(join(root, "hosted/index.html"), "utf8");
   assert.doesNotMatch(rootPage, /assets\/main\.js|zenvoy-checkout/);
   assert.equal(rootPage, readFileSync(join(root, "hosted/production.html"), "utf8"));

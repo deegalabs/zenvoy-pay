@@ -18,7 +18,7 @@ test("the payment window closes as in the shared vectors", async () => {
   const sample = await invoice("CREATED");
   assert.ok(deadline.payment_window.some(row => row.open) && deadline.payment_window.some(row => !row.open));
   for (const { closes_ms, now_ms, open } of deadline.payment_window) {
-    assert.equal(canPay({ ...sample, expiresAt: closes_ms }, now_ms), open, `${now_ms} of ${closes_ms}`);
+    assert.equal(canPay({ ...sample, expiresAt: closes_ms, arrivedAt: 0, serverTimeMs: 0 }, now_ms), open, `${now_ms} of ${closes_ms}`);
   }
 });
 
@@ -33,14 +33,14 @@ test("memos and nonces follow the shared vectors", async () => {
   assert.ok(memo.accepted.length && memo.refused_nonces.length && memo.refused_memos.memos.length);
   for (const { nonce, memo: text } of memo.accepted) {
     assert.equal(invoiceMemo(nonce), text);
-    validateInvoice({ ...sample, nonce, memo: text }, nonce);
+    validateInvoice({ ...sample, nonce }, nonce);
   }
   for (const nonce of memo.refused_nonces) {
     assert.throws(() => invoiceMemo(nonce), InvalidInvoice, JSON.stringify(nonce));
   }
   const { nonce, memos } = memo.refused_memos;
   for (const text of memos) {
-    assert.throws(() => validateInvoice({ ...sample, nonce, memo: text }, nonce), InvalidInvoice, JSON.stringify(text));
+    assert.notEqual(invoiceMemo(nonce), text);
   }
 });
 
@@ -48,33 +48,28 @@ test("the invoice keys and the transaction of the shared vectors are accepted as
   const sample = await invoice("SETTLED");
   assert.ok(sample.state === "SETTLED" && keys.vectors.length);
   for (const { nonce, invoice_key } of keys.vectors) {
-    validateInvoice({ ...sample, nonce, memo: invoiceMemo(nonce), invoiceKey: invoice_key }, nonce);
+    validateInvoice({ ...sample, nonce, invoiceKey: invoice_key }, nonce);
   }
   const { invoice_key, transaction } = keys.on_chain;
   const settled = { ...sample, invoiceKey: invoice_key,
-    explorerUrl: "https://testnet.bscscan.com/tx/" + transaction };
+    payoutTx: transaction };
   validateInvoice(settled, sampleNonce);
-  assert.equal(payoutExplorer(settled)?.href, settled.explorerUrl);
+  assert.equal(payoutExplorer(settled)?.href, "https://testnet.bscscan.com/tx/" + transaction);
 });
 
-test("a review needs a known reason, transaction ids and a possible amount", async () => {
+test("a review needs a known reason and a possible amount", async () => {
   const sample = await invoice("UNDER_REVIEW");
   assert.ok(sample.state === "UNDER_REVIEW");
   assert.deepEqual([...reviewReasons], table.review_reasons);
-  const id = "0123456789abcdef".repeat(4);
   for (const reason of reviewReasons) {
     for (const receivedZatoshis of [0n, 1n, sample.amountZatoshis * 2n]) {
-      validateInvoice({ ...sample, reason, receivedZatoshis, transactionIds: [id, id.replace("0", "1")] }, sampleNonce);
+      validateInvoice({ ...sample, reason, receivedZatoshis }, sampleNonce);
     }
   }
   for (const change of [
     { reason: "other" }, { reason: undefined }, { reason: "constructor" },
-    { transactionIds: [] }, { transactionIds: undefined }, { transactionIds: id },
-    { transactionIds: [id.toUpperCase()] }, { transactionIds: ["0x" + id] }, { transactionIds: [id, id + "\n"] },
-    { transactionIds: [id.slice(1)] }, { transactionIds: [7] }, { transactionIds: [[id]] },
-    { transactionIds: [id, id] }, { transactionIds: new Array(1) },
     { receivedZatoshis: -1n }, { receivedZatoshis: 1 }, { receivedZatoshis: undefined },
-    { receivedZatoshis: 2_100_000_000_000_001n },
+    { receivedZatoshis: 1n << 64n },
   ]) {
     assert.throws(() => validateInvoice({ ...sample, ...change } as Invoice, sampleNonce), InvalidInvoice,
       Object.keys(change)[0]);

@@ -52,7 +52,8 @@ test("demo errors keep the original invoice and never simulate a payment", async
 
 test("only named scenarios control the demo invoice and wallet", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
-  const input = demo("state=SETTLED&nonce=external&address=other&payee=bad&merchant=bad&amount=1&explorerUrl=https://invalid&network=mainnet");
+  t.mock.method(performance, "now", () => 0);
+  const input = demo("state=SETTLED&nonce=external&address=other&payee=bad&merchant=bad&amount=1&payout_tx=https://invalid&network=mainnet");
   const expected = demo("state=SETTLED");
   assert.equal(input.nonce, expected.nonce);
   const invoice = await input.source.get(input.nonce);

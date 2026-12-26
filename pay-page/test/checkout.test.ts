@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { after, beforeEach, mock, test, type TestContext } from "node:test";
 import sharedStates from "../../spec/vectors/states.json" with { type: "json" };
-import { HttpInvoiceSource, states, type InvoiceSource, type Invoice, type State } from "../core/invoice-source.ts";
+import { HttpInvoiceSource, invoiceMemo, states, type InvoiceSource, type Invoice, type State } from "../core/invoice-source.ts";
+import { answer, serveShop } from "./shop.ts";
 import { demoOptions } from "../hosted/demo.ts";
 import { FakeInvoiceSource, sampleAddress, sampleNonce } from "../hosted/fake-source.ts";
 import { noirWallet } from "../wallets/noir.ts";
@@ -75,10 +76,19 @@ const globals = {
 };
 Object.assign(globalThis, globals);
 after(() => { for (const key of Object.keys(globals)) Reflect.deleteProperty(globalThis, key); });
+const { startProduction } = await import("../hosted/start.ts");
+const { registry } = await import("../core/registry.ts");
+const shop = { name: "Test Shop", address: sampleAddress, origin: "https://shop.example" };
+const shops = registry({ shop });
+const linkHash = "#1.shop." + sampleNonce + ".Lw";
+function hosted() {
+  return startProduction(new ElementStub("main"), linkHash, shops)! as unknown as ElementStub;
+}
 const { ZenvoyCheckout } = await import("../ui/checkout.ts");
 
 function fakeTimers(t: TestContext, now = Date.now()) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  t.mock.method(performance, "now", () => Date.now());
   // tick() drains newly scheduled timers too. Bound retries at a frozen deadline.
   let immediate = 0;
   t.mock.method(globals.window, "setTimeout", (fn: () => void, delay: number) => {
@@ -162,12 +172,12 @@ test("each state renders and announces its heading, including settlement evidenc
     if (state === "SETTLED") {
       const invoice = (await source.get(sampleNonce))!;
       assert.equal(invoice.state, "SETTLED");
-      assert.equal(view.querySelector("a").href, invoice.explorerUrl);
+      assert.equal(view.querySelector("a").href, "https://testnet.bscscan.com/tx/" + invoice.payoutTx);
       assert.match(view.textContent, /Shop received on BSC/);
       assert.equal(view.querySelector("a").referrerPolicy, "no-referrer");
       assert.ok(view.textContent.includes(invoice.invoiceKey));
-      assert.ok(view.querySelector("a").textContent.includes(new URL(invoice.explorerUrl).host));
-      assert.match(view.textContent, /Return to the shop to open your report/);
+      assert.ok(view.querySelector("a").textContent.includes(new URL("https://testnet.bscscan.com/tx/" + invoice.payoutTx).host));
+      assert.match(view.textContent, /Return to the shop/);
       assert.equal(view.querySelector("dialog"), undefined);
       const technical = view.querySelector("details");
       assert.equal(technical.open, false);
@@ -371,7 +381,7 @@ test("only the demo wiring supplies preview notices, including in dialogs and re
   const open = mock.fn();
   for (const state of states) {
     checkout.start({
-      nonce: sampleNonce, source: new FakeInvoiceSource(state), walletName: "NoirWallet", detected: true,
+      nonce: sampleNonce, merchant: shop, source: new FakeInvoiceSource(state), walletName: "NoirWallet", detected: true,
       browser: noirWallet({ request }),
       mobile: zip321Wallet(open, async () => "testnet"),
       uri: paymentUri, encoder: demo.options.encoder,
@@ -466,7 +476,7 @@ test("a missing protocol handler or declined wallet returns directly to availabl
   }
 });
 
-test("deadlines show both calendar dates and support comes from the invoice", async () => {
+test("deadlines show both calendar dates and support comes from the shop", async () => {
   const { view, options } = await mount();
   const { expiresAt } = (await options.source.get(sampleNonce))!;
   const date = new Date(expiresAt);
@@ -478,9 +488,10 @@ test("deadlines show both calendar dates and support comes from the invoice", as
   for (const state of ["EXPIRED", "FAILED_PAYOUT", "UNDER_REVIEW", "PAYOUT_MISMATCH"]) {
     const { view, options } = await mount("state=" + state);
     assert.match(view.textContent, /support@example.com/);
-    const invoice = (await options.source.get(sampleNonce))!;
-    const fallback = await mount("", { async get() { return { ...invoice, supportContact: undefined }; } });
-    assert.match(fallback.view.textContent, /Contact the shop for help\./);
+    options.merchant = { name: "Test" };
+    (view as unknown as ZenvoyCheckout).start(options);
+    await setImmediate();
+    assert.match(view.textContent, /Contact the shop for help\./);
   }
 });
 
@@ -499,17 +510,17 @@ test("each QR, keyboard copy action and wallet receives the same complete reques
     const { view, encoded, options } = await mount("state=" + state);
     const invoice = (await options.source.get(sampleNonce))!;
     const amount = state === "CREATED" ? "0.0412" : "0.0012";
-    const uri = `zcash:${invoice.address}?amount=${amount}&memo=${Buffer.from(invoice.memo).toString("base64url")}`;
+    const uri = `zcash:${invoice.address}?amount=${amount}&memo=${Buffer.from(invoiceMemo(invoice.nonce)).toString("base64url")}`;
     const fields = view.querySelectorAll(".copy-value");
     const short = (value: string) => value.slice(0, 12) + "…" + value.slice(-8);
-    assert.deepEqual(fields.map(el => el.textContent), [amount, short(invoice.address), invoice.memo, short(uri)]);
+    assert.deepEqual(fields.map(el => el.textContent), [amount, short(invoice.address), invoiceMemo(invoice.nonce), short(uri)]);
     assert.ok(fields.every(el => el.dir === "ltr"));
     for (const kind of ["amount", "address", "memo", "payment link"]) view.clickButton("Copy " + kind);
     await setImmediate();
-    assert.deepEqual(copied.splice(0), [amount, invoice.address, invoice.memo, uri]);
+    assert.deepEqual(copied.splice(0), [amount, invoice.address, invoiceMemo(invoice.nonce), uri]);
     view.clickButton("Show all");
     view.clickButton("Show all");
-    assert.deepEqual(fields.map(el => el.textContent), [amount, invoice.address, invoice.memo, uri]);
+    assert.deepEqual(fields.map(el => el.textContent), [amount, invoice.address, invoiceMemo(invoice.nonce), uri]);
     view.clickButton("Show less");
     assert.equal(fields[1].textContent, short(invoice.address));
     assert.deepEqual(encoded, [uri]);
@@ -531,6 +542,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
     ["payment link", ""], ["address", ""], ["address", "Open in a wallet app"], ["address", "Pay with NoirWallet"],
   ]) {
     async function setup(t: TestContext) {
+      fakeTimers(t);
       const { view, options, encoded } = await mount("state=" + state);
       const invoice = (await options.source.get(sampleNonce))!;
       if (review) view.clickButton(review);
@@ -574,7 +586,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
       now = invoice.expiresAt;
       target.clickButton("Copy memo");
       click();
-      assert.deepEqual(copied.splice(0), [invoice.memo]);
+      assert.deepEqual(copied.splice(0), [invoiceMemo(invoice.nonce)]);
       assert.deepEqual(selected, []);
       assert.equal(view.querySelector("h1").textContent, "Payment window closed");
       if (review) assert.equal(target.open, false);
@@ -582,7 +594,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
       assert.equal(view.querySelector(".qr"), undefined);
       view.clickButton("Copy memo");
       await setImmediate();
-      assert.deepEqual(copied.splice(0), [invoice.memo]);
+      assert.deepEqual(copied.splice(0), [invoiceMemo(invoice.nonce)]);
 
       // Even a retained button must stay blocked after the clock moves back.
       now--;
@@ -595,7 +607,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
       assert.deepEqual(selected, []);
       assert.equal(view.querySelector("h1").textContent, "Payment window closed");
       view.clickButton("Copy memo");
-      assert.deepEqual(selected, [invoice.memo]);
+      assert.deepEqual(selected, [invoiceMemo(invoice.nonce)]);
     });
 
     for (const when of ["before", "at"]) {
@@ -667,28 +679,9 @@ test("hosted checkout keeps ZIP-321 available, contacts Noir only after review a
   const source = new FakeInvoiceSource();
   const invoice = (await source.get(sampleNonce))!;
   t.mock.method(HttpInvoiceSource.prototype, "get", source.get.bind(source));
-  const heading = new ElementStub("h1");
-  let checkout: InstanceType<typeof ZenvoyCheckout> | undefined;
-  Object.assign(document, {
-    querySelector: (selector: string) => selector === "#invoice h1" ? heading : checkout,
-  });
-  t.after(() => {
-    Reflect.deleteProperty(document, "querySelector");
-    Reflect.deleteProperty(window, "noirwallet");
-  });
-
-  await import("../hosted/production.ts?disabled");
-  assert.match(heading.textContent, /Payments unavailable/);
-  heading.textContent = "";
-  checkout = Object.assign(new ZenvoyCheckout(), { dataset: {} });
-  await import("../hosted/production.ts?no-nonce");
-  assert.match(heading.textContent, /Payments unavailable/);
-  assert.equal(checkout.querySelector(".qr"), undefined);
-
-  checkout = Object.assign(new ZenvoyCheckout(), { dataset: { nonce: sampleNonce } });
-  await import("../hosted/production.ts?missing");
+  t.after(() => { Reflect.deleteProperty(window, "noirwallet"); });
+  const fallback = hosted();
   await setImmediate();
-  const fallback = checkout as unknown as ElementStub;
   assert.match(fallback.textContent, /Scan with your Zcash wallet/);
   assert.doesNotMatch(fallback.textContent, /Pay with NoirWallet/);
   assert.ok(fallback.querySelector(".qr"));
@@ -710,10 +703,8 @@ test("hosted checkout keeps ZIP-321 available, contacts Noir only after review a
   const request = mock.fn(async ({ method }) =>
     method === "zcash_requestAccounts" ? { shielded: invoice.address } : "txid");
   Object.assign(window, { noirwallet: { isNoirWallet: true, zcash: { request } } });
-  checkout = Object.assign(new ZenvoyCheckout(), { dataset: { nonce: sampleNonce } });
-  await import("../hosted/production.ts?detected");
+  const view = hosted();
   await setImmediate();
-  const view = checkout as unknown as ElementStub;
   view.clickButton("Pay with NoirWallet");
   assert.equal(request.mock.callCount(), 0);
   view.clickButton("Continue to wallet");
@@ -721,14 +712,12 @@ test("hosted checkout keeps ZIP-321 available, contacts Noir only after review a
   assert.deepEqual(request.mock.calls.map(call => call.arguments[0].method),
     ["zcash_requestAccounts", "zcash_sendTransaction"]);
 
-  checkout = Object.assign(new ZenvoyCheckout(), { dataset: { nonce: sampleNonce } });
-  await import("../hosted/production.ts?reload");
+  const reload = hosted();
   await setImmediate();
-  const reload = checkout as unknown as ElementStub;
   assert.equal(reload.querySelector("h1").textContent, "Unknown outcome");
   assert.deepEqual(reload.querySelectorAll("button").map(button => button.textContent), ["Check status"]);
   assert.equal(reload.querySelector(".qr"), undefined);
-  assert.equal(session.get("zenvoy:pending:" + sampleNonce), "1");
+  assert.equal(session.get("zenvoy:pending:shop:" + sampleNonce), "1");
 });
 
 test("an unavailable browser wallet leaves the QR and protocol routes enabled", async () => {
@@ -785,7 +774,7 @@ test("a changed invoice closes review and help dialogs with a reason and focus",
     await setImmediate();
     assert.equal(dialog.open, true);
     const original = (await options.source.get(sampleNonce))!;
-    options.source = { async get() { return { ...original, merchant: "changed.example" }; } };
+    options.source = { async get() { return { ...original, payoutAmount: 1n }; } };
     poll();
     await setImmediate();
     assert.equal(dialog.returnValue, "changed");
@@ -799,13 +788,9 @@ test("a changed invoice closes review and help dialogs with a reason and focus",
 test("a changed quote stays blocked even after an outage or a later matching read", async () => {
   const original = (await new FakeInvoiceSource().get(sampleNonce))!;
   for (const change of [
-    { resource: "other" }, { payout: { ...original.payout, assetLabel: "Other" } },
-    { amountZatoshis: 1n }, { merchant: "other.example" }, { network: "mainnet" },
+    { amountZatoshis: 1n }, { nonce: "different" }, { network: "mainnet" },
+    { invoiceKey: "0x" + "2".repeat(64) }, { payoutAmount: 1n }, { payoutDecimals: 3 },
     { address: "utest1dfkshvmgz9pnclw7u5dqlqlxuucfzdjyemql97h52cn34t4phtxv7ne658hnen39wjzdg7erpnxl2dvamvxe0p9ddacq57ffjwnvtq73c2h78x354szr9spy9tn7qn9f7dqgs79c84x" },
-    { payout: { ...original.payout, chain: "other" } },
-    { payout: { ...original.payout, network: "mainnet" } },
-    { supportContact: "support@other.example" },
-    { payout: { ...original.payout, amount: "1 tUSDT" } },
   ]) {
     const shared = structuredClone(original);
     const { view, encoded, options } = await mount("", { async get() { return shared; } });
@@ -853,20 +838,15 @@ test("a stalled poll clears the old QR, allows retry and ignores a late answer",
 
 test("only the BSC testnet explorer can link out of settlement", async () => {
   const invoice = (await new FakeInvoiceSource("SETTLED").get(sampleNonce))!;
-  const tx = "0x" + "a".repeat(64);
-  const base = "https://testnet.bscscan.com";
-  for (const explorerUrl of [
-    base + "/address/" + tx, base + "/tx/0x123", base + "/tx/" + tx + "?next=bad",
-    base + "/tx/" + tx + "#other", base + "/tx/" + tx + "/", base + "/tx/" + tx.toUpperCase(),
-    "https://user@testnet.bscscan.com/tx/" + tx, "https://testnet.bscscan.com:8080/tx/" + tx,
-    "https://testnet.bscscan.com.evil.example/tx/" + tx, "http://testnet.bscscan.com/tx/" + tx,
-    "https://bscscan.com/tx/123", "https://testnet.bscscan.com.evil.example/",
-    "http://testnet.bscscan.com/", "https://testnet.bscscan.com:8080/",
-    "https://user@testnet.bscscan.com/", "javascript:alert(1)", "invalid",
-  ]) {
-    const { view } = await mount("", { async get() { return { ...invoice, explorerUrl }; } });
-    assert.equal(view.querySelector("h1").textContent, "Payment complete");
-    assert.equal(view.querySelector("a"), undefined, explorerUrl);
+  const { payoutTx, ...withoutTx } = invoice;
+  const { view } = await mount("", { async get() { return withoutTx; } });
+  assert.equal(view.querySelector("h1").textContent, "Payment complete");
+  assert.ok(view.textContent.includes(invoice.invoiceKey));
+  assert.equal(view.querySelector("a"), undefined);
+  for (const payoutTx of ["0x123", "https://other.example", "javascript:alert(1)", "0x" + "B".repeat(64)]) {
+    const invalid = await mount("", { async get() { return { ...invoice, payoutTx }; } });
+    assert.equal(invalid.view.querySelector("a"), undefined);
+    assert.equal(invalid.view.querySelector("h1").textContent, "Invalid invoice");
   }
 });
 
@@ -924,7 +904,7 @@ test("the original terms stay pinned across progress, repeated reads and a missi
     await setImmediate();
   }
   const partial = (await source.get(sampleNonce))!;
-  options.source = { async get() { return { ...partial, resource: "Another report" }; } };
+  options.source = { async get() { return { ...partial, payoutDecimals: 3 }; } };
   poll();
   await setImmediate();
   assert.match(view.textContent, /invoice changed/);
@@ -945,7 +925,7 @@ test("a changed invoice cannot replace wallet uncertainty or invite a retry", as
     view.clickButton(wallet === "opened" ? "Open in a wallet app" : "Pay with NoirWallet");
     view.clickButton("Continue to wallet");
     await setImmediate();
-    options.source = { async get() { return { ...invoice, supportContact: "other@example.com" }; } };
+    options.source = { async get() { return { ...invoice, invoiceKey: "0x" + "1".repeat(64) }; } };
     poll();
     await setImmediate();
     assert.match(view.textContent, /invoice changed/i);
@@ -1081,24 +1061,30 @@ test("an old return action cannot clear a newer unknown result", async () => {
   assert.equal(view.querySelector(".qr"), undefined);
 });
 
-test("partial payment credit cannot shrink after an increase and a polling gap", async () => {
+test("the balance follows each read even after an outage, a fall or full credit", async () => {
   const sample = (await new FakeInvoiceSource("UNDERPAID").get(sampleNonce))!;
-  let receivedZatoshis = 10n;
+  let receivedZatoshis = 2_000_000n;
   const source = { async get() { return { ...sample, state: "UNDERPAID" as const, receivedZatoshis }; } };
-  const { view, options } = await mount("", source);
-  receivedZatoshis = 20n;
-  poll();
-  await setImmediate();
-  assert.ok(view.querySelector(".qr"));
+  const { view, options, encoded } = await mount("", source);
+  assert.match(encoded.at(-1)!, /amount=0\.0212&/);
   options.source = { async get() { return null; } };
   poll();
   await setImmediate();
   options.source = source;
-  receivedZatoshis = 19n;
-  poll();
-  await setImmediate();
-  assert.match(view.textContent, /status moved backwards/i);
-  assert.equal(view.querySelector(".qr"), undefined);
+  for (const [received, amount] of [
+    [1_000_000n, "0.0312"], [0n, "0.0412"], [4_120_000n, ""], [4_120_001n, ""], [4_119_999n, "0.00000001"],
+  ] as const) {
+    receivedZatoshis = received;
+    poll();
+    await setImmediate();
+    assert.equal(!!view.querySelector(".qr"), !!amount);
+    assert.equal(!!view.querySelector(".pay-control"), !!amount);
+    if (amount) assert.ok(encoded.at(-1)!.includes("amount=" + amount + "&"));
+    else {
+      assert.match(view.textContent, /payment is being checked/);
+      assert.doesNotMatch(view.textContent, /zcash:|Pay only the difference/);
+    }
+  }
 });
 
 test("a changed deadline stops payment before and after the cutoff", async t => {
@@ -1172,9 +1158,6 @@ test("hosted detection survives a broken getter and rechecks late or replaced pr
   const source = new FakeInvoiceSource("UNDERPAID");
   const invoice = (await source.get(sampleNonce))!;
   t.mock.method(HttpInvoiceSource.prototype, "get", source.get.bind(source));
-  const checkout = Object.assign(new ZenvoyCheckout(), { dataset: { nonce: sampleNonce } });
-  const view = checkout as unknown as ElementStub;
-  Object.assign(document, { querySelector: () => checkout });
   let injected: unknown;
   const request = mock.fn(async ({ method }) =>
     method === "zcash_requestAccounts" ? { shielded: invoice.address } : "txid");
@@ -1184,11 +1167,10 @@ test("hosted detection survives a broken getter and rechecks late or replaced pr
     return injected;
   } });
   t.after(() => {
-    Reflect.deleteProperty(document, "querySelector");
     Reflect.deleteProperty(window, "noirwallet");
   });
 
-  await import("../hosted/production.ts?broken");
+  let view = hosted();
   await setImmediate();
   assert.ok(view.querySelector(".qr"));
   view.clickButton("Show all");
@@ -1196,7 +1178,7 @@ test("hosted detection survives a broken getter and rechecks late or replaced pr
   assert.ok(view.textContent.includes("zcash:" + invoice.address));
   for (const marker of [false, "true", 1, undefined]) {
     injected = { isNoirWallet: marker, zcash };
-    await import("../hosted/production.ts?marker=" + marker);
+    view = hosted();
     await setImmediate();
     assert.doesNotMatch(view.textContent, /Pay with NoirWallet/);
     view.clickButton("Check for NoirWallet");
@@ -1218,7 +1200,7 @@ test("hosted detection survives a broken getter and rechecks late or replaced pr
   session.clear();
   request.mock.resetCalls();
 
-  await import("../hosted/production.ts?replace");
+  view = hosted();
   await setImmediate();
   injected = { isNoirWallet: "true", zcash };
   view.clickButton("Pay with NoirWallet");
@@ -1230,18 +1212,14 @@ test("hosted detection survives a broken getter and rechecks late or replaced pr
 test("hosted handoff refuses an unmarked provider on Continue to wallet", async t => {
   const source = new FakeInvoiceSource();
   t.mock.method(HttpInvoiceSource.prototype, "get", source.get.bind(source));
-  const checkout = Object.assign(new ZenvoyCheckout(), { dataset: { nonce: sampleNonce } });
-  const view = checkout as unknown as ElementStub;
   const request = mock.fn(async ({ method }) =>
     method === "zcash_requestAccounts" ? { shielded: sampleAddress } : "unexpected send");
-  Object.assign(document, { querySelector: () => checkout });
   Object.assign(window, { noirwallet: { isNoirWallet: true, zcash: { request } } });
   t.after(() => {
-    Reflect.deleteProperty(document, "querySelector");
     Reflect.deleteProperty(window, "noirwallet");
   });
 
-  await import("../hosted/production.ts?unmarked-at-handoff");
+  const view = hosted();
   await setImmediate();
   view.clickButton("Pay with NoirWallet");
   assert.ok(view.querySelector("dialog").open);
@@ -1404,7 +1382,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
     view.clickButton("Continue to wallet");
     await setImmediate();
     const sent = request.mock.calls[1].arguments[0].params[0];
-    assert.deepEqual(Buffer.from(sent.memo, "utf8"), Buffer.from(invoice.memo, "utf8"));
+    assert.deepEqual(Buffer.from(sent.memo, "utf8"), Buffer.from(invoiceMemo(invoice.nonce), "utf8"));
     assert.deepEqual(request.mock.calls.map(call => call.arguments), [
       [{ method: "zcash_requestAccounts" }],
       [{ method: "zcash_sendTransaction", params: [
@@ -1478,23 +1456,22 @@ for (const state of ["CREATED", "UNDERPAID"] as const) {
   });
 }
 
-test("a payment under review shows its reason, ids and amount, and follows new evidence", async () => {
+test("a payment under review shows its reason and amount, and follows new evidence", async () => {
   const source = new FakeInvoiceSource("UNDER_REVIEW");
   const { view } = await mount("", source);
   const base = (await source.get(sampleNonce))!;
   assert.equal(base.state, "UNDER_REVIEW");
-  const first = "1".repeat(64), second = "2".repeat(64);
   const shown = new Set<string>();
   for (const [reason, receivedZatoshis, received, sentence] of [
     ["dropped", 0n, "0 ZEC", /payment that we saw is not on the Zcash chain/],
     ["underpaid", 4_000_000n, "0.04 ZEC", /less than the amount due/],
     ["late", 4_120_000n, "0.0412 ZEC", /reached the Zcash chain after the deadline/],
   ] as const) {
-    source.get = async () => ({ ...base, reason, receivedZatoshis, transactionIds: [first, second] });
+    source.get = async () => ({ ...base, reason, receivedZatoshis });
     poll();
     await setImmediate();
     assert.equal(view.querySelector("h1").textContent, "Payment under review");
-    for (const text of [first, second, base.memo, "support@example.com", "Do not send again"]) {
+    for (const text of [invoiceMemo(base.nonce), "support@example.com", "Do not send again"]) {
       assert.ok(view.textContent.includes(text), text);
     }
     const values = view.querySelectorAll("dd").map(node => node.textContent);
@@ -1527,7 +1504,7 @@ test("a poll withdraws payment when the clock passes the deadline before the tim
     const { view, options } = await mount("state=" + state);
     const { expiresAt } = (await options.source.get(sampleNonce))!;
     assert.ok(view.querySelector(".qr"));
-    const clock = t.mock.method(Date, "now", () => expiresAt);
+    const clock = t.mock.method(performance, "now", () => expiresAt);
     poll();
     await setImmediate();
     assert.equal(view.querySelector("h1").textContent, "Payment window closed");
@@ -1553,7 +1530,7 @@ test("a deadline that passes behind another view still withdraws payment", async
       view.clickButton("Continue to wallet");
       await setImmediate();
     }
-    const clock = t.mock.method(Date, "now", () => expiresAt);
+    const clock = t.mock.method(performance, "now", () => expiresAt);
     poll();
     await setImmediate();
     clock.mock.restore();
@@ -1585,7 +1562,7 @@ for (const first of ["poll", "wallet"]) {
     const marker = "zenvoy:pending:" + sampleNonce;
     assert.equal(session.get(marker), "1");
     // The clock has passed the cutoff but the deadline timer has not run.
-    const clock = t.mock.method(Date, "now", () => expiresAt + 1);
+    const clock = t.mock.method(performance, "now", () => expiresAt + 1);
     if (first === "poll") {
       poll();
       await setImmediate();
@@ -1604,7 +1581,7 @@ for (const first of ["poll", "wallet"]) {
 test("a new start does not inherit the closed window of the previous invoice", async t => {
   const { view, options } = await mount();
   const { expiresAt } = (await options.source.get(sampleNonce))!;
-  const clock = t.mock.method(Date, "now", () => expiresAt);
+  const clock = t.mock.method(performance, "now", () => expiresAt);
   poll();
   await setImmediate();
   assert.equal(view.querySelector(".qr"), undefined);
@@ -1617,7 +1594,7 @@ test("a new start does not inherit the closed window of the previous invoice", a
 test("a closing state with malformed details still withdraws payment", async () => {
   const created = (await new FakeInvoiceSource().get(sampleNonce))!;
   for (const [state, change] of [
-    ["UNDER_REVIEW", { transactionIds: [] }], ["UNDER_REVIEW", { reason: "other" }], ["SETTLED", { invoiceKey: "bad" }],
+    ["UNDER_REVIEW", { receivedZatoshis: -1n }], ["UNDER_REVIEW", { reason: "other" }], ["SETTLED", { payoutTx: "bad" }],
   ] as const) {
     for (const first of [true, false]) {
       const closing = { ...(await new FakeInvoiceSource(state).get(sampleNonce))!, ...change,
@@ -1651,7 +1628,7 @@ test("the views that end payment keep their warnings, support contact and eviden
   }
   const { view, options } = await mount();
   const { expiresAt } = (await options.source.get(sampleNonce))!;
-  t.mock.method(Date, "now", () => expiresAt);
+  t.mock.method(performance, "now", () => expiresAt);
   poll();
   await setImmediate();
   for (const pattern of [/Do not send to this invoice now/, support]) assert.match(view.textContent, pattern);
@@ -1690,7 +1667,7 @@ test("the deadline does not redraw an invoice that no longer asks for payment", 
   const { expiresAt } = (await options.source.get(sampleNonce))!;
   view.clickButton("Wallet help");
   const dialog = view.querySelector("dialog");
-  t.mock.method(Date, "now", () => expiresAt);
+  t.mock.method(performance, "now", () => expiresAt);
   poll();
   await setImmediate();
   assert.equal(dialog.open, true);
@@ -1728,7 +1705,7 @@ test("a click after the deadline shows the closed window at once", async t => {
   ] as const) {
     const { view, options } = await mount("state=" + state);
     const { expiresAt } = (await options.source.get(sampleNonce))!;
-    const clock = t.mock.method(Date, "now", () => expiresAt);
+    const clock = t.mock.method(performance, "now", () => expiresAt);
     view.clickButton(button);
     assert.ok(!view.querySelector(".qr"), state + " " + button);
     assert.ok(!view.querySelector("dialog"), state + " " + button);
@@ -1748,11 +1725,10 @@ function assertFrame(view: ElementStub, validated: boolean) {
   if (validated) {
     const order = frame.querySelector(".summary");
     assert.ok(order.querySelector(".amount"));
-    assert.ok(order.textContent.includes("Market report"));
     assert.ok(order.textContent.includes("api.example.com"));
   } else {
     assert.equal(frame.querySelector(".amount"), undefined);
-    assert.doesNotMatch(frame.textContent, /ZEC|tUSDT|api\.example\.com|Market report/);
+    assert.doesNotMatch(frame.textContent, /ZEC|tUSDT|api\.example\.com/);
   }
 }
 
@@ -1772,7 +1748,7 @@ test("all invoice, recovery and loading views share the frame and only show vali
 
 test("only pinned terms survive unavailable, malformed and changed reads", async () => {
   const quote = (await new FakeInvoiceSource().get(sampleNonce))!;
-  const malformed = { ...quote, state: "SETTLED" as const, invoiceKey: "bad", explorerUrl: "" };
+  const malformed = { ...quote, state: "SETTLED" as const, invoiceKey: "bad" };
   const invalid = await mount("", { async get() { return malformed; } });
   assertFrame(invalid.view, false);
   const { view, options } = await mount("", { async get() { return quote; } });
@@ -1780,7 +1756,7 @@ test("only pinned terms survive unavailable, malformed and changed reads", async
     { async get() { return null; } },
     { async get() { throw new Error("offline"); } },
     { async get() { return malformed; } },
-    { async get() { return { ...quote, merchant: "Other", amountZatoshis: 1n }; } },
+    { async get() { return { ...quote, amountZatoshis: 1n }; } },
   ]) {
     options.source = source;
     poll();
@@ -1814,7 +1790,7 @@ test("each payable state has one primary route for the device and wallet", async
         assert.match(manual.textContent, /Keep the memo exactly as it is\. Without it we cannot match your payment\./);
         assert.equal(view.querySelector(".amount").textContent, state === "UNDERPAID" ? "0.0012 ZEC" : "0.0412 ZEC");
         assert.equal(!!view.querySelector("progress"), state === "UNDERPAID");
-        assert.equal(view.textContent.split("Market report").length, 2);
+        assert.equal(view.textContent.split("api.example.com").length, 2);
         assert.doesNotMatch(view.textContent, /ZIP-321|Option 0|—/);
         view.clickButton(label);
         assert.ok(view.querySelector("dialog").open);
@@ -1858,6 +1834,7 @@ test("clock ticks in place and announces only five and one minute warnings", asy
 });
 
 test("native copy of abbreviated text also respects the full value and cutoff", async t => {
+  fakeTimers(t);
   const { view, options, encoded } = await mount();
   const invoice = (await options.source.get(sampleNonce))!;
   let now = invoice.expiresAt - 1;
@@ -1880,6 +1857,145 @@ test("native copy of abbreviated text also respects the full value and cutoff", 
   now++;
   assert.deepEqual(copy(link), []);
   assert.deepEqual(copy(address), []);
-  assert.deepEqual(copy(memo), [invoice.memo]);
+  assert.deepEqual(copy(memo), [invoiceMemo(invoice.nonce)]);
   assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+});
+
+test("unlisted shops and bad links keep the unavailable screen and ask nobody", async t => {
+  const get = t.mock.method(HttpInvoiceSource.prototype, "get", async () => null);
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ result: "none" }));
+  const encode = (text: string) => Buffer.from(text).toString("base64url");
+  const base = "#1.shop.N.";
+  const bad = [
+    "#1.other.N.Lw", "#1.constructor.N.Lw", "#1.__proto__.N.Lw", "#2.shop.N.Lw",
+    "#1.shop.N", "#1.shop.N.Lw.extra", "#1..N.Lw", "#1.shop..Lw", base,
+    base + "Lw==", base + "Lx", base + "Lw+", base + "Lw%", base + "L_8",
+    ...["//other", "relative", "/a\\b", "/x#y", "/\n", "/\u0000", "/\u007f", "/\u0085", "/" + "x".repeat(8192)]
+      .map(target => base + encode(target)),
+    ...["x".repeat(65), "x!"].map(nonce => "#1.shop." + nonce + ".Lw"),
+  ];
+  for (const hash of bad) {
+    const main = new ElementStub("main");
+    main.textContent = "Checkout unavailable";
+    startProduction(main, hash, shops);
+    assert.equal(main.textContent, "Checkout unavailable");
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(get.mock.callCount(), 0);
+  for (const size of [1, 22, 64]) {
+    const nonce = "x".repeat(size);
+    const target = size === 64 ? "/" + "a".repeat(8191) : "/café?b=2&a=1";
+    const hash = "#1.shop." + nonce + "." + encode(target);
+    assert.ok(startProduction(new ElementStub("main"), hash, shops));
+    assert.equal(get.mock.calls.at(-1)!.arguments[0], nonce);
+  }
+  await setImmediate();
+});
+
+test("a wrong wall clock cannot open or close payment and a new read updates the clock in place", async t => {
+  const invoice = (await new FakeInvoiceSource().get(sampleNonce))!;
+  let elapsed = 0;
+  const server = 1_800_000_000_000;
+  let serverTimeMs = server;
+  t.mock.method(performance, "now", () => elapsed);
+  const wall = t.mock.method(Date, "now", () => server + 1_000_000);
+  const source = { async get() {
+    return { ...invoice, arrivedAt: elapsed, expiresAt: server + 30_000, serverTimeMs };
+  } };
+  const { view } = await mount("", source);
+  assert.equal(view.querySelector(".countdown").textContent, "00:30 left");
+  view.clickButton("Pay with NoirWallet");
+  const dialog = view.querySelector("dialog");
+  elapsed = 1_000;
+  serverTimeMs += 25_000;
+  poll();
+  await setImmediate();
+  assert.equal(view.querySelector(".countdown").textContent, "00:05 left");
+  assert.equal(dialog.open, true);
+  wall.mock.mockImplementation(() => 0);
+  elapsed += 5_000;
+  poll();
+  await setImmediate();
+  assert.equal(dialog.open, false);
+  assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+  assert.equal(view.querySelector(".qr"), undefined);
+  serverTimeMs = server + 30_000;
+  assert.equal((await mount("", source)).view.querySelector(".qr"), undefined);
+  serverTimeMs = server;
+  assert.ok((await mount("", source)).view.querySelector(".qr"));
+});
+
+test("the local HTTP shop serves all shared states to the production checkout", { timeout: 10_000 }, async t => {
+  let current: State = "CREATED";
+  const { origin, calls } = await serveShop(t, () => answer(current));
+  const local = registry({ shop: { ...shop, origin } }, true);
+  const titles: Record<State, string> = {
+    CREATED: "Scan with your Zcash wallet", UNDERPAID: "Amount still due", SEEN: "Payment found",
+    CONFIRMED: "Confirmed on Zcash", UNDER_REVIEW: "Payment under review", SETTLING: "Paying the shop",
+    FAILED_PAYOUT: "Payment received, shop payout failed", SETTLED: "Payment complete",
+    PAYOUT_MISMATCH: "Payment received, payout mismatch", EXPIRED: "Invoice expired",
+  };
+  for (const state of Object.keys(sharedStates.states) as State[]) {
+    current = state;
+    const view = startProduction(new ElementStub("main"), linkHash, local)! as unknown as ElementStub;
+    while (view.querySelector("h1").textContent === "Retrieving your invoice") await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, titles[state], state);
+    assert.equal(!!view.querySelector(".pay-control"), sharedStates.states[state].payable);
+    assert.ok(view.textContent.includes(shop.name));
+    if (state === "SETTLED") {
+      assert.equal(view.querySelector("a"), undefined);
+      assert.ok(view.textContent.includes("123456.789012345678901234 tUSDT"));
+      assert.ok(view.textContent.includes(answer().invoice_key));
+    }
+  }
+  assert.equal(calls.length, Object.keys(sharedStates.states).length);
+  for (const { method, path, headers, body } of calls) {
+    assert.equal(method, "POST");
+    assert.equal(path, "/.zenvoy/v1/invoice");
+    assert.equal(headers["content-type"], "application/json");
+    assert.equal(body, JSON.stringify({ nonce: sampleNonce }));
+    assert.doesNotMatch(JSON.stringify(headers), /zenvoy-|authorization|cookie|referer|secret|api.key|[a-f0-9]{64}/i);
+  }
+});
+
+test("a shop cannot substitute the recipient, nonce or network or restore payment on the next poll", async t => {
+  let body = answer();
+  t.mock.method(globalThis, "fetch", async () => Response.json(body));
+  for (const change of [
+    { payTo: "utest1dfkshvmgz9pnclw7u5dqlqlxuucfzdjyemql97h52cn34t4phtxv7ne658hnen39wjzdg7erpnxl2dvamvxe0p9ddacq57ffjwnvtq73c2h78x354szr9spy9tn7qn9f7dqgs79c84x" },
+    { network: "zcash:mainnet" }, { extra: { memoBinding: { version: 1, nonce: "other" } } },
+  ]) {
+    Object.assign(body.challenge, change);
+    const view = hosted();
+    await setImmediate();
+    assert.equal(view.querySelector(".qr"), undefined);
+    assert.equal(view.querySelector(".pay-control"), undefined);
+    body = answer();
+    poll();
+    await setImmediate();
+    assert.equal(view.querySelector(".pay-control"), undefined);
+  }
+});
+
+test("a failed HTTP read preserves the pinned terms and a malformed review still ends payment", async t => {
+  let response = () => Response.json(answer());
+  t.mock.method(globalThis, "fetch", async () => response());
+  for (const review of [false, true]) {
+    response = () => Response.json(answer());
+    const view = hosted();
+    await setImmediate();
+    assert.ok(view.querySelector(".pay-control"));
+    response = () => review
+      ? Response.json({ ...answer("UNDER_REVIEW"), reason: "<script>" })
+      : new Response("", { status: 503 });
+    poll();
+    await setImmediate();
+    assert.equal(view.querySelector(".pay-control"), undefined);
+    assert.doesNotMatch(view.textContent, /<script>/);
+    response = () => Response.json(review ? answer() : { ...answer(), payout_amount: "1" });
+    poll();
+    await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, review ? "Payment status moved backwards" : "This invoice changed");
+    assert.equal(view.querySelector(".pay-control"), undefined);
+  }
 });

@@ -2,13 +2,13 @@ import { due, type Invoice } from "../core/invoice-source.ts";
 import { amountZec } from "../core/zip321.ts";
 import { div, el, icon } from "./elements.ts";
 
-function summary(invoice: Invoice, paying: boolean) {
+function summary(invoice: Invoice, merchant: string, paying: boolean) {
   const amount = amountZec(paying ? due(invoice) : invoice.amountZatoshis);
   const caption = paying ? invoice.state === "UNDERPAID" ? "Remaining balance" : "You pay"
     : invoice.state === "UNDER_REVIEW" ? "Amount due" : "Order total";
   const order = el("aside", "summary",
     div("product row", div("tile", icon("file", 22)),
-      div("", el("strong", "", invoice.resource), div("shop", invoice.merchant))),
+      el("strong", "", merchant)),
     div("balance", div("caption", caption),
       div("amount" + (amount.length > 9 ? " long" : ""), amount, el("small", "", " ZEC"))));
   if (paying) {
@@ -27,8 +27,8 @@ export function skeleton() {
   return bars;
 }
 
-export function frame(view: HTMLElement, invoice?: Invoice, paying = false, loading = false) {
-  const left = invoice ? summary(invoice, paying)
+export function frame(view: HTMLElement, merchant: string, invoice?: Invoice, paying = false, loading = false) {
+  const left = invoice ? summary(invoice, merchant, paying)
     : loading ? div("summary", skeleton()) : div("placeholder", icon("file", 28), "Invoice unavailable");
   return div("frame", left, el("section", "action", view, div("feedback small")));
 }

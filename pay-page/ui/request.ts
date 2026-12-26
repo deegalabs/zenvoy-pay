@@ -1,5 +1,5 @@
-import { due, type Invoice } from "../core/invoice-source.ts";
-import { amountZec } from "../core/zip321.ts";
+import { due, invoiceMemo, type Invoice } from "../core/invoice-source.ts";
+import { amountZec, decimal } from "../core/zip321.ts";
 import { button, controlIcon, disclosure, div, el, notice, p } from "./elements.ts";
 import { renderQr, type Encoder } from "./qr.ts";
 
@@ -7,6 +7,7 @@ export type Route = "mobile" | "browser";
 export type Notices = { invoice: string; review: string; receipt: string };
 export type Actions = {
   walletName: string;
+  supportContact?: string;
   detected: boolean;
   phone: boolean;
   notices?: Notices;
@@ -17,6 +18,10 @@ export type Actions = {
   canRequest: () => boolean;
   review: (route: Route) => void;
 };
+
+export function payoutText(invoice: Invoice) {
+  return decimal(invoice.payoutAmount, invoice.payoutDecimals) + " tUSDT";
+}
 
 export function expiry(invoice: Invoice) {
   const date = new Date(invoice.expiresAt);
@@ -89,7 +94,7 @@ function manual(invoice: Invoice, actions: Actions) {
     p("Keep the memo exactly as it is. Without it we cannot match your payment.", "small"),
     copyField("Amount in ZEC", amountZec(due(invoice)), { kind: "amount", canRequest }),
     copyField("Address", invoice.address, { kind: "address", canRequest, shorten: true }),
-    copyField("Memo", invoice.memo, { kind: "memo" }),
+    copyField("Memo", invoiceMemo(invoice.nonce), { kind: "memo" }),
     copyField("Payment link", href, { kind: "payment link", canRequest, shorten: true }));
   // Keep the other adapter reachable, including extensions installed after load.
   if (!detected) {
@@ -118,7 +123,6 @@ export function checkout(invoice: Invoice, actions: Actions, ...intro: Node[]) {
   });
   const pay = payControl(browser ? "Pay with " + walletName : phone ? "Open in wallet" : "Open in a wallet app",
     () => review(browser ? "browser" : "mobile"));
-  const { payout } = invoice;
   const scanTitle = "Scan with your Zcash wallet";
   return div("stack paying",
     el("h1", "", invoice.state === "UNDERPAID" ? "Amount still due" : scanFirst ? scanTitle : "Pay with Zcash"),
@@ -133,15 +137,15 @@ export function checkout(invoice: Invoice, actions: Actions, ...intro: Node[]) {
       ...(phone ? [disclosure("Pay from another device", figure)] : []),
       manual(invoice, actions),
       disclosure("Payment details",
-        field("What the shop receives", payout.amount, "payout"),
-        p(payout.assetLabel + " on " + payout.chain + ". The shop and payout amount are public.", "small"),
+        field("What the shop receives", payoutText(invoice), "payout"),
+        p("Mock token on BSC. The shop and payout amount are public.", "small"),
         p("Your address, amount and memo are shielded on Zcash. The facilitator sees each payment.", "small"),
         p("Expires " + expiry(invoice), "small"))),
     div("check small", "Already paid? ", button("Check status", actions.check, "quiet")));
 }
 
 export function reviewDialog(
-  invoice: Invoice, route: Route, notice: string | undefined,
+  invoice: Invoice, merchant: string, route: Route, notice: string | undefined,
   canRequest: () => boolean, proceed: (dialog: HTMLDialogElement) => void, cancel: () => void,
 ) {
   const title = el("h2", "", "Review payment");
@@ -156,11 +160,11 @@ export function reviewDialog(
   }, "primary");
   const controls = div("split small");
   const dialog = el("dialog", "", div("stack", title,
-    div("split", el("b", "value", amountZec(due(invoice)) + " ZEC"), el("b", "", invoice.merchant)),
+    div("split", el("b", "value", amountZec(due(invoice)) + " ZEC"), el("b", "", merchant)),
     p("Shielded Zcash", "small"),
     ...(route === "browser" ? [p("Connecting shares your wallet addresses with this page.", "small")] : []),
     copyField("Address", invoice.address, { kind: "address", canRequest, controls }),
-    copyField("Memo", invoice.memo, { kind: "memo", controls }),
+    copyField("Memo", invoiceMemo(invoice.nonce), { kind: "memo", controls }),
     disclosure("Payment details", p("Invoice expires at " + expiry(invoice), "small"), controls),
     p("Nothing is sent until you confirm in your wallet.", "small"),
     ...(notice ? [p(notice, "small")] : []),

@@ -1,11 +1,11 @@
-import { canPay, due, InvalidInvoice, paymentNetwork, validateInvoice, type Invoice } from "./invoice-source.ts";
+import { canPay, due, InvalidInvoice, invoiceMemo, paymentNetwork, validateInvoice, type Invoice } from "./invoice-source.ts";
 import { amountZec } from "./zip321.ts";
 import { WalletError, type Payment, type PayResult, type Wallet } from "../wallets/types.ts";
 
-export function preparePayment(invoice: Invoice, nonce: string, now = Date.now()): Payment {
-  validateInvoice(invoice, nonce, now);
+export function preparePayment(invoice: Invoice, nonce: string, now = performance.now()): Payment {
+  validateInvoice(invoice, nonce);
   if (!canPay(invoice, now)) throw new InvalidInvoice("Payment window closed");
-  return { address: invoice.address, amountZec: amountZec(due(invoice)), memo: invoice.memo };
+  return { address: invoice.address, amountZec: amountZec(due(invoice)), memo: invoiceMemo(nonce) };
 }
 
 export class ConnectionTimeout extends Error {}

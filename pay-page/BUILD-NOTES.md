@@ -1,18 +1,42 @@
 # Pay page build and audit fixes
 
-## Shared rules
+## Shop invoice reads
 
-This section replaces what the older rounds below say about eight states, a transition table in the page's profile and a local cutoff that closes the invoice.
+The [page rules](spec/v1.md) link to the shared protocol. The root uses the shop proxy only for a valid link and a registered shop. The shipped registry is empty. Build and serve `dist/`. The build adds `connect-src` to the early HTML policy from the same registry as the checkout. The header keeps the fixed rules and framing protection. The HTML policy keeps `default-src 'none'`. Putting that default in a second policy without a shop list would block every read.
 
-- The page imports `spec/vectors/states.json`. Tests walk every pair of states against it.
-- At the cutoff the page withdraws payment and keeps polling. Only the facilitator reports a final state.
-- UNDER_REVIEW and PAYOUT_MISMATCH have views. The first shows the reason, the transaction ids and the amount received.
-- `test/vectors.test.ts` reads the deadline, memo and invoice key vectors that the Rust and contract tests use.
-- `npm test` checks locked dependencies for MIT or Apache-2.0 licences offline. `npm run audit:deps` runs `npm audit --audit-level=high` and requires registry access.
+The size test limits the uncompressed, whitespace-minified production bundle to 100 KiB. The build prints the size of each bundle. The simulator stays in the demo bundle. The licence check runs offline. The separate `npm run audit:deps` needs registry access.
 
-## Production bundle size
+The checkout reads the shared state table. Tests walk all 100 state pairs. A Node HTTP server also sends all ten states to the production checkout in the recording DOM. The test uses loopback when available. Here the sandbox denied binding a port, so the HTTP client and server exchanged bytes through a pair of streams. Browser CORS, live shops, deployed headers, real wallets and on-chain payments remain untested in this run.
 
-The 100 KiB limit applies to the whitespace-minified `hosted/assets/production.js` before compression. With esbuild 0.28.2, the NoirWallet build measured 75,286 bytes (73.5 KiB) with `--minify-whitespace` and 106,571 bytes (104.1 KiB) without it.
+A temporary build with one HTTPS shop loaded a receipt in the recording DOM. The production build rejected a loopback HTTP shop. The development build accepted it and loaded the same receipt. In both working builds the origin in the built policy matched the one the bundle contacted. The final build restored the empty registry.
+
+### Tests with a rule removed
+
+Each of the 55 temporary edits below caused the named check to fail. Each edit was restored before the next one. Line numbers refer to this version. For a rule that forbids a value, some tests add that value instead.
+
+| File and line | Temporary change | Test that failed |
+| --- | --- | --- |
+| `core/registry.ts` 18 | Removed the development check on HTTP. | Registry origins |
+| `build.mjs` 8 | Replaced the origin from each shop with one fixed origin. | Vercel and HTML policy comparison with two distinct shop origins |
+| `core/page-address.ts` 11, 14 | Allowed three parts, then five. Removed the shop lookup check and the nonce check separately. | Unlisted shops and bad links, including empty parts |
+| `core/page-address.ts` 5, 19–21 | Allowed 8193 bytes, noncanonical base64url, invalid UTF-8 or a second slash. | Bad links keep the unavailable screen |
+| `core/invoice.ts` 52 | Changed the nonce limits to allow 0 or 65, reject 1, 22 or 64, or accept `!`. | Page address nonce boundaries |
+| `core/invoice-source.ts` 79–81 | Removed each check for nonce, network, scheme, asset or pinned address in turn. | Shop substitution and exact challenge tests |
+| `core/invoice-source.ts` 23, 38, 45, 49, 70 | Allowed unknown challenge fields, lists, repeated fields, rounded fractions or broken UTF-8. | Exact answer fields and invalid UTF-8 |
+| `core/invoice-source.ts` 64 | Converted decimal strings through Number. | Exact large amounts |
+| `ui/checkout.ts` 38–40 | Removed the amount, invoice key and payout amount comparisons separately. | Changed terms after an outage and failed HTTP read |
+| `core/invoice-source.ts` 86 | Dropped the closing state on a bad review. | Malformed review still ends payment |
+| `core/invoice.ts` 92 and `ui/checkout.ts` 192 | Used wall time, ignored elapsed time or skipped the new server sample. | Wrong wall clock and open review |
+| `ui/checkout.ts` 175 and `core/invoice.ts` 77 | Restored the old falling balance rule or rejected zero, equal or excess credit. | Balance follows each read |
+| `core/invoice.ts` 102 and `ui/status.ts` 84 | Asked for the full amount, removed the zero floor or removed the checking message. | Balance follows each read |
+| `core/invoice-source.ts` 110, 17, 31 | Removed the status or media type check, doubled the size limit or parsed only through the last brace. | 503, wrong media type, oversized stream and malformed JSON |
+| `core/invoice-source.ts` 134–135, 140 | Removed caller cancellation, timeout cancellation or credential omission. | Caller abort, timeout and recorded request options |
+| `core/invoice-source.ts` 139 | Added `Zenvoy-Mac`, `Zenvoy-Key-Id` or a dummy 64-hex key to the headers. | Both the recorded HTTP requests and the built bundles caught each addition |
+| `core/invoice-source.ts` 73 | Refused `FAILED_PAYOUT`. | Local HTTP shop covers every shared state |
+
+## Earlier checks
+
+The following reports record earlier runs. Their test counts and browser observations apply to the versions tested then.
 
 ## Round 6
 
@@ -21,16 +45,16 @@ Work began at `a1ab8df` on `zv/ui-pay-page-build`.
 | Item | Behavior and verification |
 | --- | --- |
 | 1 | The checkout stops on backward status even after missing and failed reads. Tests check the warning and absence of payment controls and QR codes. |
-| 2 | The root and `production.html` load the disabled entry. Only `demo.html` runs the simulator and its title retains the Demo label. |
+| 2 | The root and `production.html` load the production entry. Only `demo.html` runs the simulator and its title retains the Demo label. |
 | 3 | When terms change during an uncertain handoff the wallet warning remains alongside the change notice. The screen offers neither reload nor retry. |
-| 4 | The initial deadline stays fixed, local cutoff closes payment and credited zatoshis cannot decrease. Timed and interrupted polling tests cover these cases. |
+| 4 | The initial deadline stays fixed. Server time and elapsed time control payment. Credited zatoshis can decrease. Timed and interrupted polling tests cover these cases. |
 | 5 | The testnet profile limits names, contact, denomination and receipt keys. Only a canonical BSC testnet transaction URL becomes a link. |
 | 6 | Regression tests cover stale buttons, empty wallet results, partial payments, first-quote retention, address prefixes, receiver combinations, display text, referrer policy and invoice types. |
-| 7 | Boundary tests compare all three HTML policies to the configured headers and require both entry points in the build. |
+| 7 | Boundary tests check the built page policies, fixed headers and both bundles. |
 | 8 | Vercel and the pay-page pull request workflow use `npm ci`. Local npm settings disable dependency scripts and save exact versions. Tests pin TypeScript and jsQR. |
 | 9 | The README names the hosted paths and storage limits. The receipt and payout text identify BSC testnet. |
-| 10 | The [invoice profile](spec/v1.md) defines decoded fields, deadlines and receipt identifiers. Tests exercise all 64 state pairs against its transition table. |
-| 11 | A session marker keyed by nonce blocks retries after same-tab reload. Storage write failure prevents dispatch. The original quote itself lives only in memory. |
+| 10 | The [invoice profile](spec/v1.md) links to the shared state table and answer format. |
+| 11 | A session marker keyed by shop and nonce blocks retries after same-tab reload. Storage write failure prevents dispatch. The original quote itself lives only in memory. |
 | 12 | A fake clock advances through the deadline during wallet network detection while the reviewed invoice stays current. The wallet receives no payment call. |
 
 ### Local verification
@@ -47,9 +71,9 @@ These changes start at `8fb73dd` on `zv/ui-pay-page-build`. Round 6 moved the de
 | --- | --- | --- |
 | 1 | Fixed | `test/checkout.test.ts` sends stale payable states, errors and the opposite final state after both SETTLED and EXPIRED. Neither screen reopens payment. |
 | 2 | Fixed | Checkout tests change address, amounts, networks and merchant details across reads, including after outages and during wallet connection. The original QR disappears and the payer is directed to the merchant. |
-| 3 | Fixed | `test/demo.test.ts` checks fixed scenarios and query overrides. Checkout and boundary tests cover demo-only issue previews, visible labels and the wallet binding in the production bundle. The static pages omit checkout while the invoice service is unwired. |
-| 4 | Fixed | Checkout tests allow HTTPS on `testnet.bscscan.com` for BNB Smart Chain testnet and suppress other hosts, credentials, custom ports and malformed URLs while preserving the receipt. |
-| 5 | config added, deployed headers unverified | `test/boundaries.test.ts` checks `vercel.json` on all paths for the page CSP plus frame-ancestors, framing denial, no referrer, nosniff and restricted permissions. |
+| 3 | Fixed | `test/demo.test.ts` checks fixed scenarios and query overrides. Checkout and boundary tests cover demo-only issue previews, visible labels and the wallet binding in the production bundle. |
+| 4 | Fixed | The receipt builds a link on `testnet.bscscan.com` only from a valid payout hash. It also works with no hash. |
+| 5 | config added, deployed headers unverified | `test/boundaries.test.ts` checks the page policy and `vercel.json` for frame-ancestors, framing denial, no referrer, nosniff and restricted permissions. |
 | 6 | Fixed | The settlement test requires merchant evidence guidance and omits the unfinished verification command. |
 | 7 | Fixed | `test/wallets.test.ts` verifies the Zcash and BSC testnet allowlist, exact network names and blocked unknown networks for both wallet routes. |
 | 8 | Fixed | Wallet tests reject bidi controls, zero-width characters, invisible fillers and variation selectors in merchant and support fields. |
@@ -69,7 +93,7 @@ The new regression tests failed before their fixes. For existing behavior in ite
 - Real wallet detection, network reporting, prompts, cancellation and payment handoff.
 - Deployed headers and framing behavior on the live host.
 - Physical devices, camera scans and screen reader speech.
-- Live merchant invoices, support contacts and settlement evidence. The HTTP source remains a stub.
+- Live merchant invoices, support contacts and settlement evidence.
 
 ## Earlier audit context
 
@@ -83,7 +107,7 @@ The four earlier audits covered `df726aa`. The summary below includes later chan
 | 2 | The only runtime dependency is qrcode-generator 2.0.4. TypeScript 6.0.3 and esbuild 0.28.2 are pinned. The lockfile also pins jsQR 1.4.0 for tests. |
 | 3 | ZIP-321 and the injected NoirWallet adapter share a wallet contract. Hosted checkout detects `window.noirwallet` and calls its Zcash provider directly. Tests simulate provider requests. See the [binding and manual checks](../docs/spikes/2026-12-22-noirwallet-sdk.md). |
 | 4 | Only BSC testnet payouts and the approved testnet explorer are supported. |
-| 5 | The checkout polls every two seconds and covers eight states and the recovery screens. The demo simulates both wallets and the source. HTTP still throws `not wired yet`. |
+| 5 | The checkout polls every two seconds and covers all shared states and the recovery screens. The demo simulates both wallets and the source. |
 | 6 | ZIP-321 tests cover integer amounts, unpadded base64url and the 512-byte memo limit. The page checks the testnet Unified Address checksum and receiver list. The wallet validates the receiver key. |
 | 7 | The nonce and exact versioned memo are checked before connecting. A changed quote stops the handoff. |
 | 8 | Payment controls carry testnet badges and switch instructions. NoirWallet requires a testnet Orchard account. Hosted and demo ZIP-321 handoffs use the validated invoice network. Payers must verify testnet in the receiving wallet. |
@@ -123,8 +147,8 @@ IDs follow each audit's pay-page section. The code review uses numbered items an
 | A-5 | fixed | A button opens review. The URI is separate, copyable text. |
 | A-6 | fixed | Display fields have a 128-code-unit limit and reject controls and formatting characters. Mainnet chain labels are refused. The checkout enforces both testnet identifiers. |
 | A-7 | fixed | Only HTTPS transaction links on `testnet.bscscan.com` with a lowercase 32-byte hex hash are shown. |
-| A-8 | fixed | The Demo badge stays visible on `/demo.html`. The root and `/production.html` both disable payments. |
-| A-9 | fixed | Both dates are visible. Future expiry is bounded to 2,147,483,647 ms. Local cutoff uses the browser clock and server state is rechecked before handoff. |
+| A-8 | fixed | The Demo badge stays visible on `/demo.html`. Only a listed shop and valid root link can start checkout. |
+| A-9 | fixed | Both dates are visible. Future expiry is bounded to 2,147,483,647 ms. The timer uses the server sample and elapsed time. The checkout checks server state before handoff. |
 | A-10 | fixed | ZIP-321 checks length, alphabet, Bech32m checksum, padding and ordered receiver types, including a 43-byte Orchard receiver. |
 
 ### Code review
@@ -138,7 +162,7 @@ IDs follow each audit's pay-page section. The code review uses numbered items an
 | 5 | fixed | Only supported testnet Unified Addresses containing Orchard pass. Tests reject Sapling-only and transparent recipients. |
 | 6 | fixed | The 512-byte bound already precedes the byte spread. Boundary tests cover 512 and 513 bytes. |
 | 7 | fixed | The brief table and verification section identify completed and outstanding work. |
-| 8 | fixed | The README explicitly identifies the demo entry point and the missing production wiring. |
+| 8 | fixed | The README explicitly identifies the demo entry point and the shop registry and production link. |
 | 9 | fixed | The wording and system-font checks already passed. |
 | 10 | fixed | Exact pins remain tested. The stated tool versions and upstream encoder ran locally. The clean install used the public registry lockfile. |
 

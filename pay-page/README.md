@@ -1,6 +1,6 @@
-# zenvoy-pay checkout demo
+# ZenvoyPay checkout and demo
 
-The root page and `/production.html` show **Payments unavailable**. Both load `assets/production.js` and ignore query parameters. The HTTP invoice source is still unwired. The [NoirWallet provider binding](../docs/spikes/2026-12-22-noirwallet-sdk.md) is tested with simulated requests only.
+The checkout reads testnet invoices from the shop's proxy. The shipped [shop registry](core/registry.ts) is empty. Until a shop is added, every production link shows **Checkout unavailable** and makes no invoice request. The [NoirWallet provider binding](../docs/spikes/2026-12-22-noirwallet-sdk.md) has been tested with simulated requests only.
 
 Only [the local demo](http://127.0.0.1:8080/demo.html) simulates checkout. It uses a public test address, fictional invoices and fake wallets. **Continue to wallet** advances the simulation without opening a wallet or broadcasting a transaction. **Do not pay the QR code or use the receipt as evidence.** The explorer link has no corresponding payout.
 
@@ -14,28 +14,36 @@ npm test
 npm run check
 npm run build
 npm run test:qr
-python3 -m http.server 8080 --bind 127.0.0.1 --directory hosted
+python3 -m http.server 8080 --bind 127.0.0.1 --directory dist
 ```
 
 `npm test` checks dependency licences offline. With registry access, run `npm run audit:deps` to check for vulnerabilities. High and critical findings fail the audit.
 
-The build writes `assets/main.js` for `hosted/demo.html` and `assets/production.js` for both disabled entry pages. Only named demo scenarios affect the simulation. Query parameters cannot override the recipient, nonce, amount, network or explorer.
+The build writes the static site to `dist/`. Only `demo.html` loads `assets/main.js`. The root and `production.html` load `assets/production.js`. Only named demo scenarios affect the simulation. Query parameters cannot override the recipient, nonce, amount, network or explorer.
 
 - Open `/demo.html?state=UNDERPAID` for the balance or `/demo.html?state=SETTLED` for the sample receipt. Other invoice states are `CREATED`, `SEEN`, `CONFIRMED`, `UNDER_REVIEW`, `SETTLING`, `FAILED_PAYOUT`, `PAYOUT_MISMATCH` and `EXPIRED`.
 - Preview recovery with `/demo.html?state=LOADING`, replacing the state with `EMPTY`, `INVALID`, `INVALID_MEMO`, `OFFLINE`, `CLOSED`, `CHANGED`, `REGRESSED`, `PENDING`, `OPENED`, `UNKNOWN`, `DECLINED`, `MISSING_WALLET`, `WRONG_NETWORK` or `NO_HANDLER`.
 - Try `/demo.html?wallet=mainnet` or `?wallet=missing` for the browser wallet, `?wallet=no-handler` for **Open in wallet** or **Open in a wallet app**, or `?wallet=declined` or `?wallet=unknown` for either route.
 
+## Connect a shop
+
+Add a public entry to `shops` in [core/registry.ts](core/registry.ts). Use the shop ID as the key and set `origin`, `name`, the pinned testnet `address` and optionally `supportContact`. Rebuild the site. For a local HTTP proxy on `localhost` or `127.0.0.1`, run `npm run build -- --development`. Keep all signing keys at the proxy. Configure the proxy to allow the pay page's origin.
+
+Open `/#1.<merchant-id>.<nonce>.<base64url(target)>` on the pay page host. The [v1 page rules](spec/v1.md) describe the link. Keep its contents out of paths, queries and logs. Only the nonce goes to the shop, in the POST body. This version validates the return target and leaves navigation to the payer.
+
 ## Invoice and retry rules
 
-The [v1 invoice profile](spec/v1.md) defines the decoded fields. The invoice states and their order belong to section 3 of the [facilitator spec](../spec/v1.md#3-invoice-states): the page imports `spec/vectors/states.json`. The checkout pins the first valid terms in memory. Backward status, a smaller credited amount or changed terms stop payment. At the local deadline the page stops asking for payment and keeps following the invoice, because the facilitator can still accept a payment that is on its way. Both wallet adapters must report testnet before dispatch. A protocol handler without a network check stays blocked.
+The first valid read pins the terms in memory. A changed quote or a state that cannot follow the previous state stops payment. A partial balance follows each read. When enough has been received the page asks the payer to wait. The timer uses the server's remaining time and a monotonic clock. At zero, the checkout stops asking for payment and keeps reading. The shop alone decides access.
 
-Before contacting a wallet the checkout records a nonce marker in tab session storage. A reload with that marker blocks another payment even if the source offers a payable balance. Check wallet history and contact the merchant when uncertain. The marker stores no address or amount. It does not coordinate separate tabs or survive clearing session data. If storage is unavailable the checkout fails closed. The demo reuses a single nonce, so use a fresh browser session for independent simulations.
+Before contacting a wallet the checkout records a shop and nonce marker in tab session storage. A reload with that marker blocks another payment even if the shop reports a balance. Check wallet history and contact the shop when uncertain. The marker stores no address or amount. It does not coordinate separate tabs or survive clearing session data. If storage is unavailable the checkout blocks payment. The demo resets only its own marker.
+
+NoirWallet must report a testnet Orchard account. A ZIP-321 link carries the validated testnet address. The page cannot see which network an external app uses. Check testnet in that app before paying.
 
 ## Hosting requirements
 
-Use `pay-page/` as the Vercel project root and keep the files outside it available to the build (**Include source files outside of the Root Directory in the Build Step**), because the bundle includes `../spec/vectors/states.json`. The install runs `npm ci` with dependency scripts disabled. The output directory is `hosted/`, which includes the labelled preview at `/demo.html`. Restrict preview access and exclude the demo and its bundle before enabling live payments.
+Use `pay-page/` as the Vercel project root and keep the files outside it available to the build (**Include source files outside of the Root Directory in the Build Step**), because the bundle includes `../spec/vectors/states.json`. The install runs `npm ci` with dependency scripts disabled. The output directory is `dist/`, which includes the labelled preview at `/demo.html`. Restrict preview access and exclude the demo and its bundle before enabling live payments.
 
-`vercel.json` sets the content security policy, framing denial, no referrer, MIME sniffing protection and a restrictive permissions policy on all paths. Verify deployed responses before release. The local Python server supplies no framing headers.
+The build writes the full page policy into each HTML file before any assets load. The checkout allows connections only to registry origins. The demo allows none. `vercel.json` adds framing denial, fixed script, style, image, base, form and object rules, no referrer, MIME sniffing protection and restricted permissions. A second default or connection rule in the header would also apply to shop reads. Verify deployed responses before release. The local Python server supplies no framing headers.
 
 ## Folders
 

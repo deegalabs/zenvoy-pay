@@ -1,3 +1,4 @@
 node_modules/
 .check/
 hosted/assets/
+dist/

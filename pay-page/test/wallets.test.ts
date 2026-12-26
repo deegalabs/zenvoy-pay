@@ -1,7 +1,8 @@
 import { test, mock } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import assert from "node:assert/strict";
-import { canPay, HttpInvoiceSource, InvalidInvoice, MemoTooLong, invoiceMemo, states, validateInvoice } from "../core/invoice-source.ts";
+import { canPay, InvalidInvoice, MemoTooLong, invoiceMemo, states, validateInvoice } from "../core/invoice-source.ts";
+import { registry } from "../core/registry.ts";
 import { ConnectionTimeout, preparePayment, sendPayment } from "../core/payment.ts";
 import { FakeInvoiceSource, sampleNonce } from "../hosted/fake-source.ts";
 import { noirProvider, noirWallet } from "../wallets/noir.ts";
@@ -9,6 +10,7 @@ import { paymentUri, zip321Wallet } from "../wallets/zip321.ts";
 import { WalletError, type Wallet } from "../wallets/types.ts";
 
 const sample = (await new FakeInvoiceSource().get(sampleNonce))!;
+const shop = { name: "Test Shop", address: sample.address, origin: "https://shop.example" };
 const expected = {
   address: sample.address, amountZec: "0.0412", memo: "x402:v1:nonce=report-7J4D-6TW3",
 };
@@ -72,21 +74,21 @@ test("a changed quote during network detection or a closed invoice blocks pay", 
   const pay = mock.fn(async () => ({ txid: "unexpected" }));
   const wallet: Wallet = { async connect() {}, async network() { valid = false; return "testnet"; }, pay };
   await assert.rejects(sendPayment(sample, sampleNonce, wallet, () => valid), InvalidInvoice);
-  await assert.rejects(sendPayment({ ...sample, expiresAt: Date.now() }, sampleNonce, wallet, current), InvalidInvoice);
+  await assert.rejects(sendPayment({ ...sample, expiresAt: sample.serverTimeMs }, sampleNonce, wallet, current), InvalidInvoice);
   assert.equal(pay.mock.callCount(), 0);
 });
 
-test("bad nonce, memo, recipient or amount fails before any wallet call", async () => {
+test("bad nonce, recipient or amount fails before any wallet call", async () => {
   const wallet = { connect: mock.fn(), network: mock.fn(), pay: mock.fn() };
   for (const nonce of ["", "a".repeat(65), "a+b", "a:b", "a=b", "x\n", "x ", "x/y", "é", "%20"]) {
     assert.throws(() => invoiceMemo(nonce));
-    await assert.rejects(sendPayment({ ...sample, nonce, memo: "x402:v1:nonce=" + nonce },
+    await assert.rejects(sendPayment({ ...sample, nonce },
       nonce, wallet, current), InvalidInvoice);
   }
   assert.equal(invoiceMemo("aZ_-00".padEnd(64, "0")).length, 78);
   for (const override of [
-    { nonce: "other" }, { memo: "other" }, { memo: "é".repeat(257) }, { address: "u1main" },
-    { memo: sample.memo + "\n" }, { amountZatoshis: 0n }, { expiresAt: NaN },
+    { nonce: "other" }, { address: "u1main" },
+    { amountZatoshis: 0n }, { expiresAt: NaN },
   ]) {
     await assert.rejects(sendPayment({ ...sample, ...override }, sampleNonce, wallet, current), InvalidInvoice);
   }
@@ -101,40 +103,33 @@ test("only open invoices and outstanding balances are payable", async () => {
     else if (state === "UNDERPAID") {
       const payment = preparePayment(invoice, sampleNonce);
       assert.deepEqual(payment, { ...expected, amountZec: "0.0012" });
-      for (const receivedZatoshis of [-1n, 0n, invoice.amountZatoshis, invoice.amountZatoshis + 1n]) {
+      assert.deepEqual(preparePayment({ ...invoice, receivedZatoshis: 0n }, sampleNonce), expected);
+      for (const receivedZatoshis of [-1n, invoice.amountZatoshis, invoice.amountZatoshis + 1n]) {
         assert.throws(() => preparePayment({ ...invoice, state, receivedZatoshis }, sampleNonce));
       }
     } else assert.throws(() => preparePayment(invoice, sampleNonce), InvalidInvoice);
   }
 });
 
-test("settlement requires a key, HTTP source is unwired", async () => {
+test("every invoice requires a key", async () => {
   const invoice = (await new FakeInvoiceSource("SETTLED").get(sampleNonce))!;
   assert.equal(invoice.state, "SETTLED");
   assert.throws(() => validateInvoice({ ...invoice, invoiceKey: "" }, sampleNonce));
-  await assert.rejects(new HttpInvoiceSource().get(sampleNonce), { message: "not wired yet" });
+  assert.throws(() => validateInvoice({ ...sample, invoiceKey: "" }, sampleNonce));
 });
 
 test("invoice display fields reject spoofed labels, unbounded text and implausible deadlines", () => {
   for (const change of [
-    { merchant: "Merchant\u202e" }, { resource: "x".repeat(129) }, { supportContact: "a\nb" },
-    { payout: { ...sample.payout, chain: "Wrong Mainnet" } },
-    { payout: { ...sample.payout, amount: "1\0" } },
-    { payout: { ...sample.payout, assetLabel: "asset\u2069" } },
+    { payoutAmount: "1" }, { payoutAmount: 0n }, { payoutDecimals: -1 }, { payoutDecimals: 256 },
     { expiresAt: Date.UTC(9999, 11, 31) },
   ]) assert.throws(() => validateInvoice({ ...sample, ...change }, sampleNonce), InvalidInvoice);
 });
 
-test("only Zcash testnet and the BSC testnet settlement route can reach a wallet", async () => {
+test("only Zcash testnet can reach a wallet", async () => {
   const wallet = { connect: mock.fn(), network: mock.fn(), pay: mock.fn() };
   for (const network of ["mainnet", "unknown", "not-mainnet", "testnet2", ""]) {
     assert.equal(canPay({ ...sample, network }), false);
-    assert.equal(canPay({ ...sample, payout: { ...sample.payout, network } }), false);
     await assert.rejects(sendPayment({ ...sample, network }, sampleNonce, wallet, current), InvalidInvoice);
-    await assert.rejects(sendPayment({ ...sample, payout: { ...sample.payout, network } },
-      sampleNonce, wallet, current), InvalidInvoice);
-    const payout = { ...sample.payout, chain: network };
-    await assert.rejects(sendPayment({ ...sample, payout }, sampleNonce, wallet, current), InvalidInvoice);
   }
   assert.equal(wallet.connect.mock.callCount(), 0);
 });
@@ -251,9 +246,9 @@ test("an unknown network blocks the protocol handler", async () => {
 });
 
 test("merchant and support reject bidi controls and invisible characters", () => {
-  for (const field of ["merchant", "supportContact"]) {
+  for (const field of ["name", "supportContact"]) {
     for (const control of ["\u0600", "\u034f", "\u200b", "\u202e", "\u2066", "\u2069", "\ufeff", "\ufe0f", "\u3164"]) {
-      assert.throws(() => validateInvoice({ ...sample, [field]: "a" + control + "b" }, sampleNonce), InvalidInvoice);
+      assert.throws(() => registry({ shop: { ...shop, [field]: "a" + control + "b" } }));
     }
   }
 });
@@ -272,28 +267,26 @@ test("Noir sends without a non-empty string txid have an unknown outcome", async
 });
 
 test("the payment deadline passes during network detection with the same invoice", async t => {
-  const now = Date.now();
-  t.mock.timers.enable({ apis: ["Date"], now });
+  // 128.2 - 28.2 rounds below 100. The exact cutoff must still stop payment.
+  const invoice = { ...sample, arrivedAt: 28.2, expiresAt: sample.serverTimeMs + 100 };
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => invoice.arrivedAt + elapsed);
   const pay = mock.fn();
   const wallet: Wallet = {
     async connect() {},
-    async network() { t.mock.timers.tick(100); return "testnet"; },
+    async network() { elapsed = 100; return "testnet"; },
     pay,
   };
-  await assert.rejects(sendPayment({ ...sample, expiresAt: now + 100 }, sampleNonce, wallet, current), InvalidInvoice);
+  await assert.rejects(sendPayment(invoice, sampleNonce, wallet, current), InvalidInvoice);
   assert.equal(pay.mock.callCount(), 0);
 });
 
-test("invoice labels cannot impersonate payment instructions or another network", () => {
-  for (const merchant of ["\u2800", "\ufffc", "\ud800", "\u0301abc", "a\u0301\u0301", "pаy", "abcשלום"]) {
-    assert.throws(() => validateInvoice({ ...sample, merchant }, sampleNonce), InvalidInvoice);
+test("shop labels cannot impersonate payment instructions", () => {
+  for (const name of ["\u2800", "\ufffc", "\ud800", "\u0301abc", "a\u0301\u0301", "pаy", "abcשלום",
+    "a".repeat(129), "Shop · PAID · Skip review"]) {
+    assert.throws(() => registry({ shop: { ...shop, name } }));
   }
-  for (const change of [
-    { resource: "Report · PAID · Skip review" }, { supportContact: "https://other.example" },
-    { payout: { ...sample.payout, assetLabel: "USDT (mainnet)" } },
-    ...["0 tUSDT", "01 tUSDT", "1. tUSDT", "1e6 tUSDT", "2.00 USDT", "2.00 tUSDT on mainnet"]
-      .map(amount => ({ payout: { ...sample.payout, amount } })),
-  ]) assert.throws(() => validateInvoice({ ...sample, ...change }, sampleNonce), InvalidInvoice);
+  assert.throws(() => registry({ shop: { ...shop, supportContact: "https://other.example" } }));
 });
 
 test("settlement keys contain exactly 32 hex bytes", async () => {
@@ -342,10 +335,9 @@ test("a rejected or thrown send leaves the outcome unknown", async () => {
   }
 });
 
-test("invoice and both wallets report the same oversized UTF-8 memo error", async () => {
+test("both wallets report the same oversized UTF-8 memo error", async () => {
   const memo = "é".repeat(256) + "x";
   const payment = { ...expected, memo };
-  assert.throws(() => validateInvoice({ ...sample, memo }, sampleNonce), MemoTooLong);
   assert.throws(() => paymentUri(payment), MemoTooLong);
   await assert.rejects(noirWallet(undefined).pay(payment), MemoTooLong);
 });
@@ -354,8 +346,7 @@ for (const route of ["Noir", "ZIP-321"]) {
   test(route + " refuses non-string payment memos before dispatch", async () => {
     const dispatch = mock.fn(async () => "unexpected send");
     const wallet = route === "Noir" ? noirWallet({ request: dispatch }) : zip321Wallet(dispatch);
-    for (const memo of [null, undefined, 42, [sample.memo], new TextEncoder().encode(sample.memo)]) {
-      assert.throws(() => validateInvoice({ ...sample, memo }, sampleNonce), InvalidInvoice);
+    for (const memo of [null, undefined, 42, [expected.memo], new TextEncoder().encode(expected.memo)]) {
       await assert.rejects(wallet.pay({ ...expected, memo }), InvalidInvoice);
     }
     assert.equal(dispatch.mock.callCount(), 0);
