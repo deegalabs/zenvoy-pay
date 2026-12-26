@@ -640,6 +640,8 @@ fn the_command_prints_no_key_and_no_url_wherever_they_are_given() {
     let secret = key_text(HOSTED);
     for before in [
         vec![],
+        vec![some("help")],
+        vec![some("help"), some("check")],
         vec![some("check")],
         vec![some("restored")],
         vec![some("restored"), some("--data-dir"), data.clone().into()],
