@@ -37,7 +37,8 @@ CREATE TABLE used_key (
     merchant_id INTEGER NOT NULL REFERENCES merchant (id),
     -- `accepted.resets` at the first call that was accepted under the key.
     resets INTEGER NOT NULL CHECK (resets >= 0)
-) STRICT;
+-- So the fingerprint is all that a row can be replaced by, and the triggers below look at it.
+) STRICT, WITHOUT ROWID;
 
 CREATE TRIGGER used_key_never_changes
 BEFORE UPDATE ON used_key

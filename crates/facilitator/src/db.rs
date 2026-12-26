@@ -728,6 +728,8 @@ mod tests {
         };
         let before = used();
         let replace = insert.replace("INSERT", "INSERT OR REPLACE");
+        let by_row = "INSERT OR REPLACE INTO used_key (rowid, fingerprint, merchant_id, resets) \
+            VALUES (1, randomblob(32), 1, 7)";
         for recursive in [true, false] {
             let set = db
                 .conn()
@@ -736,6 +738,8 @@ mod tests {
             for (sql, why) in [
                 (format!("{insert} (zeroblob(32), 1, 0)"), "written once"),
                 (format!("{replace} (zeroblob(32), 2, 1)"), "written once"),
+                // The key is all that a row can be found or replaced by.
+                (by_row.to_owned(), "no column named rowid"),
                 ("UPDATE used_key SET resets = 1".to_owned(), "never changes"),
                 (
                     "UPDATE used_key SET fingerprint = randomblob(32)".to_owned(),
