@@ -83,6 +83,12 @@ impl ViewingKey {
         })
     }
 
+    /// Whether both are the same key. Neither text is given to the caller.
+    pub fn is(&self, other: &Self) -> bool {
+        let texts = [&self.0, &other.0].map(|key| key.encode(&TEST_NETWORK));
+        matches!(texts, [Ok(one), Ok(two)] if one == two)
+    }
+
     pub(crate) fn inner(&self) -> &UnifiedFullViewingKey {
         &self.0
     }
