@@ -1,7 +1,8 @@
 # zcash-watch
 
 Reads Zcash testnet payments with viewing keys only. No seed and no key that spends is read, held or derived
-here. It is a library: the watcher of `facilitator` calls it, and no command runs that yet.
+here. The watcher in `facilitator` calls this library. Commands to restart the watcher, set a birthday
+or scan again are not built yet.
 
 ## The parts
 
@@ -18,8 +19,9 @@ here. It is a library: the watcher of `facilitator` calls it, and no command run
 
 The wallet database holds the viewing keys in clear text. A viewing key shows every payment of its account.
 
-- The wallet file is created with mode 0600. It, and what the database library leaves beside it, are refused when
-  anyone but the owner can read them.
+- `Wallet::open` creates `wallet.sqlite` with mode 0600. Keep it and its companion files at that mode,
+  for the service user only. Exclude them from backups that others can read. The wallet refuses files
+  that other users can read.
 - A file that is not the wallet of this service is refused, and so is a write-ahead log without its wallet. A journal
   without its wallet (`wallet.sqlite-journal`) is not: a new wallet is made and the journal is removed.
 - A viewing key file holds the key as text, with or without one line feed after it, and nothing else. It has
@@ -28,10 +30,17 @@ The wallet database holds the viewing keys in clear text. A viewing key shows ev
 
 ## Restart
 
-The wallet keeps what it scanned. After a restart, `Wallet::open` opens the same file and `sync_step` goes on
-from the height stored there. The blocks of a step are stored together or not at all, and so is a rewind, so a
-stop at any point leaves a height to go on from: a stop between the search for the common block and the rewind
-changes nothing, and the next step searches again. `sync_step` takes the wallet and hands it back. When its
+1. Wait for the previous watcher to stop. Keep `wallet.sqlite` and `invoices.sqlite` in the same data directory.
+2. Reopen the wallet with `Wallet::open`. Pass it to `WalletSync::new` with the same directory and block source.
+3. Call `facilitator::sync::turn` with the existing invoice database, again and again: one call runs for a limited
+   time, and nothing repeats it. The scan resumes from the saved height.
+
+### What survives a stop
+
+The blocks of a step are stored together or not at all, and so is a rewind, so a stop at any point leaves a height to
+go on from. A stop between the search for the common block and the rewind changes nothing, and the next step searches
+again.
+`sync_step` takes the wallet and hands it back. When its
 thread ends in a panic, or the caller drops the step before its end, there is no wallet to hand back: open it
 again. A dropped step may still be writing in its thread, so a caller that may stop waiting runs the step in a task
 of its own and awaits the handle of that task before it opens the wallet. The caller keeps its own cursor for
@@ -106,13 +115,19 @@ questions. The client bounds the time of each; a limit for the whole step is the
 
 ## The birthday of an account
 
-An account is imported once, with the height it is scanned from. Payments mined below that height are never
-found. Choose the height of a block before the first address of the account was given to anyone: a lower
-height only costs scan time, a higher one loses payments. `Lightwalletd::birthday` asks the server for the
-state of the chain at the end of the block before that height, and takes only a state of the test network at
-that block whose trees can be read. What the state holds is the word of that server: a state with empty trees
-is taken here, and the first state and the first block of the sync then have to agree with its sizes. An account that
-is in the wallet cannot be imported again, and neither can its key under another number.
+1. Choose a block before anyone received the account's first address and no later than its first invoice.
+   The birthday is the first height scanned. The scan misses payments mined below it.
+   A lower height only costs scan time.
+2. Pass that height to `Lightwalletd::birthday`. Give the result to `Wallet::import` with the account
+   number and its viewing key.
+
+### What the wallet checks
+
+`Lightwalletd::birthday` asks the server for the chain state at the end of the block before the birthday.
+It checks the network, the height and whether it can read the trees. It trusts the server for their contents
+and accepts empty trees. The first state and the first block of the scan must then agree with the
+sizes of those trees.
+The wallet refuses a second import of the same account or its key under another number.
 
 `Wallet::import` compares that state with what the wallet has, and refuses a difference with the wallet as it was:
 another hash (`HashDifference`) or other note trees (`NoteTree`) than the block the wallet holds before the
@@ -120,10 +135,14 @@ birthday, and other note tree sizes than another account of the same birthday wa
 
 ## Scanning again
 
-There is no call that scans a wallet again. To scan from the start, stop the process, move `wallet.sqlite` and
-the file a stopped write can leave beside it (`wallet.sqlite-journal`) out of the data directory together, then
-open the wallet, import each account with its birthday and scan. Keep the old files until the new wallet has
-reached the tip.
+1. Stop the process. Move `wallet.sqlite`, together with any `wallet.sqlite-journal`, `wallet.sqlite-wal` and
+   `wallet.sqlite-shm` files, out of the data directory to a place that only the service user can read. Leave
+   `invoices.sqlite` in place.
+2. Create a fresh wallet with `Wallet::open`. [Import each account](#the-birthday-of-an-account) that a merchant in
+   `invoices.sqlite` is paid in, with its original number and viewing key. Its birthday must not be above the height
+   at which its oldest open invoice was issued. Choose an earlier birthday if the old one missed payments.
+3. Run `facilitator::sync::turn` repeatedly until the wallet reaches the tip. Until the scan passes their payments
+   again, `CONFIRMED` invoices can go back to `SEEN`. Keep the old files until then.
 
 ## Limits
 
