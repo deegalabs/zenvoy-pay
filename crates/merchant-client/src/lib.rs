@@ -47,7 +47,7 @@ pub enum Error {
     #[error("the key is not 64 lower-case hexadecimal characters, or all of them are 0")]
     KeyText,
     #[error(
-        "the key id is not 1 to 64 of lower-case letters, digits and '-', not starting with '-'"
+        "the key id is not 1 to 64 of lower-case letters, digits and '-', or starts with '-', or is 64 hexadecimal digits"
     )]
     KeyId,
 }
