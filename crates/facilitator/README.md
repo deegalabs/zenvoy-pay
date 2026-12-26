@@ -44,6 +44,40 @@ that has already followed one: restore `wallet.sqlite` from its backup then.
 
 `wallet.sqlite` holds the viewing keys, so keep its backups as private as the keys.
 
+## Registering a shop
+
+The two accounts must be in the wallet. Make the directory of the API keys once, with mode 0700 and outside the data
+directory. Then, as the user of the service and with the service stopped:
+
+```
+facilitator merchant register --data-dir <PATH> --merchant-keys-dir <PATH> --key-id <NAME> --payee <ADDRESS> \
+  --open-cap <NUMBER> --daily-count-cap <NUMBER> --daily-value-cap-zat <ZATOSHIS>
+```
+
+`--key-id` is the public name of the shop. `--payee` is the BSC address the shop is paid at, as its wallet shows it: an
+address with a capital or small letter changed is refused. `facilitator merchant register --help` explains the limits.
+
+The command gives the shop a new Zcash address and a new API key. It prints the key id, the Zcash address, the path of
+the key file and the payout address, and never the key. It warns when another shop has the same payout address.
+
+1. Write down the key id, the Zcash address, the payout address and the limits, apart from this machine, from the first
+   shop on. After a restore, only this record brings the address of a shop back.
+2. Take the key file to the shop over an encrypted channel, straight into the standard input of `merchant init`. Whoever
+   has the key can make invoices as the shop. The service keeps its own copy of the file.
+3. The owner of the payout contract registers the payout address there, with the owner key and never on this machine:
+   [`contracts/README.md`](../../contracts/README.md#deploy-and-register). They take the address from the shop itself.
+   The one that the command prints is only to compare: when the two differ, do not register it.
+4. Start the service. It reads the keys at its start.
+
+To give a shop another key, also when the old one may be known to others, stop the service, run this, take the new file
+to the shop and start the service:
+
+```
+facilitator merchant new-key --data-dir <PATH> --merchant-keys-dir <PATH> --key-id <NAME>
+```
+
+The old key is refused from that start on. The address of the shop stays.
+
 ## After a restore
 
 After any restore of the database file `invoices.sqlite`, whatever the age of the backup, run this before the service
@@ -136,9 +170,12 @@ Restore in this order, as the user of the service:
 3. Copy the backup in, with its `-wal` file when it has one.
 4. Run the command. It refuses to run while the service holds the directory, and when there is no database in the
    directory. The directory must have mode 0700, and the database must not be writable by other users.
-5. Register the merchants again that the restore lost, each with the same account and address as before. See the next
-   section. No command registers a merchant yet.
-6. If the clock had run ahead before the restore, also change the key of every merchant, as the clock recovery in
+5. Register the merchants again that the restore lost, from your record: `facilitator merchant register` as for a new
+   shop, with `--address` and the Zcash address the shop had. The command gives each a new key, which replaces the file
+   that is still there: take it to the shop. Without `--address` the shop would get another address, and payments to
+   the old one would not be found.
+6. If the clock had run ahead before the restore, also change the key of every other merchant with
+   `facilitator merchant new-key`, as the clock recovery in
    [`crates/README.md`](../README.md) says.
 7. Start the service.
 

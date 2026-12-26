@@ -25,6 +25,10 @@ use rand::rngs::SysRng;
 use rand::{TryCryptoRng, TryRng};
 use rusqlite::Connection;
 
+mod world;
+
+use world::{EveryAccount, Said};
+
 const CONTRACT: &str = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 const LATER_CONTRACT: &str = "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a";
 const PAYEE: &str = "0x00000000000000000000000000000000000A11cE";
@@ -60,8 +64,6 @@ fn new_merchant(n: u32) -> NewMerchant {
         key_id: format!("shop-{n}"),
         account: n,
         diversifier_index: 0,
-        address: format!("utest1shop{n}"),
-        receiver: [n as u8; 43],
         payee: PAYEE.to_owned(),
         open_cap: 10,
         daily_count_cap: 100,
@@ -84,7 +86,7 @@ fn shop() -> Shop {
 }
 
 fn register(db: &Db, new: &NewMerchant) -> Result<MerchantId, MerchantError> {
-    merchant::register::<FakeSettlement>(db, &TESTNET, new, AT.now_ms)
+    merchant::register::<FakeSettlement>(db, &TESTNET, &EveryAccount, new, AT.now_ms)
 }
 
 impl Shop {
@@ -252,7 +254,7 @@ fn an_issued_invoice_is_recovered_from_its_nonce() {
     assert_eq!(found, issued);
     assert_eq!(found.request_digest, [7; 32]);
     assert_eq!(found.amount_zat, 12_345_678);
-    assert_eq!(found.address, "utest1shop1");
+    assert_eq!(found.address, world::address(1, 0));
     assert_eq!(found.network, TESTNET.zcash.caip2);
     assert_eq!(found.merchant, shop.merchant);
     assert_eq!(found.issued_height, AT.height);
@@ -484,8 +486,8 @@ fn a_merchant_is_registered_once_and_read_back() {
     let asked = new_merchant(1);
     assert_eq!(stored.key_id, asked.key_id);
     assert_eq!((stored.account, stored.diversifier_index), (1, 0));
-    assert_eq!(stored.address, asked.address);
-    assert_eq!(stored.receiver, asked.receiver);
+    assert_eq!(stored.address, world::address(1, 0));
+    assert_eq!(stored.receiver, world::receiver(1, 0));
     assert_eq!(stored.payee, PAYEE);
     assert_eq!(stored.open_cap, 10);
     assert_eq!(stored.daily_count_cap, 100);
@@ -496,15 +498,10 @@ fn a_merchant_is_registered_once_and_read_back() {
         None
     );
 
-    // Two merchants never share a key id, an address, a receiver or a position in the wallet.
+    // Two merchants never share a key id or a position in the wallet, which is an address.
     let second = new_merchant(2);
     type Change = fn(&mut NewMerchant);
-    let shared: [Change; 4] = [
-        |m| m.key_id = "shop-1".to_owned(),
-        |m| m.address = "utest1shop1".to_owned(),
-        |m| m.receiver = [1; 43],
-        |m| m.account = 1,
-    ];
+    let shared: [Change; 2] = [|m| m.key_id = "shop-1".to_owned(), |m| m.account = 1];
     for share in shared {
         let mut taken = second.clone();
         share(&mut taken);
@@ -519,22 +516,19 @@ fn a_merchant_is_registered_once_and_read_back() {
     sibling.diversifier_index = 1;
     assert!(register(&shop.db, &sibling).is_ok());
 
-    // The longest key id, and a payee in another spelling: it is stored as the payout side writes it.
+    // The longest key id.
     let mut third = new_merchant(3);
     third.key_id = "k".repeat(64);
-    third.payee = PAYEE.to_lowercase();
-    assert_ne!(third.payee, PAYEE);
     let third = register(&shop.db, &third).unwrap();
     let stored = merchant::by_id(&shop.db, third).unwrap().unwrap();
     assert_eq!(stored.key_id.len(), 64);
-    assert_eq!(stored.payee, PAYEE);
 }
 
 #[test]
 fn a_merchant_with_a_wrong_field_is_refused() {
     let shop = shop();
     type Change = fn(&mut NewMerchant);
-    let key_ids: [Change; 7] = [
+    let key_ids: [Change; 8] = [
         |m| m.key_id = String::new(),
         |m| m.key_id = "a".repeat(65),
         |m| m.key_id = "-shop".to_owned(),
@@ -542,6 +536,7 @@ fn a_merchant_with_a_wrong_field_is_refused() {
         |m| m.key_id = "../shop".to_owned(),
         |m| m.key_id = "Shop".to_owned(),
         |m| m.key_id = "shop.key".to_owned(),
+        |m| m.key_id = "0a".repeat(32),
     ];
     for change in key_ids {
         let mut wrong = new_merchant(2);
@@ -551,21 +546,16 @@ fn a_merchant_with_a_wrong_field_is_refused() {
             Err(MerchantError::KeyId)
         ));
     }
-    let addresses: [Change; 5] = [
-        |m| m.address = String::new(),
-        |m| m.address = "utest1".to_owned(),
-        |m| m.address = "u1mainnet".to_owned(),
-        |m| m.address = "ztestsapling1abc".to_owned(),
-        |m| m.address = "utest1abc?x=1".to_owned(),
-    ];
-    for change in addresses {
-        let mut wrong = new_merchant(2);
-        change(&mut wrong);
-        assert!(matches!(
-            register(&shop.db, &wrong),
-            Err(MerchantError::Address)
-        ));
-    }
+    // A wallet without the account, and one of another network than the service.
+    let (new, now_ms) = (new_merchant(2), AT.now_ms);
+    let empty = Said::default();
+    let refused = merchant::register::<FakeSettlement>(&shop.db, &TESTNET, &empty, &new, now_ms);
+    assert!(matches!(refused, Err(MerchantError::NoAccount)));
+    let mut other = TESTNET;
+    other.zcash.unified_address_prefix = "u1";
+    let refused =
+        merchant::register::<FakeSettlement>(&shop.db, &other, &EveryAccount, &new, now_ms);
+    assert!(matches!(refused, Err(MerchantError::Address)));
     for payee in ["", "0x1234", "alice", "utest1shop2"] {
         let mut wrong = new_merchant(2);
         wrong.payee = payee.to_owned();
@@ -573,6 +563,24 @@ fn a_merchant_with_a_wrong_field_is_refused() {
             matches!(register(&shop.db, &wrong), Err(MerchantError::Payee(_))),
             "{payee}"
         );
+    }
+    // With one letter of the wrong size.
+    let mut wrong = new_merchant(2);
+    wrong.payee = PAYEE.replace('E', "e");
+    let refused = register(&shop.db, &wrong).unwrap_err();
+    assert!(matches!(refused, MerchantError::Payee(_)));
+    assert!(!refused.to_string().contains(&wrong.payee), "{refused}");
+    // An address of the payout chain in another spelling.
+    for payee in [
+        PAYEE.to_lowercase(),
+        PAYEE.to_uppercase().replace("0X", "0x"),
+        PAYEE[2..].to_owned(),
+    ] {
+        let mut wrong = new_merchant(2);
+        wrong.payee.clone_from(&payee);
+        let refused = register(&shop.db, &wrong).unwrap_err();
+        assert!(matches!(refused, MerchantError::PayeeForm), "{payee}");
+        assert!(!refused.to_string().contains(PAYEE), "{refused}");
     }
     let zero: [Change; 3] = [
         |m| m.open_cap = 0,
@@ -618,7 +626,8 @@ fn a_daily_value_cap_must_fit_the_day_of_the_payout_contract() {
     smaller.settlement.daily_cap /= 2;
     let mut same = new_merchant(3);
     same.daily_value_cap_zat = 50_000_000;
-    let refused = merchant::register::<FakeSettlement>(&shop.db, &smaller, &same, AT.now_ms);
+    let refused =
+        merchant::register::<FakeSettlement>(&shop.db, &smaller, &EveryAccount, &same, AT.now_ms);
     assert!(matches!(refused, Err(MerchantError::DailyValueCap)));
 }
 
@@ -650,7 +659,7 @@ fn the_address_of_a_merchant_never_changes_and_the_merchant_stays() {
     assert_eq!(raw.execute(allowed, []), Ok(1));
     drop(raw);
     let kept = merchant::by_id(&shop.db, shop.merchant).unwrap().unwrap();
-    assert_eq!(kept.address, "utest1shop1");
+    assert_eq!(kept.address, world::address(1, 0));
     assert_eq!((kept.key_id.as_str(), kept.open_cap), ("shop-9", 11));
 }
 
@@ -720,6 +729,7 @@ fn a_time_past_the_range_of_the_database_is_refused() {
     let refused = merchant::register::<FakeSettlement>(
         &shop.db,
         &TESTNET,
+        &EveryAccount,
         &new_merchant(2),
         i64::MAX as u64 + 1,
     );

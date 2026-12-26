@@ -5,7 +5,8 @@
 
 use pay_core::params::ChainParams;
 use pay_core::settlement::Settlement;
-use rusqlite::{named_params, OptionalExtension, Row};
+use rusqlite::{named_params, Connection, OptionalExtension, Row};
+use zcash_watch::{AccountKeys, KeyError, WalletError};
 
 use crate::db::{is_unique_violation, Db, DbError};
 
@@ -24,8 +25,8 @@ impl MerchantId {
     }
 }
 
-/// What a merchant is registered with. The address and its receiver come from the wallet that holds
-/// the account; this module stores them and does not derive them.
+/// What a merchant is registered with. Its address is not here: [`register`] derives it from the key
+/// that reads the merchant's payments, so no caller can give a merchant an address of anyone else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewMerchant {
     /// Names the merchant's request key, by the rule of [`merchant_client::key_id`]. The name is also
@@ -33,9 +34,7 @@ pub struct NewMerchant {
     pub key_id: String,
     pub account: u32,
     pub diversifier_index: u32,
-    pub address: String,
-    pub receiver: [u8; 43],
-    /// The account on the payout chain, as text of the settlement adapter.
+    /// The account on the payout chain, exactly as the settlement adapter writes it.
     pub payee: String,
     /// Invoices that may be open at once.
     pub open_cap: u32,
@@ -62,12 +61,22 @@ pub struct Merchant {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MerchantError {
-    #[error("the key id must be 1 to 64 of a-z, 0-9 and `-`, and not start with `-`")]
+    #[error("the key id must be 1 to 64 of a-z, 0-9 and `-`, not start with `-`, and not be 64 hexadecimal digits")]
     KeyId,
-    #[error("the address does not have the form of a Unified Address of this network")]
+    #[error("the wallet does not have the account that reads the payments of the merchant")]
+    NoAccount,
+    #[error("the wallet: {0}")]
+    Wallet(#[from] WalletError),
+    #[error("the address of the merchant: {0}")]
+    Key(#[from] KeyError),
+    #[error("the wallet does not give Unified Addresses of this network")]
     Address,
     #[error("the payee is not an account of the payout chain: {0}")]
     Payee(String),
+    /// Not corrected: capital and small letters are the check of the address, so a wrong one is a sign
+    /// that it is not the address it should be.
+    #[error("the payee is not written as the payout chain writes it, capital and small letters included: copy it again, whole, from the wallet it belongs to")]
+    PayeeForm,
     #[error("a cap is zero")]
     ZeroCap,
     #[error("the daily value cap does not fit what the payout contract pays per day")]
@@ -90,28 +99,33 @@ impl From<rusqlite::Error> for MerchantError {
     }
 }
 
-/// Registers a merchant. `S` is the settlement adapter that will pay it: the payee is stored as that
-/// adapter writes it.
+/// Registers a merchant whose payments `wallet` reads. `S` is the settlement adapter that will pay it.
 pub fn register<S: Settlement>(
     db: &Db,
     params: &ChainParams,
+    wallet: &impl AccountKeys,
+    new: &NewMerchant,
+    now_ms: u64,
+) -> Result<MerchantId, MerchantError> {
+    register_in::<S>(db.conn(), params, wallet, new, now_ms)
+}
+
+/// [`register`] for a caller that does more in the same transaction.
+pub(crate) fn register_in<S: Settlement>(
+    conn: &Connection,
+    params: &ChainParams,
+    wallet: &impl AccountKeys,
     new: &NewMerchant,
     now_ms: u64,
 ) -> Result<MerchantId, MerchantError> {
     merchant_client::key_id(&new.key_id).map_err(|_| MerchantError::KeyId)?;
-    let prefix = params.zcash.unified_address_prefix;
-    let rest = new.address.strip_prefix(prefix).unwrap_or_default();
-    if rest.is_empty()
-        || !rest
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    {
-        return Err(MerchantError::Address);
-    }
     let payee: S::Payee = new
         .payee
         .parse()
         .map_err(|e: <S::Payee as std::str::FromStr>::Err| MerchantError::Payee(e.to_string()))?;
+    if payee.to_string() != new.payee {
+        return Err(MerchantError::PayeeForm);
+    }
     if new.open_cap == 0 || new.daily_count_cap == 0 || new.daily_value_cap_zat == 0 {
         return Err(MerchantError::ZeroCap);
     }
@@ -119,33 +133,59 @@ pub fn register<S: Settlement>(
     if !params.merchant_daily_cap_fits(new.daily_value_cap_zat) {
         return Err(MerchantError::DailyValueCap);
     }
+    let key = wallet
+        .viewing_key(new.account)?
+        .ok_or(MerchantError::NoAccount)?;
+    let address = key.address(new.diversifier_index)?;
+    if !address
+        .text
+        .starts_with(params.zcash.unified_address_prefix)
+    {
+        return Err(MerchantError::Address);
+    }
     let sql =
         "INSERT INTO merchant (key_id, account, diversifier_index, address, receiver, payee, \
         open_cap, daily_count_cap, daily_value_cap_zat, created_at_ms) \
         VALUES (:key_id, :account, :diversifier_index, :address, :receiver, :payee, \
         :open_cap, :daily_count_cap, :daily_value_cap_zat, :created_at_ms)";
-    db.conn().execute(
+    conn.execute(
         sql,
         named_params! {
             ":key_id": new.key_id,
             ":account": new.account,
             ":diversifier_index": new.diversifier_index,
-            ":address": new.address,
-            ":receiver": new.receiver.as_slice(),
-            ":payee": payee.to_string(),
+            ":address": address.text,
+            ":receiver": address.receiver.as_slice(),
+            ":payee": new.payee,
             ":open_cap": new.open_cap,
             ":daily_count_cap": new.daily_count_cap,
             ":daily_value_cap_zat": new.daily_value_cap_zat as i64,
             ":created_at_ms": created_at_ms,
         },
     )?;
-    Ok(MerchantId(db.conn().last_insert_rowid()))
+    Ok(MerchantId(conn.last_insert_rowid()))
 }
 
+const SELECT: &str = "SELECT id, key_id, account, diversifier_index, address, receiver, payee, \
+    open_cap, daily_count_cap, daily_value_cap_zat, created_at_ms FROM merchant";
+
 pub fn by_id(db: &Db, id: MerchantId) -> Result<Option<Merchant>, DbError> {
-    let sql = "SELECT id, key_id, account, diversifier_index, address, receiver, payee, open_cap, \
-        daily_count_cap, daily_value_cap_zat, created_at_ms FROM merchant WHERE id = ?1";
-    Ok(db.conn().query_row(sql, [id.0], read).optional()?)
+    let sql = format!("{SELECT} WHERE id = ?1");
+    Ok(db.conn().query_row(&sql, [id.0], read).optional()?)
+}
+
+/// The merchant that has this key id.
+pub fn by_key_id(db: &Db, key_id: &str) -> Result<Option<Merchant>, DbError> {
+    let sql = format!("{SELECT} WHERE key_id = ?1");
+    Ok(db.conn().query_row(&sql, [key_id], read).optional()?)
+}
+
+/// The key ids of the other merchants that are paid at the payee of `merchant`.
+pub fn with_the_payee_of(db: &Db, merchant: &Merchant) -> Result<Vec<String>, DbError> {
+    let sql = "SELECT key_id FROM merchant WHERE payee = ?1 AND id <> ?2 ORDER BY id";
+    let mut statement = db.conn().prepare(sql)?;
+    let rows = statement.query_map((&merchant.payee, merchant.id.0), |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The key id of every merchant. A key id names a file, so one that is not written by the rule is not

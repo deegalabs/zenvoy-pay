@@ -15,13 +15,15 @@ pub mod mac;
 pub const MAX_KEY_ID: usize = 64;
 
 /// The id a merchant's key is known by: 1 to 64 of lower-case letters, digits and `-`, not
-/// starting with `-`. The facilitator registers it and the proxy sends it; both check it here.
+/// starting with `-`, and not 64 hexadecimal digits, which is a key pasted in the place of its
+/// name. The facilitator registers it and the proxy sends it; both check it here.
 pub fn key_id(id: &str) -> Result<&str, Error> {
     let letter = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     let bytes = id.as_bytes();
     if (1..=MAX_KEY_ID).contains(&bytes.len())
         && bytes.first() != Some(&b'-')
         && bytes.iter().all(|b| letter(*b))
+        && !(bytes.len() == 2 * mac::KEY_BYTES && bytes.iter().all(u8::is_ascii_hexdigit))
     {
         Ok(id)
     } else {

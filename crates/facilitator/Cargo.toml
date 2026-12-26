@@ -26,6 +26,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "sync", "time"] }
 tracing.workspace = true
 zcash-watch.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 bsc-settle = { workspace = true, features = ["fake"] }

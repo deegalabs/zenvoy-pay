@@ -191,6 +191,20 @@ impl AccountKeys for Said {
     }
 }
 
+/// A wallet that has every account, each with the key of its [`seed`].
+pub struct EveryAccount;
+
+impl AccountKeys for EveryAccount {
+    fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError> {
+        Ok(Some(key(seed(account))))
+    }
+}
+
+/// The address of the merchant at `position` of `account`.
+pub fn address(account: u32, position: u32) -> String {
+    key(seed(account)).address(position).unwrap().text
+}
+
 impl Birthdays for Said {
     fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError> {
         Ok(self.accounts.get(&account).map(|(_, birthday)| *birthday))
@@ -225,19 +239,16 @@ pub fn world() -> World {
     let (tmp, dir) = data_dir();
     let db = Db::open(&dir).unwrap();
     let register = |n: u8, account: u32, position: u32| {
-        let address = key(seed(account)).address(position).unwrap();
         let new = NewMerchant {
             key_id: format!("shop-{n}"),
             account,
             diversifier_index: position,
-            address: address.text,
-            receiver: address.receiver,
             payee: "0x00000000000000000000000000000000000A11cE".to_owned(),
             open_cap: 10,
             daily_count_cap: 100,
             daily_value_cap_zat: 50_000_000,
         };
-        merchant::register::<FakeSettlement>(&db, &TESTNET, &new, 0).unwrap()
+        merchant::register::<FakeSettlement>(&db, &TESTNET, &EveryAccount, &new, 0).unwrap()
     };
     let merchants = [register(1, 0, 0), register(2, 0, 1), register(3, 1, 0)];
     let source = Source::of(Feed::of(&blocks(HEIGHT, &[&[]])));

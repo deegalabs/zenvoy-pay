@@ -570,9 +570,17 @@ fn no_option_of_the_service_asks_for_a_seed() {
         .filter_map(|line| line.strip_prefix("  ")?.split_whitespace().next())
         .filter(|name| *name != "help")
         .collect();
-    assert_eq!(commands, ["check", "restored", "import-accounts"]);
+    assert_eq!(
+        commands,
+        ["check", "restored", "import-accounts", "merchant"]
+    );
+    let mut texts: Vec<String> = commands
+        .iter()
+        .map(|name| help(&[name, "--help"]))
+        .collect();
+    texts.extend(["register", "new-key"].map(|name| help(&["merchant", name, "--help"])));
     let mut options = Vec::new();
-    for text in commands.iter().map(|name| help(&[name, "--help"])) {
+    for text in texts {
         for line in text.lines().map(str::trim_start) {
             if let Some(option) = line.strip_prefix("--") {
                 options.push(option.split_whitespace().next().unwrap().to_owned());
@@ -581,13 +589,24 @@ fn no_option_of_the_service_asks_for_a_seed() {
     }
     options.sort();
     let expected = [
+        "address",
         "bsc-rpc-url-file",
+        "daily-count-cap",
+        "daily-value-cap-zat",
+        "data-dir",
+        "data-dir",
         "data-dir",
         "data-dir",
         "evidence-check",
         "hosted-check",
+        "key-id",
+        "key-id",
         "keys-from",
         "lightwalletd-url-file",
+        "merchant-keys-dir",
+        "merchant-keys-dir",
+        "open-cap",
+        "payee",
         "settler-key-file",
     ];
     assert_eq!(options, expected);

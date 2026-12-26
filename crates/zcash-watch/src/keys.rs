@@ -8,6 +8,7 @@ use std::fmt;
 use std::path::Path;
 
 use pay_core::secrets::{self, SecretError};
+use zcash_keys::address::UnifiedAddress;
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey};
 use zcash_protocol::consensus::TEST_NETWORK;
 
@@ -44,6 +45,8 @@ pub enum KeyError {
     Pool,
     #[error("the account has no address at this position")]
     Position,
+    #[error("the text is not an address that this account gives out")]
+    NotOurs,
 }
 
 /// Reads the viewing key of one account from a file that only the service user can read. The file
@@ -81,6 +84,24 @@ impl ViewingKey {
             text: address.encode(&TEST_NETWORK),
             receiver: receiver.to_raw_address_bytes(),
         })
+    }
+
+    /// The position whose [`address`](Self::address) is exactly `text`. An address of the account's
+    /// change, one with more receivers and one of a position above `u32` are not found.
+    pub fn position_of(&self, text: &str) -> Result<u32, KeyError> {
+        let address = UnifiedAddress::decode(&TEST_NETWORK, text).map_err(|_| KeyError::NotOurs)?;
+        let receiver = address.orchard().ok_or(KeyError::NotOurs)?;
+        let incoming = self.0.to_unified_incoming_viewing_key();
+        let incoming = incoming.orchard().as_ref().ok_or(KeyError::Pool)?;
+        let position = incoming
+            .diversifier_index(receiver)
+            .and_then(|index| u32::try_from(index).ok())
+            .ok_or(KeyError::NotOurs)?;
+        // The whole text, not only the receiver that gave the position.
+        if self.address(position)?.text != text {
+            return Err(KeyError::NotOurs);
+        }
+        Ok(position)
     }
 
     /// Whether both are the same key. Neither text is given to the caller.

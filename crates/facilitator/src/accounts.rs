@@ -16,7 +16,7 @@ use zcash_watch::{
 use crate::db::{followed, Db, DbError, Followed};
 
 /// The position of the check address in its account. No shop is given it.
-const CHECK_POSITION: u32 = 0;
+pub(crate) const CHECK_POSITION: u32 = 0;
 
 /// The check addresses the operator brought apart from the folder. As they were typed: they are
 /// compared, and never printed.
