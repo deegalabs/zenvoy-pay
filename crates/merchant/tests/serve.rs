@@ -2009,6 +2009,25 @@ fn a_read_counts_among_the_requests_in_flight() {
 }
 
 #[test]
+fn reads_leave_half_of_the_requests_in_flight_to_the_buyers() {
+    let proxy = with_page("max_in_flight = 4");
+    let slow = Reply::json(&read_invoice()).after(Duration::from_millis(1500));
+    *proxy.facilitator.read.lock().unwrap() = slow;
+    let request = raw("POST", READ_PATH, &[JSON], &asking(NONCE));
+    let two = [(); 2].map(|()| connect(proxy.address, &request));
+    proxy.facilitator.wait(2);
+    assert_eq!(read_it(&proxy).status, 503);
+    assert_eq!(proxy.get("/paid", &[]).status, 402);
+    for read in two {
+        assert_eq!(status_of(&read_all(read)), "HTTP/1.1 200");
+    }
+    // Both shares are given back.
+    *proxy.facilitator.read.lock().unwrap() = Reply::json(&read_invoice());
+    assert_eq!(read_it(&proxy).status, 200);
+    assert!(proxy.stop().contains("cap=max_in_flight"));
+}
+
+#[test]
 fn a_page_origin_is_one_as_a_browser_writes_it() {
     for origin in [
         "*",

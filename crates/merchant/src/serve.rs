@@ -101,6 +101,8 @@ struct Proxy {
     facilitator: Facilitator,
     upstream: Upstream,
     in_flight: Arc<Semaphore>,
+    /// The half of `in_flight` that reads may take: they need no key and no payment.
+    reading: Semaphore,
     /// One permit for each byte of body held, from its arrival until its request is done with.
     body_bytes: Arc<Semaphore>,
     /// As `body_bytes`, for the bodies of the pay page, so that those of the routes leave them room.
@@ -225,6 +227,7 @@ pub fn run(config: &Path) -> Result<()> {
         // Room for one from each client.
         page_bytes: Arc::new(Semaphore::new(page::MAX_BODY * config.max_connections)),
         in_flight: Arc::new(Semaphore::new(config.max_in_flight)),
+        reading: Semaphore::new((config.max_in_flight / 2).max(1)),
         invoices: PerSecond::new(config.max_invoices_per_second),
         verifies: PerSecond::new(config.max_verifies_per_second),
         reads: PerSecond::new(config.max_reads_per_second),

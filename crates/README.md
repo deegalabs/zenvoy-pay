@@ -97,9 +97,10 @@ Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight 
   line in the log, to what the limit of open files (`ulimit -n`) leaves beside two for each request in
   flight, and the proxy does not start when that leaves none.
 - `max_in_flight` counts requests that have arrived whole: an invoice, a payment being checked and forwarded, or a
-  read for the pay page.
+  read for the pay page. Reads take at most half of it, so with 2 or more some is always left for the others.
 - Request bodies, those still arriving included, hold at most `max_in_flight` times the largest `max_body_bytes`
-  of your routes (64 MiB at the defaults); over that, a request with a body gets 503. The memory of the process
+  of your routes (64 MiB at the defaults); over that, a request with a body gets 503. Bodies of the pay page's
+  reads have a budget apart, 128 bytes for each of `max_connections`. The memory of the process
   runs above that figure: each connection also reads through a buffer of up to 16 KiB, and a body may be kept in
   more room than its length. With the defaults and 511 connections whose bodies never end, the whole process was
   measured at 83 to 144 MiB, up to 2.3 times that figure ([debug
@@ -143,7 +144,8 @@ What you must know before you run it:
 - **The pay page's reads have no key and one cap for everyone.** `pay_page_origin` binds browsers only: any program
   can call the route. It learns nothing without a nonce, but enough calls use up `max_reads_per_second`, and then the
   page of every buyer gets 503 until they stop. Payments have a cap of their own per second, but share
-  `max_connections` and `max_in_flight` with the reads. Limit clients in front of the proxy.
+  `max_connections` and `max_in_flight` with the reads, which take at most half of the second. Limit clients in front
+  of the proxy.
 - **Your server takes the method and the path from the request line only.** A server or framework that lets a
   header, a query parameter or a body field replace them (method override, URL rewrite) serves another route
   than the one that was paid for.

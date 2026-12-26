@@ -56,7 +56,9 @@ impl Proxy {
             (text(StatusCode::SERVICE_UNAVAILABLE, said), Some(why))
         };
         // Held until the answer is made: the call takes a file, as that of any other request does.
-        let Ok(_permit) = self.in_flight.try_acquire() else {
+        // The first is the reads' share, which leaves the rest to who pays.
+        let permits = (self.reading.try_acquire(), self.in_flight.try_acquire());
+        let (Ok(_reading), Ok(_permit)) = permits else {
             return unread(Why::Cap("max_in_flight"));
         };
         if !self.reads.take() {
