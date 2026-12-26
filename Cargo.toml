@@ -60,12 +60,14 @@ thiserror = "2"
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+# The account number of a key, a type that `zcash_keys` takes and does not give back out. It is the
+# version `zcash_keys` itself uses. Shipped only in `bootstrap`, which derives keys from the seed.
+zip32 = "=0.3.0"
 
 # Dev
 tempfile = "3"
 toml = "0.9"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-zip32 = "=0.3.0"
 zcash_address = "=0.15.1"
 # What `tonic` is built on, named by the tests of `zcash-watch` for a gRPC server on this machine
 # that answers what a test says. Ranges, so that `Cargo.lock` keeps the versions the product ships.
