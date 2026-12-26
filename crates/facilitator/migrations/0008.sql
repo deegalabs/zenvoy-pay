@@ -4,6 +4,7 @@
 -- (spec/v1.md section 3): the state goes on as if the invoice had not been refused.
 ALTER TABLE invoice ADD COLUMN refused_at_ms INTEGER CHECK (refused_at_ms >= 0);
 
+-- The two triggers act on an update. An insert that sets the mark is not refused; no code does one.
 CREATE TRIGGER invoice_is_refused_once
 BEFORE UPDATE ON invoice
 WHEN NEW.refused_at_ms IS NOT OLD.refused_at_ms
