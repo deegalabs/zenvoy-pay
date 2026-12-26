@@ -1,13 +1,21 @@
-import type { Invoice, State } from "../core/invoice-source.ts";
 import type { WalletError } from "../wallets/types.ts";
 import { button, contact, div, el, p } from "./elements.ts";
 import { skeleton } from "./frame.ts";
 
 export type Issue = WalletError["reason"] | "REGRESSED" | "CHANGED" | "LOADING" | "EMPTY" | "INVALID_MEMO" | "INVALID" | "OFFLINE" | "PENDING" | "OPENED";
 
-// A malformed answer can establish expiry without establishing the invoice terms.
-export function canSuggestNewInvoice(quote: Invoice | undefined, progress: State | undefined) {
-  return !!quote && (progress === "CREATED" || progress === "EXPIRED");
+const adviceCopy = {
+  "other-browser": "This browser cannot save the payment state, so open the shop's link in another browser only if you have never sent anything for this invoice.",
+  "new-invoice": "If you have never sent anything for this invoice, ask the shop for a new invoice and do not pay this one again.",
+};
+export type Advice = keyof typeof adviceCopy | "none";
+
+export function updateAdvice(card: HTMLElement, advice: Advice) {
+  const current = card.querySelector(".advice");
+  const classes = "advice " + advice;
+  if (current?.className === classes) return;
+  current?.remove();
+  if (advice !== "none") card.insertBefore(p(adviceCopy[advice], classes), card.querySelector("button"));
 }
 
 function recoveryCopy(wallet: string) {
@@ -42,17 +50,10 @@ function recoveryCopy(wallet: string) {
 }
 
 export function recovery(issue: Issue, wallet: string, check: () => void, resume: () => void,
-  stopped = false, email?: string, advice: "browser" | "invoice" | "none" = "invoice") {
+  stopped = false, email?: string) {
   if (issue === "LOADING") return div("stack", el("h1", "", "Retrieving your invoice"), skeleton());
   const [title, body, action] = recoveryCopy(wallet)[issue];
-  const card = div("stack", el("h1", "", title), p(body));
-  if (issue === "UNKNOWN") {
-    if (advice === "browser") {
-      card.append(p("This browser cannot save the payment state, so open the shop's link in another browser only if you have never sent anything for this invoice.", "other-browser"));
-    } else if (advice === "invoice") {
-      card.append(p("If you have never sent anything for this invoice, ask the shop for a new invoice and do not pay this one again.", "new-invoice"));
-    }
-  }
+  const card = div("stack recovery", el("h1", "", title), p(body));
   if (!stopped && action === "back") card.append(button("Back to invoice", resume));
   if (!stopped && action === "check") card.append(button("Check status", check));
   if (issue === "OPENED" && !stopped) card.append(button("I did not send. Back to invoice", resume, "quiet"));
