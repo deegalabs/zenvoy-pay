@@ -15,6 +15,7 @@ export function rejectedProgress(state: unknown) {
 
 export class InvalidAnswer extends InvalidInvoice {
   progress?: State;
+  reportedCreated = false;
   mismatch = false;
 }
 
@@ -37,27 +38,36 @@ function object(value: unknown, keys?: string[]): asserts value is Record<string
 function readObject(text: string, error: InvalidAnswer) {
   const result: unknown = JSON.parse(text);
   object(result);
-  error.progress = rejectedProgress(result.state);
+  let duplicateState = false;
+  let invalid = false;
   const stack: Set<string>[] = [];
   let inChallenge = false;
   const tokens = /"(?:[^"\\]|\\.)*"(\s*:)?|[{}\[]/g;
   for (const match of text.matchAll(tokens)) {
     const [token, colon] = match;
-    if (token === "[") throw new InvalidInvoice();
+    // No protocol field holds an array.
+    if (token === "[") invalid = true;
     if (token === "{") stack.push(new Set());
     if (token === "}") stack.pop();
     if (!colon) continue;
     const name = JSON.parse(token.slice(0, -colon.length));
     const seen = stack.at(-1)!;
     if (stack.length === 1) inChallenge = name === "challenge";
-    if (seen.has(name) && (inChallenge || (stack.length === 1 && fields.has(name)))) throw new InvalidInvoice();
+    if (seen.has(name) && (inChallenge || (stack.length === 1 && fields.has(name)))) {
+      invalid = true;
+      if (stack.length === 1 && name === "state") duplicateState = true;
+    }
     // Do not let JSON.parse round a fractional version, time or decimal count to an integer.
     if ((inChallenge && (name === "version" || name === "maxTimeoutSeconds")) ||
         (stack.length === 1 && ["closes_at_ms", "server_time_ms", "payout_decimals"].includes(name))) {
-      if (!/^\s*[0-9]+\s*[,}]/.test(text.slice(match.index + token.length))) throw new InvalidInvoice();
+      if (!/^\s*[0-9]+\s*[,}]/.test(text.slice(match.index + token.length))) invalid = true;
     }
     seen.add(name);
   }
+  const positive = typeof result.received === "string" && /^[1-9][0-9]*$/.test(result.received);
+  error.reportedCreated = result.state === "CREATED";
+  error.progress = duplicateState || (error.reportedCreated && positive) ? "UNDERPAID" : rejectedProgress(result.state);
+  if (invalid) throw error;
   return result;
 }
 
