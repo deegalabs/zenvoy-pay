@@ -15,7 +15,9 @@ export function updateAdvice(card: HTMLElement, advice: Advice) {
   const classes = "advice " + advice;
   if (current?.className === classes) return;
   current?.remove();
-  if (advice !== "none") card.insertBefore(p(adviceCopy[advice], classes), card.querySelector("button"));
+  if (advice === "none") return;
+  // A stopped card has no buttons, just the contact line at the end.
+  card.insertBefore(p(adviceCopy[advice], classes), card.querySelector("button") ?? card.lastElementChild);
 }
 
 function recoveryCopy(wallet: string) {

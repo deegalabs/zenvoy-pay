@@ -28,6 +28,9 @@ class ElementStub extends EventTarget {
     return this.children.map(node => typeof node === "string" ? node : node.isConnected ? node.textContent : "").join("");
   }
   get innerText() { return this.textContent; }
+  get lastElementChild() {
+    return this.children.findLast(node => typeof node !== "string" && node.isConnected) ?? null;
+  }
   append(...nodes: ElementStub[]) { this.children.push(...nodes); }
   insertBefore(node: ElementStub, before: ElementStub | null) {
     this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, node);
@@ -759,6 +762,7 @@ for (const when of ["before", "after"]) {
       setHidden(false);
       await setImmediate();
       assert.equal(view.querySelector("h1").textContent, "Unknown outcome", route);
+      assert.match(view.querySelector(".recovery").textContent, /ask the shop for a new invoice.*Contact the shop/);
       assert.match(view.textContent, /Do not send again/);
       assert.doesNotMatch(view.textContent, /Back to invoice|No payment was sent/i);
       assert.equal(view.querySelector(".qr"), undefined);
@@ -2165,6 +2169,7 @@ test("all invoice, recovery and loading views share the frame and only show vali
     await setImmediate();
     const view = checkout as unknown as ElementStub;
     assertFrame(view, !["LOADING", "EMPTY", "INVALID", "INVALID_MEMO", "OFFLINE"].includes(state));
+    assert.equal(view.querySelectorAll(".advice").length, state === "UNKNOWN" ? 1 : 0, state);
     if (state === "UNKNOWN") assert.match(view.textContent, /ask the shop for a new invoice/);
     if (state === "LOADING") assert.equal(view.querySelectorAll(".skeleton").length, 2);
     assert.equal(view.querySelectorAll(".primary").length, view.querySelector(".pay-control") ? 1 : 0, state);
@@ -2451,6 +2456,22 @@ for (const when of ["first read", "poll"]) {
   }
 }
 
+test("malformed UNDERPAID after SEEN still allows confirmation on the next poll", async t => {
+  let body = answer("SEEN");
+  t.mock.method(globalThis, "fetch", async () => Response.json(body));
+  const view = hosted();
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Payment found");
+
+  body = { ...answer("UNDERPAID"), server_time_ms: -1 };
+  poll();
+  await setImmediate();
+  body = answer("CONFIRMED");
+  poll();
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Confirmed on Zcash");
+});
+
 test("a failed HTTP read preserves the pinned terms and a malformed review still ends payment", async t => {
   let response = () => Response.json(answer());
   t.mock.method(globalThis, "fetch", async () => response());
@@ -2641,19 +2662,42 @@ test("Unknown outcome drops new invoice advice when a partial payment arrives an
   }
 });
 
+test("Check status reports expiry once and explains subsequent checks without another read", async t => {
+  local.set(marker(), String(Date.now()));
+  const source = new FakeInvoiceSource();
+  const reads = t.mock.method(source, "get");
+  const { view } = await mount("", source);
+  const assertUnchanged = trackUnknown(t, view);
+  source.state = "EXPIRED";
+  view.clickButton("Check status");
+  await setImmediate();
+  assert.equal(reads.mock.callCount(), 2);
+  assertUnchanged("Invoice expired.");
+
+  view.clickButton("Check status");
+  await setImmediate();
+  assert.equal(reads.mock.callCount(), 2);
+  assertUnchanged("This invoice is closed. This page no longer checks it.");
+});
+
+const noChange = /Checked at .* UTC\. No change\./;
+const partialPayment = "The shop reports a partial payment.";
+
 function trackUnknown(t: TestContext, view: ElementStub) {
   const heading = view.querySelector("h1");
   const check = view.querySelector("button");
   check.focus();
   const announcements = t.mock.setter(view.querySelector(".announcements"), "textContent");
-  return (manual: boolean) => {
+  return (expected?: string | RegExp) => {
     assert.equal(globals.document.activeElement, check);
     assert.equal(view.querySelector("button"), check);
     assert.equal(view.querySelector("h1"), heading);
     assert.equal(heading.textContent, "Unknown outcome");
     const feedback = view.querySelector(".feedback").textContent;
-    if (manual) assert.match(feedback, /Checked at .* UTC\. No change\./);
-    assert.deepEqual(announcements.mock.calls.map(call => call.arguments[0]), manual ? [feedback] : []);
+    if (typeof expected === "string") assert.equal(feedback, expected);
+    else if (expected) assert.match(feedback, expected);
+    assert.deepEqual(announcements.mock.calls.map(call => call.arguments[0]), expected ? [feedback] : []);
+    announcements.mock.resetCalls();
     noRequest(view);
   };
 }
@@ -2673,6 +2717,17 @@ for (const storage of ["working", "unavailable"]) {
     return { view, check };
   }
 
+  test(`Check status reports a new or changed partial payment with storage ${storage}`, async t => {
+    const { view, check } = await unknownOutcome(t);
+    const assertUnchanged = trackUnknown(t, view);
+    await check(answer("UNDERPAID"));
+    assertUnchanged(partialPayment);
+    await check(answer("UNDERPAID"));
+    assertUnchanged(noChange);
+    await check({ ...answer("UNDERPAID"), received: "2" });
+    assertUnchanged(partialPayment);
+  });
+
   for (const [first, state] of [
     ["CREATED", "EXPIRED"], ["offline", "EXPIRED"], ["offline", "UNDERPAID"], ["offline", "CREATED"],
   ] as const) {
@@ -2684,7 +2739,7 @@ for (const storage of ["working", "unavailable"]) {
       else assert.match(view.textContent, /new invoice/i);
       const assertUnchanged = trackUnknown(t, view);
       await check(answer(state));
-      assertUnchanged(true);
+      assertUnchanged(state === "EXPIRED" ? "Invoice expired." : state === "UNDERPAID" ? partialPayment : noChange);
       assert.equal(view.querySelector(".amount").textContent, "1 ZEC");
       const browser = storage === "unavailable" && state === "CREATED";
       const invoice = storage === "working" && state !== "UNDERPAID";
@@ -2892,6 +2947,18 @@ test("Unknown outcome suggests another browser only for an unpaid invoice when p
   }
 });
 
+test("five status checks with unavailable storage keep one deadline and one poll", async t => {
+  const pending = fakeTimers(t);
+  t.mock.method(globals.window.localStorage, "getItem", () => { throw Error(); });
+  const { view } = await mount();
+  assert.match(view.textContent, /another browser/i);
+  for (let i = 0; i < 5; i++) {
+    view.clickButton("Check status");
+    await setImmediate();
+  }
+  assert.equal(pending.size, 2);
+});
+
 test("unavailable storage offers another browser while the first read is offline", async t => {
   t.mock.method(globals.window.localStorage, "getItem", () => { throw Error(); });
   const { view } = await mount("state=OFFLINE");
@@ -2955,7 +3022,8 @@ for (const when of [
     await setImmediate();
 
     assert.doesNotMatch(view.textContent, /another browser|new invoice/i);
-    assertUnchanged(when.startsWith("on Check status"));
+    assertUnchanged(when === "on Check status after a partial payment" ? partialPayment
+      : when === "on Check status after sleep" ? noChange : undefined);
     assert.equal(pending.size, 1, "only the next poll or the in-flight read timeout remains");
   });
 }

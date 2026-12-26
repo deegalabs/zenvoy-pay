@@ -285,10 +285,17 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   #check = async () => {
+    if (this.#stopped) return this.#feedback("This invoice is closed. This page no longer checks it.");
+    const previous = this.#latest;
     const revision = this.#revision;
     if (!await this.#refresh()) return;
     // A changed view already announces its new heading.
     if (revision !== this.#revision) return;
+    if (this.#latest?.state === "EXPIRED") return this.#feedback("Invoice expired.");
+    if (this.#latest?.state === "UNDERPAID" &&
+        (previous?.state !== "UNDERPAID" || previous.receivedZatoshis !== this.#latest.receivedZatoshis)) {
+      return this.#feedback("The shop reports a partial payment.");
+    }
     const time = new Date().toISOString().slice(11, 19);
     const message = this.#latest ? `Checked at ${time} UTC. No change.`
       : "Cannot check invoice status.";
