@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use hyper::header::HeaderName;
+use hyper::header::{HeaderName, HeaderValue};
 use merchant_client::digest;
+use pay_core::endpoint::{https_or_loopback_http, loopback_ip};
 use pay_core::folders;
+use reqwest::Url;
 use rustix::fs::OFlags;
 use serde::Deserialize;
 
@@ -29,6 +31,7 @@ struct File {
     key_file: PathBuf,
     listen: SocketAddr,
     allowed_hosts: Vec<String>,
+    pay_page_origin: Option<String>,
     #[serde(default, rename = "route")]
     routes: Vec<RouteFile>,
     #[serde(default = "max_in_flight")]
@@ -39,6 +42,8 @@ struct File {
     max_invoices_per_second: u32,
     #[serde(default = "max_verifies_per_second")]
     max_verifies_per_second: u32,
+    #[serde(default = "max_reads_per_second")]
+    max_reads_per_second: u32,
     #[serde(default = "connection_timeout_ms")]
     connection_timeout_ms: u64,
     #[serde(default = "header_timeout_ms")]
@@ -84,6 +89,9 @@ fn max_invoices_per_second() -> u32 {
 fn max_verifies_per_second() -> u32 {
     20
 }
+fn max_reads_per_second() -> u32 {
+    10
+}
 fn write_timeout_ms() -> u64 {
     60_000
 }
@@ -118,11 +126,14 @@ pub struct Config {
     pub listen: SocketAddr,
     /// Each in the one spelling `digest::host` gives.
     pub allowed_hosts: Vec<String>,
+    /// The one origin whose page may read invoices here. Without it nothing answers such a page.
+    pub pay_page_origin: Option<HeaderValue>,
     pub routes: Vec<Route>,
     pub max_in_flight: usize,
     pub max_connections: usize,
     pub max_invoices_per_second: u32,
     pub max_verifies_per_second: u32,
+    pub max_reads_per_second: u32,
     pub connection_timeout: Duration,
     pub header_timeout: Duration,
     pub body_timeout: Duration,
@@ -158,6 +169,7 @@ pub fn load(path: &Path) -> Result<Config> {
         u64::from(file.max_connections),
         u64::from(file.max_invoices_per_second),
         u64::from(file.max_verifies_per_second),
+        u64::from(file.max_reads_per_second),
         file.connection_timeout_ms,
         file.header_timeout_ms,
         file.body_timeout_ms,
@@ -176,6 +188,9 @@ pub fn load(path: &Path) -> Result<Config> {
     if allowed_hosts.is_empty() {
         bail!("allowed_hosts is empty");
     }
+
+    let page = file.pay_page_origin.as_deref().map(page_origin);
+    let pay_page_origin = page.transpose()?;
 
     if file.routes.is_empty() {
         bail!("there is no [[route]]");
@@ -199,11 +214,13 @@ pub fn load(path: &Path) -> Result<Config> {
         key_file: file.key_file,
         listen: file.listen,
         allowed_hosts,
+        pay_page_origin,
         routes,
         max_in_flight: usize::from(file.max_in_flight),
         max_connections: usize::from(file.max_connections),
         max_invoices_per_second: file.max_invoices_per_second,
         max_verifies_per_second: file.max_verifies_per_second,
+        max_reads_per_second: file.max_reads_per_second,
         connection_timeout: millis(file.connection_timeout_ms),
         header_timeout: millis(file.header_timeout_ms),
         body_timeout: millis(file.body_timeout_ms),
@@ -244,6 +261,22 @@ fn read(path: &Path) -> Result<String> {
 /// Whether only root and the user `uid` may write a file with this owner and mode.
 fn unchangeable(owner: u32, mode: u32, uid: u32) -> bool {
     (owner == 0 || owner == uid) && mode & 0o022 == 0
+}
+
+/// An origin in the one spelling a browser sends: any other would match no page.
+fn page_origin(text: &str) -> Result<HeaderValue> {
+    let refused = "pay_page_origin must be https, or http to a loopback address, written as a \
+                   browser writes an origin: scheme and host in lower case, a port only when it is \
+                   not the usual one, and nothing after it";
+    let url = Url::parse(text).ok().context(refused)?;
+    let host = url.host_str().unwrap_or_default();
+    // A `*` would be a letter like any other to a browser, and not what its writer meant.
+    let named = loopback_ip(host).is_some() || digest::host(host).is_ok();
+    let written = url.origin().ascii_serialization() == text;
+    if !named || !written || !https_or_loopback_http(url.scheme(), host) {
+        bail!("{refused}");
+    }
+    HeaderValue::from_str(text).ok().context(refused)
 }
 
 fn check(route: RouteFile) -> Result<Route> {
@@ -329,7 +362,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_timeouts_left_out_are_the_ones_the_readme_gives() {
+    fn the_caps_and_timeouts_left_out_are_the_ones_the_readme_gives() {
+        assert_eq!(max_connections(), 512);
+        assert_eq!(max_in_flight(), 64);
+        assert_eq!(max_invoices_per_second(), 10);
+        assert_eq!(max_verifies_per_second(), 20);
+        assert_eq!(max_reads_per_second(), 10);
         assert_eq!(connection_timeout_ms(), 60_000);
         assert_eq!(header_timeout_ms(), 10_000);
         assert_eq!(body_timeout_ms(), 10_000);
