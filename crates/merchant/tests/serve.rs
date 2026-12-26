@@ -2000,6 +2000,8 @@ fn a_read_counts_among_the_requests_in_flight() {
         &raw("POST", READ_PATH, &[JSON], &asking(NONCE)),
     );
     proxy.facilitator.wait(1);
+    // The one place is taken for the others too, not only for reads.
+    assert_eq!(proxy.get("/paid", &[]).status, 503);
     let second = read_it(&proxy);
     assert_eq!(second.status, 503);
     assert_eq!(second.header("access-control-allow-origin"), PAGE);
