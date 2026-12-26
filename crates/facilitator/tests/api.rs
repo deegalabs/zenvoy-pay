@@ -1156,6 +1156,49 @@ fn a_second_clock_reset_changes_nothing_and_gives_the_same_list() {
     assert_eq!(shop.kept(), after);
 }
 
+/// Each reset uses up the keys of the time before it.
+#[test]
+fn a_second_clock_reset_takes_no_key_that_was_used_since_the_first() {
+    let mut shop = shop_that_was_ahead();
+    for n in [1, 2] {
+        shop.write_key(n, &key(n + 10));
+    }
+    shop.reset().unwrap();
+    shop.start();
+    shop.at(AHEAD);
+    shop.set_tip(Some((TIP, AHEAD)));
+    for n in [1, 2] {
+        shop.accepts(&ask_under(n + 10, n, AHEAD));
+    }
+    shop.at(NOW);
+    let used = "every key must be a new one, and these were used before: shop-1, shop-2";
+    shop.refuses_a_reset(used);
+    // Also when no key from before the first reset is known.
+    let mut later_keys = shop.copy();
+    let sql = "DROP TRIGGER used_key_is_kept; DELETE FROM used_key WHERE resets = 0";
+    later_keys.raw().execute_batch(sql).unwrap();
+    later_keys.refuses_a_reset(used);
+
+    let load = |shop: &Shop| Keys::load(&shop.open(), &shop.keys()).map(drop);
+    let new_keys = |shop: &Shop| {
+        for n in [1, 2] {
+            shop.write_key(n, &key(n + 20));
+        }
+    };
+    new_keys(&shop);
+    assert_eq!(shop.reset().unwrap().accepted_ms, AHEAD);
+    load(&shop).unwrap();
+    for (n, old) in [(1, 1), (2, 2), (1, 11), (2, 12)] {
+        shop.write_key(n, &key(old));
+        let said = format!("these keys may not be used: shop-{n} (replaced after a clock reset)");
+        assert_eq!(load(&shop).unwrap_err().to_string(), said);
+        new_keys(&shop);
+    }
+    shop.start();
+    shop.set_tip(Some((TIP, NOW)));
+    shop.accepts(&ask_under(21, 1, NOW));
+}
+
 /// As in a file that an earlier version of the service wrote.
 #[test]
 fn a_clock_reset_is_refused_when_no_used_key_is_known() {
