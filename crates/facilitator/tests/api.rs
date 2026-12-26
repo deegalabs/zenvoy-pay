@@ -1118,6 +1118,53 @@ fn a_merchant_gets_no_more_invoices_in_a_day_than_it_may_have() {
 }
 
 #[test]
+fn an_invoice_from_a_clock_that_was_ahead_counts_until_a_day_after_its_time() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let mut shop = shop();
+    let change = |shop: &Shop, sql: &str| shop.raw().execute(sql, []).unwrap();
+    change(&shop, "UPDATE merchant SET daily_count_cap = 3");
+    let at = |shop: &Shop, now: u64| {
+        shop.at(now);
+        shop.set_tip(Some((TIP, now)));
+    };
+    let ahead = NOW + 10 * 24 * HOUR;
+    at(&shop, ahead);
+    for _ in 0..3 {
+        shop.accepts(&ask(1, ahead));
+    }
+    // None of them is open, so only the limit of a day is left.
+    change(&shop, "UPDATE invoice SET state = 'EXPIRED'");
+
+    at(&shop, NOW);
+    for n in [1, 2] {
+        shop.write_key(n, &key(n + 10));
+    }
+    let three = IssuedLater {
+        merchant_row: 1,
+        invoices: 3,
+        latest_ms: ahead as i64,
+    };
+    assert_eq!(shop.reset().unwrap().later, [three]);
+    let from_then = "SELECT count(*) FROM invoice WHERE issued_at_ms = ?1";
+    let left: u32 = shop
+        .raw()
+        .query_row(from_then, [ahead], |row| row.get(0))
+        .unwrap();
+    assert_eq!(left, 3);
+    shop.start();
+
+    for now in [NOW, NOW + 25 * HOUR, ahead, ahead + 24 * HOUR - 1] {
+        at(&shop, now);
+        shop.refuses(&ask_under(11, 1, now), DAILY_INVOICES);
+        shop.accepts(&ask_under(12, 2, now));
+        change(&shop, "UPDATE invoice SET state = 'EXPIRED'");
+    }
+    let day_after = ahead + 24 * HOUR;
+    at(&shop, day_after);
+    shop.accepts(&ask_under(11, 1, day_after));
+}
+
+#[test]
 fn a_merchant_at_its_open_cap_is_told_so_and_its_call_stays_good() {
     let shop = shop();
     for _ in 0..3 {
