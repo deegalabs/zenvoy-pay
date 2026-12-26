@@ -63,21 +63,35 @@ export class Pending {
           if (key?.startsWith(prefix) && !live(storage.getItem(key))) storage.removeItem(key);
           if (key?.startsWith(progressPrefix) && progress(storage.getItem(key)) === undefined) storage.removeItem(key);
         }
-        // Reads can work where writes fail. The probe is longer than any record.
+        // Check last: cleanup may free space. Reads can work where writes fail.
+        // The probe is longer than any record.
         const probe = "zenvoy:probe:" + keys.progress;
         storage.setItem(probe, probe);
         storage.removeItem(probe);
+        // claim() does not wait for this lock.
+        this.#rememberMarker(storage.getItem(keys.marker));
         return this.marked;
       });
     } catch {
+      this.#recover();
       this.unavailable = true;
       return true;
     }
   }
 
+  // The lock or one record can fail while the other record is still readable.
+  #recover() {
+    try { if (this.#key) this.#rememberMarker(window.localStorage.getItem(this.#key)); } catch { /* unreadable */ }
+    try { this.#sync(); } catch { /* unreadable */ }
+  }
+
   #sync() {
     if (!this.#progressKey || this.unavailable) return;
-    const stored = progress(window.localStorage.getItem(this.#progressKey));
+    this.#take(window.localStorage.getItem(this.#progressKey));
+  }
+
+  #take(value: string | null) {
+    const stored = progress(value);
     this.#corrupt = stored === null;
     this.invalid = this.#corrupt || !!stored?.future;
     if (!stored || (this.state && regressed(this.state, stored.state))) return;
@@ -107,6 +121,8 @@ export class Pending {
 
   progressChanged(event: StorageEvent) {
     if (event.key !== this.#progressKey || !event.newValue) return false;
+    // The event carries the record even when this tab cannot read storage.
+    this.#take(event.newValue);
     try {
       this.#sync();
     } catch {
