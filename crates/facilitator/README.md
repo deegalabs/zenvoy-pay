@@ -89,8 +89,9 @@ to the shop and start the service:
 facilitator merchant new-key --data-dir <PATH> --merchant-keys-dir <PATH> --key-id <NAME>
 ```
 
-The old key is refused from that start on, unless a rollback brings its file back: see [the steps](#steps) after a
-restore. The address of the shop stays.
+Check that `--merchant-keys-dir` is the directory the service reads: in another one the old key stays valid, and the
+command warns only when it finds no file there. The old key is refused from that start on, unless a rollback brings its
+file back: see step 6 of [the steps](#steps) after a restore. The address of the shop stays.
 
 ## After a restore
 
@@ -188,9 +189,9 @@ Restore in this order, as the user of the service:
 5. Register the merchants again that the restore lost, from your record: `facilitator merchant register` as for a new
    shop, with `--address` and the Zcash address the shop had. Take that address from your record and never from the
    shop: the command cannot tell whose address it was, and it cannot be changed later. Compare the key id, the Zcash
-   address and the payout address that it prints with the record. The command gives each a new key, which replaces the
-   file that is still there: take it to the shop. Without `--address` the shop would get another address, and payments
-   to the old one would not be found.
+   address and the payout address that it prints, and the limits you gave, with the record. The command gives each a new
+   key, which replaces the file that is still there in `--merchant-keys-dir`: take it to the shop. Without
+   `--address` the shop would get another address, and payments to the old one would not be found.
 6. Change the key of every other merchant with `facilitator merchant new-key`, and take each file to its merchant, in
    two cases: when the directory of the API keys was rolled back or restored too, because a key that was replaced since
    is then accepted again; and when the clock had run ahead before the restore, as the clock recovery in

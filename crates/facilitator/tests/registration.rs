@@ -308,11 +308,20 @@ fn a_lost_shop_gets_its_address_back_and_a_new_key() {
     assert!(host.all().0.is_empty());
 
     let back = host.register(&at("shop-1", &lost.shop.address)).unwrap();
+    // Also here: the database can be a new one, made because the backup was not copied in.
+    assert_eq!(back.notes.len(), 2);
+    assert!(back.notes[1].contains("no other shop"));
     assert_eq!(back.shop.address, lost.shop.address);
     assert_eq!(back.shop.diversifier_index, lost.shop.diversifier_index);
     assert_ne!(std::fs::read(&back.key_file).unwrap(), old);
     assert_eq!(host.all().1.len(), 1);
     assert!(host.loads());
+
+    // Another directory than the one of before has no old key, and the operator is told.
+    host.restore(&backup);
+    std::fs::remove_file(&lost.key_file).unwrap();
+    let back = host.register(&at("shop-1", &lost.shop.address)).unwrap();
+    assert!(back.notes[1].contains("--merchant-keys-dir"));
 }
 
 #[test]
@@ -435,7 +444,7 @@ fn a_new_key_replaces_the_one_of_a_shop() {
     let old = std::fs::read(&shop.key_file).unwrap();
     let same = registration::new_key(host.place(), &mut SysRng, "shop-1").unwrap();
     // The note is of the first registration.
-    assert!(shop.note.is_some() && same.note.is_none());
+    assert!(!shop.notes.is_empty() && same.notes.is_empty());
     assert_eq!((&same.shop, &same.key_file), (&shop.shop, &shop.key_file));
     let text = std::fs::read(&shop.key_file).unwrap();
     assert_ne!(text, old);
@@ -443,7 +452,7 @@ fn a_new_key_replaces_the_one_of_a_shop() {
     // Also when the file is gone.
     std::fs::remove_file(&shop.key_file).unwrap();
     let again = registration::new_key(host.place(), &mut SysRng, "shop-1").unwrap();
-    assert!(again.note.unwrap().contains("--merchant-keys-dir"));
+    assert!(again.notes[0].contains("--merchant-keys-dir"));
     assert!(host.loads());
     // Whether the file was changed is not known to whoever reads the error, so it says what to do.
     std::fs::create_dir(host.keys.join("shop-1.new")).unwrap();
@@ -492,8 +501,8 @@ fn a_shop_in_a_database_without_another_comes_with_a_note() {
     wrong.open_cap = 0;
     host.register(&wrong).unwrap_err();
     let first = host.register(&new("shop-1")).unwrap();
-    assert!(first.note.unwrap().contains("no other shop"));
-    assert_eq!(host.register(&new("shop-2")).unwrap().note, None);
+    assert!(first.notes[0].contains("no other shop"));
+    assert!(host.register(&new("shop-2")).unwrap().notes.is_empty());
 }
 
 /// All that the commands print, and no more: nothing to run, and no key.
@@ -541,9 +550,9 @@ fn the_commands_print_what_the_operator_writes_down() {
     args.push(("--address", address.clone().into()));
     let done = host.command(&line("register", &args));
     let compare = format!(
-        "{warning}note: compare the key id, the Zcash address and the payout address with your own \
-        record before the service starts. If one differs, do not start it: restore the database \
-        again\n"
+        "{warning}note: compare the key id, the Zcash address, the payout address and the limits you \
+        gave with your own record before the service starts. If one differs, do not start it: \
+        restore the database again\n"
     );
     assert_eq!(done, (true, expected("registered", "shop-2", &compare)));
     assert_eq!(host.all().0[1].2, address);
