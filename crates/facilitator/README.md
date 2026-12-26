@@ -78,6 +78,8 @@ Restore in this order, as the user of the service:
 The command cannot bring this back:
 
 - The invoices that were issued after the backup. Their payments are then reported as payments that name no invoice.
+- The merchants that were registered after the backup. What was changed for a merchant since then, such as its key id,
+  its payee or its limits, goes back to the older value. Check the merchants before you start the service.
 - The ids of the calls accepted after the backup, and the latest time at which a call was accepted. A call that was
   recorded can be accepted once more while its time is within 60 seconds of the clock.
 
