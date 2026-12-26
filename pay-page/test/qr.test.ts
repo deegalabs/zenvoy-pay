@@ -54,6 +54,6 @@ for (const state of ["CREATED", "UNDERPAID"] as const) {
     await zip321Wallet(uri => { recorded.push(uri); }).pay(payment);
     assert.deepEqual(recorded, [href, href]);
     const amount = state === "CREATED" ? "0.0412" : "0.0012";
-    assert.equal(href, `zcash:${invoice.address}?amount=${amount}&memo=${Buffer.from(invoice.memo).toString("base64url")}`);
+    assert.equal(href, `zcash:${invoice.address}?amount=${amount}&memo=${Buffer.from(payment.memo).toString("base64url")}`);
   });
 }

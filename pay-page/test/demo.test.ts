@@ -28,7 +28,7 @@ for (const route of ["mobile", "browser"] as const) {
     const { source, nonce } = options;
     const read = async () => (await source.get(nonce))!;
     const invoice = await read();
-    await sendPayment(invoice, nonce, options[route], () => true);
+    await sendPayment(invoice, nonce, options[route], () => true, async () => !!await source.get(nonce));
     assert.equal(invoice.state, "UNDERPAID");
     for (const state of ["SEEN", "CONFIRMED", "SETTLING", "SETTLED"]) {
       assert.equal((await read()).state, state);
@@ -45,14 +45,15 @@ test("demo errors keep the original invoice and never simulate a payment", async
     const { source, nonce, mobile, browser } = demo("wallet=" + scenario);
     const invoice = (await source.get(nonce))!;
     const wallet = scenario === "no-handler" ? mobile : browser;
-    await assert.rejects(sendPayment(invoice, nonce, wallet, () => true), { reason });
+    await assert.rejects(sendPayment(invoice, nonce, wallet, () => true, async () => !!await source.get(nonce)), { reason });
     assert.equal((await source.get(nonce))?.state, "CREATED");
   }
 });
 
 test("only named scenarios control the demo invoice and wallet", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
-  const input = demo("state=SETTLED&nonce=external&address=other&payee=bad&merchant=bad&amount=1&explorerUrl=https://invalid&network=mainnet");
+  t.mock.method(performance, "now", () => 0);
+  const input = demo("state=SETTLED&nonce=external&address=other&payee=bad&merchant=bad&amount=1&payout_tx=https://invalid&network=mainnet");
   const expected = demo("state=SETTLED");
   assert.equal(input.nonce, expected.nonce);
   const invoice = await input.source.get(input.nonce);
@@ -71,6 +72,6 @@ test("the simulated decline happens during connection before a send", async () =
 test("the mainnet demo also refuses the phone handoff", async () => {
   const { source, nonce, mobile } = demo("wallet=mainnet");
   const invoice = (await source.get(nonce))!;
-  await assert.rejects(sendPayment(invoice, nonce, mobile, () => true), { reason: "WRONG_NETWORK" });
+  await assert.rejects(sendPayment(invoice, nonce, mobile, () => true, async () => !!await source.get(nonce)), { reason: "WRONG_NETWORK" });
   assert.equal((await source.get(nonce))?.state, "CREATED");
 });

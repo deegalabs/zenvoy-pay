@@ -1,6 +1,7 @@
-import { states, validateInvoice, type InvoiceSource } from "../core/invoice-source.ts";
+import { MemoTooLong, states, validateInvoice, type InvoiceSource } from "../core/invoice-source.ts";
 import type { CheckoutOptions, ZenvoyCheckout } from "../ui/checkout.ts";
 import { frame } from "../ui/frame.ts";
+import { pendingKey } from "../ui/pending.ts";
 import { recovery } from "../ui/recovery.ts";
 import { encodeQr } from "../ui/qr.ts";
 import { noirWallet, paymentUri, zip321Wallet } from "../wallets/index.ts";
@@ -15,7 +16,7 @@ const wallets = ["testnet", "missing", "mainnet", "declined", "unknown", "no-han
 export async function startDemo(checkout: ZenvoyCheckout, params: URLSearchParams) {
   // Each load creates a new sample invoice with the same nonce.
   try {
-    window.sessionStorage.removeItem("zenvoy:pending:" + sampleNonce);
+    window.localStorage.removeItem(await pendingKey(sampleNonce));
   } catch {
     // Leave the checkout's storage safeguards in place.
   }
@@ -30,8 +31,8 @@ export async function startDemo(checkout: ZenvoyCheckout, params: URLSearchParam
     const feedback = checkout.querySelector(".feedback")!;
     feedback.setAttribute("role", "status");
     feedback.textContent = "Demo status unchanged.";
-  }, start, false, invoice.supportContact);
-  checkout.replaceChildren(frame(card, invoice));
+  }, start, false, options.merchant.supportContact);
+  checkout.replaceChildren(frame(card, options.merchant.name, invoice));
   document.title = "Demo · " + card.querySelector("h1")!.textContent + " · ZenvoyPay";
 }
 
@@ -50,7 +51,7 @@ export function demoOptions(params: URLSearchParams): CheckoutOptions {
       if (!scene || scene === "EMPTY") return null;
       const invoice = await fake.get(nonce);
       if (invoice && scene === "INVALID") return { ...invoice, address: "" };
-      if (invoice && scene === "INVALID_MEMO") return { ...invoice, memo: "x".repeat(513) };
+      if (invoice && scene === "INVALID_MEMO") throw new MemoTooLong();
       return invoice;
     },
   };
@@ -62,7 +63,7 @@ export function demoOptions(params: URLSearchParams): CheckoutOptions {
       review: "Fictional address · No funds move in this preview.",
       receipt: "Sample payout · No transaction was broadcast.",
     },
-    nonce: sampleNonce,
+    nonce: sampleNonce, merchant: { name: "api.example.com", supportContact: "support@example.com" },
     source, walletName: "NoirWallet", detected: wallet !== "missing" && wallet !== "no-handler",
     browser: noirWallet(wallet === "missing" ? undefined : {
       async request({ method }) {
