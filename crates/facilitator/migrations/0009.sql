@@ -33,7 +33,7 @@ END;
 CREATE TABLE used_key (
     -- Made from the key by `merchant-client`. The key itself is never in this database.
     fingerprint BLOB PRIMARY KEY CHECK (length(fingerprint) = 32),
-    -- Whose key it was at that call, for a message only: a key is refused whoever has it now.
+    -- Whose key it was at that call. The service starts with the key for this merchant only.
     merchant_id INTEGER NOT NULL REFERENCES merchant (id),
     -- `accepted.resets` at the first call that was accepted under the key.
     resets INTEGER NOT NULL CHECK (resets >= 0)

@@ -49,7 +49,7 @@ pub(crate) fn note(
 ) -> Result<(), DbError> {
     tx.execute("UPDATE accepted SET latest_ms = ?1", [latest_ms])?;
     // Read first: every call but the first one of a key finds its row.
-    if used_after(tx, fingerprint)?.is_none() {
+    if first_use(tx, fingerprint)?.is_none() {
         let sql = "INSERT INTO used_key (fingerprint, merchant_id, resets) \
             SELECT ?1, ?2, resets FROM accepted";
         tx.execute(sql, params![fingerprint.bytes(), merchant.row_id()])?;
@@ -64,16 +64,24 @@ pub enum Unusable {
     /// ids of such calls were let go, so with the key they could be accepted again.
     #[error("replaced after a clock reset")]
     Replaced,
+    /// A call was accepted under it when another merchant had it.
+    #[error("used by another merchant")]
+    OfAnother,
 }
 
-/// Why this key may not be used, if it may not.
+/// Why `merchant` may not use this key, if it may not. A key that is both is told as replaced.
 pub(crate) fn unusable(
     conn: &Connection,
+    merchant: MerchantId,
     fingerprint: &Fingerprint,
 ) -> Result<Option<Unusable>, DbError> {
-    let resets: i64 = conn.query_row("SELECT resets FROM accepted", [], |row| row.get(0))?;
-    let replaced = used_after(conn, fingerprint)?.is_some_and(|after| after < resets);
-    Ok(replaced.then_some(Unusable::Replaced))
+    let Some(first) = first_use(conn, fingerprint)? else {
+        return Ok(None);
+    };
+    if first.is_before_a_reset(conn)? {
+        return Ok(Some(Unusable::Replaced));
+    }
+    Ok((first.merchant_row != merchant.row_id()).then_some(Unusable::OfAnother))
 }
 
 /// Sets the time back to 0 and gives the one from before, 0 when there was nothing to set back. `keys`
@@ -101,7 +109,7 @@ pub(crate) fn set_back(
     }
     let mut used = Vec::new();
     for (key_id, fingerprint) in keys {
-        if used_after(tx, fingerprint)?.is_some() {
+        if first_use(tx, fingerprint)?.is_some() {
             used.push((*key_id).to_owned());
         }
     }
@@ -112,10 +120,28 @@ pub(crate) fn set_back(
     Ok(accepted_ms)
 }
 
-/// How many times the time had been set back when the first call was accepted under this key. `None`
-/// for a key that was never used.
-fn used_after(conn: &Connection, fingerprint: &Fingerprint) -> Result<Option<i64>, DbError> {
-    let sql = "SELECT resets FROM used_key WHERE fingerprint = ?1";
-    let found = conn.query_row(sql, [fingerprint.bytes()], |row| row.get(0));
+/// The first call that was accepted under a key.
+struct FirstUse {
+    merchant_row: i64,
+    /// How many times the time had been set back then.
+    resets: i64,
+}
+
+impl FirstUse {
+    fn is_before_a_reset(&self, conn: &Connection) -> Result<bool, DbError> {
+        let resets: i64 = conn.query_row("SELECT resets FROM accepted", [], |row| row.get(0))?;
+        Ok(self.resets < resets)
+    }
+}
+
+/// `None` for a key that was never used.
+fn first_use(conn: &Connection, fingerprint: &Fingerprint) -> Result<Option<FirstUse>, DbError> {
+    let sql = "SELECT merchant_id, resets FROM used_key WHERE fingerprint = ?1";
+    let found = conn.query_row(sql, [fingerprint.bytes()], |row| {
+        Ok(FirstUse {
+            merchant_row: row.get(0)?,
+            resets: row.get(1)?,
+        })
+    });
     Ok(found.optional()?)
 }

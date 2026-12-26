@@ -958,8 +958,12 @@ fn a_clock_reset_takes_no_key_that_anybody_used_before() {
         (11, 2, "before: shop-2"),
         (1, 12, "before: shop-1"),
         // Each has the key of the other.
-        (2, 1, "before: shop-1, shop-2"),
-        (12, 1, "before: shop-2"),
+        (
+            2,
+            1,
+            "shop-1 (used by another merchant), shop-2 (used by another merchant)",
+        ),
+        (12, 1, "used: shop-2 (used by another merchant)"),
     ] {
         shop.write_key(1, &key(first));
         shop.write_key(2, &key(second));
@@ -1033,6 +1037,39 @@ fn a_key_from_before_a_clock_reset_stops_every_later_start() {
     for (n, old) in [(1, 1), (1, 11), (2, 12), (1, 12)] {
         refused(&mut shop, n, old);
     }
+}
+
+/// A key stays with the merchant whose calls were accepted under it.
+#[test]
+fn a_key_that_a_merchant_used_is_taken_for_no_other() {
+    let mut shop = shop();
+    shop.accepts(&ask(1, NOW));
+    shop.running = None;
+    let load = |shop: &Shop| Keys::load(&shop.open(), &shop.keys()).map(drop);
+    load(&shop).unwrap();
+
+    shop.write_key(1, &key(2));
+    shop.write_key(2, &key(1));
+    // No call was accepted under the other key, so it is as good as a new one.
+    let said = "these keys may not be used: shop-2 (used by another merchant)";
+    assert_eq!(load(&shop).unwrap_err().to_string(), said);
+
+    for n in [1, 2] {
+        shop.write_key(n, &key(n));
+    }
+    shop.start();
+    shop.accepts(&ask(2, NOW));
+    shop.running = None;
+    shop.write_key(1, &key(2));
+    shop.write_key(2, &key(1));
+    let said = "these keys may not be used: shop-1 (used by another merchant), \
+        shop-2 (used by another merchant)";
+    assert_eq!(load(&shop).unwrap_err().to_string(), said);
+
+    for n in [1, 2] {
+        shop.write_key(n, &key(n));
+    }
+    load(&shop).unwrap();
 }
 
 /// So an operator who put several old files back learns of all of them in one start.

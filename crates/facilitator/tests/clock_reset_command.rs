@@ -157,10 +157,15 @@ fn every_key_that_was_used_before_is_named() {
     stopped.write_key(1, 1);
     let every = "every key must be a new one, and these were used before";
     stopped.refuses(&format!("{every}: shop-1"));
+    stopped.write_key(3, 3);
+    stopped.refuses(&format!("{every}: shop-1, shop-3"));
     // Another merchant used it.
     stopped.write_key(1, 3);
     stopped.write_key(3, 1);
-    stopped.refuses(&format!("{every}: shop-1, shop-3"));
+    stopped.refuses(
+        "these keys may not be used: shop-1 (used by another merchant), \
+        shop-3 (used by another merchant)",
+    );
 }
 
 #[test]

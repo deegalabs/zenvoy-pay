@@ -59,7 +59,7 @@ const NOBODYS: [u8; 2 * KEY_BYTES] = [b'1'; 2 * KEY_BYTES];
 impl Keys {
     /// Reads the key of every registered merchant: the file in `dir` that has the key id as its whole
     /// name (`0001.sql`), with the text [`Key::from_hex`] takes, but not that of the key this program
-    /// keeps for itself, nor one that was in use before a clock reset. A merchant without a usable key
+    /// keeps for itself, nor one that [`accepted::unusable`] names. A merchant without a usable key
     /// ends the start, and one that is registered later is known from the next start on. Whoever can
     /// change `dir` is every merchant, so it is a directory [`Folder`] takes.
     pub fn load(db: &Db, dir: &Path) -> Result<Self, KeysError> {
@@ -80,7 +80,7 @@ impl Keys {
             }
             let fingerprint =
                 mac::fingerprint(&key).map_err(|_| KeysError::Text(key_id.clone()))?;
-            if let Some(why) = accepted::unusable(db.conn(), &fingerprint)? {
+            if let Some(why) = accepted::unusable(db.conn(), merchant, &fingerprint)? {
                 unusable.push((key_id.clone(), why));
             }
             let known = Known {
