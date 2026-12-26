@@ -19,7 +19,7 @@ use zcash_watch::{
     WalletError, TXID_BYTES,
 };
 
-use crate::db::{is_unique_violation, Db, DbError};
+use crate::db::{is_unique_violation, Db, DbError, NOT_REFUSED};
 use crate::merchant::MerchantId;
 use crate::verify::{
     check_payment, mined_height, CheckError, Checked, Output, Payment, Reading, ReadingNumber,
@@ -334,7 +334,8 @@ pub(crate) struct Unread {
 }
 
 /// The invoice of `nonce` as its payer may see it, when it is one of `merchant`, the one whose key
-/// signed the call (rule F8). An invoice of another merchant is not found, whatever is in its row.
+/// signed the call (rule F8). An invoice of another merchant is not found, whatever is in its row, and
+/// neither is one that was refused after a restore of the database.
 ///
 /// It reads what is stored and nothing else, at any time: a receipt outlives the nonce.
 pub(crate) fn read(
@@ -355,7 +356,7 @@ fn view(
     nonce: &str,
     found_row: &mut Option<i64>,
 ) -> Result<Option<PayerView>, DbError> {
-    let sql = format!("{SELECT_BY_NONCE} AND i.merchant_id = ?2");
+    let sql = format!("{SELECT_BY_NONCE} AND i.merchant_id = ?2 AND {NOT_REFUSED}");
     let found = tx.query_row(&sql, params![nonce, merchant.row_id()], |row| {
         let id: i64 = row.get("id")?;
         *found_row = Some(id);

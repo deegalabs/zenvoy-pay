@@ -436,6 +436,23 @@ async fn a_confirmed_payment_that_left_its_block_moves_the_invoice_back() {
 }
 
 #[tokio::test]
+async fn the_state_of_a_refused_invoice_still_moves() {
+    let mut world = world();
+    let (paid, unpaid) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let payment = pay(&paid, AMOUNT);
+    assert_eq!(world.restored(None, NOW_MS).refused_now, 2);
+    world.mine(&payment, HEIGHT + 1);
+    world.step_at(HEIGHT + 1).await;
+    assert_eq!(world.state(&paid), State::Seen);
+    world.step_at(deep(HEIGHT + 1)).await;
+    assert_eq!(world.state(&paid), State::Confirmed);
+    world.step_at(unpaid.heights.lifetime + 1).await;
+    assert_eq!(world.state(&unpaid), State::Expired);
+    let refused = "SELECT 'refused' FROM invoice WHERE refused_at_ms IS NOT NULL";
+    assert_eq!(world.texts(refused).len(), 2);
+}
+
+#[tokio::test]
 async fn a_tip_far_above_the_scan_is_refused_and_the_next_one_counts() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);
