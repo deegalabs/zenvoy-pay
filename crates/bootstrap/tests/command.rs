@@ -114,6 +114,7 @@ fn a_seed_pasted_in_place_of_a_value_is_refused_and_not_printed() {
     for args in [
         vec![MARKED],
         vec![MARKED, "--seed-file", "x"],
+        vec!["help", MARKED],
         vec!["seed", MARKED],
         vec!["seed", "--seed-file", "x", MARKED],
         vec![

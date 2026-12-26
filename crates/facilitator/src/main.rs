@@ -1,19 +1,22 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use bsc_settle::BscSettlement;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use facilitator::accounts::{self, Accounts, Checks};
 use facilitator::db::Restored;
+use facilitator::registration::{self, NewShop, Place, Registered};
 use facilitator::restore;
 use facilitator::sync::QUESTION_LIMIT;
 use pay_core::params::TESTNET;
 use pay_core::secrets;
 use pay_core::settlement::Settlement;
+use rand::rngs::SysRng;
 use zcash_watch::Lightwalletd;
 
 /// Zenvoy Pay facilitator (testnets only).
@@ -90,9 +93,83 @@ enum Command {
         #[arg(hide = true, allow_hyphen_values = true)]
         rest: Vec<OsString>,
     },
+    /// Registers a shop, or gives it a new API key. The service must be stopped.
+    Merchant {
+        #[command(subcommand)]
+        command: MerchantCommand,
+    },
     /// Any other word in the place of the command, refused without being printed.
     #[command(external_subcommand)]
     Other(Vec<OsString>),
+}
+
+#[derive(Subcommand)]
+enum MerchantCommand {
+    /// Registers a shop with a new Zcash address and writes its API key to a new file.
+    ///
+    /// Prints the key id, the address, the path of the key file and the payout address, and never the
+    /// key. The service knows the shop from its next start on. It cannot be paid out before the owner
+    /// of the payout contract has registered the payout address there, which this command does not do.
+    ///
+    /// Write the first two and the payout address down away from this machine: a restore of an older
+    /// database loses the shop, and only that record brings its address back.
+    Register {
+        #[command(flatten)]
+        shop: ShopArgs,
+        /// The BSC address the shop is paid at, with the capital and small letters its wallet shows.
+        #[arg(long, value_name = "ADDRESS")]
+        payee: OsString,
+        /// The most invoices that may be open at once.
+        #[arg(long, value_name = "NUMBER")]
+        open_cap: OsString,
+        /// The most invoices in any 24 hours.
+        #[arg(long, value_name = "NUMBER")]
+        daily_count_cap: OsString,
+        /// The most zatoshis the shop is paid for per day, and the largest invoice.
+        #[arg(long, value_name = "ZATOSHIS")]
+        daily_value_cap_zat: OsString,
+        /// Only for a shop that a restore lost: the address it had, from your record. It gets a new API key.
+        #[arg(long, value_name = "ADDRESS")]
+        address: Option<OsString>,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
+    },
+    /// Puts a new API key in the place of the one a shop has, and prints what `register` prints.
+    ///
+    /// The old key is refused from the next start of the service on.
+    NewKey {
+        #[command(flatten)]
+        shop: ShopArgs,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
+    },
+    /// Any other command, refused without being printed.
+    #[command(external_subcommand)]
+    Other(Vec<OsString>),
+}
+
+#[derive(Args)]
+struct ShopArgs {
+    /// The data directory of the service, mode 0700. The service must be stopped.
+    #[arg(long, value_name = "PATH")]
+    data_dir: PathBuf,
+    /// The directory of the API keys, mode 0700, with one file for each shop.
+    #[arg(long, value_name = "PATH")]
+    merchant_keys_dir: PathBuf,
+    /// The name of the shop: a-z, 0-9 and `-`. It is public, and also the name of the key file.
+    #[arg(long, value_name = "NAME")]
+    key_id: OsString,
+}
+
+impl ShopArgs {
+    fn place(&self) -> Place<'_> {
+        Place {
+            data_dir: &self.data_dir,
+            keys_dir: &self.merchant_keys_dir,
+        }
+    }
 }
 
 // The one line a user reads when it fails.
@@ -183,13 +260,111 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 accounts.birthday()
             );
         }
+        Command::Merchant { command } => merchant(command)?,
         Command::Other(words) => {
             // Dropped unread: it may be a pasted key.
             drop(words);
-            anyhow::bail!("the command must be check, restored or import-accounts");
+            anyhow::bail!("the command must be check, restored, import-accounts or merchant");
         }
     }
     Ok(())
+}
+
+fn merchant(command: MerchantCommand) -> anyhow::Result<()> {
+    match command {
+        MerchantCommand::Register {
+            shop,
+            payee,
+            open_cap,
+            daily_count_cap,
+            daily_value_cap_zat,
+            address,
+            rest,
+        } => {
+            if !rest.is_empty() {
+                anyhow::bail!("merchant register takes no other argument; nothing was written");
+            }
+            let new = NewShop {
+                key_id: text("--key-id", &shop.key_id)?.to_owned(),
+                payee: text("--payee", &payee)?.to_owned(),
+                open_cap: number("--open-cap", &open_cap)?,
+                daily_count_cap: number("--daily-count-cap", &daily_count_cap)?,
+                daily_value_cap_zat: number("--daily-value-cap-zat", &daily_value_cap_zat)?,
+                address: match &address {
+                    Some(address) => Some(text("--address", address)?.to_owned()),
+                    None => None,
+                },
+            };
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let now_ms = u64::try_from(now.context("clock")?.as_millis()).context("clock")?;
+            let place = shop.place();
+            let done = registration::register::<BscSettlement>(
+                place,
+                &TESTNET,
+                &mut SysRng,
+                &new,
+                now_ms,
+            )?;
+            print_shop("registered", &done, &mut io::stdout().lock()).context(
+                "the shop is registered, but that was not printed to its end: run `facilitator \
+                merchant new-key`, which prints it with a new API key",
+            )
+        }
+        MerchantCommand::NewKey { shop, rest } => {
+            if !rest.is_empty() {
+                anyhow::bail!("merchant new-key takes no other argument; nothing was written");
+            }
+            let key_id = text("--key-id", &shop.key_id)?;
+            let done = registration::new_key(shop.place(), &mut SysRng, key_id)?;
+            print_shop("given a new API key", &done, &mut io::stdout().lock()).context(
+                "the shop has a new API key, but that was not printed to its end: run the command \
+                again",
+            )
+        }
+        MerchantCommand::Other(words) => {
+            // Dropped unread: it may be a pasted key.
+            drop(words);
+            anyhow::bail!("the commands of merchant are register and new-key; nothing was written")
+        }
+    }
+}
+
+/// The value of an option, whose text no error repeats: it may be a pasted key.
+fn text<'a>(option: &str, value: &'a OsStr) -> anyhow::Result<&'a str> {
+    value
+        .to_str()
+        .with_context(|| format!("{option} is not text; nothing was written"))
+}
+
+fn number<N: FromStr>(option: &str, value: &OsStr) -> anyhow::Result<N> {
+    let number = text(option, value)?.parse().ok();
+    number.with_context(|| {
+        format!("{option} is not a whole number that fits there; nothing was written")
+    })
+}
+
+/// What the operator writes down, and never the key. The payout address is one to compare, not to copy:
+/// whoever changed this machine could have changed it.
+fn print_shop(done: &str, registered: &Registered, out: &mut impl Write) -> io::Result<()> {
+    let shop = &registered.shop;
+    writeln!(out, "shop {done}: {}", shop.key_id)?;
+    writeln!(out, "Zcash address: {}", shop.address)?;
+    writeln!(out, "API key file: {}", registered.key_file.display())?;
+    writeln!(out, "payout address, for comparison only: {}", shop.payee)?;
+    if !registered.same_payee.is_empty() {
+        let others = registered.same_payee.join(", ");
+        writeln!(out, "warning: also the payout address of {others}")?;
+    }
+    for note in &registered.notes {
+        writeln!(out, "note: {note}")?;
+    }
+    writeln!(
+        out,
+        "The service knows this from its next start on. Before it pays the shop, the owner of the \
+        payout contract registers the payout address that the shop gave them, on another machine: \
+        contracts/README.md, \"Deploy and register\"."
+    )?;
+    out.flush()
 }
 
 fn print_list(restored: &Restored, out: &mut impl Write) -> io::Result<()> {
@@ -227,7 +402,7 @@ mod tests {
     }
 
     /// Every option of the service, the hidden ones and those without a name too. A new one is added
-    /// here after a look at what it asks for: never a seed and never the key of a shop's owner.
+    /// here after a look at what it asks for: never a seed and never the owner key of the payout contract.
     #[test]
     fn no_option_of_the_service_asks_for_a_seed() {
         let mut all = Vec::new();
@@ -245,6 +420,19 @@ mod tests {
             "import-accounts evidence_check",
             "import-accounts birthday_check",
             "import-accounts rest",
+            "register data_dir",
+            "register merchant_keys_dir",
+            "register key_id",
+            "register payee",
+            "register open_cap",
+            "register daily_count_cap",
+            "register daily_value_cap_zat",
+            "register address",
+            "register rest",
+            "new-key data_dir",
+            "new-key merchant_keys_dir",
+            "new-key key_id",
+            "new-key rest",
         ];
         assert_eq!(all, expected);
     }

@@ -65,13 +65,18 @@ fn a_key_from_its_text_signs_as_the_vectors_say() {
 
 #[test]
 fn a_key_id_is_lower_case_letters_digits_and_dashes() {
-    let longest = "a".repeat(merchant_client::MAX_KEY_ID);
-    for id in ["shop-1", "a", "0", "a-", &longest] {
+    let longest = "k".repeat(merchant_client::MAX_KEY_ID);
+    // One digit short of a key, and one letter that no key has.
+    let short = "a".repeat(63);
+    let near = format!("{short}g");
+    for id in ["shop-1", "a", "0", "a-", &longest, &short, &near] {
         assert_eq!(merchant_client::key_id(id), Ok(id), "{id}");
     }
-    let long = "a".repeat(merchant_client::MAX_KEY_ID + 1);
+    let long = "k".repeat(merchant_client::MAX_KEY_ID + 1);
+    // The text of a key in the place of its name.
+    let pasted = "0a".repeat(mac::KEY_BYTES);
     for id in [
-        "", "-shop", "Shop", "shop_1", "shop 1", "shop.1", "loja-é", &long,
+        "", "-shop", "Shop", "shop_1", "shop 1", "shop.1", "loja-é", &long, &pasted,
     ] {
         assert_eq!(merchant_client::key_id(id), Err(Error::KeyId), "{id}");
     }

@@ -24,8 +24,10 @@ use pay_core::params::TESTNET;
 use rusqlite::Connection;
 
 mod http;
+mod world;
 
 use http::{ask_with, fresh_id, key, logged, serve, Answer, Ask, NoChain, Running, LOG, MANY};
+use world::EveryAccount;
 
 const CONTRACT: &str = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 const PAYEE: &str = "0x00000000000000000000000000000000000A11cE";
@@ -106,16 +108,14 @@ fn shop_with(timing: Timing) -> Shop {
 fn register(db: &Db, n: u32) {
     let new = NewMerchant {
         key_id: format!("shop-{n}"),
-        account: n,
-        diversifier_index: 0,
-        address: format!("utest1shop{n}"),
-        receiver: [n as u8; 43],
+        account: n % 2,
+        diversifier_index: world::FIRST + n / 2,
         payee: PAYEE.to_owned(),
         open_cap: 3,
         daily_count_cap: 100,
         daily_value_cap_zat: 50_000_000,
     };
-    merchant::register::<FakeSettlement>(db, &TESTNET, &new, NOW).unwrap();
+    merchant::register::<FakeSettlement>(db, &TESTNET, &EveryAccount, &new, NOW).unwrap();
 }
 
 impl Shop {

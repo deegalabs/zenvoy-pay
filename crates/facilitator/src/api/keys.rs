@@ -5,6 +5,8 @@ use std::path::Path;
 
 use merchant_client::mac::{Key, KEY_BYTES};
 use pay_core::secrets::{Folder, SecretError};
+use rand::TryCryptoRng;
+use zeroize::Zeroizing;
 
 use crate::db::{Db, DbError};
 use crate::merchant::{self, MerchantId};
@@ -63,6 +65,16 @@ impl Keys {
             keys.insert(key_id, (merchant, key));
         }
         Ok(Self { of: keys, nobodys })
+    }
+
+    /// The text of a new key, which [`Keys::load`] takes. `None` when `rng` gives none: a key that is
+    /// refused there does not come from a generator that works.
+    pub fn new_text(rng: &mut impl TryCryptoRng) -> Option<Zeroizing<[u8; 2 * KEY_BYTES]>> {
+        let mut bytes = Zeroizing::new([0; KEY_BYTES]);
+        rng.try_fill_bytes(&mut bytes[..]).ok()?;
+        let mut text = Zeroizing::new([0; 2 * KEY_BYTES]);
+        hex::encode_to_slice(&bytes[..], &mut text[..]).ok()?;
+        (*text != NOBODYS && Key::from_hex(&text[..]).is_ok()).then_some(text)
     }
 
     pub(super) fn get(&self, key_id: &str) -> Option<(MerchantId, &Key)> {

@@ -14,7 +14,7 @@ use zcash_watch::{
 };
 
 use crate::db::{followed, Db, DbError, Followed};
-use crate::merchant::{self, Merchant};
+use crate::merchant;
 use crate::watch::covers;
 
 /// What the operator brought apart from the folder: the check addresses, and the birthday. As they
@@ -110,12 +110,12 @@ impl Accounts {
     pub fn birthday(&self) -> u32 {
         self.birthday
     }
+}
 
-    /// Whether the key of the shop's account gives the address its payers were told.
-    fn give(&self, shop: &Merchant) -> bool {
-        let key = self.keys.iter().find(|(n, _)| *n == shop.account);
-        let address = key.and_then(|(_, key)| key.address(shop.diversifier_index).ok());
-        address.is_some_and(|a| a.text == shop.address && a.receiver == shop.receiver)
+impl AccountKeys for Accounts {
+    fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError> {
+        let key = self.keys.iter().find(|(n, _)| *n == account);
+        Ok(key.map(|(_, key)| key.clone()))
     }
 }
 
@@ -146,11 +146,8 @@ pub async fn import(
     {
         return Err(AccountsError::AboveInvoice { birthday, invoice });
     }
-    // The wallet alone decides which payments are seen: with other keys, none of these shops' are.
-    for shop in shops {
-        if !accounts.give(&shop) {
-            return Err(AccountsError::OtherShop(shop.key_id));
-        }
+    if let Some(shop) = merchant::not_given(&shops, accounts)? {
+        return Err(AccountsError::OtherShop(shop));
     }
     // Asked before the wallet is opened, which makes the file.
     if database.a_wallet && dir.database_head(WALLET_FILE)?.is_none() {
