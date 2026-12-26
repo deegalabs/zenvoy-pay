@@ -87,11 +87,12 @@ export class Pending {
 
   #sync() {
     if (!this.#progressKey || this.unavailable) return;
-    this.#take(window.localStorage.getItem(this.#progressKey));
+    const value = window.localStorage.getItem(this.#progressKey);
+    this.#take(progress(value));
+    return value !== null;
   }
 
-  #take(value: string | null) {
-    const stored = progress(value);
+  #take(stored: ReturnType<typeof progress>) {
     this.#corrupt = stored === null;
     this.invalid = this.#corrupt || !!stored?.future;
     if (!stored || (this.state && regressed(this.state, stored.state))) return;
@@ -101,12 +102,12 @@ export class Pending {
 
   async advance(next: State, received = 0n) {
     const update = () => {
-      this.#sync();
+      const stored = this.#sync();
       if (this.state && regressed(this.state, next)) return false;
       const changed = next !== this.state || received > this.highest;
       this.state = next;
       if (received > this.highest) this.highest = received;
-      if (changed && next !== "CREATED" && !this.#corrupt && !this.unavailable) {
+      if ((!stored || changed) && next !== "CREATED" && !this.#corrupt && !this.unavailable) {
         window.localStorage.setItem(this.#progressKey!, Date.now() + ":" + next + ":" + this.highest);
       }
       return true;
@@ -120,15 +121,18 @@ export class Pending {
   }
 
   progressChanged(event: StorageEvent) {
-    if (event.key !== this.#progressKey || !event.newValue) return false;
-    // The event carries the record even when this tab cannot read storage.
-    this.#take(event.newValue);
+    if (event.key !== this.#progressKey || !event.newValue) return;
+    const reported = progress(event.newValue);
+    if (reported === undefined) return;
     try {
-      this.#sync();
+      const stored = progress(window.localStorage.getItem(event.key));
+      if (stored === undefined) return "missing";
+      this.#take(stored);
     } catch {
       this.unavailable = true;
+      this.#take(reported);
     }
-    return true;
+    return "updated";
   }
 
   matches(event: StorageEvent) {

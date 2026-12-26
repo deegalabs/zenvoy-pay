@@ -92,7 +92,12 @@ export class ZenvoyCheckout extends HTMLElement {
   #storage = (event: StorageEvent) => {
     if (this.#stopped || (this.#pending.state && endsPayment(this.#pending.state))) return;
     if (this.#pending.matches(event)) return this.#unknown();
-    if (!this.#pending.progressChanged(event)) return;
+    const progress = this.#pending.progressChanged(event);
+    if (!progress) return;
+    if (progress === "missing") {
+      this.#withdrawAdvice = true;
+      return this.#unknown();
+    }
     if (this.#pending.unavailable) return this.#unknown();
     if (this.#issue) return this.#updateAdvice();
     if (this.#invoice && !this.#payable(this.#invoice)) {
@@ -266,9 +271,12 @@ export class ZenvoyCheckout extends HTMLElement {
     const highest = this.#pending.highest;
     if (next) {
       const received = invoice?.state === "UNDERPAID" || invoice?.state === "UNDER_REVIEW" ? invoice.receivedZatoshis : undefined;
-      const unavailable = this.#pending.unavailable;
-      const accepted = await this.#pending.advance(next, received);
-      if (controller !== this.#controller || !this.isConnected) return;
+      const pending = this.#pending;
+      const unavailable = pending.unavailable;
+      const accepted = await pending.advance(next, received);
+      if (!this.isConnected || pending !== this.#pending) return;
+      if (!unavailable && pending.unavailable) this.#unknown();
+      if (controller !== this.#controller) return;
       if (!accepted) {
         if (rejected && rejected !== "EXPIRED") this.#withdrawAdvice = true;
         invoice = null;
@@ -278,7 +286,6 @@ export class ZenvoyCheckout extends HTMLElement {
         invoice = null;
         issue = "INVALID";
       }
-      if (!unavailable && this.#pending.unavailable) this.#unknown();
     }
     if (issue === "OFFLINE") this.#failures++;
     else if (!issue || issue === "EMPTY") this.#failures = 0;
