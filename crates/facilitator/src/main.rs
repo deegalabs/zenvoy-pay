@@ -34,6 +34,9 @@ enum Command {
         /// File with the URL of the BSC node, mode 0600: a provider's URL often holds a key.
         #[arg(long, value_name = "PATH")]
         bsc_rpc_url_file: PathBuf,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
     },
     /// Run it only after a restore of the database: it refuses every invoice that was not served yet.
     ///
@@ -50,6 +53,9 @@ enum Command {
         /// The data directory of the service, mode 0700. The service must be stopped.
         #[arg(long, value_name = "PATH")]
         data_dir: PathBuf,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
     },
     /// Puts the viewing keys that `bootstrap keys` made into the wallet of the service.
     ///
@@ -73,10 +79,16 @@ enum Command {
         /// The evidence check address, as `bootstrap keys` printed it.
         #[arg(long, value_name = "ADDRESS")]
         evidence_check: OsString,
+        /// The birthday that was given to `bootstrap keys`, from the same note as the addresses.
+        #[arg(long, value_name = "HEIGHT")]
+        birthday_check: OsString,
         /// Anything else, refused without being printed: it may be a pasted key.
         #[arg(hide = true, allow_hyphen_values = true)]
         rest: Vec<OsString>,
     },
+    /// Any other word in the place of the command, refused without being printed.
+    #[command(external_subcommand)]
+    Other(Vec<OsString>),
 }
 
 // The one line a user reads when it fails.
@@ -97,7 +109,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Check {
             settler_key_file,
             bsc_rpc_url_file,
+            rest,
         } => {
+            if !rest.is_empty() {
+                anyhow::bail!("check takes no other argument");
+            }
             let key = secrets::load(&settler_key_file).context("settler key")?;
             let url = secrets::load(&bsc_rpc_url_file).context("BSC node URL")?;
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -111,7 +127,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("settlement through {}: ok", settlement.deployment());
             }
         }
-        Command::Restored { data_dir } => {
+        Command::Restored { data_dir, rest } => {
+            if !rest.is_empty() {
+                anyhow::bail!("restored takes no other argument; no invoice was refused");
+            }
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now_ms = i64::try_from(now.context("clock")?.as_millis()).context("clock")?;
             // The text of this error ends with that of its cause, so the cause is not added again.
@@ -128,6 +147,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             lightwalletd_url_file,
             hosted_check,
             evidence_check,
+            birthday_check,
             rest,
         } => {
             if !rest.is_empty() {
@@ -136,6 +156,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let checks = Checks {
                 hosted: hosted_check,
                 evidence: evidence_check,
+                birthday: birthday_check,
             };
             let accounts = Accounts::read(&keys_from, &checks)?;
             let url = secrets::load(&lightwalletd_url_file).context("lightwalletd URL")?;
@@ -157,6 +178,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 imported.len(),
                 accounts.birthday()
             );
+        }
+        Command::Other(words) => {
+            // Dropped unread: it may be a pasted key.
+            drop(words);
+            anyhow::bail!("the command must be check, restored or import-accounts");
         }
     }
     Ok(())
