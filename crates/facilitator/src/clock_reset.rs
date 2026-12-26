@@ -11,7 +11,7 @@ use pay_core::datadir::DataDir;
 
 use crate::accepted;
 use crate::api::Keys;
-use crate::db::Db;
+use crate::db::{Db, DbError};
 use crate::invoice;
 
 pub use crate::accepted::ResetError;
@@ -32,10 +32,15 @@ pub struct ClockReset {
 
 /// Sets the latest time at which a call was accepted in the database of `data_dir` back to 0. The keys
 /// are read from `keys_dir` as the service reads them. The data directory is held for as long as this
-/// runs, so no service uses it. Nothing is changed when this fails, or when that time is 0 already.
+/// runs, so no service uses it. The time is not changed when this fails, or when it is 0 already. A database
+/// from before the keys were written down is refused and stays as it is. Any other is brought to the version
+/// of this program first, also when this fails after that.
 pub fn run(data_dir: &Path, keys_dir: &Path, now_ms: i64) -> Result<ClockReset, ResetError> {
-    let dir = Arc::new(DataDir::open(data_dir).map_err(crate::db::DbError::from)?);
-    let mut db = Db::open_existing(&dir)?;
+    let dir = Arc::new(DataDir::open(data_dir).map_err(DbError::from)?);
+    let mut db = Db::open_since(&dir, accepted::KEYS_SINCE).map_err(|error| match error {
+        DbError::OlderSchema { .. } => ResetError::KeysUnknown,
+        other => other.into(),
+    })?;
     let keys = Keys::load(&db, keys_dir)?;
     let keys = keys.fingerprints();
     db.write(|tx| {

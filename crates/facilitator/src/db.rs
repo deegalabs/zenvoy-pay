@@ -86,6 +86,8 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("the database has schema version {found}; this program knows up to {known}")]
     NewerSchema { found: i64, known: usize },
+    #[error("the database has schema version {found}; this needs {oldest} or later")]
+    OlderSchema { found: usize, oldest: usize },
     #[error("the file is not an invoice database of this service")]
     NotOurs,
     #[error("there is a log of a database and no database: restore the file it belongs to")]
@@ -142,20 +144,24 @@ pub struct Db {
 impl Db {
     /// Opens the database of `dir`, creating or migrating it to the version of this program.
     pub fn open(dir: &Arc<DataDir>) -> Result<Self, DbError> {
-        Self::open_with(dir, MIGRATIONS, false)
+        Self::open_with(dir, MIGRATIONS, 0)
     }
 
     /// As [`Db::open`], and never creates the database. A file that is missing, or in which this service
     /// never made a table, is refused, and the directory stays as it was.
     pub fn open_existing(dir: &Arc<DataDir>) -> Result<Self, DbError> {
-        Self::open_with(dir, MIGRATIONS, true)
+        Self::open_since(dir, 1)
     }
 
-    fn open_with(
-        dir: &Arc<DataDir>,
-        migrations: &[&str],
-        must_exist: bool,
-    ) -> Result<Self, DbError> {
+    /// As [`Db::open_existing`], and also refuses a database from before version `oldest`, which stays at
+    /// the version it has.
+    pub(crate) fn open_since(dir: &Arc<DataDir>, oldest: usize) -> Result<Self, DbError> {
+        Self::open_with(dir, MIGRATIONS, oldest)
+    }
+
+    /// With 0 as `oldest` a database that is missing is created.
+    fn open_with(dir: &Arc<DataDir>, migrations: &[&str], oldest: usize) -> Result<Self, DbError> {
+        let must_exist = oldest > 0;
         let mut live = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
         dir.check_files()?;
         refuse_lone_log(dir)?;
@@ -177,8 +183,12 @@ impl Db {
             conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         }
         // Before the first setting: the journal mode is written into the file.
-        if recognise(&conn, migrations.len())? == 0 && must_exist {
+        let found = recognise(&conn, migrations.len())?;
+        if found == 0 && must_exist {
             return Err(DbError::NoDatabase);
+        }
+        if found < oldest {
+            return Err(DbError::OlderSchema { found, oldest });
         }
         configure(&conn)?;
         migrate(&mut conn, migrations)?;
@@ -472,6 +482,7 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<(), DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock_reset::{self, ResetError};
 
     fn dir() -> (tempfile::TempDir, Arc<DataDir>) {
         use std::os::unix::fs::PermissionsExt;
@@ -533,7 +544,7 @@ mod tests {
             let mut kept = Vec::new();
             // Before the first migration there is no file.
             if target > 1 {
-                let before = Db::open_with(&dir, &MIGRATIONS[..target - 1], false).unwrap();
+                let before = Db::open_with(&dir, &MIGRATIONS[..target - 1], 0).unwrap();
                 assert_eq!(before.schema_version().unwrap(), target as i64 - 1);
                 before.conn().execute(MERCHANT, [1]).unwrap();
                 before.conn().execute(INVOICE, [1]).unwrap();
@@ -550,7 +561,7 @@ mod tests {
                     before.conn().execute(accept, []).unwrap();
                 }
             }
-            let after = Db::open_with(&dir, &MIGRATIONS[..target], false).unwrap();
+            let after = Db::open_with(&dir, &MIGRATIONS[..target], 0).unwrap();
             assert_eq!(after.schema_version().unwrap(), target as i64);
             assert_eq!(rows(&after), kept);
             if target == 8 {
@@ -583,7 +594,7 @@ mod tests {
         drop(db);
 
         for _ in 0..2 {
-            let db = Db::open_with(&dir, &later(), false).unwrap();
+            let db = Db::open_with(&dir, &later(), 0).unwrap();
             assert_eq!(db.schema_version().unwrap(), later().len() as i64);
             assert_eq!(tables(&db), tables_later());
             let kept: i64 = db
@@ -597,14 +608,14 @@ mod tests {
     #[test]
     fn a_database_of_a_later_version_is_refused_and_left_as_it_is() {
         let (_tmp, dir) = dir();
-        drop(Db::open_with(&dir, &later(), false).unwrap());
+        drop(Db::open_with(&dir, &later(), 0).unwrap());
         match Db::open(&dir) {
             Err(DbError::NewerSchema { found, known }) => {
                 assert_eq!((found, known), (later().len() as i64, MIGRATIONS.len()));
             }
             other => panic!("{other:?}"),
         }
-        let db = Db::open_with(&dir, &later(), false).unwrap();
+        let db = Db::open_with(&dir, &later(), 0).unwrap();
         assert_eq!(db.schema_version().unwrap(), later().len() as i64);
         assert_eq!(tables(&db), tables_later());
     }
@@ -614,7 +625,7 @@ mod tests {
         let (_tmp, dir) = dir();
         drop(Db::open(&dir).unwrap());
         let broken = "CREATE TABLE extra (id INTEGER); INSERT INTO missing VALUES (1);";
-        let failed = Db::open_with(&dir, &[MIGRATIONS, &[broken]].concat(), false);
+        let failed = Db::open_with(&dir, &[MIGRATIONS, &[broken]].concat(), 0);
         assert!(matches!(failed, Err(DbError::Sqlite(_))));
         let db = Db::open(&dir).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
@@ -798,6 +809,25 @@ mod tests {
             .collect();
         files.sort();
         files
+    }
+
+    /// Which keys were used is written down from version 9 on.
+    #[test]
+    fn a_clock_reset_leaves_a_database_without_used_keys_as_it_is() {
+        for latest_ms in [0, 7] {
+            let (tmp, dir) = dir();
+            let before = Db::open_with(&dir, &MIGRATIONS[..8], 0).unwrap();
+            let accept = "UPDATE accepted SET latest_ms = ?1";
+            before.conn().execute(accept, [latest_ms]).unwrap();
+            drop((before, dir));
+            let kept = files(tmp.path());
+            let refused = clock_reset::run(tmp.path(), &tmp.path().join("keys"), 5);
+            assert!(
+                matches!(refused, Err(ResetError::KeysUnknown)),
+                "{refused:?}"
+            );
+            assert_eq!(files(tmp.path()), kept);
+        }
     }
 
     /// A database made by anything other than this module.
@@ -992,7 +1022,7 @@ mod tests {
         assert!(locks(&dir) >= held);
         // A failed open leaves it too.
         assert!(matches!(
-            Db::open_with(&dir, &[], false),
+            Db::open_with(&dir, &[], 0),
             Err(DbError::NewerSchema { .. })
         ));
         assert!(locks(&dir) >= held);
@@ -1087,7 +1117,7 @@ mod tests {
     #[test]
     fn a_database_of_a_later_version_is_not_written() {
         let (tmp, dir) = dir();
-        drop(Db::open_with(&dir, &later(), false).unwrap());
+        drop(Db::open_with(&dir, &later(), 0).unwrap());
         let before = files(tmp.path());
         assert!(matches!(Db::open(&dir), Err(DbError::NewerSchema { .. })));
         assert!(files(tmp.path()) == before);

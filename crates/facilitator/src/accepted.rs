@@ -8,6 +8,9 @@ use crate::api::KeysError;
 use crate::db::DbError;
 use crate::merchant::MerchantId;
 
+/// The version of the database that writes down which keys were used (`0009.sql`).
+pub(crate) const KEYS_SINCE: usize = 9;
+
 /// Why the latest time at which a call was accepted was not set back. No text holds a key or a
 /// fingerprint.
 #[derive(Debug, thiserror::Error)]
@@ -17,7 +20,7 @@ pub enum ResetError {
         it is at {now_ms}, and the last call was accepted at {accepted_ms}"
     )]
     NotBehind { accepted_ms: u64, now_ms: i64 },
-    /// A file from before version 9.
+    /// A file from before [`KEYS_SINCE`], or one that was brought to it with calls accepted before.
     #[error("the database does not hold which keys its accepted calls were signed with")]
     KeysUnknown,
     /// The key ids, in the order of the merchants.
