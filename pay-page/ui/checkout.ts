@@ -64,6 +64,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #cutoff!: ReturnType<typeof openCutoff>;
   #stopReason?: "CHANGED" | "REGRESSED";
   #revision = 0;
+  #checks = 0;
   #busy = false;
   #latest: Invoice | null = null;
   #lastReportedAmount = 0n;
@@ -289,7 +290,8 @@ export class ZenvoyCheckout extends HTMLElement {
   #check = async () => {
     if (this.#stopped) return this.#feedback("Invoice expired. This page no longer checks it.");
     const revision = this.#revision;
-    if (!await this.#refresh()) return;
+    const turn = ++this.#checks;
+    if (!await this.#refresh() || turn !== this.#checks) return;
     // A changed view already announces its new heading.
     if (revision !== this.#revision) return;
     if (this.#latest?.state === "EXPIRED") return this.#feedback("Invoice expired.");

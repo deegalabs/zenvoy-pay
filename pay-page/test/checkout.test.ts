@@ -2730,16 +2730,61 @@ for (const storage of ["working", "unavailable"]) {
   async function unknownOutcome(t: TestContext, body: object | null = answer()) {
     if (storage === "working") local.set(marker("shop"), String(Date.now()));
     else t.mock.method(globals.window.localStorage, "getItem", () => { throw Error(); });
-    t.mock.method(globalThis, "fetch", async () => body ? Response.json(body) : new Response(null, { status: 503 }));
+    const reads = t.mock.method(globalThis, "fetch", async () => body ? Response.json(body) : new Response(null, { status: 503 }));
     const view = hosted();
     await setImmediate();
-    async function check(next: object) {
+    async function check(next: object | null) {
       body = next;
       view.clickButton("Check status");
       await setImmediate();
     }
-    return { view, check };
+    return { view, check, reads };
   }
+
+  for (const [received, expected] of [
+    ["1", partialPayment],
+    ["100000000", "The shop is checking your payment."],
+  ] as const) {
+    test(`Two Check status clicks share one read and announce ${received} received once with storage ${storage}`, async t => {
+      const { view, check, reads } = await unknownOutcome(t);
+      const assertUnchanged = trackUnknown(t, view);
+      const payment = { ...answer("UNDERPAID"), received };
+      const first = check(payment);
+      view.clickButton("Check status");
+      await first;
+      assert.equal(reads.mock.callCount(), 2); // Initial load and one shared read.
+      assertUnchanged(expected);
+      await check(payment);
+      assert.equal(reads.mock.callCount(), 3);
+      assertUnchanged(noChange);
+    });
+  }
+
+  for (const [from, to, expected] of [
+    ["1", "0", noChange],
+    ["2", "1", partialPayment],
+  ] as const) {
+    test(`Check status when received drops from ${from} to ${to} with storage ${storage}`, async t => {
+      const { view, check } = await unknownOutcome(t);
+      const assertUnchanged = trackUnknown(t, view);
+      await check({ ...answer("UNDERPAID"), received: from });
+      assertUnchanged(partialPayment);
+      await check({ ...answer("UNDERPAID"), received: to });
+      assertUnchanged(expected);
+    });
+  }
+
+  test(`Check status reports the same partial payment again after an offline check with storage ${storage}`, async t => {
+    const { view, check } = await unknownOutcome(t);
+    const assertUnchanged = trackUnknown(t, view);
+    const payment = answer("UNDERPAID");
+    await check(payment);
+    assertUnchanged(partialPayment);
+    await check(null);
+    assertUnchanged("Cannot check invoice status.");
+    await check(payment);
+    assertUnchanged(partialPayment);
+  });
 
   for (const [received, expected] of [
     ["0", noChange],
