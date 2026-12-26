@@ -96,6 +96,7 @@ upstream = "http://127.0.0.1:8080"          # your server: http to a loopback ad
 key_file = "/home/shop/.config/merchant/api.key"
 listen = "127.0.0.1:8402"
 allowed_hosts = ["shop.example"]            # the Host a request must name, without a port
+# pay_page_origin = "https://pay.example"   # the one page that may read invoices here, see below
 
 [[route]]
 method = "GET"
@@ -108,24 +109,26 @@ body = "bytes"                              # "not-part" if neither the price no
 ```
 
 Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight = 64`,
-`max_invoices_per_second = 10`, `max_verifies_per_second = 20`, `connection_timeout_ms = 60000`,
-`header_timeout_ms = 10000`,
-`body_timeout_ms = 10000`, `write_timeout_ms = 60000`, `facilitator_timeout_ms = 10000`,
-`upstream_timeout_ms = 30000`.
+`max_invoices_per_second = 10`, `max_verifies_per_second = 20`, `max_reads_per_second = 10`,
+`connection_timeout_ms = 60000`, `header_timeout_ms = 10000`, `body_timeout_ms = 10000`,
+`write_timeout_ms = 60000`, `facilitator_timeout_ms = 10000`, `upstream_timeout_ms = 30000`.
 
 - `max_connections` is how many clients are held at once; the next one waits. It is lowered at start, with a
   line in the log, to what the limit of open files (`ulimit -n`) leaves beside two for each request in
   flight, and the proxy does not start when that leaves none.
-- `max_in_flight` counts requests that have arrived whole: an invoice or a payment being checked and
-  forwarded.
+- `max_in_flight` counts requests that have arrived whole: an invoice, a payment being checked and forwarded, or a
+  read for the pay page. Reads take at most half of it, or the one there is when it is 1.
 - Request bodies, those still arriving included, hold at most `max_in_flight` times the largest `max_body_bytes`
-  of your routes (64 MiB at the defaults); over that, a request with a body gets 503. The memory of the process
+  of your routes (64 MiB at the defaults); over that, a request with a body gets 503. Bodies of the pay page's
+  reads have a budget apart, 128 bytes for each of `max_connections`. The memory of the process
   runs above that figure: each connection also reads through a buffer of up to 16 KiB, and a body may be kept in
   more room than its length. With the defaults and 511 connections whose bodies never end, the whole process was
   measured at 83 to 144 MiB, up to 2.3 times that figure ([debug
   build](../docs/spikes/2026-12-24-merchant-serve-memory.md)). Answers that buyers have not taken yet come on
   top: up to 10 MiB each, for up to `write_timeout_ms`.
 - Over `max_verifies_per_second`, a request with a proof gets 503 and nothing is asked of the facilitator.
+- Over `max_reads_per_second`, the pay page gets 503 and nothing is asked of the facilitator. The facilitator has a
+  limit of its own for each merchant, 10 per second by default after the first 60.
 - `write_timeout_ms` is the time a client has to take an answer.
 - `connection_timeout_ms` is how long a connection takes new requests. After it, the request in progress is
   answered and the connection closed, so a client that keeps asking does not keep its place among
@@ -134,6 +137,12 @@ Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight 
   connection keeps its place until then or until the client closes it. A paid answer is cut short, with the
   payment spent, if the client does not take it within `write_timeout_ms`, or if it sends more on that
   connection after those 2 s and before it has the whole answer.
+
+With `pay_page_origin`, the proxy also answers `POST /.zenvoy/v1/invoice`, where the page that shows an invoice to its
+payer asks for it by its nonce (`spec/v1.md`, section 4). The proxy signs the question, so the page needs no key, and
+passes on what the facilitator answered. Browsers let only a page of that origin read the answer. Write the origin as
+a browser does: `https` to a name, or either of `https` and `http` to a loopback address, with nothing after the host
+and port, not even a `/`. Without the setting there is no such route.
 
 Who can change the configuration or the key file decides where your money goes. Neither group nor others may
 write the configuration, it must belong to root or to the user running the proxy, and every folder on the way
@@ -152,6 +161,11 @@ What you must know before you run it:
 - **The cap on payment checks is shared by everyone.** `max_verifies_per_second` counts every request with a
   proof, made up or not, so anyone who sends enough of them makes buyers get 503. Nothing is spent and a buyer
   can try again. Limit clients in front of the proxy.
+- **The pay page's reads have no key and one cap for everyone.** `pay_page_origin` binds browsers only: any program
+  can call the route. It learns nothing without a nonce, but enough calls use up `max_reads_per_second`, and then the
+  page of every buyer gets 503 until they stop. Payments have a cap of their own per second, but share
+  `max_connections` and `max_in_flight` with the reads, which leave them half of `max_in_flight` unless it is 1.
+  Limit clients in front of the proxy.
 - **Your server takes the method and the path from the request line only.** A server or framework that lets a
   header, a query parameter or a body field replace them (method override, URL rewrite) serves another route
   than the one that was paid for.

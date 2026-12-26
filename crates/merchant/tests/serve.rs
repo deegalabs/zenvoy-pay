@@ -740,6 +740,7 @@ fn a_start_with_an_unsafe_address_or_route_is_refused() {
         "max_connections",
         "max_invoices_per_second",
         "max_verifies_per_second",
+        "max_reads_per_second",
         "connection_timeout_ms",
         "header_timeout_ms",
         "body_timeout_ms",
@@ -1630,4 +1631,447 @@ fn a_head_over_16_kib_is_refused() {
 fn the_highest_amount_and_a_forwardable_header_start() {
     let routes = ROUTES.replace("amount_zat = 100000", "amount_zat = 2100000000000000");
     Proxy::with("", &routes);
+}
+
+const PAGE: &str = "https://pay.example";
+const READ_PATH: &str = "/.zenvoy/v1/invoice";
+const JSON: &str = "Content-Type: application/json";
+
+fn with_page(more: &str) -> Proxy {
+    Proxy::with(&format!("pay_page_origin = \"{PAGE}\"\n{more}"), ROUTES)
+}
+
+fn asking(nonce: &str) -> Vec<u8> {
+    json!({ "nonce": nonce }).to_string().into_bytes()
+}
+
+/// The page asks for the invoice of `NONCE`.
+fn read_it(proxy: &Proxy) -> Response {
+    proxy.request("POST", READ_PATH, &[JSON], &asking(NONCE))
+}
+
+#[test]
+fn the_page_gets_what_the_facilitator_answered() {
+    let proxy = with_page("");
+    let mut review = read_invoice();
+    review["state"] = json!("UNDER_REVIEW");
+    review["received"] = json!("0");
+    review["reason"] = json!("late");
+    let mut settled = read_invoice();
+    settled["state"] = json!("SETTLED");
+    settled["payout_tx"] = json!(format!("0x{}", "cd".repeat(32)));
+    // Over: the page shows that, so the times decide nothing here.
+    let mut closed = read_invoice();
+    closed["server_time_ms"] = json!(3);
+    let none = json!({ "result": "none" });
+    for answer in [read_invoice(), review, settled, closed, none] {
+        *proxy.facilitator.read.lock().unwrap() = Reply::json(&answer);
+        let response = read_it(&proxy);
+        assert_eq!(response.status, 200, "{answer}");
+        assert_eq!(response.header("content-type"), "application/json");
+        assert_eq!(response.header("cache-control"), "no-store");
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body, answer);
+        let call = proxy.facilitator.calls().pop().unwrap();
+        assert_eq!(call.line, "POST /v1/invoices/read HTTP/1.1");
+        assert_eq!(call.json(), json!({ "nonce": NONCE }));
+    }
+    assert_eq!(proxy.facilitator.calls().len(), 5);
+    assert_eq!(proxy.upstream.log.count(), 0);
+}
+
+#[test]
+fn a_read_that_fails_is_a_503_with_no_answer() {
+    let proxy = with_page("facilitator_timeout_ms = 500");
+    let mut no_state = read_invoice();
+    no_state.as_object_mut().unwrap().remove("state");
+    let mut listed = read_invoice();
+    listed["more"] = json!(["canary"]);
+    // An answer from before is none for later: nothing is kept.
+    assert_eq!(read_it(&proxy).status, 200);
+    for (reply, why) in [
+        (
+            Reply::of(500, read_invoice().to_string().as_bytes()),
+            "status-500",
+        ),
+        (Reply::of(429, b"canary"), "status-429"),
+        (Reply::of(200, b"canary"), "bad-answer"),
+        (Reply::json(&no_state), "bad-answer"),
+        (Reply::json(&listed), "bad-answer"),
+        (
+            Reply::json(&json!({ "result": "canary" })),
+            "unknown-answer",
+        ),
+        (
+            Reply::json(&read_invoice()).after(Duration::from_secs(3)),
+            "timeout",
+        ),
+    ] {
+        let proxy = &proxy;
+        *proxy.facilitator.read.lock().unwrap() = reply;
+        let response = read_it(proxy);
+        assert_eq!(response.status, 503, "{why}");
+        assert_eq!(response.body, b"the invoice could not be read\n", "{why}");
+        // The page has to see the status to tell a failure from an answer.
+        assert_eq!(response.header("access-control-allow-origin"), PAGE);
+    }
+    let log = proxy.stop();
+    let whys: Vec<_> = log
+        .lines()
+        .filter_map(|l| l.split("facilitator=").nth(1))
+        .collect();
+    let expected = [
+        "status-500",
+        "status-429",
+        "bad-answer",
+        "bad-answer",
+        "bad-answer",
+        "unknown-answer",
+        "timeout",
+    ];
+    assert_eq!(whys, expected, "{log}");
+    assert!(!log.contains("canary"), "{log}");
+}
+
+#[test]
+fn the_read_route_answers_cors_for_one_origin_only() {
+    let proxy = with_page("max_reads_per_second = 4");
+    let origins = [
+        Some(PAGE),
+        Some("https://other.example"),
+        Some("null"),
+        None,
+    ];
+    // What one browser is told is what every other one is: the origin of the page, which a browser
+    // on any other page takes as a no.
+    let told = |response: &Response| {
+        assert_eq!(response.header("access-control-allow-origin"), PAGE);
+        let credentials = response.all("access-control-allow-credentials");
+        assert!(credentials.is_empty(), "{credentials:?}");
+    };
+    for origin in origins {
+        let line = origin.map(|o| format!("Origin: {o}"));
+        let mut headers: Vec<&str> = line.as_deref().into_iter().collect();
+        headers.push("Access-Control-Request-Method: POST");
+        headers.push("Access-Control-Request-Headers: content-type");
+        let asked = proxy.request("OPTIONS", READ_PATH, &headers, b"");
+        assert_eq!(asked.status, 204, "{origin:?}");
+        told(&asked);
+        assert_eq!(asked.header("access-control-allow-methods"), "POST");
+        assert_eq!(asked.header("access-control-allow-headers"), "content-type");
+        assert_eq!(asked.header("cache-control"), "no-store");
+        assert!(asked.body.is_empty());
+    }
+    assert!(proxy.facilitator.calls().is_empty());
+    for origin in origins {
+        let line = origin.map(|o| format!("Origin: {o}"));
+        let mut headers: Vec<&str> = line.as_deref().into_iter().collect();
+        headers.push(JSON);
+        let read = proxy.request("POST", READ_PATH, &headers, &asking(NONCE));
+        assert_eq!(read.status, 200, "{origin:?}");
+        told(&read);
+    }
+    // Over the bucket: refused, and nobody is asked.
+    let over = read_it(&proxy);
+    assert_eq!(over.status, 503);
+    told(&over);
+    assert_eq!(proxy.facilitator.calls().len(), 4);
+    // No other path answers a browser that asks.
+    let other = proxy.request("OPTIONS", "/paid", &[], b"");
+    assert_eq!(other.status, 404);
+    assert!(other.all("access-control-allow-origin").is_empty());
+    assert_eq!(proxy.upstream.log.count(), 0);
+    let log = proxy.stop();
+    assert!(log.contains("ms cap=max_reads_per_second\n"), "{log}");
+}
+
+#[test]
+fn reads_invoices_and_verifies_are_counted_apart() {
+    let top = "max_reads_per_second = 1\nmax_invoices_per_second = 1\nmax_verifies_per_second = 1";
+    let proxy = with_page(top);
+    let all = || {
+        [
+            read_it(&proxy).status,
+            proxy.get("/paid", &[]).status,
+            proxy.pay("GET", "/paid", b"").status,
+        ]
+    };
+    assert_eq!(all(), [200, 402, 200]);
+    assert_eq!(all(), [503, 503, 503]);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(all(), [200, 402, 200]);
+}
+
+#[test]
+fn a_read_asks_only_for_a_nonce_that_is_one() {
+    let proxy = with_page("");
+    let long = "a".repeat(64);
+    for nonce in ["a", &long[..22], &long] {
+        let response = proxy.request("POST", READ_PATH, &[JSON], &asking(nonce));
+        assert_eq!(response.status, 200, "{nonce}");
+        let call = proxy.facilitator.calls().pop().unwrap();
+        assert_eq!(call.json(), json!({ "nonce": nonce }));
+    }
+    assert_eq!(proxy.facilitator.calls().len(), 3);
+
+    let over = "a".repeat(65);
+    let padded = |length: usize| {
+        let mut body = asking(NONCE);
+        body.resize(length, b' ');
+        body
+    };
+    for body in [
+        asking(""),
+        asking(&over),
+        asking("not+one"),
+        b"{}".to_vec(),
+        b"not json".to_vec(),
+        json!([NONCE]).to_string().into_bytes(),
+        json!({ "nonce": NONCE, "txid": TXID })
+            .to_string()
+            .into_bytes(),
+        format!("{{\"nonce\":\"a\",\"nonce\":\"{NONCE}\"}}").into_bytes(),
+        Vec::new(),
+    ] {
+        let response = proxy.request("POST", READ_PATH, &[JSON], &body);
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(response.status, 400, "{text}");
+        assert_eq!(response.header("access-control-allow-origin"), PAGE);
+    }
+    let response = proxy.request("POST", READ_PATH, &[JSON], &padded(129));
+    assert_eq!(response.status, 413);
+    assert_eq!(response.header("access-control-allow-origin"), PAGE);
+    assert_eq!(proxy.facilitator.calls().len(), 3);
+    let response = proxy.request("POST", READ_PATH, &[JSON], &padded(128));
+    assert_eq!(response.status, 200);
+    assert_eq!(proxy.upstream.log.count(), 0);
+}
+
+#[test]
+fn a_read_is_a_post_of_json_to_exactly_its_path() {
+    let proxy = with_page("");
+    let body = asking(NONCE);
+    let twice = [JSON, JSON];
+    // The first three are what a page of any origin may send without asking first.
+    for headers in [
+        &["Content-Type: text/plain"][..],
+        &["Content-Type: application/x-www-form-urlencoded"],
+        &[],
+        &["Content-Type: application/jsonp"],
+        &twice,
+    ] {
+        let response = proxy.request("POST", READ_PATH, headers, &body);
+        assert_eq!(response.status, 415, "{headers:?}");
+        assert_eq!(response.header("access-control-allow-origin"), PAGE);
+    }
+    for method in ["GET", "HEAD", "PUT", "DELETE"] {
+        let response = proxy.request(method, READ_PATH, &[JSON], b"");
+        assert_eq!(response.status, 405, "{method}");
+        assert_eq!(response.header("access-control-allow-origin"), PAGE);
+        assert_eq!(response.header("allow"), "POST, OPTIONS");
+    }
+    let with_query = format!("{READ_PATH}?nonce={NONCE}");
+    for path in [&with_query, "/.zenvoy/v1/invoices", "/.ZENVOY/v1/invoice"] {
+        let response = proxy.request("POST", path, &[JSON], &body);
+        assert_eq!(response.status, 404, "{path}");
+    }
+    let raw = format!(
+        "POST {READ_PATH} HTTP/1.1\r\nHost: other.example\r\nConnection: close\r\n{JSON}\r\n\r\n"
+    );
+    assert_eq!(proxy.send(raw.as_bytes()).status, 421);
+    assert!(proxy.facilitator.calls().is_empty());
+
+    let charset = "content-type: Application/JSON ; charset=utf-8";
+    let response = proxy.request("POST", READ_PATH, &[charset], &body);
+    assert_eq!(response.status, 200);
+    assert_eq!(proxy.upstream.log.count(), 0);
+}
+
+#[test]
+fn without_a_page_there_is_no_read_route() {
+    let proxy = Proxy::start();
+    assert_eq!(read_it(&proxy).status, 404);
+    let asked = proxy.request("OPTIONS", READ_PATH, &[], b"");
+    assert_eq!(asked.status, 404);
+    assert!(asked.all("access-control-allow-origin").is_empty());
+    assert!(proxy.facilitator.calls().is_empty());
+    assert_eq!(proxy.upstream.log.count(), 0);
+}
+
+#[test]
+fn the_nonce_is_in_no_target_and_no_log() {
+    let proxy = with_page("facilitator_timeout_ms = 500");
+    let mut answer = read_invoice();
+    answer["key_of_the_shop"] = json!(KEY);
+    let mut calls = Vec::new();
+    for reply in [
+        Reply::json(&answer),
+        Reply::json(&json!({ "result": "none" })),
+        Reply::of(500, NONCE.as_bytes()),
+        Reply::of(200, NONCE.as_bytes()),
+    ] {
+        *proxy.facilitator.read.lock().unwrap() = reply;
+        let response = read_it(&proxy);
+        let mut shown = String::from_utf8(response.body).unwrap();
+        for (name, value) in response.headers {
+            shown.push_str(&format!("{name}: {value}\n"));
+        }
+        calls = proxy.facilitator.calls();
+        let mac = calls.last().unwrap().header("zenvoy-mac");
+        for secret in [KEY, KEY_ID, mac] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+    assert_eq!(calls.len(), 4);
+    for call in &calls {
+        assert_eq!(call.target(), "/v1/invoices/read");
+        assert!(call.headers.iter().all(|(_, v)| !v.contains(NONCE)));
+    }
+    let mut log = proxy.stop();
+    assert_eq!(log.matches("- route=- status=").count(), 4, "{log}");
+
+    // Nor in the line of a read that is refused here: by its body, by its type and by either cap.
+    let proxy = with_page("max_reads_per_second = 1\nmax_in_flight = 1");
+    let more = json!({ "nonce": NONCE, "a": 1 }).to_string();
+    let refused = proxy.request("POST", READ_PATH, &[JSON], more.as_bytes());
+    assert_eq!(refused.status, 400);
+    let text = "Content-Type: text/plain";
+    let refused = proxy.request("POST", READ_PATH, &[text], &asking(NONCE));
+    assert_eq!(refused.status, 415);
+    let slow = Reply::json(&read_invoice()).after(Duration::from_millis(300));
+    *proxy.facilitator.read.lock().unwrap() = slow;
+    let request = raw("POST", READ_PATH, &[JSON], &asking(NONCE));
+    let first = connect(proxy.address, &request);
+    proxy.facilitator.wait(1);
+    assert_eq!(read_it(&proxy).status, 503);
+    assert_eq!(status_of(&read_all(first)), "HTTP/1.1 200");
+    assert_eq!(read_it(&proxy).status, 503);
+    let refusals = proxy.stop();
+    for line in [
+        "status=400",
+        "status=415",
+        "cap=max_in_flight",
+        "cap=max_reads_per_second",
+    ] {
+        assert_eq!(refusals.matches(line).count(), 1, "{line} in {refusals}");
+    }
+    log.push_str(&refusals);
+    let key = "ab".repeat(32);
+    for secret in [NONCE, KEY, KEY_ID, "utest1canarypayee", &key, "/.zenvoy"] {
+        assert!(!log.contains(secret), "{secret} in {log}");
+    }
+}
+
+#[test]
+fn reads_work_when_no_route_takes_a_body_or_bodies_fill_their_budget() {
+    let get_only = ROUTES
+        .split("\n[[route]]\nmethod = \"POST\"")
+        .next()
+        .unwrap();
+    let proxy = Proxy::with(&format!("pay_page_origin = \"{PAGE}\""), get_only);
+    assert_eq!(read_it(&proxy).status, 200);
+
+    // One request in flight, so one body of the largest route is all that is held for the routes.
+    let proxy = with_page("max_in_flight = 1");
+    let _slow = stalled_post(proxy.address, 64);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(proxy.pay("POST", "/paid", b"ab").status, 503);
+    assert_eq!(read_it(&proxy).status, 200);
+
+    // Nor do the bodies of other pages that never end: each client has room for one, and none is in
+    // flight before it is whole.
+    let proxy = with_page("max_in_flight = 1");
+    let mut head = raw("POST", READ_PATH, &[JSON], b"");
+    head.truncate(head.len() - 2);
+    head.extend(b"Content-Length: 128\r\n\r\n");
+    head.extend([b' '; 127]);
+    let _slow = [connect(proxy.address, &head), connect(proxy.address, &head)];
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(read_it(&proxy).status, 200);
+}
+
+#[test]
+fn a_read_counts_among_the_requests_in_flight() {
+    let proxy = with_page("max_in_flight = 1");
+    let slow = Reply::json(&read_invoice()).after(Duration::from_millis(700));
+    *proxy.facilitator.read.lock().unwrap() = slow;
+    let first = connect(
+        proxy.address,
+        &raw("POST", READ_PATH, &[JSON], &asking(NONCE)),
+    );
+    proxy.facilitator.wait(1);
+    // The one place is taken for the others too, not only for reads.
+    assert_eq!(proxy.get("/paid", &[]).status, 503);
+    let second = read_it(&proxy);
+    assert_eq!(second.status, 503);
+    assert_eq!(second.header("access-control-allow-origin"), PAGE);
+    assert_eq!(status_of(&read_all(first)), "HTTP/1.1 200");
+    assert_eq!(proxy.facilitator.calls().len(), 1);
+    assert_eq!(proxy.get("/paid", &[]).status, 402);
+}
+
+#[test]
+fn reads_leave_half_of_the_requests_in_flight_to_the_buyers() {
+    let proxy = with_page("max_in_flight = 4");
+    let slow = Reply::json(&read_invoice()).after(Duration::from_millis(1500));
+    *proxy.facilitator.read.lock().unwrap() = slow;
+    let request = raw("POST", READ_PATH, &[JSON], &asking(NONCE));
+    let two = [(); 2].map(|()| connect(proxy.address, &request));
+    proxy.facilitator.wait(2);
+    assert_eq!(read_it(&proxy).status, 503);
+    assert_eq!(proxy.get("/paid", &[]).status, 402);
+    for read in two {
+        assert_eq!(status_of(&read_all(read)), "HTTP/1.1 200");
+    }
+    // Both shares are given back.
+    *proxy.facilitator.read.lock().unwrap() = Reply::json(&read_invoice());
+    assert_eq!(read_it(&proxy).status, 200);
+    assert!(proxy.stop().contains("cap=max_in_flight"));
+}
+
+#[test]
+fn a_page_origin_is_one_as_a_browser_writes_it() {
+    for origin in [
+        "*",
+        "null",
+        "",
+        "canary.example",
+        "http://canary.example",
+        "http://localhost:4173",
+        "https://canary.example/",
+        "https://canary.example/pay",
+        "https://Canary.example",
+        "https://canary.example:443",
+        "https://canary.example:0443",
+        "https://canary.example:0",
+        "https://canary.example:65536",
+        "https://canary.example:",
+        "https://canary.example.",
+        "https://10.0.0.1",
+        "http://127.0.0.1:80",
+        "http://127.0.0.1:+81",
+        "http://::1",
+        "http://[0::1]:4173",
+        "https://",
+        "https://user@canary.example",
+        "https://canary.example?a=1",
+        "https://a.example, https://canary.example",
+        "https://*.canary.example",
+        "ftp://127.0.0.1",
+    ] {
+        let top = format!("pay_page_origin = \"{origin}\"");
+        let text = config_text(FACILITATOR, UPSTREAM, &top, ROUTES);
+        refused_at_start(&text, "pay_page_origin");
+    }
+    for origin in [
+        "https://pay.example:8443",
+        "https://pay.example:80",
+        "http://127.0.0.1:4173",
+        "http://[::1]",
+        "http://[::1]:4173",
+    ] {
+        let proxy = Proxy::with(&format!("pay_page_origin = \"{origin}\""), ROUTES);
+        let response = read_it(&proxy);
+        assert_eq!(response.header("access-control-allow-origin"), origin);
+    }
 }

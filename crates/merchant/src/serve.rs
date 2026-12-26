@@ -7,6 +7,7 @@
 mod config;
 mod deadline;
 mod facilitator;
+mod page;
 mod upstream;
 
 use std::convert::Infallible;
@@ -100,10 +101,15 @@ struct Proxy {
     facilitator: Facilitator,
     upstream: Upstream,
     in_flight: Arc<Semaphore>,
+    /// The half of `in_flight` that reads may take: they need no key and no payment.
+    reading: Semaphore,
     /// One permit for each byte of body held, from its arrival until its request is done with.
     body_bytes: Arc<Semaphore>,
+    /// As `body_bytes`, for the bodies of the pay page, so that those of the routes leave them room.
+    page_bytes: Arc<Semaphore>,
     invoices: PerSecond,
     verifies: PerSecond,
+    reads: PerSecond,
 }
 
 /// At most `most` of something in each second.
@@ -218,9 +224,13 @@ pub fn run(config: &Path) -> Result<()> {
     let budget = largest.unwrap_or(0).saturating_mul(config.max_in_flight);
     let proxy = Arc::new(Proxy {
         body_bytes: Arc::new(Semaphore::new(budget.min(Semaphore::MAX_PERMITS))),
+        // Room for one from each client.
+        page_bytes: Arc::new(Semaphore::new(page::MAX_BODY * config.max_connections)),
         in_flight: Arc::new(Semaphore::new(config.max_in_flight)),
+        reading: Semaphore::new((config.max_in_flight / 2).max(1)),
         invoices: PerSecond::new(config.max_invoices_per_second),
         verifies: PerSecond::new(config.max_verifies_per_second),
+        reads: PerSecond::new(config.max_reads_per_second),
         config,
         facilitator,
         upstream,
@@ -334,13 +344,20 @@ impl Proxy {
             Ok(front) => front,
             Err(status) => return self.finish(line, text(status, "the request is refused\n")),
         };
+        if let (Some(origin), page::TARGET) = (&self.config.pay_page_origin, target.as_str()) {
+            let (answer, why) = self.page(origin, &head.method, &head.headers, body).await;
+            return self.finish(Line { why, ..line }, answer);
+        }
         let path = head.uri.path();
         let Some(index) = route(&self.config.routes, head.method.as_str(), path) else {
             return self.finish(line, text(StatusCode::NOT_FOUND, "no such route\n"));
         };
         line.route = Some(index);
         let route = &self.config.routes[index];
-        let (body, held) = match self.read(body, route.max_body_bytes).await {
+        let (body, held) = match self
+            .read(body, route.max_body_bytes, &self.body_bytes)
+            .await
+        {
             Ok(read) => read,
             Err((status, said, why)) => {
                 return self.finish(Line { why, ..line }, text(status, said))
@@ -447,11 +464,12 @@ impl Proxy {
         Ok((host, target.to_owned()))
     }
 
-    /// The whole body, up to the limit of the route, and its share of the bytes held at once.
+    /// The whole body, up to `limit`, and its share of the bytes that `budget` lets be held at once.
     async fn read(
         &self,
         body: Incoming,
         limit: usize,
+        budget: &Arc<Semaphore>,
     ) -> Result<(Bytes, OwnedSemaphorePermit), Refused> {
         let refused = |status| (status, "the body is refused\n", None);
         let full = (
@@ -461,7 +479,7 @@ impl Proxy {
         );
         let read = async {
             let mut body = Limited::new(body, limit);
-            let share = |bytes| self.body_bytes.clone().try_acquire_many_owned(bytes).ok();
+            let share = |bytes| budget.clone().try_acquire_many_owned(bytes).ok();
             let mut held = share(0).ok_or(full)?;
             let mut all = Vec::new();
             while let Some(frame) = body.frame().await {
