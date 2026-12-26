@@ -33,15 +33,17 @@ Open `/#1.<merchant-id>.<nonce>.<base64url(target)>` on the pay page host. The [
 
 ## Invoice and retry rules
 
-The first valid read pins the terms in memory. A changed quote or a state that cannot follow the previous state stops payment. A partial balance follows each read. When enough has been received the page asks the payer to wait. The countdown starts when the page requests the invoice. It counts time asleep. A later read can shorten the time left but cannot extend it. At zero, the checkout stops asking for payment and keeps reading. The shop alone decides access.
+The first valid read pins the terms in memory. A changed quote or a state that cannot follow the previous state stops payment. The page shows the current amount received. If it is zero, falls below the previous high or reaches the total, the page asks the payer to wait. Once the amount recovers, the page asks only for any balance still due. The countdown starts when the page requests the invoice. It counts time asleep. A later read can shorten the time left but cannot extend it. At zero, the checkout stops asking for payment and keeps reading. The shop alone decides access.
 
 See the [polling rules](spec/v1.md#polling) for read intervals, retries and when checks stop. **Check status** skips the wait. Hiding the page pauses polling and leaves the payment deadline in force. Returning checks the time and reads at once.
 
 The **Payment complete** receipt shows the shop payout. Open **Technical details** for the memo, nonce, `invoiceKey` and viewing key note. A BscScan testnet link appears there only when the shop supplies a valid payout transaction. The page never asks for or shows a Zcash transaction ID.
 
-Before showing payment options, the page checks for a marker in `localStorage`. It checks again and writes the marker before connecting to a wallet. The key uses a SHA-256 hash of the shop ID and nonce. The value is the time the page wrote the marker. The marker lasts 24 hours and survives closing the tab. Other tabs open to the same invoice on this site show **Unknown outcome** and keep checking its status. Check wallet history and contact the shop if unsure. This does not cover a QR code scanned by another device, another browser or a private window.
+On reload, the page restores invoice progress from `localStorage` before showing payment options. It remembers the latest state after `CREATED` and the highest amount received in a valid answer. A rejected answer can establish progress but cannot set the balance.
 
-If hashing or storage is unavailable, the page shows **Unknown outcome** and blocks wallet requests. The demo resets only its own sample marker.
+The page checks a separate payment marker on load. It checks again and writes the marker before connecting to a wallet. Both keys use a SHA-256 hash of the shop ID and nonce. Each lasts 24 hours. An expired record is removed when a checkout is next opened, not at the 24-hour mark. A corrupt record stays until the browser's site data is cleared. A live marker means **Unknown outcome** in other tabs and after a reload. The page keeps checking the invoice. Check wallet history and contact the shop if unsure. This does not cover a QR code scanned by another device, another browser or a private window.
+
+If hashing or storage is unavailable, the page shows **Unknown outcome** and blocks wallet requests. The demo clears both records for its sample invoice only.
 
 After connecting and checking the wallet network, the page reads the invoice again, even while hidden. It asks the wallet to pay only if the reviewed terms and balance still match and payment is still open. If that read fails, times out or is cancelled, the page clears the marker and says no payment was sent. Check the invoice again before retrying.
 

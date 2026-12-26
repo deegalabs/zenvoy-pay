@@ -193,3 +193,27 @@ for (const stop of ["timeout", "caller"]) {
     assert.equal(signal.aborted, true);
   });
 }
+
+test("progress requires a complete bounded object", async t => {
+  const partial = '{"state":"UNDERPAID"';
+  let text: string;
+  t.mock.method(globalThis, "fetch", async () => new Response(text, { headers: json }));
+  for (text of [partial, '[' + partial + '}]', partial + '}'.padEnd(16384)]) {
+    await assert.rejects(source.get(sampleNonce), error =>
+      error instanceof InvalidInvoice && (!(error instanceof InvalidAnswer) || !error.progress));
+  }
+});
+
+test("an array rejects the answer but keeps its progress", async t => {
+  let text: string;
+  t.mock.method(globalThis, "fetch", async () => new Response(text, { headers: json }));
+  for (const [body, progress] of [
+    ['{"state":"SETTLED","list":[]}', "SETTLED"],
+    ['{"list":[{"state":"SETTLED"}],"state":"UNDERPAID"}', "UNDERPAID"],
+    ['{"state":"SETTLED","list":[{}],"state":"CREATED"}', "UNDERPAID"],
+    ['{"state":"CREATED","list":[{"received":"1"}]}', undefined],
+  ]) {
+    text = body!;
+    await assert.rejects(source.get(sampleNonce), error => error instanceof InvalidAnswer && error.progress === progress);
+  }
+});
