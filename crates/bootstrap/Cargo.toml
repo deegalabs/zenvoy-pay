@@ -22,5 +22,7 @@ zeroize.workspace = true
 zip32.workspace = true
 
 [dev-dependencies]
+# Reads the folder that the tool made.
+facilitator = { path = "../facilitator" }
 tempfile.workspace = true
 zcash-watch.workspace = true

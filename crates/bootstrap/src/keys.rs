@@ -7,7 +7,7 @@
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context};
+use anyhow::{anyhow, bail, Context};
 use pay_core::{folders, key_folder, secrets};
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedSpendingKey};
 use zcash_protocol::consensus::TEST_NETWORK;
@@ -22,7 +22,7 @@ const ACCOUNTS: [(&str, u32); 2] = [
     (key_folder::EVIDENCE, key_folder::EVIDENCE_ACCOUNT),
 ];
 
-/// The address of each account that proves which keys these are. No shop is ever given it.
+/// The address of each account that proves which keys these are, at [`key_folder::CHECK_POSITION`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct Checks {
     pub hosted: String,
@@ -82,7 +82,8 @@ fn fill(
     for (name, text) in files {
         let file = path.join(name);
         before(&file);
-        secrets::create(&file, text).with_context(|| format!("the file {name}"))?;
+        // The text of this error ends with that of its cause.
+        secrets::create(&file, text).map_err(|e| anyhow!("the file {name}: {e}"))?;
         made.push(file);
     }
     let folder = secrets::Folder::open(path).context("the folder of viewing keys")?;
@@ -124,7 +125,10 @@ fn derive(seed: &Seed, file: &'static str, account: u32) -> anyhow::Result<Deriv
     text.push_str(&encoded);
     text.push('\n');
     let check = viewing
-        .address(0u32.into(), UnifiedAddressRequest::ORCHARD)
+        .address(
+            key_folder::CHECK_POSITION.into(),
+            UnifiedAddressRequest::ORCHARD,
+        )
         .ok()
         .context("the account has no check address")?;
     Ok(Derived {

@@ -14,6 +14,10 @@ pub const HOSTED_ACCOUNT: u32 = 0;
 /// The number of the account of [`EVIDENCE`], with the same rule.
 pub const EVIDENCE_ACCOUNT: u32 = 1;
 
+/// The position, in each account, of the address that proves which key a file holds. No shop is to be
+/// given it.
+pub const CHECK_POSITION: u32 = 0;
+
 /// Every file of the folder. It holds these and nothing else.
 pub const FILES: [&str; 3] = [HOSTED, EVIDENCE, BIRTHDAY];
 

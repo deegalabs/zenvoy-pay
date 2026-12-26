@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use anyhow::{bail, Context};
+use anyhow::{anyhow, bail, Context};
 use pay_core::{folders, key_folder, secrets};
 use rand::TryRng;
 use zeroize::Zeroizing;
@@ -61,18 +61,22 @@ pub fn create(path: &Path, source: &mut impl TryRng) -> anyhow::Result<()> {
     {
         bail!("this folder holds viewing keys for the service; give the seed another folder");
     }
-    secrets::create(&path, &text[..]).context("the seed file")?;
+    // The text of this error, and of the one in `load`, ends with that of its cause.
+    secrets::create(&path, &text[..]).map_err(|e| anyhow!("the seed file: {e}"))?;
     let same = load(&path).is_ok_and(|read| read.expose() == seed.expose());
     if !same {
-        let _ = std::fs::remove_file(&path);
-        bail!("the seed file did not read back as it was written; it was removed");
+        let left = match std::fs::remove_file(&path) {
+            Ok(()) => "it was removed",
+            Err(_) => "remove it",
+        };
+        bail!("the seed file did not read back as it was written; {left}");
     }
     Ok(())
 }
 
 /// Reads the seed from the file at `path`, which nobody but this user may read.
 pub fn load(path: &Path) -> anyhow::Result<Seed> {
-    let file = secrets::load(path).context("the seed file")?;
+    let file = secrets::load(path).map_err(|e| anyhow!("the seed file: {e}"))?;
     Seed::from_text(file.expose()).context(
         "the seed file must hold 64 lower-case hexadecimal characters, not all zero, and nothing else",
     )

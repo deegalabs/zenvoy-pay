@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pay_core::datadir::{DataDir, DataDirError};
-use pay_core::key_folder::{self, EVIDENCE_ACCOUNT, HOSTED_ACCOUNT};
+use pay_core::key_folder::{self, CHECK_POSITION, EVIDENCE_ACCOUNT, HOSTED_ACCOUNT};
 use pay_core::secrets::{Folder, SecretError};
 use zcash_watch::{
     import_accounts, AccountKeys, BirthdaySource, ImportError, KeyError, SourceError, ViewingKey,
@@ -15,9 +15,7 @@ use zcash_watch::{
 
 use crate::db::{followed, Db, DbError, Followed};
 use crate::merchant::{self, Merchant};
-
-/// The position of the check address in its account. No shop is given it.
-const CHECK_POSITION: u32 = 0;
+use crate::watch::covers;
 
 /// What the operator brought apart from the folder: the check addresses, and the birthday. As they
 /// were typed: they are compared, and never printed.
@@ -142,7 +140,10 @@ pub async fn import(
         Err(e) => return Err(e.into()),
     };
     let birthday = accounts.birthday;
-    if let Some(invoice) = database.oldest_invoice.filter(|height| birthday > *height) {
+    if let Some(invoice) = database
+        .oldest_invoice
+        .filter(|issued| !covers(Some(birthday), *issued))
+    {
         return Err(AccountsError::AboveInvoice { birthday, invoice });
     }
     // The wallet alone decides which payments are seen: with other keys, none of these shops' are.

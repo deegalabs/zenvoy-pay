@@ -17,6 +17,10 @@ use pay_core::settlement::Settlement;
 use zcash_watch::Lightwalletd;
 
 /// Zenvoy Pay facilitator (testnets only).
+///
+/// No key and no URL is an argument: each is in a file. A word in the wrong place is refused without
+/// being printed. A flag in the place of the command, and a value given to `--help` or `--version`,
+/// are printed in the error: never give a key as a flag or as the value of one.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -205,4 +209,43 @@ fn print_list(restored: &Restored, out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(out, "invoices refused in all: {}", restored.refused.len())?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    fn options(command: &clap::Command, all: &mut Vec<String>) {
+        for option in command.get_arguments() {
+            all.push(format!("{} {}", command.get_name(), option.get_id()));
+        }
+        for below in command.get_subcommands() {
+            options(below, all);
+        }
+    }
+
+    /// Every option of the service, the hidden ones and those without a name too. A new one is added
+    /// here after a look at what it asks for: never a seed and never the key of a shop's owner.
+    #[test]
+    fn no_option_of_the_service_asks_for_a_seed() {
+        let mut all = Vec::new();
+        options(&Cli::command(), &mut all);
+        let expected = [
+            "check settler_key_file",
+            "check bsc_rpc_url_file",
+            "check rest",
+            "restored data_dir",
+            "restored rest",
+            "import-accounts data_dir",
+            "import-accounts keys_from",
+            "import-accounts lightwalletd_url_file",
+            "import-accounts hosted_check",
+            "import-accounts evidence_check",
+            "import-accounts birthday_check",
+            "import-accounts rest",
+        ];
+        assert_eq!(all, expected);
+    }
 }
