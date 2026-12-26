@@ -1687,6 +1687,8 @@ fn a_read_that_fails_is_a_503_with_no_answer() {
     no_state.as_object_mut().unwrap().remove("state");
     let mut listed = read_invoice();
     listed["more"] = json!(["canary"]);
+    // An answer from before is none for later: nothing is kept.
+    assert_eq!(read_it(&proxy).status, 200);
     for (reply, why) in [
         (
             Reply::of(500, read_invoice().to_string().as_bytes()),
@@ -1757,6 +1759,7 @@ fn the_read_route_answers_cors_for_one_origin_only() {
         told(&asked);
         assert_eq!(asked.header("access-control-allow-methods"), "POST");
         assert_eq!(asked.header("access-control-allow-headers"), "content-type");
+        assert_eq!(asked.header("cache-control"), "no-store");
         assert!(asked.body.is_empty());
     }
     assert!(proxy.facilitator.calls().is_empty());
@@ -1837,6 +1840,7 @@ fn a_read_asks_only_for_a_nonce_that_is_one() {
     }
     let response = proxy.request("POST", READ_PATH, &[JSON], &padded(129));
     assert_eq!(response.status, 413);
+    assert_eq!(response.header("access-control-allow-origin"), PAGE);
     assert_eq!(proxy.facilitator.calls().len(), 3);
     let response = proxy.request("POST", READ_PATH, &[JSON], &padded(128));
     assert_eq!(response.status, 200);
@@ -1858,10 +1862,12 @@ fn a_read_is_a_post_of_json_to_exactly_its_path() {
     ] {
         let response = proxy.request("POST", READ_PATH, headers, &body);
         assert_eq!(response.status, 415, "{headers:?}");
+        assert_eq!(response.header("access-control-allow-origin"), PAGE);
     }
     for method in ["GET", "HEAD", "PUT", "DELETE"] {
         let response = proxy.request(method, READ_PATH, &[JSON], b"");
         assert_eq!(response.status, 405, "{method}");
+        assert_eq!(response.header("access-control-allow-origin"), PAGE);
         assert_eq!(response.header("allow"), "POST, OPTIONS");
     }
     let with_query = format!("{READ_PATH}?nonce={NONCE}");
@@ -1875,7 +1881,7 @@ fn a_read_is_a_post_of_json_to_exactly_its_path() {
     assert_eq!(proxy.send(raw.as_bytes()).status, 421);
     assert!(proxy.facilitator.calls().is_empty());
 
-    let charset = "content-type: Application/JSON; charset=utf-8";
+    let charset = "content-type: Application/JSON ; charset=utf-8";
     let response = proxy.request("POST", READ_PATH, &[charset], &body);
     assert_eq!(response.status, 200);
     assert_eq!(proxy.upstream.log.count(), 0);
@@ -1921,8 +1927,35 @@ fn the_nonce_is_in_no_target_and_no_log() {
         assert_eq!(call.target(), "/v1/invoices/read");
         assert!(call.headers.iter().all(|(_, v)| !v.contains(NONCE)));
     }
-    let log = proxy.stop();
+    let mut log = proxy.stop();
     assert_eq!(log.matches("- route=- status=").count(), 4, "{log}");
+
+    // Nor in the line of a read that is refused here: by its body, by its type and by either cap.
+    let proxy = with_page("max_reads_per_second = 1\nmax_in_flight = 1");
+    let more = json!({ "nonce": NONCE, "a": 1 }).to_string();
+    let refused = proxy.request("POST", READ_PATH, &[JSON], more.as_bytes());
+    assert_eq!(refused.status, 400);
+    let text = "Content-Type: text/plain";
+    let refused = proxy.request("POST", READ_PATH, &[text], &asking(NONCE));
+    assert_eq!(refused.status, 415);
+    let slow = Reply::json(&read_invoice()).after(Duration::from_millis(300));
+    *proxy.facilitator.read.lock().unwrap() = slow;
+    let request = raw("POST", READ_PATH, &[JSON], &asking(NONCE));
+    let first = connect(proxy.address, &request);
+    proxy.facilitator.wait(1);
+    assert_eq!(read_it(&proxy).status, 503);
+    assert_eq!(status_of(&read_all(first)), "HTTP/1.1 200");
+    assert_eq!(read_it(&proxy).status, 503);
+    let refusals = proxy.stop();
+    for line in [
+        "status=400",
+        "status=415",
+        "cap=max_in_flight",
+        "cap=max_reads_per_second",
+    ] {
+        assert_eq!(refusals.matches(line).count(), 1, "{line} in {refusals}");
+    }
+    log.push_str(&refusals);
     let key = "ab".repeat(32);
     for secret in [NONCE, KEY, KEY_ID, "utest1canarypayee", &key, "/.zenvoy"] {
         assert!(!log.contains(secret), "{secret} in {log}");
@@ -1943,6 +1976,17 @@ fn reads_work_when_no_route_takes_a_body_or_bodies_fill_their_budget() {
     let _slow = stalled_post(proxy.address, 64);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(proxy.pay("POST", "/paid", b"ab").status, 503);
+    assert_eq!(read_it(&proxy).status, 200);
+
+    // Nor do the bodies of other pages that never end: each client has room for one, and none is in
+    // flight before it is whole.
+    let proxy = with_page("max_in_flight = 1");
+    let mut head = raw("POST", READ_PATH, &[JSON], b"");
+    head.truncate(head.len() - 2);
+    head.extend(b"Content-Length: 128\r\n\r\n");
+    head.extend([b' '; 127]);
+    let _slow = [connect(proxy.address, &head), connect(proxy.address, &head)];
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(read_it(&proxy).status, 200);
 }
 
@@ -1977,6 +2021,17 @@ fn a_page_origin_is_one_as_a_browser_writes_it() {
         "https://canary.example/pay",
         "https://Canary.example",
         "https://canary.example:443",
+        "https://canary.example:0443",
+        "https://canary.example:0",
+        "https://canary.example:65536",
+        "https://canary.example:",
+        "https://canary.example.",
+        "https://10.0.0.1",
+        "http://127.0.0.1:80",
+        "http://127.0.0.1:+81",
+        "http://::1",
+        "http://[0::1]:4173",
+        "https://",
         "https://user@canary.example",
         "https://canary.example?a=1",
         "https://a.example, https://canary.example",
@@ -1987,7 +2042,13 @@ fn a_page_origin_is_one_as_a_browser_writes_it() {
         let text = config_text(FACILITATOR, UPSTREAM, &top, ROUTES);
         refused_at_start(&text, "pay_page_origin");
     }
-    for origin in ["https://pay.example:8443", "http://127.0.0.1:4173"] {
+    for origin in [
+        "https://pay.example:8443",
+        "https://pay.example:80",
+        "http://127.0.0.1:4173",
+        "http://[::1]",
+        "http://[::1]:4173",
+    ] {
         let proxy = Proxy::with(&format!("pay_page_origin = \"{origin}\""), ROUTES);
         let response = read_it(&proxy);
         assert_eq!(response.header("access-control-allow-origin"), origin);
