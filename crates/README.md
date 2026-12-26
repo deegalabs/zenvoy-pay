@@ -14,7 +14,7 @@ Known limits of the watcher in `facilitator`:
 
 - Only one watcher may run on a database at a time. The lock on the data directory refuses a second
   process. Inside one process nothing refuses a second watcher: the command that starts it has to.
-- `CONFIRMED` rests on what one chain source answers. A payout needs a second source that says the same first.
+- See [who is trusted](../README.md#who-is-trusted) for the limits of the Zcash source.
 - While the source does not answer, the transactions the wallet lists can use the whole time of every step, and the
   known payments are not read again. Before a loop runs the steps, a step has to ask first for what was asked for
   longest ago, and to keep a part of its time for the known payments.

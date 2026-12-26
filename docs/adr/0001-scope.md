@@ -106,11 +106,19 @@ Chosen on 2026-12-22:
   payment does not show who sent it.
 - **Serving from the mempool is a risk of the merchant**, who is not paid out if the payment is not mined in
   time.
-- **It believes its BSC endpoint.** If that endpoint wrongly reports a payout as done, a merchant is left
-  unpaid.
-- **It believes its Zcash source.** It checks no proof, no signature and no inclusion in a block, so a source that
-  reports a payment that never happened gets it confirmed and served; a payout needs a second source that says
-  the same first.
+- The facilitator relies on [the Zcash source and the BSC node](../../README.md#who-is-trusted).
+
+### One address per merchant
+
+- Each merchant has one Zcash address, used for every payment, and buyers can learn it. The address alone does not
+  show the shielded payments. Someone who records the chain now and can break that encryption later could, with the
+  address, link those payments to the merchant. No claim of reduced exposure is made.
+- Merchants on the same account share one incoming viewing key. The service holds the account's full viewing key,
+  which reads payments to [all addresses on that account](../../crates/zcash-watch/tests/payment.rs) and also what
+  the account sends.
+- The [pay page](../../pay-page/core/invoice-source.ts) checks the address against the shop registry byte for byte.
+  A merchant's address never changes in the database, so moving a merchant to its own account is not supported. It
+  would need a new address in the registry, and every buyer who pinned the old one would have to pin the new one.
 
 ## Open before this is accepted
 
