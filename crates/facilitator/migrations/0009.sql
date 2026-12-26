@@ -13,7 +13,7 @@ BEFORE UPDATE ON accepted
 WHEN ((NEW.resets = OLD.resets AND NEW.latest_ms >= OLD.latest_ms)
     OR (NEW.resets = OLD.resets + 1 AND NEW.latest_ms = 0)) IS NOT TRUE
 BEGIN
-    SELECT RAISE(ABORT, 'the time of the last accepted call goes back only to 0, and that is counted');
+    SELECT RAISE(ABORT, 'the time of the last accepted call goes back only to 0, and only by the command facilitator clock-reset');
 END;
 
 CREATE TRIGGER accepted_is_kept

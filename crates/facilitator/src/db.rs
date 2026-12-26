@@ -642,6 +642,11 @@ mod tests {
         let refused = [
             ("UPDATE accepted SET latest_ms = 8", "goes back only to 0"),
             ("UPDATE accepted SET latest_ms = 0", "goes back only to 0"),
+            // What is to be done in its place.
+            (
+                "UPDATE accepted SET latest_ms = 0",
+                "facilitator clock-reset",
+            ),
             (
                 "UPDATE accepted SET latest_ms = NULL",
                 "goes back only to 0",

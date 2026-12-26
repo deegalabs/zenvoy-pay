@@ -1072,6 +1072,33 @@ fn a_key_that_a_merchant_used_is_taken_for_no_other() {
     load(&shop).unwrap();
 }
 
+/// The rule of the start holds for every call too.
+#[test]
+fn a_running_service_takes_no_call_under_a_key_from_before_a_reset() {
+    let mut shop = shop();
+    let call = ask(1, NOW);
+    shop.accepts(&call);
+    shop.at(AHEAD);
+    shop.set_tip(Some((TIP, AHEAD)));
+    shop.accepts(&ask(2, AHEAD));
+    shop.at(NOW + 1_000);
+    shop.set_tip(Some((TIP, NOW)));
+    let by_hand = "UPDATE accepted SET latest_ms = 0, resets = resets + 1";
+    shop.raw().execute(by_hand, []).unwrap();
+
+    let before = shop.kept();
+    shop.refuses(&call, INTERNAL);
+    shop.refuses(&ask(1, NOW + 1_000), INTERNAL);
+    shop.refuses(&ask_read(1, NOW + 1_000), INTERNAL);
+    assert_eq!(shop.kept(), before);
+
+    shop.running = None;
+    let said = "these keys may not be used: shop-1 (replaced after a clock reset), \
+        shop-2 (replaced after a clock reset)";
+    let error = Keys::load(&shop.open(), &shop.keys()).map(drop);
+    assert_eq!(error.unwrap_err().to_string(), said);
+}
+
 /// So an operator who put several old files back learns of all of them in one start.
 #[test]
 fn every_replaced_key_is_named_at_once() {
