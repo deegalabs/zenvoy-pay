@@ -997,11 +997,8 @@ fn a_key_from_before_a_clock_reset_stops_every_later_start() {
         let present = std::fs::read_to_string(shop.keys().join(format!("shop-{n}"))).unwrap();
         shop.write_key(n, &key(old));
         let error = load(shop).unwrap_err();
-        let said = format!(
-            "the key of shop-{n} was replaced after a clock reset and may not be used again"
-        );
+        let said = format!("these keys may not be used: shop-{n} (replaced after a clock reset)");
         assert_eq!(error.to_string(), said);
-        assert!(matches!(&error, KeysError::Replaced(id) if *id == format!("shop-{n}")));
         // The command does not take it either.
         shop.refuses_a_reset(&said);
         shop.write_key(n, &present);
@@ -1036,6 +1033,25 @@ fn a_key_from_before_a_clock_reset_stops_every_later_start() {
     for (n, old) in [(1, 1), (1, 11), (2, 12), (1, 12)] {
         refused(&mut shop, n, old);
     }
+}
+
+/// So an operator who put several old files back learns of all of them in one start.
+#[test]
+fn every_replaced_key_is_named_at_once() {
+    let mut shop = shop_that_was_ahead();
+    shop.running = None;
+    for n in [1, 2] {
+        shop.write_key(n, &key(n + 10));
+    }
+    shop.reset().unwrap();
+    for n in [1, 2] {
+        shop.write_key(n, &key(n));
+    }
+    let said = "these keys may not be used: shop-1 (replaced after a clock reset), \
+        shop-2 (replaced after a clock reset)";
+    let error = Keys::load(&shop.open(), &shop.keys()).map(drop);
+    assert_eq!(error.unwrap_err().to_string(), said);
+    shop.refuses_a_reset(said);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::path::Path;
 use merchant_client::mac::{self, Fingerprint, Key, KEY_BYTES};
 use pay_core::secrets::{Folder, SecretError};
 
-use crate::accepted;
+use crate::accepted::{self, Unusable};
 use crate::db::{Db, DbError};
 use crate::merchant::{self, MerchantId};
 
@@ -25,11 +25,16 @@ pub enum KeysError {
     /// other too.
     #[error("{0} has the same key as another merchant")]
     Shared(String),
-    /// Calls were accepted under it whose ids were let go, and the time that refused them was set back.
-    #[error("the key of {0} was replaced after a clock reset and may not be used again")]
-    Replaced(String),
+    /// Every such key at once, by its key id and in the order of the merchants.
+    #[error("these keys may not be used: {}", listed(.0))]
+    Unusable(Vec<(String, Unusable)>),
     #[error(transparent)]
     Db(#[from] DbError),
+}
+
+fn listed(keys: &[(String, Unusable)]) -> String {
+    let each = keys.iter().map(|(key_id, why)| format!("{key_id} ({why})"));
+    each.collect::<Vec<_>>().join(", ")
 }
 
 /// The key of every merchant, by its key id. The memory of a key is cleared on drop
@@ -60,6 +65,7 @@ impl Keys {
     pub fn load(db: &Db, dir: &Path) -> Result<Self, KeysError> {
         let nobodys = Key::from_hex(&NOBODYS).map_err(|_| KeysError::Text("nobody".to_owned()))?;
         let mut keys = HashMap::<String, Known>::new();
+        let mut unusable = Vec::new();
         let folder = Folder::open(dir).map_err(KeysError::Folder)?;
         for (merchant, key_id) in merchant::key_ids(db)? {
             let text = folder
@@ -74,8 +80,8 @@ impl Keys {
             }
             let fingerprint =
                 mac::fingerprint(&key).map_err(|_| KeysError::Text(key_id.clone()))?;
-            if accepted::is_replaced(db.conn(), &fingerprint)? {
-                return Err(KeysError::Replaced(key_id));
+            if let Some(why) = accepted::unusable(db.conn(), &fingerprint)? {
+                unusable.push((key_id.clone(), why));
             }
             let known = Known {
                 merchant,
@@ -83,6 +89,9 @@ impl Keys {
                 fingerprint,
             };
             keys.insert(key_id, known);
+        }
+        if !unusable.is_empty() {
+            return Err(KeysError::Unusable(unusable));
         }
         Ok(Self { of: keys, nobodys })
     }

@@ -57,11 +57,23 @@ pub(crate) fn note(
     Ok(())
 }
 
-/// Whether a call was accepted under this key before the time was last set back, whoever had the key
-/// then. The ids of such calls were let go, so with the key they could be accepted again.
-pub(crate) fn is_replaced(conn: &Connection, fingerprint: &Fingerprint) -> Result<bool, DbError> {
+/// Why the service does not start with a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Unusable {
+    /// A call was accepted under it before the time was last set back, whoever had the key then. The
+    /// ids of such calls were let go, so with the key they could be accepted again.
+    #[error("replaced after a clock reset")]
+    Replaced,
+}
+
+/// Why this key may not be used, if it may not.
+pub(crate) fn unusable(
+    conn: &Connection,
+    fingerprint: &Fingerprint,
+) -> Result<Option<Unusable>, DbError> {
     let resets: i64 = conn.query_row("SELECT resets FROM accepted", [], |row| row.get(0))?;
-    Ok(used_after(conn, fingerprint)?.is_some_and(|after| after < resets))
+    let replaced = used_after(conn, fingerprint)?.is_some_and(|after| after < resets);
+    Ok(replaced.then_some(Unusable::Replaced))
 }
 
 /// Sets the time back to 0 and gives the one from before, 0 when there was nothing to set back. `keys`

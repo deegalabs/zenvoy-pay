@@ -53,6 +53,7 @@ mod limits;
 mod txid;
 mod verify;
 
+pub use crate::accepted::Unusable;
 pub use keys::{Keys, KeysError};
 pub use limits::Limit;
 use limits::{Buckets, Questions};
