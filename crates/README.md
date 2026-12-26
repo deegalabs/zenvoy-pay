@@ -45,11 +45,14 @@ does one of these, with a clock that is right:
   With an old key, a call that was accepted before can be accepted again, so every key changes, not only that of the
   merchant who asked.
 
-The command changes nothing and says why when a call was ever accepted under one of the keys, whichever merchant had it
-then, and it names the files of all such keys. It cannot see that a key is old when no call was accepted under it, or
-only by a version that did not write the keys down. It also changes nothing when the clock is not behind. After it, the
-service does not start with a key that was used before, so do not put an old file back. The command prints this, with
-times in Unix milliseconds and merchants by the numbers of their rows:
+The command leaves the time as it is and says why when the database holds a call that was accepted under one of the
+keys, whichever merchant had it then. It names the files of the keys that the service would not start with, all at once.
+When there are none, it names the files of all other keys that were used. It cannot see that a key is old when no call
+was accepted under it, or only by a version that did not write the keys down. It refuses the database of such a version
+and leaves it as it is. It also leaves the time when the clock is not behind. After it, the service does not start with
+a key that a call was accepted under before, so do not put an old file back. It never starts with a key that a call of
+another merchant was accepted under, so give no key to a second merchant. The command prints this, with times in Unix
+milliseconds and merchants by the numbers of their rows:
 
 ```
 accepted time before: 1800864000000
@@ -57,8 +60,8 @@ keys checked: 3
 merchant 1: 2 invoices issued after now, the latest at 1800863990000
 ```
 
-When the list was lost or could not be printed, run the command again: it changes nothing more and prints the list, with
-0 as the time before.
+When the list was lost or could not be printed, run the command again before the service starts: it changes nothing more
+and prints the list, with 0 as the time before.
 
 Either way, an invoice issued while the clock ran ahead keeps the time it was issued at. It counts for the daily limit
 of its merchant until a day after that time, so a merchant that issued many of them is refused new invoices until

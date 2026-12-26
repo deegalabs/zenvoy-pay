@@ -214,6 +214,7 @@ fn the_help_says_that_every_key_changes_first() {
     for part in [
         "only after the clock was ahead and was set right",
         "first give every merchant a new key",
+        "It knows only the calls that the database holds",
         "The service must be stopped",
         "Those invoices are not changed",
     ] {

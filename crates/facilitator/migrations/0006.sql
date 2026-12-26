@@ -3,7 +3,7 @@
 
 CREATE TABLE accepted (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    -- By the clock of the server, and not the time in the call. It never goes back.
+    -- By the clock of the server, and not the time in the call. It goes back only to 0 (`0009.sql`).
     latest_ms INTEGER NOT NULL CHECK (latest_ms >= 0)
 ) STRICT;
 
