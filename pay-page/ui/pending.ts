@@ -1,33 +1,111 @@
-const prefix = "zenvoy:pending:";
+import { regressed, rejectedProgress, type State } from "../core/invoice-source.ts";
 
-export async function pendingKey(nonce: string, merchantId = "") {
+const prefix = "zenvoy:pending:";
+const progressPrefix = "zenvoy:progress:";
+
+export async function invoiceKeys(nonce: string, merchantId = "") {
   const data = new TextEncoder().encode(merchantId + ":" + nonce);
   const hash = await crypto.subtle.digest("SHA-256", data);
-  return prefix + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  const id = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  return { marker: prefix + id, progress: progressPrefix + id };
 }
 
 function live(value: string | null) {
   return value !== null && (!/^\d+$/.test(value) || Date.now() - Number(value) < 86_400_000);
 }
 
+// Missing or expired records are absent. Keep corrupt records so they cannot reopen payment.
+function progress(value: string | null) {
+  if (value === null) return;
+  const parts = /^(0|[1-9]\d{0,15}):([A-Z_]+):(0|[1-9]\d{0,19})$/.exec(value);
+  const state = rejectedProgress(parts?.[2]);
+  if (!parts || !state) return null;
+  const highest = BigInt(parts[3]);
+  if (highest >= (1n << 64n)) return null;
+  // The clock moved back. Keep the progress, but do not request payment on its account.
+  const future = Number(parts[1]) > Date.now();
+  if (live(parts[1])) return { state, highest, future };
+}
+
+// Serialize cleanup and read-modify-write across tabs where Web Locks are available.
+function locked<T>(action: () => T) {
+  return window.navigator?.locks ? window.navigator.locks.request(progressPrefix, action) : action();
+}
+
 export class Pending {
   unavailable = false;
+  invalid = false;
+  state?: State;
+  highest = 0n;
   #key?: string;
+  #progressKey?: string;
   #written?: string;
+  #corrupt = false;
 
   async load(nonce: string, merchantId?: string) {
     try {
-      const storage = window.localStorage;
-      for (let i = storage.length - 1; i >= 0; i--) {
-        const key = storage.key(i);
-        if (key?.startsWith(prefix) && !live(storage.getItem(key))) storage.removeItem(key);
-      }
-      this.#key = await pendingKey(nonce, merchantId);
-      return live(storage.getItem(this.#key));
+      const keys = await invoiceKeys(nonce, merchantId);
+      this.#key = keys.marker;
+      this.#progressKey = keys.progress;
+      return await locked(() => {
+        const storage = window.localStorage;
+        for (let i = storage.length - 1; i >= 0; i--) {
+          const key = storage.key(i);
+          if (key?.startsWith(prefix) && !live(storage.getItem(key))) storage.removeItem(key);
+          if (key?.startsWith(progressPrefix) && progress(storage.getItem(key)) === undefined) storage.removeItem(key);
+        }
+        this.#sync();
+        // Check last, after old records are gone and known progress is restored.
+        // Reads can work where writes fail. The probe is longer than any record.
+        const probe = "zenvoy:probe:" + keys.progress;
+        storage.setItem(probe, probe);
+        storage.removeItem(probe);
+        return live(storage.getItem(keys.marker));
+      });
     } catch {
       this.unavailable = true;
       return true;
     }
+  }
+
+  #sync() {
+    if (!this.#progressKey || this.unavailable) return;
+    const stored = progress(window.localStorage.getItem(this.#progressKey));
+    this.#corrupt = stored === null;
+    this.invalid = this.#corrupt || !!stored?.future;
+    if (!stored || (this.state && regressed(this.state, stored.state))) return;
+    this.state = stored.state;
+    if (stored.highest > this.highest) this.highest = stored.highest;
+  }
+
+  async advance(next: State, received = 0n) {
+    const update = () => {
+      this.#sync();
+      if (this.state && regressed(this.state, next)) return false;
+      const changed = next !== this.state || received > this.highest;
+      this.state = next;
+      if (received > this.highest) this.highest = received;
+      if (changed && next !== "CREATED" && !this.#corrupt && !this.unavailable) {
+        window.localStorage.setItem(this.#progressKey!, Date.now() + ":" + next + ":" + this.highest);
+      }
+      return true;
+    };
+    try {
+      return await locked(update);
+    } catch {
+      this.unavailable = true;
+      return update();
+    }
+  }
+
+  progressChanged(event: StorageEvent) {
+    if (event.key !== this.#progressKey || !event.newValue) return false;
+    try {
+      this.#sync();
+    } catch {
+      this.unavailable = true;
+    }
+    return true;
   }
 
   matches(event: StorageEvent) {

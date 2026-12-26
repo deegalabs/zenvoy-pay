@@ -76,12 +76,12 @@ function attention(invoice: Invoice, actions: Actions, title: string, ...content
 }
 
 // No default: a state added to the shared table fails the type check until it has a view.
-export function statusView(invoice: Invoice, actions: Actions, payable: boolean): HTMLElement {
+export function statusView(invoice: Invoice, actions: Actions, payable: boolean, checking: boolean): HTMLElement {
   switch (invoice.state) {
     case "CREATED":
     case "UNDERPAID": {
       const partial = invoice.state === "UNDERPAID" ? [credit(invoice)] : [];
-      if (due(invoice) === 0n) return attention(invoice, actions, "Checking your payment", ...partial,
+      if (checking) return attention(invoice, actions, "Checking your payment", ...partial,
         p("Do not pay again."));
       if (!payable) return attention(invoice, actions, "Payment window closed", ...partial,
         p("Do not send to this invoice now. If you already paid, keep this page open for updates."));
