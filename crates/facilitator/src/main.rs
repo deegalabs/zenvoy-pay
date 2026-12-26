@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use bsc_settle::BscSettlement;
 use clap::{Parser, Subcommand};
+use facilitator::clock_reset::{self, ClockReset};
 use facilitator::db::Restored;
 use facilitator::restore;
 use pay_core::params::TESTNET;
@@ -47,6 +48,25 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         data_dir: PathBuf,
     },
+    /// Run it only after the clock was ahead and was set right: it lets the service accept calls again.
+    ///
+    /// While the clock is behind the latest time at which a call was accepted, no call is accepted. This
+    /// sets that time back to 0. The calls that were accepted before would then be good again, so first
+    /// give every merchant a new key, one that nobody ever used: with any other, nothing is changed. The
+    /// old keys stop every later start of the service.
+    ///
+    /// Prints the time from before, how many keys were checked and, for each merchant with invoices
+    /// that were issued later than now, its row, their number and the time of the last one. Those
+    /// invoices are not changed, and each counts for the daily limit of its merchant until a day after
+    /// its time. Run again, it changes nothing and prints the list again.
+    ClockReset {
+        /// The data directory of the service, mode 0700. The service must be stopped.
+        #[arg(long, value_name = "PATH")]
+        data_dir: PathBuf,
+        /// The directory with the new key of every merchant, mode 0700.
+        #[arg(long, value_name = "PATH")]
+        merchant_keys_dir: PathBuf,
+    },
 }
 
 // The one line a user reads when it fails.
@@ -82,18 +102,46 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Command::Restored { data_dir } => {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let now_ms = i64::try_from(now.context("clock")?.as_millis()).context("clock")?;
             // The text of this error ends with that of its cause, so the cause is not added again.
-            let restored = restore::run(&data_dir, now_ms)
+            let restored = restore::run(&data_dir, now_ms()?)
                 .map_err(|e| anyhow::anyhow!("no invoice was refused: {e}"))?;
             print_list(&restored, &mut io::stdout().lock()).context(
                 "the invoices are refused, but the list was not printed to its end: run the \
                 command again before the service starts, and it prints the whole list",
             )?;
         }
+        Command::ClockReset {
+            data_dir,
+            merchant_keys_dir,
+        } => {
+            // As above.
+            let reset = clock_reset::run(&data_dir, &merchant_keys_dir, now_ms()?)
+                .map_err(|e| anyhow::anyhow!("nothing was reset: {e}"))?;
+            print_reset(&reset, &mut io::stdout().lock()).context(
+                "the time of the last accepted call is 0 now, but the list was not printed to its \
+                end: run the command again before the service starts, and it prints the whole list",
+            )?;
+        }
     }
     Ok(())
+}
+
+fn now_ms() -> anyhow::Result<i64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    i64::try_from(now.context("clock")?.as_millis()).context("clock")
+}
+
+fn print_reset(reset: &ClockReset, out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "accepted time before: {}", reset.accepted_ms)?;
+    writeln!(out, "keys checked: {}", reset.keys)?;
+    for later in &reset.later {
+        writeln!(
+            out,
+            "merchant {}: {} invoices issued after now, the latest at {}",
+            later.merchant_row, later.invoices, later.latest_ms
+        )?;
+    }
+    out.flush()
 }
 
 fn print_list(restored: &Restored, out: &mut impl Write) -> io::Result<()> {

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use bsc_settle::fake::FakeSettlement;
 use bsc_settle::ChainId;
 use facilitator::api::{Config, Keys, KeysError, Limit, Server, ServerError, Timing};
+use facilitator::clock_reset::{self, ClockReset, IssuedLater, ResetError};
 use facilitator::db::{Db, FILE};
 use facilitator::merchant::{self, NewMerchant};
 use merchant_client::api::{read, InvoiceAnswer, INVOICES, READ};
@@ -78,16 +79,21 @@ fn shop() -> Shop {
     shop_with(TIMING)
 }
 
-fn shop_with(timing: Timing) -> Shop {
+/// The place for a data directory and one for the keys.
+fn directories() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     for name in ["data", "keys"] {
         let dir = tmp.path().join(name);
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+    tmp
+}
+
+fn shop_with(timing: Timing) -> Shop {
     let mut shop = Shop {
         running: None,
-        tmp,
+        tmp: directories(),
         clock: Arc::new(AtomicU64::new(NOW)),
         looked: Arc::default(),
         timing,
@@ -189,6 +195,57 @@ impl Shop {
         self.raw().execute(sql, (height, read)).unwrap();
     }
 
+    /// Every file of a stopped shop once more, in a place of its own.
+    fn copy(&self) -> Self {
+        assert!(self.running.is_none());
+        let tmp = directories();
+        for name in ["data", "keys"] {
+            for entry in std::fs::read_dir(self.tmp.path().join(name)).unwrap() {
+                let entry = entry.unwrap();
+                let to = tmp.path().join(name).join(entry.file_name());
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+        Self {
+            running: None,
+            tmp,
+            clock: Arc::clone(&self.clock),
+            looked: Arc::default(),
+            timing: self.timing,
+        }
+    }
+
+    /// The service is stopped and the command runs, by the clock of the shop.
+    fn reset(&mut self) -> Result<ClockReset, ResetError> {
+        self.running = None;
+        let now_ms = i64::try_from(self.clock.load(Ordering::SeqCst)).unwrap();
+        clock_reset::run(&self.tmp.path().join("data"), &self.keys(), now_ms)
+    }
+
+    /// The command refuses for `why`, and the database holds what it held.
+    #[track_caller]
+    fn refuses_a_reset(&mut self, why: &str) {
+        self.running = None;
+        let before = self.kept();
+        let error = self.reset().unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(self.kept(), before);
+    }
+
+    /// What the database keeps of the accepted calls.
+    fn kept(&self) -> Vec<String> {
+        let sql = "SELECT 'accepted ' || latest_ms || ' ' || resets FROM accepted \
+            UNION ALL SELECT 'key ' || merchant_id || ' ' || resets || hex(fingerprint) \
+                FROM used_key \
+            UNION ALL SELECT 'seen ' || merchant_id || request_id || stamp_ms FROM seen_request \
+            UNION ALL SELECT 'invoice ' || id || ' ' || issued_at_ms || state FROM invoice \
+            ORDER BY 1";
+        let raw = self.raw();
+        let mut statement = raw.prepare(sql).unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
     /// How many invoices and how many calls are stored.
     fn rows(&self) -> (i64, i64) {
         let sql = "SELECT (SELECT count(*) FROM invoice), (SELECT count(*) FROM seen_request)";
@@ -232,6 +289,13 @@ fn invoice_body(amount: &str) -> Vec<u8> {
 /// A call of merchant `n`, signed for this moment.
 fn ask(n: u32, stamp_ms: u64) -> Ask {
     ask_with(n, stamp_ms, "POST", INVOICES, invoice_body("1000000"))
+}
+
+/// The call of [`ask`] under another key than the one that merchant `n` had at first.
+fn ask_under(other: u32, n: u32, stamp_ms: u64) -> Ask {
+    let mut call = ask(n, stamp_ms);
+    call.sign(other);
+    call
 }
 
 /// The same for a call that reads an invoice, one that nobody has.
@@ -816,12 +880,213 @@ fn a_clock_that_is_behind_an_accepted_call_is_told_once_in_a_while() {
 
     // What the operator does when the time is too far away.
     shop.running = None;
-    shop.raw()
-        .execute("UPDATE accepted SET latest_ms = 0, resets = resets + 1", [])
-        .unwrap();
+    for n in [1, 2] {
+        shop.write_key(n, &key(n + 10));
+    }
+    shop.reset().unwrap();
     shop.start();
     shop.set_tip(Some((TIP, NOW + 60_000)));
-    shop.accepts(&ask(1, NOW + 60_000));
+    shop.accepts(&ask_under(11, 1, NOW + 60_000));
+}
+
+/// A shop whose clock was `AHEAD` when it accepted a call of each merchant, and is right again.
+fn shop_that_was_ahead() -> Shop {
+    let shop = shop();
+    shop.at(AHEAD);
+    shop.set_tip(Some((TIP, AHEAD)));
+    for n in [1, 2] {
+        shop.accepts(&ask(n, AHEAD));
+    }
+    shop.at(NOW);
+    shop.set_tip(Some((TIP, NOW)));
+    shop
+}
+
+/// Another time than the test above has, which looks for its own in the log that all tests share.
+const AHEAD: u64 = NOW + 8_888_000;
+
+#[test]
+fn a_clock_reset_makes_no_old_call_new() {
+    let mut shop = shop();
+    let call = ask(1, NOW);
+    shop.accepts(&call);
+    // The id of the call is let go when a later one is accepted.
+    shop.at(AHEAD);
+    shop.set_tip(Some((TIP, AHEAD)));
+    shop.accepts(&ask(2, AHEAD));
+    assert_eq!(shop.rows(), (2, 1));
+    shop.at(NOW + 1_000);
+    shop.set_tip(Some((TIP, NOW)));
+    shop.refuses(&call, TIME);
+    shop.refuses(&ask(1, NOW + 1_000), TIME);
+
+    // With the time set back by hand and the old key in place, the call is a new one.
+    shop.running = None;
+    let mut by_hand = shop.copy();
+    let sql = "DROP TRIGGER accepted_time_goes_forward; UPDATE accepted SET latest_ms = 0";
+    by_hand.raw().execute_batch(sql).unwrap();
+    by_hand.start();
+    by_hand.accepts(&call);
+
+    for n in [1, 2] {
+        shop.write_key(n, &key(n + 10));
+    }
+    let done = ClockReset {
+        accepted_ms: AHEAD,
+        keys: 2,
+        later: vec![IssuedLater {
+            merchant_row: 2,
+            invoices: 1,
+            latest_ms: AHEAD as i64,
+        }],
+    };
+    assert_eq!(shop.reset().unwrap(), done);
+    // The ids that are still remembered stay.
+    assert_eq!(shop.rows(), (2, 1));
+    shop.start();
+    shop.refuses(&call, NOT_SIGNED);
+    shop.refuses(&ask(1, NOW + 1_000), NOT_SIGNED);
+    shop.accepts(&ask_under(11, 1, NOW + 1_000));
+    shop.refuses(&call, NOT_SIGNED);
+}
+
+#[test]
+fn a_clock_reset_takes_no_key_that_anybody_used_before() {
+    let mut shop = shop_that_was_ahead();
+    for (first, second, named) in [
+        (1, 2, "before: shop-1, shop-2"),
+        (11, 2, "before: shop-2"),
+        (1, 12, "before: shop-1"),
+        // Each has the key of the other.
+        (2, 1, "before: shop-1, shop-2"),
+        (12, 1, "before: shop-2"),
+    ] {
+        shop.write_key(1, &key(first));
+        shop.write_key(2, &key(second));
+        shop.refuses_a_reset(named);
+    }
+    shop.write_key(1, &key(11));
+    shop.write_key(2, &key(12));
+    shop.reset().unwrap();
+}
+
+#[test]
+fn a_clock_reset_takes_no_key_that_was_changed_long_before() {
+    let mut shop = shop();
+    shop.accepts(&ask(1, NOW));
+    shop.write_key(1, &key(11));
+    shop.restart();
+    shop.at(AHEAD);
+    shop.set_tip(Some((TIP, AHEAD)));
+    shop.accepts(&ask_under(11, 1, AHEAD));
+    shop.at(NOW);
+
+    shop.write_key(1, &key(1));
+    shop.refuses_a_reset("before: shop-1");
+    // The second merchant never made a call, so its key is as good as a new one.
+    shop.write_key(1, &key(21));
+    shop.reset().unwrap();
+}
+
+#[test]
+fn a_key_from_before_a_clock_reset_stops_every_later_start() {
+    let mut shop = shop_that_was_ahead();
+    let load = |shop: &Shop| Keys::load(&shop.open(), &shop.keys()).map(drop);
+    let refused = |shop: &mut Shop, n: u32, old: u32| {
+        shop.running = None;
+        let present = std::fs::read_to_string(shop.keys().join(format!("shop-{n}"))).unwrap();
+        shop.write_key(n, &key(old));
+        let error = load(shop).unwrap_err();
+        let said = format!(
+            "the key of shop-{n} was replaced after a clock reset and may not be used again"
+        );
+        assert_eq!(error.to_string(), said);
+        assert!(matches!(&error, KeysError::Replaced(id) if *id == format!("shop-{n}")));
+        // The command does not take it either.
+        shop.refuses_a_reset(&said);
+        shop.write_key(n, &present);
+        load(shop).unwrap();
+    };
+
+    shop.running = None;
+    for n in [1, 2] {
+        shop.write_key(n, &key(n + 10));
+    }
+    shop.reset().unwrap();
+    for (n, old) in [(1, 1), (2, 2), (1, 2), (2, 1)] {
+        refused(&mut shop, n, old);
+    }
+    // Nor after a call under the new key.
+    shop.start();
+    shop.accepts(&ask_under(11, 1, NOW));
+    for (n, old) in [(1, 1), (2, 2), (1, 2), (2, 1)] {
+        refused(&mut shop, n, old);
+    }
+
+    // The clock jumps once more: the keys of both times are refused.
+    shop.start();
+    shop.at(AHEAD);
+    shop.set_tip(Some((TIP, AHEAD)));
+    shop.accepts(&ask_under(12, 2, AHEAD));
+    shop.at(NOW);
+    for n in [1, 2] {
+        shop.write_key(n, &key(n + 20));
+    }
+    shop.reset().unwrap();
+    for (n, old) in [(1, 1), (1, 11), (2, 12), (1, 12)] {
+        refused(&mut shop, n, old);
+    }
+}
+
+#[test]
+fn a_clock_that_is_not_behind_is_not_reset() {
+    let mut shop = shop_that_was_ahead();
+    for n in [1, 2] {
+        shop.write_key(n, &key(n + 10));
+    }
+    for now in [AHEAD, AHEAD + 1] {
+        shop.at(now);
+        shop.refuses_a_reset(&format!(
+            "the clock is not behind; nothing to reset: it is at {now}, and the last call was \
+            accepted at {AHEAD}"
+        ));
+    }
+    shop.at(AHEAD - 1);
+    assert_eq!(shop.reset().unwrap().later.len(), 2);
+    // An invoice from this very time is from no later one.
+    shop.at(AHEAD);
+    assert_eq!(shop.reset().unwrap().later, []);
+}
+
+#[test]
+fn a_second_clock_reset_changes_nothing_and_gives_the_same_list() {
+    let mut shop = shop_that_was_ahead();
+    for n in [1, 2] {
+        shop.write_key(n, &key(n + 10));
+    }
+    let first = shop.reset().unwrap();
+    assert_eq!(first.later.len(), 2);
+    let after = shop.kept();
+    assert_eq!(after[0], "accepted 0 1");
+    let again = ClockReset {
+        accepted_ms: 0,
+        ..first
+    };
+    assert_eq!(shop.reset().unwrap(), again);
+    assert_eq!(shop.kept(), after);
+}
+
+/// As in a file that an earlier version of the service wrote.
+#[test]
+fn a_clock_reset_is_refused_when_no_used_key_is_known() {
+    let mut shop = shop_that_was_ahead();
+    shop.running = None;
+    let sql = "DROP TRIGGER used_key_is_kept; DELETE FROM used_key";
+    shop.raw().execute_batch(sql).unwrap();
+    for n in [1, 2] {
+        shop.write_key(n, &key(n + 10));
+    }
+    shop.refuses_a_reset("does not hold which keys its accepted calls were signed with");
 }
 
 #[test]

@@ -4,8 +4,36 @@
 use merchant_client::mac::Fingerprint;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
+use crate::api::KeysError;
 use crate::db::DbError;
 use crate::merchant::MerchantId;
+
+/// Why the latest time at which a call was accepted was not set back. No text holds a key or a
+/// fingerprint.
+#[derive(Debug, thiserror::Error)]
+pub enum ResetError {
+    #[error(
+        "the clock is not behind; nothing to reset: \
+        it is at {now_ms}, and the last call was accepted at {accepted_ms}"
+    )]
+    NotBehind { accepted_ms: u64, now_ms: i64 },
+    /// A file from before version 9.
+    #[error("the database does not hold which keys its accepted calls were signed with")]
+    KeysUnknown,
+    /// The key ids, in the order of the merchants.
+    #[error("every key must be a new one, and these were used before: {}", .0.join(", "))]
+    Used(Vec<String>),
+    #[error(transparent)]
+    Keys(#[from] KeysError),
+    #[error(transparent)]
+    Db(#[from] DbError),
+}
+
+impl From<rusqlite::Error> for ResetError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Db(error.into())
+    }
+}
 
 /// The latest time of the clock at which a call was accepted.
 pub(crate) fn latest(conn: &Connection) -> Result<u64, DbError> {
@@ -29,8 +57,51 @@ pub(crate) fn note(
     Ok(())
 }
 
-/// How many resets there had been when the first call was accepted under this key. `None` for a key
-/// that was never used.
+/// Whether a call was accepted under this key before the time was last set back, whoever had the key
+/// then. The ids of such calls were let go, so with the key they could be accepted again.
+pub(crate) fn is_replaced(conn: &Connection, fingerprint: &Fingerprint) -> Result<bool, DbError> {
+    let resets: i64 = conn.query_row("SELECT resets FROM accepted", [], |row| row.get(0))?;
+    Ok(used_after(conn, fingerprint)?.is_some_and(|after| after < resets))
+}
+
+/// Sets the time back to 0 and gives the one from before, 0 when there was nothing to set back. `keys`
+/// are all that the service would start with, by key id. None of them may have been used, by whichever
+/// merchant.
+pub(crate) fn set_back(
+    tx: &Transaction<'_>,
+    keys: &[(&str, Fingerprint)],
+    now_ms: i64,
+) -> Result<u64, ResetError> {
+    let accepted_ms = latest(tx)?;
+    if accepted_ms == 0 {
+        return Ok(0);
+    }
+    if u64::try_from(now_ms).is_ok_and(|now| now >= accepted_ms) {
+        return Err(ResetError::NotBehind {
+            accepted_ms,
+            now_ms,
+        });
+    }
+    if !tx.query_row("SELECT EXISTS (SELECT 1 FROM used_key)", [], |row| {
+        row.get(0)
+    })? {
+        return Err(ResetError::KeysUnknown);
+    }
+    let mut used = Vec::new();
+    for (key_id, fingerprint) in keys {
+        if used_after(tx, fingerprint)?.is_some() {
+            used.push((*key_id).to_owned());
+        }
+    }
+    if !used.is_empty() {
+        return Err(ResetError::Used(used));
+    }
+    tx.execute("UPDATE accepted SET latest_ms = 0, resets = resets + 1", [])?;
+    Ok(accepted_ms)
+}
+
+/// How many times the time had been set back when the first call was accepted under this key. `None`
+/// for a key that was never used.
 fn used_after(conn: &Connection, fingerprint: &Fingerprint) -> Result<Option<i64>, DbError> {
     let sql = "SELECT resets FROM used_key WHERE fingerprint = ?1";
     let found = conn.query_row(sql, [fingerprint.bytes()], |row| row.get(0));

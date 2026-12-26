@@ -262,10 +262,14 @@ pub fn world() -> World {
 impl World {
     /// An invoice of merchant `index`, issued at `height`.
     pub fn issue(&mut self, index: usize, height: u32) -> Invoice {
+        self.issue_at(index, height, 0)
+    }
+
+    pub fn issue_at(&mut self, index: usize, height: u32, now_ms: u64) -> Invoice {
         let id = ChainId::new(TESTNET.settlement.chain_id).unwrap();
         let contract = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
         let chain = FakeSettlement::new(id, contract.parse().unwrap(), 100);
-        let at = IssuedAt { height, now_ms: 0 };
+        let at = IssuedAt { height, now_ms };
         let new = NewInvoice {
             merchant: self.merchants[index],
             request_digest: [7; 32],

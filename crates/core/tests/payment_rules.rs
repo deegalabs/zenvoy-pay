@@ -11,7 +11,7 @@ const INVOICE: &str = "crates/facilitator/src/invoice.rs";
 const VERIFY: &str = "crates/facilitator/src/verify.rs";
 const WATCH: &str = "crates/facilitator/src/watch.rs";
 
-/// What the shipped code may hold, and the files that hold it once each. The text is looked for
+/// What the shipped code may hold, and the file of each place that holds it. The text is looked for
 /// without white space.
 const ONCE: &[(&str, &[&str])] = &[
     ("check_payment(", &[INVOICE]),
@@ -32,7 +32,9 @@ const ONCE: &[(&str, &[&str])] = &[
     ("INTOlisted", &[WATCH]),
     ("DELETEFROMlisted", &[WATCH]),
     ("UPDATEscanSETscanned_height", &[WATCH]),
-    ("UPDATEaccepted", &[ACCEPTED]),
+    // The time of an accepted call, and the reset.
+    ("UPDATEaccepted", &[ACCEPTED, ACCEPTED]),
+    ("resets=resets+1", &[ACCEPTED]),
     ("INTOused_key", &[ACCEPTED]),
 ];
 
