@@ -3,6 +3,47 @@
 The service that issues invoices, checks their payments and says once that a request may be served. The rules are in
 [`spec/v1.md`](../../spec/v1.md), and what each crate does is in [`crates/README.md`](../README.md).
 
+## The keys of the wallet
+
+The service only sees payments. It never holds the seed, which can spend them. The operator makes the seed and the
+viewing keys on another machine with `bootstrap`, a tool that no image of the service may hold.
+
+On the operator's machine, with a private folder `<KEYS>` for the seed and another one, `<OUT>`, for what leaves:
+
+```
+bootstrap seed --seed-file <KEYS>/seed
+bootstrap keys --seed-file <KEYS>/seed --birthday <HEIGHT> --out-dir <OUT>/viewing-keys
+```
+
+1. `<HEIGHT>` is a testnet block height at least 100 blocks below the tip, and below the first payment. A payment
+   under it is never seen.
+2. The second command prints two check addresses. Write them down, apart from the folder.
+3. Copy the seed file to a backup that is not on this machine, and write the first birthday next to it. Run
+   `bootstrap keys` on the copy, with another `--out-dir`: the same two addresses prove the copy.
+4. Take the folder `viewing-keys`, and nothing else, to the machine of the service. Who has it can see every payment
+   to every shop, so take it over an encrypted channel, and keep any copy of it encrypted.
+
+On the machine of the service, as its user, with the service stopped:
+
+```
+facilitator import-accounts --data-dir <PATH> --keys-from <PATH>/viewing-keys \
+  --lightwalletd-url-file <FILE> --hosted-check <ADDRESS> --evidence-check <ADDRESS>
+```
+
+The folder must have mode 0700, and its three files and the file with the URL mode 0600. Type the two addresses from
+your note, not from anything that came with the folder: the command writes nothing when a key does not give its
+address.
+
+When it says that both accounts are in the wallet, delete the folder from this machine. When it stopped before that,
+run it again: an account that is already there is left as it is. The key of an account and its birthday cannot be
+changed later. When the command says that an account has another key or birthday and the service never ran on this
+wallet, move the files whose names start with `wallet.sqlite` out of the data directory and run it again.
+
+The command refuses a birthday above the height of the oldest invoice. It also refuses a new wallet beside a database
+that has already followed one: restore `wallet.sqlite` from its backup then.
+
+`wallet.sqlite` holds the viewing keys, so keep its backups as private as the keys.
+
 ## After a restore
 
 After any restore of the database file `invoices.sqlite`, whatever the age of the backup, run this before the service

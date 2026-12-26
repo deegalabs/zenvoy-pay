@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -6,11 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use bsc_settle::BscSettlement;
 use clap::{Parser, Subcommand};
+use facilitator::accounts::{self, Accounts, Checks};
 use facilitator::db::Restored;
 use facilitator::restore;
+use facilitator::sync::QUESTION_LIMIT;
 use pay_core::params::TESTNET;
 use pay_core::secrets;
 use pay_core::settlement::Settlement;
+use zcash_watch::Lightwalletd;
 
 /// Zenvoy Pay facilitator (testnets only).
 #[derive(Parser)]
@@ -46,6 +50,32 @@ enum Command {
         /// The data directory of the service, mode 0700. The service must be stopped.
         #[arg(long, value_name = "PATH")]
         data_dir: PathBuf,
+    },
+    /// Puts the viewing keys that `bootstrap keys` made into the wallet of the service.
+    ///
+    /// Nothing is written unless both keys give the check addresses that `bootstrap keys` printed.
+    /// Bring the two addresses another way than the folder. An account that is there already with the
+    /// same key and birthday is left as it is, so a run that stopped can be repeated. Delete the folder
+    /// from this machine afterwards. Prints no key.
+    ImportAccounts {
+        /// The data directory of the service, mode 0700. The service must be stopped.
+        #[arg(long, value_name = "PATH")]
+        data_dir: PathBuf,
+        /// The folder of viewing keys, mode 0700, with its three files and nothing else.
+        #[arg(long, value_name = "PATH")]
+        keys_from: PathBuf,
+        /// File with the https URL of the lightwalletd server, mode 0600: it can hold a key.
+        #[arg(long, value_name = "PATH")]
+        lightwalletd_url_file: PathBuf,
+        /// The hosted check address, as `bootstrap keys` printed it.
+        #[arg(long, value_name = "ADDRESS")]
+        hosted_check: OsString,
+        /// The evidence check address, as `bootstrap keys` printed it.
+        #[arg(long, value_name = "ADDRESS")]
+        evidence_check: OsString,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
     },
 }
 
@@ -91,6 +121,42 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 "the invoices are refused, but the list was not printed to its end: run the \
                 command again before the service starts, and it prints the whole list",
             )?;
+        }
+        Command::ImportAccounts {
+            data_dir,
+            keys_from,
+            lightwalletd_url_file,
+            hosted_check,
+            evidence_check,
+            rest,
+        } => {
+            if !rest.is_empty() {
+                anyhow::bail!("import-accounts takes no other argument; nothing was written");
+            }
+            let checks = Checks {
+                hosted: hosted_check,
+                evidence: evidence_check,
+            };
+            let accounts = Accounts::read(&keys_from, &checks)?;
+            let url = secrets::load(&lightwalletd_url_file).context("lightwalletd URL")?;
+            let url = std::str::from_utf8(url.expose())
+                .ok()
+                .context("the lightwalletd URL is not text")?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let imported = runtime.block_on(async {
+                let server = Lightwalletd::new(url, QUESTION_LIMIT)?;
+                accounts::import(&data_dir, &accounts, &server).await
+            })?;
+            // The accounts are in the wallet: a closed standard output is no failure.
+            let _ = writeln!(
+                io::stdout(),
+                "accounts imported by this run: {}; both accounts are in the wallet with the \
+                birthday {}. Delete the folder of viewing keys from this machine now",
+                imported.len(),
+                accounts.birthday()
+            );
         }
     }
     Ok(())

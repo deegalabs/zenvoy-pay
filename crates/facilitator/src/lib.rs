@@ -2,8 +2,9 @@
 //! merchants call.
 //!
 //! The binary is `main.rs`. What the service does with invoices is here, so that the tests call what
-//! runs. Of all this, the binary has a command only for [`restore`] yet.
+//! runs. Of all this, the binary has commands only for [`accounts`] and [`restore`] yet.
 
+pub mod accounts;
 pub mod api;
 pub mod db;
 pub mod invoice;
