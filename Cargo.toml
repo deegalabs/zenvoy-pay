@@ -30,7 +30,8 @@ prost = "0.14"
 # The `json` feature stays off: a body is read once, by `merchant_client::api::read`.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 # What `axum` is built on, named by the facilitator because `axum::serve` sets no time for the head of
-# a request and no limit of open connections.
+# a request and no limit of open connections. The merchant's proxy names them for its own server, which
+# reads each request itself, and for a client that sends the bytes of the target unchanged.
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "server-graceful", "service", "tokio"] }
 # aws_lc_rs + prefer-post-quantum: the process provider offers X25519MLKEM768 first (pay-core `tls`).
@@ -44,6 +45,8 @@ serde_json = "1"
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
 tokio = { version = "=1.55.0", default-features = false }
 hex = "=0.4.3"
+# The bodies `hyper` reads and sends, named by the merchant's proxy.
+http-body-util = "0.1"
 
 # Request digests and MACs
 hmac = "0.12"

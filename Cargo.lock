@@ -1754,12 +1754,21 @@ name = "merchant"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "merchant-client",
  "pay-core",
+ "rand 0.10.5",
+ "reqwest",
+ "rustix",
  "serde",
+ "serde_json",
  "tempfile",
+ "tokio",
  "toml",
  "zeroize",
 ]

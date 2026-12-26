@@ -184,6 +184,12 @@ const RPC: &str = "crates/bsc-settle/src/rpc.rs";
 const API: &str = "crates/facilitator/src/api.rs";
 const LIGHTWALLETD: &str = "crates/zcash-watch/src/lightwalletd.rs";
 
+/// The merchant's proxy: its server, its client of the facilitator and that of the merchant's own
+/// server.
+const PROXY: &str = "crates/merchant/src/serve.rs";
+const PROXY_FACILITATOR: &str = "crates/merchant/src/serve/facilitator.rs";
+const PROXY_UPSTREAM: &str = "crates/merchant/src/serve/upstream.rs";
+
 /// The only files that may name something that opens a connection or takes one, and each use they
 /// make of it,
 /// which appears once.
@@ -232,6 +238,26 @@ const NETWORK_USES: &[(&str, &[&str])] = &[
             "rustls::crypto::aws_lc_rs::default_provider()",
         ],
     ),
+    (
+        PROXY_FACILITATOR,
+        &["use reqwest::{redirect, Client, Url};"],
+    ),
+    (
+        PROXY,
+        &[
+            "use hyper_util::rt::{TokioIo, TokioTimer};",
+            "use tokio::net::TcpListener;",
+            "TcpListener::bind(proxy.config.listen)",
+        ],
+    ),
+    (
+        PROXY_UPSTREAM,
+        &[
+            "use hyper_util::rt::TokioIo;",
+            "use tokio::net::TcpStream;",
+            "TcpStream::connect(self.address)",
+        ],
+    ),
 ];
 
 /// The direct dependencies of the crates, development ones aside. A new one is a new line here:
@@ -244,6 +270,7 @@ const DEPENDENCIES: &[&str] = &[
     "clap",
     "hex",
     "hmac",
+    "http_body_util",
     "hyper",
     "hyper_util",
     "merchant_client",
@@ -279,7 +306,7 @@ const DEPENDENCIES: &[&str] = &[
 const FEATURES: &[(&str, &[&str])] = &[
     // Without `json`, `form`, `query` and `multipart` it has no reader of bodies of its own.
     ("axum", &["http1", "tokio"]),
-    ("hyper", &["http1", "server"]),
+    ("hyper", &["client", "http1", "server"]),
     (
         "hyper_util",
         &["http1", "server-graceful", "service", "tokio"],
@@ -569,7 +596,8 @@ const CLIENT: &str = "    ) -> Result<Self, RpcError> {
         pay_core::tls::check_installed()?;
         let url = Url::parse(url).map_err(|_| RpcError::Url)?;
         let user = !url.username().is_empty() || url.password().is_some();
-        let private = url.scheme() == \"https\" || (url.scheme() == \"http\" && is_loopback(&url));
+        let host = url.host_str().unwrap_or_default();
+        let private = pay_core::endpoint::https_or_loopback_http(url.scheme(), host);
         if user || !private {
             return Err(RpcError::Url);
         }
@@ -648,6 +676,27 @@ fn the_http_client_has_the_reviewed_settings() {
     ] {
         assert_eq!(changed_in_client(&format!("{src}\n{added}")), [found]);
     }
+}
+
+/// The builder of the proxy's client of the facilitator, as reviewed: a deadline, no redirect and
+/// no proxy. The address it takes is checked above it.
+const PROXY_CLIENT: &str = "Client::builder()
+            .timeout(deadline)
+            .redirect(redirect::Policy::none())
+            .no_proxy()
+            .build()";
+
+#[test]
+fn the_proxy_client_of_the_facilitator_has_the_reviewed_settings() {
+    let sources = common::product_sources();
+    let (_, src) = sources
+        .iter()
+        .find(|(path, _)| path == PROXY_FACILITATOR)
+        .unwrap();
+    assert_eq!(src.matches(PROXY_CLIENT).count(), 1);
+    // No other client is made.
+    assert_eq!(src.matches("Client::").count(), 1);
+    assert_eq!(src.matches("https_or_loopback_http(").count(), 1);
 }
 
 /// How often the source of the lightwalletd client has each text that decides whom it trusts, which
