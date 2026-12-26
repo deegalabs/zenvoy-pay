@@ -49,16 +49,17 @@ export class Pending {
       this.#progressKey = keys.progress;
       return await locked(() => {
         const storage = window.localStorage;
-        // Reads can work where writes fail. The probe is longer than any record.
-        const probe = "zenvoy:probe:" + keys.progress;
-        storage.setItem(probe, probe);
-        storage.removeItem(probe);
         for (let i = storage.length - 1; i >= 0; i--) {
           const key = storage.key(i);
           if (key?.startsWith(prefix) && !live(storage.getItem(key))) storage.removeItem(key);
           if (key?.startsWith(progressPrefix) && progress(storage.getItem(key)) === undefined) storage.removeItem(key);
         }
         this.#sync();
+        // Check last, after old records are gone and known progress is restored.
+        // Reads can work where writes fail. The probe is longer than any record.
+        const probe = "zenvoy:probe:" + keys.progress;
+        storage.setItem(probe, probe);
+        storage.removeItem(probe);
         return live(storage.getItem(keys.marker));
       });
     } catch {

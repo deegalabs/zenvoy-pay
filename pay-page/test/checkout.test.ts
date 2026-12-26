@@ -3301,6 +3301,7 @@ for (const [kind, value] of [
   test(kind + " progress cannot authorize a request", async () => {
     local.set(progressKey(), value);
     const { view, encoded } = await mount("state=UNDERPAID");
+    assert.equal(view.querySelector("h1").textContent, "Invalid invoice");
     assert.deepEqual(encoded, []);
     noRequest(view);
     assert.equal(local.get(progressKey()), value);
@@ -3577,6 +3578,15 @@ test("storage that reads but cannot write blocks the first request", async t => 
   }
 });
 
+test("full storage does not hide known progress", async t => {
+  await mount("state=UNDERPAID");
+  t.mock.method(globals.window.localStorage, "setItem", () => { throw Error("quota"); });
+  const { view, encoded } = await mount();
+  assert.deepEqual(encoded, []);
+  noRequest(view);
+  assert.doesNotMatch(view.textContent, /another browser/);
+});
+
 test("the storage check leaves nothing behind", async () => {
   await mount();
   assert.equal(local.size, 0);
@@ -3584,8 +3594,10 @@ test("the storage check leaves nothing behind", async () => {
 
 test("progress is read and written inside one browser lock", async t => {
   let held = false;
+  let lock = 0;
   const locks = { async request(_name: string, action: () => unknown) {
     held = true;
+    lock++;
     try { return action(); } finally { held = false; }
   } };
   Object.assign(window, { navigator: { locks } });
@@ -3595,11 +3607,27 @@ test("progress is read and written inside one browser lock", async t => {
   for (const name of ["getItem", "setItem"] as const) {
     const real = store[name] as (...args: string[]) => unknown;
     t.mock.method(store, name, (...args: string[]) => {
-      if (args[0] === progressKey()) { assert.ok(held, name + " outside the lock"); seen.push(name); }
+      if (args[0] === progressKey()) { assert.ok(held, name + " outside the lock"); seen.push(name + lock); }
       return real(...args);
     });
   }
   await mount("state=UNDERPAID");
   await setImmediate();
-  assert.ok(seen.includes("getItem") && seen.includes("setItem"));
+  const write = seen.findIndex(entry => entry.startsWith("setItem"));
+  assert.ok(write > 0);
+  assert.equal(seen[write - 1], seen[write].replace("setItem", "getItem"));
+});
+
+test("expired records leave before the storage check", async t => {
+  const old = "zenvoy:progress:" + "0".repeat(64);
+  local.set(old, Date.now() - 86_400_001 + ":SEEN:0");
+  const store = globals.window.localStorage;
+  const real = store.setItem as (...args: string[]) => unknown;
+  t.mock.method(store, "setItem", (...args: string[]) => {
+    if (local.has(old)) throw Error("quota");
+    return real(...args);
+  });
+  const { view } = await mount();
+  assert.equal(local.has(old), false);
+  assert.ok(view.querySelector(".qr"));
 });

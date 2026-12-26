@@ -253,8 +253,8 @@ export class ZenvoyCheckout extends HTMLElement {
       if (controller !== this.#controller || !this.isConnected) return;
       const reported = error instanceof InvalidAnswer ? error.progress ?? (error.reportedCreated ? "CREATED" : undefined)
         : invoice?.nonce === nonce ? invoice.state : undefined;
-      // A rejected CREATED can contradict known progress but cannot establish it.
       if (error instanceof InvalidAnswer && error.credited) this.#withdrawAdvice = true;
+      // A rejected CREATED can contradict known progress but cannot establish it.
       rejected = reported === "CREATED" && this.#pending.state ? reported : rejectedProgress(reported);
       invoice = null;
       issue = error instanceof InvalidAnswer && error.mismatch ? "CHANGED"
