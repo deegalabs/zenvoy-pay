@@ -352,10 +352,15 @@ fn open_file(dir: &DataDir, name: &str, must_exist: bool) -> Result<Connection, 
     // The path of a data directory is absolute, so the library reads it as a path and as nothing
     // else. NOFOLLOW: no part of it is a link; the links of its parents were followed when the
     // directory was opened.
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+    let create = if must_exist {
+        OpenFlags::empty()
+    } else {
+        OpenFlags::SQLITE_OPEN_CREATE
+    };
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | create
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    flags.set(OpenFlags::SQLITE_OPEN_CREATE, !must_exist);
     Ok(Connection::open_with_flags(dir.file(name)?, flags)?)
 }
 
