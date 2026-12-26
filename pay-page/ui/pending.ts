@@ -19,10 +19,12 @@ function progress(value: string | null) {
   if (value === null) return;
   const parts = /^(0|[1-9]\d{0,15}):([A-Z_]+):(0|[1-9]\d{0,19})$/.exec(value);
   const state = rejectedProgress(parts?.[2]);
-  if (!parts || !state || Number(parts[1]) > Date.now()) return null;
+  if (!parts || !state) return null;
   const highest = BigInt(parts[3]);
   if (highest >= (1n << 64n)) return null;
-  if (live(parts[1])) return { state, highest };
+  // The clock moved back. Keep the progress, but do not request payment on its account.
+  const future = Number(parts[1]) > Date.now();
+  if (live(parts[1])) return { state, highest, future };
 }
 
 // Serialize cleanup and read-modify-write across tabs where Web Locks are available.
@@ -38,6 +40,7 @@ export class Pending {
   #key?: string;
   #progressKey?: string;
   #written?: string;
+  #corrupt = false;
 
   async load(nonce: string, merchantId?: string) {
     try {
@@ -46,6 +49,10 @@ export class Pending {
       this.#progressKey = keys.progress;
       return await locked(() => {
         const storage = window.localStorage;
+        // Reads can work where writes fail. The probe is longer than any record.
+        const probe = "zenvoy:probe:" + keys.progress;
+        storage.setItem(probe, probe);
+        storage.removeItem(probe);
         for (let i = storage.length - 1; i >= 0; i--) {
           const key = storage.key(i);
           if (key?.startsWith(prefix) && !live(storage.getItem(key))) storage.removeItem(key);
@@ -63,7 +70,8 @@ export class Pending {
   #sync() {
     if (!this.#progressKey || this.unavailable) return;
     const stored = progress(window.localStorage.getItem(this.#progressKey));
-    if (stored === null) this.invalid = true;
+    this.#corrupt = stored === null;
+    this.invalid = this.#corrupt || !!stored?.future;
     if (!stored || (this.state && regressed(this.state, stored.state))) return;
     this.state = stored.state;
     if (stored.highest > this.highest) this.highest = stored.highest;
@@ -76,7 +84,7 @@ export class Pending {
       const changed = next !== this.state || received > this.highest;
       this.state = next;
       if (received > this.highest) this.highest = received;
-      if (changed && next !== "CREATED" && !this.invalid && !this.unavailable) {
+      if (changed && next !== "CREATED" && !this.#corrupt && !this.unavailable) {
         window.localStorage.setItem(this.#progressKey!, Date.now() + ":" + next + ":" + this.highest);
       }
       return true;

@@ -16,6 +16,8 @@ export function rejectedProgress(state: unknown) {
 export class InvalidAnswer extends InvalidInvoice {
   progress?: State;
   reportedCreated = false;
+  // The answer shows money or a later step that its state denies.
+  credited = false;
   mismatch = false;
 }
 
@@ -39,6 +41,7 @@ function readObject(text: string, error: InvalidAnswer) {
   const result: unknown = JSON.parse(text);
   object(result);
   let duplicateState = false;
+  let duplicateReceived = false;
   let invalid = false;
   const stack: Set<string>[] = [];
   let inChallenge = false;
@@ -56,6 +59,7 @@ function readObject(text: string, error: InvalidAnswer) {
     if (seen.has(name) && (inChallenge || (stack.length === 1 && fields.has(name)))) {
       invalid = true;
       if (stack.length === 1 && name === "state") duplicateState = true;
+      if (stack.length === 1 && name === "received") duplicateReceived = true;
     }
     // Do not let JSON.parse round a fractional version, time or decimal count to an integer.
     if ((inChallenge && (name === "version" || name === "maxTimeoutSeconds")) ||
@@ -64,9 +68,11 @@ function readObject(text: string, error: InvalidAnswer) {
     }
     seen.add(name);
   }
-  const positive = typeof result.received === "string" && /^[1-9][0-9]*$/.test(result.received);
+  const later = duplicateReceived || (Object.hasOwn(result, "received") && result.received !== "0") ||
+    Object.hasOwn(result, "reason") || Object.hasOwn(result, "payout_tx");
   error.reportedCreated = result.state === "CREATED";
-  error.progress = duplicateState || (error.reportedCreated && positive) ? "UNDERPAID" : rejectedProgress(result.state);
+  error.credited = duplicateState || later;
+  error.progress = rejectedProgress(result.state) ?? (duplicateState || (error.reportedCreated && later) ? "UNDERPAID" : undefined);
   if (invalid) throw error;
   return result;
 }
@@ -94,6 +100,8 @@ function decode(body: Uint8Array, requestedAt: Invoice["requestedAt"], nonce: st
     object(extra, ["memoBinding"]);
     const binding = extra.memoBinding;
     object(binding, ["nonce", "version"]);
+    // Another invoice's answer stops checkout but says nothing about this one's progress.
+    if (binding.nonce !== nonce) error.progress = undefined;
     if (binding.nonce !== nonce || binding.version !== 1 || network !== invoiceNetwork ||
         challenge.scheme !== "exact" || challenge.asset !== "ZEC" || challenge.maxTimeoutSeconds !== maxTimeoutSeconds ||
         payTo !== merchant.address) {

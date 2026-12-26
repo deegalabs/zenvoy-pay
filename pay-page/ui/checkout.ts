@@ -254,6 +254,7 @@ export class ZenvoyCheckout extends HTMLElement {
       const reported = error instanceof InvalidAnswer ? error.progress ?? (error.reportedCreated ? "CREATED" : undefined)
         : invoice?.nonce === nonce ? invoice.state : undefined;
       // A rejected CREATED can contradict known progress but cannot establish it.
+      if (error instanceof InvalidAnswer && error.credited) this.#withdrawAdvice = true;
       rejected = reported === "CREATED" && this.#pending.state ? reported : rejectedProgress(reported);
       invoice = null;
       issue = error instanceof InvalidAnswer && error.mismatch ? "CHANGED"
@@ -325,7 +326,7 @@ export class ZenvoyCheckout extends HTMLElement {
     const previous = this.#lastReportedAmount;
     this.#lastReportedAmount = this.#latest?.state === "UNDERPAID" ? this.#latest.receivedZatoshis : 0n;
     if (this.#latest && this.#lastReportedAmount > 0n && this.#lastReportedAmount !== previous) {
-      if (due(this.#latest) === 0n) return this.#feedback("The shop is checking your payment.");
+      if (this.#checking(this.#latest)) return this.#feedback("The shop is checking your payment.");
       return this.#feedback("The shop reports a partial payment.");
     }
     const time = new Date().toISOString().slice(11, 19);
@@ -365,7 +366,7 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   #checking(invoice: Invoice) {
-    return invoice.state === "UNDERPAID" && (due(invoice) === 0n || invoice.receivedZatoshis < this.#pending.highest);
+    return invoice.state === "UNDERPAID" && (due(invoice) === 0n || invoice.receivedZatoshis === 0n || invoice.receivedZatoshis < this.#pending.highest);
   }
 
   #payable(invoice: Invoice, now = clock()) {
