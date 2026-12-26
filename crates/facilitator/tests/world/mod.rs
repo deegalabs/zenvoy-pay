@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use bsc_settle::fake::FakeSettlement;
 use bsc_settle::ChainId;
-use facilitator::db::{Db, Refused, FILE};
+use facilitator::db::{Db, Restored, FILE};
 use facilitator::invoice::{self, Invoice, IssuedAt, NewInvoice};
 use facilitator::merchant::{self, MerchantId, NewMerchant};
 use facilitator::restore;
@@ -334,7 +334,7 @@ impl World {
 
     /// The database is put back from the directory `backup`, when there is one, and the restore rule
     /// is run on it. Nothing else may hold the data directory.
-    pub fn restored(&mut self, backup: Option<&Path>, now_ms: i64) -> Vec<Refused> {
+    pub fn restored(&mut self, backup: Option<&Path>, now_ms: i64) -> Restored {
         let (_spare, spare) = data_dir();
         self.db = Db::open(&spare).unwrap();
         self.dir = spare;
@@ -344,10 +344,10 @@ impl World {
             }
             std::fs::copy(backup.join(FILE), self.tmp.path().join(FILE)).unwrap();
         }
-        let refused = restore::run(self.tmp.path(), now_ms).unwrap();
+        let restored = restore::run(self.tmp.path(), now_ms).unwrap();
         self.dir = Arc::new(DataDir::open(self.tmp.path()).unwrap());
         self.db = Db::open(&self.dir).unwrap();
-        refused
+        restored
     }
 
     pub fn state(&self, invoice: &Invoice) -> State {

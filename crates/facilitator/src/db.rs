@@ -285,31 +285,57 @@ impl Db {
 pub struct Refused {
     /// The number of its row. The nonce is told to nobody but the payer and the merchant (rule F8).
     pub row: i64,
+    /// The number of the row of its merchant.
+    pub merchant_row: i64,
+    /// Its state now, which goes on after the refusal.
     pub state: State,
+}
+
+/// What the restore rule found and did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restored {
+    /// How many invoices the database holds.
+    pub invoices: i64,
+    /// How many this run refused.
+    pub refused_now: usize,
+    /// Every invoice that is refused, by this run or by an earlier one, in the order of the rows.
+    pub refused: Vec<Refused>,
 }
 
 /// The condition on a row of `invoice` that no restore refused it. Every statement that asks for it
 /// takes it from here.
 pub(crate) const NOT_REFUSED: &str = "refused_at_ms IS NULL";
 
-/// Refuses every invoice that was not served, whatever its state, and gives those that were not
-/// refused before, in the order of their rows. Neither the state nor the mark of a served invoice is
-/// written.
-pub(crate) fn refuse_unserved(tx: &Transaction<'_>, now_ms: i64) -> Result<Vec<Refused>, DbError> {
-    let sql = format!(
-        "UPDATE invoice SET refused_at_ms = ?1 WHERE served_at_ms IS NULL AND {NOT_REFUSED} \
-        RETURNING id, state"
+/// Refuses every invoice that was not served, whatever its state. Neither the state nor the mark of a
+/// served invoice is written, nor the time of an earlier refusal. All the refused ones are given and
+/// not only the new ones, so a list that was lost is given again.
+pub(crate) fn refuse_unserved(tx: &Transaction<'_>, now_ms: i64) -> Result<Restored, DbError> {
+    let refuse = format!(
+        "UPDATE invoice SET refused_at_ms = ?1 WHERE served_at_ms IS NULL AND {NOT_REFUSED}"
     );
-    let mut statement = tx.prepare(&sql)?;
-    let marked = statement.query_map([now_ms], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let refused_now = tx.execute(&refuse, [now_ms])?;
+    let list = format!(
+        "SELECT id, merchant_id, state FROM invoice \
+        WHERE served_at_ms IS NULL AND NOT ({NOT_REFUSED}) ORDER BY id"
+    );
+    let mut statement = tx.prepare(&list)?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     let mut refused = Vec::new();
-    for marked in marked {
-        let (row, state): (i64, String) = marked?;
+    for found in rows {
+        let (row, merchant_row, state): (i64, i64, String) = found?;
         let state = State::from_name(&state).ok_or(DbError::Corrupt("state"))?;
-        refused.push(Refused { row, state });
+        refused.push(Refused {
+            row,
+            merchant_row,
+            state,
+        });
     }
-    refused.sort_unstable_by_key(|refused| refused.row);
-    Ok(refused)
+    let invoices = tx.query_row("SELECT count(*) FROM invoice", [], |row| row.get(0))?;
+    Ok(Restored {
+        invoices,
+        refused_now,
+        refused,
+    })
 }
 
 /// Whether a statement failed on a UNIQUE or PRIMARY KEY constraint.

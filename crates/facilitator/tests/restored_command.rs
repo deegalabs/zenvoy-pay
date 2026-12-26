@@ -4,9 +4,10 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used)]
 
+use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use facilitator::db::FILE;
 use pay_core::datadir::DataDir;
@@ -29,8 +30,8 @@ fn restored(data_dir: &Path) -> (bool, String) {
 /// A data directory that nothing holds, with a served invoice in row 2 and two that were not.
 fn closed() -> tempfile::TempDir {
     let mut world = world();
-    for _ in 0..3 {
-        world.issue(0, HEIGHT);
+    for merchant in [0, 0, 1] {
+        world.issue(merchant, HEIGHT);
     }
     world.change("UPDATE invoice SET served_at_ms = 5 WHERE id = 2");
     world.change("UPDATE invoice SET state = 'UNDERPAID' WHERE id = 3");
@@ -38,21 +39,66 @@ fn closed() -> tempfile::TempDir {
     tmp
 }
 
-fn refused(data_dir: &Path) -> i64 {
+/// When each invoice was refused, in the order of the rows.
+fn refused_at(data_dir: &Path) -> Vec<Option<i64>> {
     let raw = Connection::open(data_dir.join(FILE)).unwrap();
-    let sql = "SELECT count(refused_at_ms) FROM invoice";
-    raw.query_row(sql, [], |row| row.get(0)).unwrap()
+    let sql = "SELECT refused_at_ms FROM invoice ORDER BY id";
+    let mut statement = raw.prepare(sql).unwrap();
+    let times = statement.query_map([], |row| row.get(0)).unwrap();
+    times.map(Result::unwrap).collect()
+}
+
+fn refused(data_dir: &Path) -> usize {
+    refused_at(data_dir).iter().flatten().count()
+}
+
+/// What the command prints for [`closed`], when it refuses `now` invoices.
+fn list(now: usize) -> String {
+    format!(
+        "invoices in the database: 3\n\
+        invoice 1 of merchant 1: CREATED\n\
+        invoice 3 of merchant 2: UNDERPAID\n\
+        invoices refused by this run: {now}\n\
+        invoices refused in all: 2\n"
+    )
 }
 
 /// The whole output is compared, so nothing else is printed in any form.
 #[test]
 fn the_command_prints_the_row_and_the_state_of_each_invoice_and_their_number() {
     let dir = closed();
-    let lines = "invoice 1: CREATED\ninvoice 3: UNDERPAID\ninvoices refused: 2\n";
-    assert_eq!(restored(dir.path()), (true, lines.to_owned()));
+    assert_eq!(restored(dir.path()), (true, list(2)));
+    let times = refused_at(dir.path());
     assert_eq!(refused(dir.path()), 2);
-    let none = "invoices refused: 0\n";
-    assert_eq!(restored(dir.path()), (true, none.to_owned()));
+    // Run again, it gives the same list and writes no time.
+    assert_eq!(restored(dir.path()), (true, list(0)));
+    assert_eq!(refused_at(dir.path()), times);
+}
+
+/// The list may be the only way to know which invoices to look at, and the refusal is in the database
+/// before the first line is printed.
+#[test]
+fn a_list_that_cannot_be_printed_is_printed_by_the_next_run() {
+    let (reader, closed_pipe) = std::io::pipe().unwrap();
+    drop(reader);
+    let full = File::options().write(true).open("/dev/full").unwrap();
+    for (to, why) in [
+        (Stdio::from(closed_pipe), "Broken pipe (os error 32)"),
+        (Stdio::from(full), "No space left on device (os error 28)"),
+    ] {
+        let dir = closed();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
+        command.arg("restored").arg("--data-dir").arg(dir.path());
+        let out = command.stdout(to).output().unwrap();
+        let said = format!(
+            "facilitator: the invoices are refused, but the list was not printed to its end: \
+            run the command again before the service starts, and it prints the whole list: {why}\n"
+        );
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), said);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(refused(dir.path()), 2);
+        assert_eq!(restored(dir.path()), (true, list(0)));
+    }
 }
 
 #[test]

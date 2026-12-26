@@ -15,7 +15,7 @@ use std::time::Duration;
 use bsc_settle::fake::FakeSettlement;
 use bsc_settle::ChainId;
 use facilitator::api::{Config, Keys, Limit, Timing};
-use facilitator::db::{Db, Refused, FILE};
+use facilitator::db::{Db, Refused, Restored, FILE};
 use facilitator::invoice::Invoice;
 use merchant_client::api::{INVOICES, READ, VERIFY};
 use pay_core::invoice::State;
@@ -144,17 +144,18 @@ impl Shop {
 
     /// The service is stopped, its database is put back from `backup`, when there is one, the restore
     /// rule is run, and the service starts again.
-    fn restored(&mut self, backup: Option<&Path>, now_ms: i64) -> Vec<Refused> {
+    fn restored(&mut self, backup: Option<&Path>, now_ms: i64) -> Restored {
         self.running = None;
-        let refused = self.world.restored(backup, now_ms);
+        let restored = self.world.restored(backup, now_ms);
         self.start();
-        refused
+        restored
     }
 
     /// The invoice as the restore rule lists it.
     fn listed(&self, invoice: &Invoice) -> Refused {
         Refused {
             row: self.world.id(invoice),
+            merchant_row: 1,
             state: self.world.state(invoice),
         }
     }
@@ -2066,7 +2067,7 @@ fn a_restored_database_does_not_serve_what_was_served_after_the_backup() {
     shop.world.db.backup_to(&to).unwrap();
     assert_eq!(shop.verify(&invoice, Some(&payment)), serves(&payment));
 
-    let refused = shop.restored(Some(backup.path()), RESTORED);
+    let refused = shop.restored(Some(backup.path()), RESTORED).refused;
     assert_eq!(shop.verify(&invoice, Some(&payment)), no_valid_nonce());
     assert!(!shop.is_served(&invoice));
     assert_eq!(refused, [shop.listed(&invoice)]);
@@ -2083,7 +2084,7 @@ fn a_refused_invoice_is_answered_as_no_nonce_and_no_question_goes_to_the_chain()
     assert_eq!(result(&shop.verify(&paid, None)), "not-yet");
     assert_eq!(shop.chain.take_questions(), ["transaction"]);
 
-    assert_eq!(shop.restored(None, RESTORED).len(), 2);
+    assert_eq!(shop.restored(None, RESTORED).refused_now, 2);
     let nobodys = bytes(&shop.send(&proof(1, NOBODYS, None)));
     for (invoice, txid) in [(&unpaid, None), (&unpaid, Some(&named)), (&paid, None)] {
         let answer = shop.send(&proof(1, &invoice.nonce, txid));
@@ -2100,7 +2101,7 @@ fn a_served_invoice_is_not_refused_by_a_restore() {
     let payment = shop.paid(&invoice, AMOUNT, Place::Mempool);
     assert_eq!(shop.verify(&invoice, Some(&payment)), serves(&payment));
     let before = shop.everything(&[]);
-    assert_eq!(shop.restored(None, RESTORED), []);
+    assert_eq!(shop.restored(None, RESTORED).refused, []);
     assert_eq!(shop.everything(&[]), before);
     assert_eq!(shop.verify(&invoice, Some(&payment)), already_served());
 }
@@ -2117,7 +2118,7 @@ fn a_paid_invoice_that_was_not_served_is_refused_and_listed() {
         wanted.push(shop.listed(&invoice));
     }
     let before = shop.rows();
-    assert_eq!(shop.restored(None, RESTORED), wanted);
+    assert_eq!(shop.restored(None, RESTORED).refused, wanted);
     // Neither the state nor the mark of a served invoice is written.
     assert_eq!(shop.rows(), before);
 }
@@ -2126,9 +2127,13 @@ fn a_paid_invoice_that_was_not_served_is_refused_and_listed() {
 fn the_restore_rule_run_again_changes_nothing() {
     let mut shop = shop();
     let invoice = shop.issue(1);
-    assert_eq!(shop.restored(None, RESTORED), [shop.listed(&invoice)]);
+    let first = shop.restored(None, RESTORED);
+    assert_eq!(first.refused, [shop.listed(&invoice)]);
+    assert_eq!(first.refused_now, 1);
     let after = shop.everything(&[]);
-    assert_eq!(shop.restored(None, RESTORED + 1), []);
+    let again = shop.restored(None, RESTORED + 1);
+    assert_eq!(again.refused, first.refused);
+    assert_eq!(again.refused_now, 0);
     assert_eq!(shop.everything(&[]), after);
 }
 

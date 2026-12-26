@@ -440,7 +440,7 @@ async fn the_state_of_a_refused_invoice_still_moves() {
     let mut world = world();
     let (paid, unpaid) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
     let payment = pay(&paid, AMOUNT);
-    assert_eq!(world.restored(None, NOW_MS).len(), 2);
+    assert_eq!(world.restored(None, NOW_MS).refused_now, 2);
     world.mine(&payment, HEIGHT + 1);
     world.step_at(HEIGHT + 1).await;
     assert_eq!(world.state(&paid), State::Seen);

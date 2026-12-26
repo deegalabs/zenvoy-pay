@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -5,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use bsc_settle::BscSettlement;
 use clap::{Parser, Subcommand};
+use facilitator::db::Restored;
 use facilitator::restore;
 use pay_core::params::TESTNET;
 use pay_core::secrets;
@@ -32,8 +34,11 @@ enum Command {
     /// Run it only after a restore of the database: it refuses every invoice that was not served yet.
     ///
     /// The restored file does not hold what was served after the backup, so none of its unserved
-    /// invoices is served from now on. This cannot be taken back. Prints the row and the state of each
-    /// invoice that it refused, and their number.
+    /// invoices is served from now on. This cannot be taken back, and there is no preview: check the
+    /// path first. Prints how many invoices the database holds; then, for each one that is refused, its
+    /// row, the row of its merchant and its state; then how many this run refused and how many are
+    /// refused in all. Run again before the service starts, it prints the same list. Do not run it
+    /// again after that: it would refuse the invoices issued since.
     Restored {
         /// The data directory of the service, mode 0700. The service must be stopped.
         #[arg(long, value_name = "PATH")]
@@ -76,16 +81,31 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Restored { data_dir } => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now_ms = i64::try_from(now.context("clock")?.as_millis()).context("clock")?;
-            let refused = restore::run(&data_dir, now_ms).context("no invoice was refused")?;
-            // What the command was asked for.
-            #[allow(clippy::print_stdout)]
-            {
-                for invoice in &refused {
-                    println!("invoice {}: {}", invoice.row, invoice.state);
-                }
-                println!("invoices refused: {}", refused.len());
-            }
+            let restored = restore::run(&data_dir, now_ms).context("no invoice was refused")?;
+            print_list(&restored, &mut io::stdout().lock()).context(
+                "the invoices are refused, but the list was not printed to its end: run the \
+                command again before the service starts, and it prints the whole list",
+            )?;
         }
     }
     Ok(())
+}
+
+fn print_list(restored: &Restored, out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "invoices in the database: {}", restored.invoices)?;
+    for invoice in &restored.refused {
+        let (row, merchant) = (invoice.row, invoice.merchant_row);
+        writeln!(
+            out,
+            "invoice {row} of merchant {merchant}: {}",
+            invoice.state
+        )?;
+    }
+    writeln!(
+        out,
+        "invoices refused by this run: {}",
+        restored.refused_now
+    )?;
+    writeln!(out, "invoices refused in all: {}", restored.refused.len())?;
+    out.flush()
 }
