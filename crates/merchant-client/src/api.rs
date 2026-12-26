@@ -453,8 +453,8 @@ pub struct ReadRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "kebab-case")]
 pub enum ReadAnswer {
-    /// The nonce is not one of the calling merchant's invoices. Whose it is, if anyone's, is not
-    /// told.
+    /// The nonce is not one of the calling merchant's invoices, or its invoice was refused after a
+    /// restore of the database. Which of them it is, and whose the nonce is, if anyone's, is not told.
     None,
     Invoice(Box<ReadInvoice>),
     /// Any tag this side does not know. It is read and cannot be written.
@@ -532,7 +532,8 @@ macro_rules! reasons {
 
 reasons! {
     /// The caller has no valid nonce for this request: the nonce is not one of this merchant's
-    /// invoices, is past its lifetime, or was issued for another request (rules V1, V2 and F5).
+    /// invoices, is past its lifetime, was issued for another request, or was refused after a
+    /// restore of the database (rules V1, V2, V6 and F5).
     /// One answer for all of them, so that it tells nobody which of them is true. Trying again
     /// with this nonce changes nothing.
     NoValidNonce = "no-valid-nonce",

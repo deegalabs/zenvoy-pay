@@ -1,0 +1,124 @@
+# facilitator
+
+The service that issues invoices, checks their payments and says once that a request may be served. The rules are in
+[`spec/v1.md`](../../spec/v1.md), and what each crate does is in [`crates/README.md`](../README.md).
+
+## After a restore
+
+After any restore of the database file `invoices.sqlite`, whatever the age of the backup, run this before the service
+starts again:
+
+```
+facilitator restored --data-dir <PATH>
+```
+
+It is mandatory. Nothing else detects a restore: the service starts on a restored file as on any other. The file does
+not hold what was served after the backup, so without the command such an invoice can be served a second time.
+
+A volume, a virtual machine or a disk snapshot that is rolled back is a restore too. Switch off any automatic start of
+the service before you roll one back: otherwise the service can start on the old file before you run the command.
+
+Run the command again after every new restore, also when an earlier one was already dealt with.
+
+The command refuses every invoice that the file holds as not served, and this cannot be taken back. A merchant that
+asks for such an invoice gets the answer for a nonce that nobody has. Do not run it on a database that was not
+restored: it cannot tell, and it refuses the invoices that payers are about to use.
+
+It changes the directory it is given, with no preview. Check the path before you run it, and check the first line,
+the number of invoices in the file, against what you expect. It prints this:
+
+```
+invoices in the database: 3
+invoice 1 of merchant 1: CREATED
+invoice 3 of merchant 3: UNDERPAID
+invoices refused by this run: 2
+invoices refused in all: 2
+```
+
+The numbers of an invoice and of a merchant are those of their rows. The list holds every refused invoice, also those
+of an earlier run. When the list was lost or could not be printed, run the command again before the service starts: it
+prints the whole list. Once the service has started after the command, do not run it again until the next restore: it
+would refuse the invoices issued since.
+
+If the service started on a restored file before the command ran, stop it and run the command now. It also refuses the
+invoices issued since that start. That is the lesser loss: without it, an invoice that was already served can be served
+again.
+
+### The refused invoices
+
+The states in the list are those of the restored file. Any invoice in the list may have been paid since the backup,
+and any of them may already have been served before the loss, whatever its state. So look at all of them again after
+the watcher has caught up with the chain, and once more when the lifetimes of these invoices have ended. Stop the
+service for this, and run the query as the user of the service. It changes no row:
+
+```
+sqlite3 -readonly -header <PATH>/invoices.sqlite "SELECT invoice.id, merchant_id, key_id, amount_zat,
+  datetime(issued_at_ms / 1000, 'unixepoch') AS issued_utc, lifetime, state, refused_at_ms
+  FROM invoice JOIN merchant ON merchant.id = merchant_id
+  WHERE refused_at_ms IS NOT NULL ORDER BY invoice.id"
+```
+
+`key_id` names the merchant. `amount_zat` is in zatoshis, `lifetime` is a block height, and `refused_at_ms` is in Unix
+milliseconds: it tells the invoices of one run of the command from those of another.
+
+Before you serve or refund anything by hand, compare with the merchant's own records, and with the file that was moved
+away, if it can still be read. This query shows what that file knows. It also works on a file of an older version, which
+has no `refused_at_ms`:
+
+```
+sqlite3 -readonly -header <OLD PATH>/invoices.sqlite "SELECT invoice.id, merchant_id, key_id, amount_zat,
+  datetime(issued_at_ms / 1000, 'unixepoch') AS issued_utc, lifetime, state, served_at_ms
+  FROM invoice JOIN merchant ON merchant.id = merchant_id ORDER BY issued_at_ms, invoice.id"
+```
+
+An invoice with a `served_at_ms` was served. Match the invoices by merchant, time and amount, not by row number: row
+numbers are used again after a restore, so a number in the old file or in an older log may name another invoice.
+
+No payout runs in this version. The state of a refused invoice still moves with its payments. When payouts exist, a
+refused invoice that was paid is paid out by its state, like any other: from `CONFIRMED`, and not from every state. One
+that stays in `UNDER_REVIEW`, for example, is not paid out. So there are two ways to pay twice:
+
+- Do not pay the merchant by hand. A payout may follow later.
+- Before you refund a payer by hand, remember that the merchant may still be paid for that invoice later. Settle it with
+  both, the payer and the merchant.
+
+A refused invoice reads as `none` for its merchant, also when it is paid. It still counts as an open invoice of its
+merchant until its state ends by itself.
+
+### Steps
+
+Restore in this order, as the user of the service:
+
+1. Stop the service.
+2. Move `invoices.sqlite` and the files `invoices.sqlite-wal`, `invoices.sqlite-shm` and `invoices.sqlite-journal`,
+   those that are there, out of the data directory. A log that stays behind belongs to another file.
+3. Copy the backup in, with its `-wal` file when it has one.
+4. Run the command. It refuses to run while the service holds the directory, and when there is no database in the
+   directory. The directory must have mode 0700, and the database must not be writable by other users.
+5. Register the merchants again that the restore lost, each with the same account and address as before. See the next
+   section. No command registers a merchant yet.
+6. If the clock had run ahead before the restore, also change the key of every merchant, as the clock recovery in
+   [`crates/README.md`](../README.md) says.
+7. Start the service.
+
+### What a restore also loses
+
+The command cannot bring this back:
+
+- The invoices that were issued after the backup. When their merchant is still in the file, their payments are reported
+  as payments that name no invoice.
+- The merchants that were registered after the backup. The service reads only the wallet accounts of the merchants in
+  the file. So a payment to a lost merchant is not reported, unless a merchant in the file has the same account.
+  Register the lost merchants before the service starts: a transaction that it has handled by then may not be read
+  again.
+- What was changed for a merchant since the backup, such as its key id, its payee or its limits. It goes back to the
+  older value. Check the merchants before you start the service.
+- The ids of the calls accepted after the backup, and the latest time at which a call was accepted. A call that was
+  recorded can be accepted once more while its time is within 60 seconds of the clock.
+
+A new merchant can get the row number of a lost one, so a merchant number in an older log may name another merchant.
+
+## Backup
+
+No command makes a backup yet. Stop the service and copy `invoices.sqlite`, together with `invoices.sqlite-wal` when
+that file is there. A copy made while the service runs can be torn.

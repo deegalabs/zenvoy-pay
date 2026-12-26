@@ -11,7 +11,7 @@ use pay_core::memo;
 use pay_core::params::{ChainParams, InvoiceHeights};
 use rusqlite::{params, OptionalExtension, Transaction};
 
-use crate::db::DbError;
+use crate::db::{DbError, NOT_REFUSED};
 use crate::invoice::{self, Invoice};
 use crate::merchant::MerchantId;
 
@@ -208,17 +208,21 @@ pub(crate) struct Loaded {
 /// chain tip is at `tip` (rules V1 and F5). `merchant` is the one whose key signed the call.
 ///
 /// The row of another merchant's invoice is not read: whatever is in it, the answer is the one for a
-/// nonce that nobody has. A row of the merchant's own that this program would not have written is
-/// none either, and the log tells the operator the number of the row, never the nonce.
+/// nonce that nobody has. A row that was refused after a restore is none either (rule V6), and so is
+/// one of the merchant's own that this program would not have written: for that one the log tells the
+/// operator the number of the row, never the nonce.
 pub(crate) fn load_invoice(
     tx: &Transaction<'_>,
     merchant: MerchantId,
     nonce: &str,
     tip: u32,
 ) -> Result<Option<Loaded>, DbError> {
-    let sql = "SELECT i.id, m.account, i.served_at_ms IS NOT NULL FROM invoice i \
-        JOIN merchant m ON m.id = i.merchant_id WHERE i.nonce = ?1 AND i.merchant_id = ?2";
-    let found = tx.query_row(sql, params![nonce, merchant.row_id()], |row| {
+    let sql = format!(
+        "SELECT i.id, m.account, i.served_at_ms IS NOT NULL FROM invoice i \
+        JOIN merchant m ON m.id = i.merchant_id \
+        WHERE i.nonce = ?1 AND i.merchant_id = ?2 AND {NOT_REFUSED}"
+    );
+    let found = tx.query_row(&sql, params![nonce, merchant.row_id()], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     });
     let Some((id, account, is_served)) = found.optional()? else {
@@ -247,11 +251,15 @@ pub(crate) fn check_digest(invoice: &Invoice, request_digest: &[u8; 32]) -> bool
     invoice.request_digest == *request_digest
 }
 
-/// Marks the invoice in the row `id` as served (rule V6), and says whether it was not served before.
+/// Marks the invoice in the row `id` as served (rule V6), and says whether it did: not when it was
+/// served before, and not when it was refused after a restore.
 /// Only then may the caller answer `serve`, and only after `tx` is committed.
 pub(crate) fn serve_once(tx: &Transaction<'_>, id: i64, now_ms: i64) -> Result<bool, DbError> {
-    let sql = "UPDATE invoice SET served_at_ms = ?2 WHERE id = ?1 AND served_at_ms IS NULL";
-    Ok(tx.execute(sql, params![id, now_ms])? == 1)
+    let sql = format!(
+        "UPDATE invoice SET served_at_ms = ?2 \
+        WHERE id = ?1 AND served_at_ms IS NULL AND {NOT_REFUSED}"
+    );
+    Ok(tx.execute(&sql, params![id, now_ms])? == 1)
 }
 
 /// Puts `readings` into the stored payments of an invoice and decides what they say together.
@@ -368,13 +376,14 @@ pub fn check_payment(
 mod tests {
     use super::*;
 
-    /// On a table with nothing but the column, so that the update alone is what refuses.
+    /// On tables with nothing but the columns, so that the update alone is what refuses.
+    const TABLE: &str = "CREATE TABLE invoice (id INTEGER PRIMARY KEY, served_at_ms INTEGER, \
+        refused_at_ms INTEGER); INSERT INTO invoice (id) VALUES (1), (2)";
+
     #[test]
     fn an_invoice_is_marked_as_served_by_one_update_only() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
-        let table = "CREATE TABLE invoice (id INTEGER PRIMARY KEY, served_at_ms INTEGER); \
-            INSERT INTO invoice (id) VALUES (1), (2)";
-        db.execute_batch(table).unwrap();
+        db.execute_batch(TABLE).unwrap();
         let tx = db.transaction().unwrap();
         assert!(serve_once(&tx, 1, 5).unwrap());
         assert!(!serve_once(&tx, 1, 6).unwrap());
@@ -382,5 +391,19 @@ mod tests {
         let sql = "SELECT group_concat(ifnull(served_at_ms, '-')) FROM invoice";
         let marks: String = tx.query_row(sql, [], |row| row.get(0)).unwrap();
         assert_eq!(marks, "5,-");
+    }
+
+    #[test]
+    fn a_refused_invoice_is_never_marked_as_served() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(TABLE).unwrap();
+        let tx = db.transaction().unwrap();
+        let refuse = "UPDATE invoice SET refused_at_ms = 4 WHERE id = 1";
+        tx.execute(refuse, []).unwrap();
+        assert!(!serve_once(&tx, 1, 5).unwrap());
+        assert!(serve_once(&tx, 2, 5).unwrap());
+        let sql = "SELECT group_concat(ifnull(served_at_ms, '-')) FROM invoice";
+        let marks: String = tx.query_row(sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(marks, "-,5");
     }
 }

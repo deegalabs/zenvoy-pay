@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use pay_core::datadir::{DataDir, DataDirError};
+use pay_core::invoice::State;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
@@ -41,6 +42,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0005.sql"),
     include_str!("../migrations/0006.sql"),
     include_str!("../migrations/0007.sql"),
+    include_str!("../migrations/0008.sql"),
 ];
 
 /// How long a statement waits for another connection of this process before it fails.
@@ -87,6 +89,8 @@ pub enum DbError {
     NotOurs,
     #[error("there is a log of a database and no database: restore the file it belongs to")]
     LogAlone,
+    #[error("no database was found in the data directory")]
+    NoDatabase,
     #[error("the database did not take the setting {0}")]
     Setting(&'static str),
     #[error("the database holds a {0} this program did not write")]
@@ -137,10 +141,20 @@ pub struct Db {
 impl Db {
     /// Opens the database of `dir`, creating or migrating it to the version of this program.
     pub fn open(dir: &Arc<DataDir>) -> Result<Self, DbError> {
-        Self::open_with(dir, MIGRATIONS)
+        Self::open_with(dir, MIGRATIONS, false)
     }
 
-    fn open_with(dir: &Arc<DataDir>, migrations: &[&str]) -> Result<Self, DbError> {
+    /// As [`Db::open`], and never creates the database. A file that is missing, or in which this service
+    /// never made a table, is refused, and the directory stays as it was.
+    pub fn open_existing(dir: &Arc<DataDir>) -> Result<Self, DbError> {
+        Self::open_with(dir, MIGRATIONS, true)
+    }
+
+    fn open_with(
+        dir: &Arc<DataDir>,
+        migrations: &[&str],
+        must_exist: bool,
+    ) -> Result<Self, DbError> {
         let mut live = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
         dir.check_files()?;
         refuse_lone_log(dir)?;
@@ -148,15 +162,23 @@ impl Db {
             // No connection of this process is open on the file, so its bytes may be read.
             refuse_foreign_bytes(dir)?;
         }
-        let mut conn = open_file(dir, FILE)?;
+        if must_exist && !dir.file(FILE)?.try_exists().map_err(DataDirError::Io)? {
+            return Err(DbError::NoDatabase);
+        }
+        let mut conn = open_file(dir, FILE, must_exist)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         if untouched(&conn)? {
+            if must_exist {
+                return Err(DbError::NoDatabase);
+            }
             // Into the file itself, before it has a write-ahead log: from its first commit on, the
             // file says whose it is.
             conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         }
         // Before the first setting: the journal mode is written into the file.
-        recognise(&conn, migrations.len())?;
+        if recognise(&conn, migrations.len())? == 0 && must_exist {
+            return Err(DbError::NoDatabase);
+        }
         configure(&conn)?;
         migrate(&mut conn, migrations)?;
         // After the last step that can fail: an entry is removed only by the connection it is for.
@@ -233,7 +255,7 @@ impl Db {
     }
 
     fn copy_to(&self, to: &DataDir, tries: u32, wait: Duration) -> Result<(), DbError> {
-        let mut copy = open_file(to, PARTIAL)?;
+        let mut copy = open_file(to, PARTIAL, false)?;
         {
             let backup = Backup::new(&self.conn, &mut copy)?;
             let mut tried = 0;
@@ -258,6 +280,64 @@ impl Db {
     }
 }
 
+/// An invoice that a restore refused, for the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    /// The number of its row. The nonce is told to nobody but the payer and the merchant (rule F8).
+    pub row: i64,
+    /// The number of the row of its merchant.
+    pub merchant_row: i64,
+    /// Its state now, which goes on after the refusal.
+    pub state: State,
+}
+
+/// What the restore rule found and did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restored {
+    /// How many invoices the database holds.
+    pub invoices: i64,
+    /// How many this run refused.
+    pub refused_now: usize,
+    /// Every invoice that is refused, by this run or by an earlier one, in the order of the rows.
+    pub refused: Vec<Refused>,
+}
+
+/// The condition on a row of `invoice` that no restore refused it. Every statement that asks for it
+/// takes it from here.
+pub(crate) const NOT_REFUSED: &str = "refused_at_ms IS NULL";
+
+/// Refuses every invoice that was not served, whatever its state. Neither the state nor the mark of a
+/// served invoice is written, nor the time of an earlier refusal. All the refused ones are given and
+/// not only the new ones, so a list that was lost is given again.
+pub(crate) fn refuse_unserved(tx: &Transaction<'_>, now_ms: i64) -> Result<Restored, DbError> {
+    let refuse = format!(
+        "UPDATE invoice SET refused_at_ms = ?1 WHERE served_at_ms IS NULL AND {NOT_REFUSED}"
+    );
+    let refused_now = tx.execute(&refuse, [now_ms])?;
+    let list = format!(
+        "SELECT id, merchant_id, state FROM invoice \
+        WHERE served_at_ms IS NULL AND NOT ({NOT_REFUSED}) ORDER BY id"
+    );
+    let mut statement = tx.prepare(&list)?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let mut refused = Vec::new();
+    for found in rows {
+        let (row, merchant_row, state): (i64, i64, String) = found?;
+        let state = State::from_name(&state).ok_or(DbError::Corrupt("state"))?;
+        refused.push(Refused {
+            row,
+            merchant_row,
+            state,
+        });
+    }
+    let invoices = tx.query_row("SELECT count(*) FROM invoice", [], |row| row.get(0))?;
+    Ok(Restored {
+        invoices,
+        refused_now,
+        refused,
+    })
+}
+
 /// Whether a statement failed on a UNIQUE or PRIMARY KEY constraint.
 pub(crate) fn is_unique_violation(error: &rusqlite::Error) -> bool {
     use rusqlite::ffi::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE};
@@ -266,13 +346,19 @@ pub(crate) fn is_unique_violation(error: &rusqlite::Error) -> bool {
             || e.extended_code == SQLITE_CONSTRAINT_PRIMARYKEY)
 }
 
-/// The one call that opens a database file, for the service and for a backup of it.
-fn open_file(dir: &DataDir, name: &str) -> Result<Connection, DbError> {
+/// The one call that opens a database file, for the service and for a backup of it. A file that is
+/// missing is created, unless it `must_exist`.
+fn open_file(dir: &DataDir, name: &str, must_exist: bool) -> Result<Connection, DbError> {
     // The path of a data directory is absolute, so the library reads it as a path and as nothing
     // else. NOFOLLOW: no part of it is a link; the links of its parents were followed when the
     // directory was opened.
+    let create = if must_exist {
+        OpenFlags::empty()
+    } else {
+        OpenFlags::SQLITE_OPEN_CREATE
+    };
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
+        | create
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     Ok(Connection::open_with_flags(dir.file(name)?, flags)?)
@@ -384,8 +470,6 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<(), DbError> {
 
 #[cfg(test)]
 mod tests {
-    use pay_core::invoice::State;
-
     use super::*;
 
     fn dir() -> (tempfile::TempDir, Arc<DataDir>) {
@@ -447,16 +531,29 @@ mod tests {
             let mut kept = Vec::new();
             // Before the first migration there is no file.
             if target > 1 {
-                let before = Db::open_with(&dir, &MIGRATIONS[..target - 1]).unwrap();
+                let before = Db::open_with(&dir, &MIGRATIONS[..target - 1], false).unwrap();
                 assert_eq!(before.schema_version().unwrap(), target as i64 - 1);
                 before.conn().execute(MERCHANT, [1]).unwrap();
                 before.conn().execute(INVOICE, [1]).unwrap();
+                if target > 4 {
+                    // One that was served, from the version on that writes it down.
+                    before.conn().execute(INVOICE, [2]).unwrap();
+                    let serve = "UPDATE invoice SET served_at_ms = 5 WHERE id = 2";
+                    before.conn().execute(serve, []).unwrap();
+                }
                 kept = rows(&before);
-                assert_eq!(kept.len(), 2);
+                assert_eq!(kept.len(), if target > 4 { 3 } else { 2 });
             }
-            let after = Db::open_with(&dir, &MIGRATIONS[..target]).unwrap();
+            let after = Db::open_with(&dir, &MIGRATIONS[..target], false).unwrap();
             assert_eq!(after.schema_version().unwrap(), target as i64);
             assert_eq!(rows(&after), kept);
+            if target == 8 {
+                // An invoice from before the mark is not refused.
+                let sql = "SELECT group_concat(ifnull(served_at_ms, '-') || ' ' \
+                    || ifnull(refused_at_ms, '-')) FROM invoice";
+                let marks: String = after.conn().query_row(sql, [], |row| row.get(0)).unwrap();
+                assert_eq!(marks, "- -,5 -");
+            }
         }
         let (_tmp, dir) = dir();
         let db = Db::open(&dir).unwrap();
@@ -476,7 +573,7 @@ mod tests {
         drop(db);
 
         for _ in 0..2 {
-            let db = Db::open_with(&dir, &later()).unwrap();
+            let db = Db::open_with(&dir, &later(), false).unwrap();
             assert_eq!(db.schema_version().unwrap(), later().len() as i64);
             assert_eq!(tables(&db), tables_later());
             let kept: i64 = db
@@ -490,14 +587,14 @@ mod tests {
     #[test]
     fn a_database_of_a_later_version_is_refused_and_left_as_it_is() {
         let (_tmp, dir) = dir();
-        drop(Db::open_with(&dir, &later()).unwrap());
+        drop(Db::open_with(&dir, &later(), false).unwrap());
         match Db::open(&dir) {
             Err(DbError::NewerSchema { found, known }) => {
                 assert_eq!((found, known), (later().len() as i64, MIGRATIONS.len()));
             }
             other => panic!("{other:?}"),
         }
-        let db = Db::open_with(&dir, &later()).unwrap();
+        let db = Db::open_with(&dir, &later(), false).unwrap();
         assert_eq!(db.schema_version().unwrap(), later().len() as i64);
         assert_eq!(tables(&db), tables_later());
     }
@@ -507,7 +604,7 @@ mod tests {
         let (_tmp, dir) = dir();
         drop(Db::open(&dir).unwrap());
         let broken = "CREATE TABLE extra (id INTEGER); INSERT INTO missing VALUES (1);";
-        let failed = Db::open_with(&dir, &[MIGRATIONS, &[broken]].concat());
+        let failed = Db::open_with(&dir, &[MIGRATIONS, &[broken]].concat(), false);
         assert!(matches!(failed, Err(DbError::Sqlite(_))));
         let db = Db::open(&dir).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
@@ -746,7 +843,7 @@ mod tests {
         assert!(locks(&dir) >= held);
         // A failed open leaves it too.
         assert!(matches!(
-            Db::open_with(&dir, &[]),
+            Db::open_with(&dir, &[], false),
             Err(DbError::NewerSchema { .. })
         ));
         assert!(locks(&dir) >= held);
@@ -833,7 +930,7 @@ mod tests {
         let target = elsewhere.path().join(FILE);
         put(&target, b"");
         std::os::unix::fs::symlink(&target, tmp.path().join(FILE)).unwrap();
-        assert!(open_file(&dir, FILE).is_err());
+        assert!(open_file(&dir, FILE, false).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"");
     }
 
@@ -841,7 +938,7 @@ mod tests {
     #[test]
     fn a_database_of_a_later_version_is_not_written() {
         let (tmp, dir) = dir();
-        drop(Db::open_with(&dir, &later()).unwrap());
+        drop(Db::open_with(&dir, &later(), false).unwrap());
         let before = files(tmp.path());
         assert!(matches!(Db::open(&dir), Err(DbError::NewerSchema { .. })));
         assert!(files(tmp.path()) == before);
@@ -858,7 +955,7 @@ mod tests {
         };
         // Cut short after the file was made.
         let (_tmp, dir) = dir();
-        let conn = open_file(&dir, FILE).unwrap();
+        let conn = open_file(&dir, FILE, false).unwrap();
         assert!(untouched(&conn).unwrap());
         drop(conn);
         assert_eq!(head(&dir), b"");
@@ -866,7 +963,7 @@ mod tests {
 
         // Cut short after the mark.
         let (_tmp, dir) = self::dir();
-        let conn = open_file(&dir, FILE).unwrap();
+        let conn = open_file(&dir, FILE, false).unwrap();
         conn.pragma_update(None, "application_id", APPLICATION_ID)
             .unwrap();
         assert!(!untouched(&conn).unwrap());
@@ -877,7 +974,7 @@ mod tests {
 
         // A file the library made and nothing was written to: it has a first page and no mark.
         let (_tmp, dir) = self::dir();
-        let conn = open_file(&dir, FILE).unwrap();
+        let conn = open_file(&dir, FILE, false).unwrap();
         conn.pragma_update(None, "journal_mode", "wal").unwrap();
         drop(conn);
         assert_eq!(head(&dir).len(), 100);
@@ -892,7 +989,7 @@ mod tests {
     #[test]
     fn a_connection_is_given_every_required_setting() {
         let (_tmp, dir) = dir();
-        let conn = open_file(&dir, FILE).unwrap();
+        let conn = open_file(&dir, FILE, false).unwrap();
         conn.busy_timeout(Duration::ZERO).unwrap();
         conn.execute_batch(
             "PRAGMA synchronous = OFF; PRAGMA foreign_keys = OFF; PRAGMA trusted_schema = ON; \
@@ -985,6 +1082,93 @@ mod tests {
         // The rest of the row moves on.
         let paid = "UPDATE invoice SET state = 'SEEN' WHERE id = 1";
         db.conn().execute(paid, []).unwrap();
+    }
+
+    #[test]
+    fn no_statement_takes_the_refusal_back() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        for id in [1, 2, 3] {
+            db.conn().execute(INVOICE, [id]).unwrap();
+        }
+        let change = |sql: &str| db.conn().execute(sql, []);
+        change("UPDATE invoice SET refused_at_ms = 5 WHERE id = 1").unwrap();
+        for time in ["NULL", "4", "6"] {
+            let sql = format!("UPDATE invoice SET refused_at_ms = {time} WHERE id = 1");
+            let error = change(&sql).unwrap_err().to_string();
+            assert!(error.contains("refused once"), "{time}: {error}");
+        }
+        // The rest of the row moves on.
+        change("UPDATE invoice SET state = 'SEEN' WHERE id = 1").unwrap();
+
+        // One that was served is not refused, nor is it with the statement that marks it as served.
+        change("UPDATE invoice SET served_at_ms = 5 WHERE id = 2").unwrap();
+        for sql in [
+            "UPDATE invoice SET refused_at_ms = 6 WHERE id = 2",
+            "UPDATE invoice SET refused_at_ms = 6, served_at_ms = 6 WHERE id = 3",
+        ] {
+            let error = change(sql).unwrap_err().to_string();
+            assert!(error.contains("never when it was served"), "{sql}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_time_of_a_refusal_is_not_below_zero() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        db.conn().execute(INVOICE, [1]).unwrap();
+        let set = |time: i64| {
+            let sql = "UPDATE invoice SET refused_at_ms = ?1 WHERE id = 1";
+            db.conn().execute(sql, [time])
+        };
+        let error = set(-1).unwrap_err().to_string();
+        assert!(error.contains("CHECK constraint failed"), "{error}");
+        assert_eq!(set(0), Ok(1));
+    }
+
+    /// The library is told to give rows in the other order where a statement asks for none.
+    #[test]
+    fn the_restore_rule_writes_the_time_it_is_given_and_lists_by_row() {
+        let (_tmp, dir) = dir();
+        let mut db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        for id in [2, 3, 1] {
+            db.conn().execute(INVOICE, [id]).unwrap();
+        }
+        db.conn()
+            .pragma_update(None, "reverse_unordered_selects", true)
+            .unwrap();
+        let restored = db.write(|tx| refuse_unserved(tx, 1_234)).unwrap();
+        let listed: Vec<_> = restored.refused.iter().map(|refused| refused.row).collect();
+        assert_eq!(listed, [1, 2, 3]);
+        let at_that_time = "SELECT count(*) FROM invoice WHERE refused_at_ms = 1234";
+        let marked: i64 = db
+            .conn()
+            .query_row(at_that_time, [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(marked, 3);
+    }
+
+    #[test]
+    fn no_statement_marks_a_refused_invoice_as_served() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        for id in [1, 2] {
+            db.conn().execute(INVOICE, [id]).unwrap();
+        }
+        let refuse = "UPDATE invoice SET refused_at_ms = 5 WHERE id = 1";
+        db.conn().execute(refuse, []).unwrap();
+        let update = "UPDATE invoice SET served_at_ms = 6 WHERE id = ?1";
+        let upsert = format!("{INVOICE} ON CONFLICT DO UPDATE SET served_at_ms = 6");
+        for sql in [update, &upsert] {
+            let error = db.conn().execute(sql, [1]).unwrap_err().to_string();
+            assert!(error.contains("never marked as served"), "{sql}: {error}");
+            // The same statement marks one that was not refused.
+            assert_eq!(db.conn().execute(sql, [2]), Ok(1), "{sql}");
+        }
     }
 
     /// On a connection of the service, a merchant and an invoice stay as they were written, whatever
