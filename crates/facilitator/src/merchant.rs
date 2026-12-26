@@ -3,7 +3,7 @@
 //! A merchant row names the wallet account that reads its payments, so every later step takes the
 //! viewing key through the row and never from a single key of the service.
 
-use pay_core::key_folder::CHECK_POSITION;
+use pay_core::key_folder::{CHECK_POSITION, EVIDENCE_ACCOUNT, HOSTED_ACCOUNT};
 use pay_core::params::ChainParams;
 use pay_core::settlement::Settlement;
 use rusqlite::{named_params, Connection, OptionalExtension, Row};
@@ -70,6 +70,8 @@ pub enum MerchantError {
     Wallet(#[from] WalletError),
     #[error("the address of the merchant: {0}")]
     Key(#[from] KeyError),
+    #[error("a merchant is paid through one of the two accounts that the operator imports, and through no other")]
+    Account,
     #[error("the address at position {CHECK_POSITION} is the check address of its account, which no shop has")]
     CheckAddress,
     #[error("the wallet does not give Unified Addresses of this network")]
@@ -135,6 +137,10 @@ pub(crate) fn register_in<S: Settlement>(
     let created_at_ms = i64::try_from(now_ms).map_err(|_| MerchantError::Time)?;
     if !params.merchant_daily_cap_fits(new.daily_value_cap_zat) {
         return Err(MerchantError::DailyValueCap);
+    }
+    // The row cannot be changed later, and an import compares it with the keys of these accounts.
+    if ![HOSTED_ACCOUNT, EVIDENCE_ACCOUNT].contains(&new.account) {
+        return Err(MerchantError::Account);
     }
     if new.diversifier_index == CHECK_POSITION {
         return Err(MerchantError::CheckAddress);

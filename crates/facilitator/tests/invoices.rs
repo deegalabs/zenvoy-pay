@@ -62,8 +62,8 @@ fn chain(contract: &str) -> FakeSettlement {
 fn new_merchant(n: u32) -> NewMerchant {
     NewMerchant {
         key_id: format!("shop-{n}"),
-        account: n,
-        diversifier_index: world::FIRST,
+        account: n % 2,
+        diversifier_index: world::FIRST + n / 2,
         payee: PAYEE.to_owned(),
         open_cap: 10,
         daily_count_cap: 100,
@@ -504,7 +504,13 @@ fn a_merchant_is_registered_once_and_read_back() {
     // Two merchants never share a key id or a position in the wallet, which is an address.
     let second = new_merchant(2);
     type Change = fn(&mut NewMerchant);
-    let shared: [Change; 2] = [|m| m.key_id = "shop-1".to_owned(), |m| m.account = 1];
+    let shared: [Change; 2] = [
+        |m| m.key_id = "shop-1".to_owned(),
+        |m| {
+            m.account = 1;
+            m.diversifier_index = world::FIRST;
+        },
+    ];
     for share in shared {
         let mut taken = second.clone();
         share(&mut taken);
@@ -516,7 +522,7 @@ fn a_merchant_is_registered_once_and_read_back() {
     // The same account at another index is another address.
     let mut sibling = second.clone();
     sibling.account = 1;
-    sibling.diversifier_index = world::FIRST + 1;
+    sibling.diversifier_index = world::FIRST + 9;
     assert!(register(&shop.db, &sibling).is_ok());
 
     // The longest key id.
@@ -554,6 +560,11 @@ fn a_merchant_with_a_wrong_field_is_refused() {
     wrong.diversifier_index = 0;
     let refused = register(&shop.db, &wrong);
     assert!(matches!(refused, Err(MerchantError::CheckAddress)));
+    // An account that no import has.
+    let mut wrong = new_merchant(2);
+    wrong.account = 2;
+    let refused = register(&shop.db, &wrong);
+    assert!(matches!(refused, Err(MerchantError::Account)));
     // A wallet without the account, and one of another network than the service.
     let (new, now_ms) = (new_merchant(2), AT.now_ms);
     let empty = Said::default();

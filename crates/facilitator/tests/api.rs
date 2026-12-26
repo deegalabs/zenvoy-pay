@@ -108,8 +108,8 @@ fn shop_with(timing: Timing) -> Shop {
 fn register(db: &Db, n: u32) {
     let new = NewMerchant {
         key_id: format!("shop-{n}"),
-        account: n,
-        diversifier_index: world::FIRST,
+        account: n % 2,
+        diversifier_index: world::FIRST + n / 2,
         payee: PAYEE.to_owned(),
         open_cap: 3,
         daily_count_cap: 100,
