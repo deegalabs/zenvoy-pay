@@ -200,9 +200,13 @@ impl AccountKeys for EveryAccount {
     }
 }
 
+/// The position of the first merchant of an account: the one before it is the check address. The
+/// helpers count merchants from 0.
+pub const FIRST: u32 = 1;
+
 /// The address of the merchant at `position` of `account`.
 pub fn address(account: u32, position: u32) -> String {
-    key(seed(account)).address(position).unwrap().text
+    key(seed(account)).address(FIRST + position).unwrap().text
 }
 
 impl Birthdays for Said {
@@ -213,7 +217,10 @@ impl Birthdays for Said {
 
 /// The seed of the key of `account`, and the receiver of the merchant at `position` of it.
 pub fn receiver(account: u32, position: u32) -> [u8; 43] {
-    key(seed(account)).address(position).unwrap().receiver
+    key(seed(account))
+        .address(FIRST + position)
+        .unwrap()
+        .receiver
 }
 
 pub fn seed(account: u32) -> u8 {
@@ -242,7 +249,7 @@ pub fn world() -> World {
         let new = NewMerchant {
             key_id: format!("shop-{n}"),
             account,
-            diversifier_index: position,
+            diversifier_index: FIRST + position,
             payee: "0x00000000000000000000000000000000000A11cE".to_owned(),
             open_cap: 10,
             daily_count_cap: 100,

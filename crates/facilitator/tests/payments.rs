@@ -52,7 +52,7 @@ fn shop() -> Shop {
         let new = NewMerchant {
             key_id: format!("shop-{n}"),
             account: 0,
-            diversifier_index: n,
+            diversifier_index: world::FIRST + n,
             payee: "0x00000000000000000000000000000000000A11cE".to_owned(),
             open_cap: 10,
             daily_count_cap: 100,

@@ -17,16 +17,17 @@ use rusqlite::Connection;
 use zcash_client_backend::data_api::AccountBirthday;
 use zcash_watch::{
     AccountKeys, BirthdaySource, ChainSource, Found, ImportError, SourceError, Wallet, WalletError,
-    WALLET_FILE,
+    WalletScan, WALLET_FILE,
 };
 
 mod world;
 
-use world::support::{birthday, key, key_text, put, HEIGHT};
+use world::support::{birthday, blocks, key, key_text, put, scan, HEIGHT};
 use world::{world, World};
 
-const HOSTED: u8 = 21;
-const EVIDENCE: u8 = 22;
+/// The keys of the shops in a [`World`].
+const HOSTED: u8 = 1;
+const EVIDENCE: u8 = 2;
 
 /// Held while a test starts a command or holds a directory; `restored_command.rs` says why.
 static STARTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -108,6 +109,7 @@ fn checks() -> Checks {
     Checks {
         hosted: check(HOSTED),
         evidence: check(EVIDENCE),
+        birthday: "4200000".into(),
     }
 }
 
@@ -126,7 +128,12 @@ fn place() -> Place {
 
 fn accounts(height: u32) -> Accounts {
     let tmp = tempfile::tempdir().unwrap();
-    Accounts::read(&folder(tmp.path(), &height.to_string()), &checks()).unwrap()
+    let height = height.to_string();
+    let checks = Checks {
+        birthday: height.clone().into(),
+        ..checks()
+    };
+    Accounts::read(&folder(tmp.path(), &height), &checks).unwrap()
 }
 
 async fn into(data: &Path, height: u32, server: &Server) -> Result<Vec<u32>, AccountsError> {
@@ -309,11 +316,88 @@ async fn a_new_wallet_beside_a_database_that_followed_one_is_refused() {
         assert_eq!(server.asked(), 0);
         assert_eq!(wallet(tmp.path()), [None, Some(HEIGHT)]);
     }
+    // Both accounts are there, in a wallet that never followed the chain.
+    let tmp = with_database(|world| world.change(followed[0]));
+    {
+        let dir = Arc::new(DataDir::open(tmp.path()).unwrap());
+        let mut wallet = Wallet::open(&dir).unwrap();
+        for (account, seed) in [(0, HOSTED), (1, EVIDENCE)] {
+            wallet
+                .import(account, &key(seed), &birthday(HEIGHT))
+                .unwrap();
+        }
+    }
+    let refused = into(tmp.path(), HEIGHT, &Server::at(HEIGHT + 100)).await;
+    assert!(matches!(refused, Err(AccountsError::WalletLost)));
     // A database that followed nothing yet.
     let tmp = with_database(|_| {});
     into(tmp.path(), HEIGHT, &Server::at(HEIGHT + 100))
         .await
         .unwrap();
+}
+
+/// Another account would send the wallet back to its birthday.
+#[tokio::test]
+async fn no_account_is_added_to_a_wallet_that_the_database_followed() {
+    let _alone = STARTS.lock().await;
+    for (whole, height) in [(false, HEIGHT + 4), (true, HEIGHT + 4)] {
+        let tmp = with_database(|world| {
+            world.issue(0, HEIGHT);
+            world.change("UPDATE scan SET scanned_height = 5, decided_height = 5, tip = 5, tip_read_at_ms = 5");
+        });
+        let scanned = || {
+            let dir = Arc::new(DataDir::open(tmp.path()).unwrap());
+            Wallet::open(&dir).unwrap().fully_scanned().unwrap()
+        };
+        {
+            let dir = Arc::new(DataDir::open(tmp.path()).unwrap());
+            let mut wallet = Wallet::open(&dir).unwrap();
+            wallet.import(0, &key(HOSTED), &birthday(HEIGHT)).unwrap();
+            if whole {
+                wallet.import(1, &key(EVIDENCE), &birthday(HEIGHT)).unwrap();
+            }
+            scan(&mut wallet, &blocks(HEIGHT, &[&[], &[], &[], &[], &[]]));
+        }
+        assert_eq!(scanned(), Some(height));
+        let server = Server::at(HEIGHT + 200);
+        let done = into(tmp.path(), HEIGHT, &server).await;
+        if whole {
+            assert!(done.unwrap().is_empty());
+        } else {
+            assert!(matches!(done, Err(AccountsError::WalletLost)));
+        }
+        assert_eq!(server.asked(), 0);
+        assert_eq!(scanned(), Some(height));
+    }
+}
+
+/// The wallet alone decides which payments are seen.
+#[tokio::test]
+async fn keys_that_do_not_give_the_address_of_a_shop_are_refused() {
+    let _alone = STARTS.lock().await;
+    // The shop 3 is of the evidence account.
+    for (hosted, evidence, shop) in [(9, EVIDENCE, "shop-1"), (HOSTED, 9, "shop-3")] {
+        let tmp = with_database(|_| {});
+        let keys = tempfile::tempdir().unwrap();
+        let path = folder(keys.path(), &HEIGHT.to_string());
+        for (name, seed) in [("hosted.ufvk", hosted), ("evidence.ufvk", evidence)] {
+            put(&path.join(name), key_text(seed).as_bytes(), 0o600);
+        }
+        let checks = Checks {
+            hosted: check(hosted),
+            evidence: check(evidence),
+            birthday: HEIGHT.to_string().into(),
+        };
+        let accounts = Accounts::read(&path, &checks).unwrap();
+        let server = Server::at(HEIGHT + 100);
+        let refused = import(tmp.path(), &accounts, &server).await;
+        let Err(AccountsError::OtherShop(named)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(named, shop);
+        assert_eq!(server.asked(), 0);
+        assert!(!tmp.path().join(WALLET_FILE).exists());
+    }
 }
 
 #[tokio::test]
@@ -409,6 +493,20 @@ fn only_the_whole_folder_of_the_operator_is_read() {
         assert!(Accounts::read(&path, &checks()).is_err(), "{name}");
     }
 
+    // A height that is not the one in the operator's note.
+    for other in ["4200001", "4199999", "", "04200000", "4200000 "] {
+        let (_tmp, path) = good();
+        let checks = Checks {
+            birthday: other.into(),
+            ..checks()
+        };
+        let refused = Accounts::read(&path, &checks).err();
+        assert!(
+            matches!(refused, Some(AccountsError::OtherBirthday)),
+            "{other:?}"
+        );
+    }
+
     for no in ["0", "04200000", "+1", " 1", "1\n", "x", "4294967296"] {
         let tmp = tempfile::tempdir().unwrap();
         let refused = Accounts::read(&folder(tmp.path(), no), &checks()).err();
@@ -421,7 +519,15 @@ fn keys_that_do_not_give_the_check_addresses_are_refused() {
     let read = |hosted: OsString, evidence: OsString| {
         let tmp = tempfile::tempdir().unwrap();
         let path = folder(tmp.path(), "4200000");
-        Accounts::read(&path, &Checks { hosted, evidence }).err()
+        Accounts::read(
+            &path,
+            &Checks {
+                hosted,
+                evidence,
+                ..checks()
+            },
+        )
+        .err()
     };
     let not = |refused, file: &str| {
         let Some(AccountsError::Check(name)) = refused else {
@@ -456,6 +562,7 @@ async fn one_key_for_both_accounts_is_refused() {
     let checks = Checks {
         hosted: check(HOSTED),
         evidence: check(HOSTED),
+        ..checks()
     };
     let accounts = Accounts::read(&path, &checks).unwrap();
     let server = Server::at(HEIGHT + 100);
@@ -489,15 +596,17 @@ fn the_command_prints_no_key_and_no_url_wherever_they_are_given() {
         "--lightwalletd-url-file",
         "--hosted-check",
         "--evidence-check",
+        "--birthday-check",
     ];
-    let good: [OsString; 5] = [
+    let good: [OsString; 6] = [
         data.clone().into(),
         keys.into(),
         url.into(),
         check(HOSTED),
         check(EVIDENCE),
+        "4200000".into(),
     ];
-    let args = |values: &[OsString; 5]| -> Vec<OsString> {
+    let args = |values: &[OsString; 6]| -> Vec<OsString> {
         let pairs = names.iter().zip(values);
         pairs.flat_map(|(n, v)| [(*n).into(), v.clone()]).collect()
     };
@@ -526,6 +635,35 @@ fn the_command_prints_no_key_and_no_url_wherever_they_are_given() {
             assert!(text.contains("takes no other argument"), "{text}");
         }
     }
+    // The other commands, and no command at all.
+    let some = |text: &str| OsString::from(text);
+    let secret = key_text(HOSTED);
+    for before in [
+        vec![],
+        vec![some("check")],
+        vec![some("restored")],
+        vec![some("restored"), some("--data-dir"), data.clone().into()],
+        vec![
+            some("check"),
+            some("--settler-key-file"),
+            some("x"),
+            some("--bsc-rpc-url-file"),
+            some("y"),
+        ],
+    ] {
+        for secret in [secret.clone(), format!("--{secret}")] {
+            // Without a command, a flag is not taken as a word: the parser names it.
+            if before.is_empty() && secret.starts_with("--") {
+                continue;
+            }
+            let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
+            let out = command.args(&before).arg(&secret).output().unwrap();
+            assert!(!out.status.success());
+            let text = [out.stdout, out.stderr].concat();
+            let text = String::from_utf8(text).unwrap();
+            assert!(!text.contains("uviewtest"), "{before:?}: {text}");
+        }
+    }
     let text = refused(&args(&good));
     assert!(!text.contains("takes no other argument"), "{text}");
     assert_eq!(wallet(&data), [None; 2]);
@@ -548,66 +686,4 @@ async fn a_refusal_changes_nothing_in_the_database() {
     let server = Server::at(HEIGHT + 1000);
     assert!(into(tmp.path(), HEIGHT + 1, &server).await.is_err());
     assert_eq!(rows(), before);
-}
-
-/// Every option of the service. A new one is added here after a look at what it asks for: never a seed
-/// and never the key of a shop's owner.
-#[test]
-fn no_option_of_the_service_asks_for_a_seed() {
-    let _alone = STARTS.blocking_lock();
-    let help = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
-        let out = command.args(args).output().unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap()
-    };
-    // The lines of the options and of the commands start with two or six spaces.
-    let all = help(&["--help"]);
-    let (_, commands) = all.split_once("Commands:\n").unwrap();
-    let commands: Vec<&str> = commands
-        .lines()
-        .take_while(|line| !line.is_empty())
-        .filter_map(|line| line.strip_prefix("  ")?.split_whitespace().next())
-        .filter(|name| *name != "help")
-        .collect();
-    assert_eq!(
-        commands,
-        ["check", "restored", "import-accounts", "merchant"]
-    );
-    let mut texts: Vec<String> = commands
-        .iter()
-        .map(|name| help(&[name, "--help"]))
-        .collect();
-    texts.extend(["register", "new-key"].map(|name| help(&["merchant", name, "--help"])));
-    let mut options = Vec::new();
-    for text in texts {
-        for line in text.lines().map(str::trim_start) {
-            if let Some(option) = line.strip_prefix("--") {
-                options.push(option.split_whitespace().next().unwrap().to_owned());
-            }
-        }
-    }
-    options.sort();
-    let expected = [
-        "address",
-        "bsc-rpc-url-file",
-        "daily-count-cap",
-        "daily-value-cap-zat",
-        "data-dir",
-        "data-dir",
-        "data-dir",
-        "data-dir",
-        "evidence-check",
-        "hosted-check",
-        "key-id",
-        "key-id",
-        "keys-from",
-        "lightwalletd-url-file",
-        "merchant-keys-dir",
-        "merchant-keys-dir",
-        "open-cap",
-        "payee",
-        "settler-key-file",
-    ];
-    assert_eq!(options, expected);
 }

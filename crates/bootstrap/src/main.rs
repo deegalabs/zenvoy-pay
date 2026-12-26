@@ -102,12 +102,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let birthday = key_folder::birthday(birthday.as_encoded_bytes())
                 .context("--birthday must be a block height above 0; nothing was written")?;
             let checks = keys::create(&out_dir, &seed::load(&seed_file)?, birthday)?;
-            // Without these two lines the folder cannot be checked, so here a closed output fails.
+            // Without these two lines the folder cannot be checked, so here a failed write is an error.
+            // An output that was closed before the start gives none; the same command prints them again.
             writeln!(
                 std::io::stdout(),
                 "hosted check address: {}\nevidence check address: {}\nwrote the folder of viewing \
                  keys; take that folder alone to the service, never the seed file or a folder that \
-                 holds it, and take the two addresses another way",
+                 holds it, and take the two addresses and the birthday another way",
                 checks.hosted,
                 checks.evidence
             )

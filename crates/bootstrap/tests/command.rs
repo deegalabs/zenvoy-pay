@@ -7,6 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use facilitator::accounts::{Accounts, Checks};
+
 /// A seed that is easy to find in an output.
 const MARKED: &str = "5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de";
 
@@ -74,6 +76,33 @@ fn a_seed_and_its_keys_are_made_and_not_printed() {
     assert!(!keys("keys").status.success());
     let after = std::fs::read_to_string(dir.path().join("seed")).unwrap();
     assert!(after == seed);
+}
+
+/// The two tools agree on the names, the texts and the check addresses.
+#[test]
+fn the_service_reads_the_folder_that_the_tool_made() {
+    let dir = folder();
+    put_seed(&dir.path().join("seed"));
+    let args = ["keys", "--seed-file", "seed", "--birthday", "4200000"];
+    let made = run(&[&args[..], &["--out-dir", "keys"]].concat(), dir.path());
+    assert!(made.status.success(), "{}", shown(&made));
+    let shown = shown(&made);
+    let after = |label: &str| {
+        let line = shown.lines().find_map(|line| line.strip_prefix(label));
+        line.unwrap().into()
+    };
+    let mut checks = Checks {
+        hosted: after("hosted check address: "),
+        evidence: after("evidence check address: "),
+        birthday: "4200000".into(),
+    };
+    let keys = dir.path().join("keys");
+    assert_eq!(
+        Accounts::read(&keys, &checks).unwrap().birthday(),
+        4_200_000
+    );
+    std::mem::swap(&mut checks.hosted, &mut checks.evidence);
+    assert!(Accounts::read(&keys, &checks).is_err());
 }
 
 #[test]

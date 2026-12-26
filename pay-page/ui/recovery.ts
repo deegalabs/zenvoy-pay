@@ -4,6 +4,22 @@ import { skeleton } from "./frame.ts";
 
 export type Issue = WalletError["reason"] | "REGRESSED" | "CHANGED" | "LOADING" | "EMPTY" | "INVALID_MEMO" | "INVALID" | "OFFLINE" | "PENDING" | "OPENED";
 
+const adviceCopy = {
+  "other-browser": "This browser cannot save the payment state, so open the shop's link in another browser only if you have never sent anything for this invoice.",
+  "new-invoice": "If you have never sent anything for this invoice, ask the shop for a new invoice and do not pay this one again.",
+};
+export type Advice = keyof typeof adviceCopy | "none";
+
+export function updateAdvice(card: HTMLElement, advice: Advice) {
+  const current = card.querySelector(".advice");
+  const classes = "advice " + advice;
+  if (current?.className === classes) return;
+  current?.remove();
+  if (advice === "none") return;
+  // A stopped card has no buttons, just the contact line at the end.
+  card.insertBefore(p(adviceCopy[advice], classes), card.querySelector("button") ?? card.lastElementChild);
+}
+
 function recoveryCopy(wallet: string) {
   return {
     REGRESSED: ["Payment status moved backwards",
@@ -35,11 +51,11 @@ function recoveryCopy(wallet: string) {
   } satisfies Record<Exclude<Issue, "LOADING">, [string, string, "" | "check" | "back"]>;
 }
 
-export function recovery(issue: Issue, wallet: string, check: () => void, resume: () => void, stopped = false, email?: string) {
+export function recovery(issue: Issue, wallet: string, check: () => void, resume: () => void,
+  stopped = false, email?: string) {
   if (issue === "LOADING") return div("stack", el("h1", "", "Retrieving your invoice"), skeleton());
   const [title, body, action] = recoveryCopy(wallet)[issue];
-  const card = div("stack", el("h1", "", title), p(body));
-  if (issue === "UNKNOWN") card.append(p("If you sent nothing, ask the shop for a new invoice and do not pay this one again."));
+  const card = div("stack recovery", el("h1", "", title), p(body));
   if (!stopped && action === "back") card.append(button("Back to invoice", resume));
   if (!stopped && action === "check") card.append(button("Check status", check));
   if (issue === "OPENED" && !stopped) card.append(button("I did not send. Back to invoice", resume, "quiet"));

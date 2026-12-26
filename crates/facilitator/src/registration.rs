@@ -17,7 +17,6 @@ use pay_core::settlement::Settlement;
 use rand::TryCryptoRng;
 use zcash_watch::{AccountKeys, KeyError, Wallet, WalletError, WALLET_FILE};
 
-use crate::accounts::CHECK_POSITION;
 use crate::api::Keys;
 use crate::db::{Db, DbError};
 use crate::merchant::{self, Merchant, MerchantError, NewMerchant};
@@ -74,8 +73,6 @@ pub enum RegistrationError {
     NoAccount,
     #[error("--address: {0}")]
     Address(KeyError),
-    #[error("--address is the check address of the hosted account, which no shop has")]
-    CheckAddress,
     #[error("the system gave no random bytes")]
     Generator,
     #[error("no shop has this key id")]
@@ -123,14 +120,12 @@ pub fn register<S: Settlement>(
         .viewing_key(HOSTED_ACCOUNT)?
         .ok_or(RegistrationError::NoAccount)?;
     let position = match &new.address {
-        Some(address) => match hosted.position_of(address) {
-            Ok(CHECK_POSITION) => return Err(RegistrationError::CheckAddress),
-            position => position.map_err(RegistrationError::Address)?,
-        },
-        None => match rng.try_next_u32() {
-            Ok(CHECK_POSITION) | Err(_) => return Err(RegistrationError::Generator),
-            Ok(position) => position,
-        },
+        Some(address) => hosted
+            .position_of(address)
+            .map_err(RegistrationError::Address)?,
+        None => rng
+            .try_next_u32()
+            .map_err(|_| RegistrationError::Generator)?,
     };
     let key = Keys::new_text(rng).ok_or(RegistrationError::Generator)?;
     let row = NewMerchant {

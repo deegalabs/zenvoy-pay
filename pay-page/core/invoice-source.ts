@@ -1,5 +1,5 @@
 import {
-  clock, endsPayment, InvalidInvoice, invoiceNetwork, states, validNonce, validateInvoice, type Invoice, type State,
+  clock, InvalidInvoice, invoiceNetwork, states, validNonce, validateInvoice, type Invoice, type State,
 } from "./invoice.ts";
 import type { Merchant } from "./registry.ts";
 export * from "./invoice.ts";
@@ -8,9 +8,13 @@ export interface InvoiceSource {
   get(nonce: string, signal?: AbortSignal): Promise<Invoice | null>;
 }
 
-// Keep the state alone when a closing answer has bad details. Never expose the body in an error.
+// A rejected answer can establish progress, never payment terms.
+export function rejectedProgress(state: unknown) {
+  return knownState(state) && state !== "CREATED" ? state : undefined;
+}
+
 export class InvalidAnswer extends InvalidInvoice {
-  closingState?: State;
+  progress?: State;
   mismatch = false;
 }
 
@@ -33,7 +37,7 @@ function object(value: unknown, keys?: string[]): asserts value is Record<string
 function readObject(text: string, error: InvalidAnswer) {
   const result: unknown = JSON.parse(text);
   object(result);
-  if (knownState(result.state) && endsPayment(result.state)) error.closingState = result.state;
+  error.progress = rejectedProgress(result.state);
   const stack: Set<string>[] = [];
   let inChallenge = false;
   const tokens = /"(?:[^"\\]|\\.)*"(\s*:)?|[{}\[]/g;

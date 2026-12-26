@@ -20,6 +20,10 @@ use rand::rngs::SysRng;
 use zcash_watch::Lightwalletd;
 
 /// Zenvoy Pay facilitator (testnets only).
+///
+/// No key and no URL is an argument: each is in a file. A word in the wrong place is refused without
+/// being printed. A flag in the place of the command, and a value given to `--help` or `--version`,
+/// are printed in the error: never give a key as a flag or as the value of one.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -37,6 +41,9 @@ enum Command {
         /// File with the URL of the BSC node, mode 0600: a provider's URL often holds a key.
         #[arg(long, value_name = "PATH")]
         bsc_rpc_url_file: PathBuf,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
     },
     /// Run it only after a restore of the database: it refuses every invoice that was not served yet.
     ///
@@ -53,6 +60,9 @@ enum Command {
         /// The data directory of the service, mode 0700. The service must be stopped.
         #[arg(long, value_name = "PATH")]
         data_dir: PathBuf,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
     },
     /// Puts the viewing keys that `bootstrap keys` made into the wallet of the service.
     ///
@@ -76,6 +86,9 @@ enum Command {
         /// The evidence check address, as `bootstrap keys` printed it.
         #[arg(long, value_name = "ADDRESS")]
         evidence_check: OsString,
+        /// The birthday that was given to `bootstrap keys`, from the same note as the addresses.
+        #[arg(long, value_name = "HEIGHT")]
+        birthday_check: OsString,
         /// Anything else, refused without being printed: it may be a pasted key.
         #[arg(hide = true, allow_hyphen_values = true)]
         rest: Vec<OsString>,
@@ -85,6 +98,9 @@ enum Command {
         #[command(subcommand)]
         command: MerchantCommand,
     },
+    /// Any other word in the place of the command, refused without being printed.
+    #[command(external_subcommand)]
+    Other(Vec<OsString>),
 }
 
 #[derive(Subcommand)]
@@ -174,7 +190,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Check {
             settler_key_file,
             bsc_rpc_url_file,
+            rest,
         } => {
+            if !rest.is_empty() {
+                anyhow::bail!("check takes no other argument");
+            }
             let key = secrets::load(&settler_key_file).context("settler key")?;
             let url = secrets::load(&bsc_rpc_url_file).context("BSC node URL")?;
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -188,7 +208,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("settlement through {}: ok", settlement.deployment());
             }
         }
-        Command::Restored { data_dir } => {
+        Command::Restored { data_dir, rest } => {
+            if !rest.is_empty() {
+                anyhow::bail!("restored takes no other argument; no invoice was refused");
+            }
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now_ms = i64::try_from(now.context("clock")?.as_millis()).context("clock")?;
             // The text of this error ends with that of its cause, so the cause is not added again.
@@ -205,6 +228,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             lightwalletd_url_file,
             hosted_check,
             evidence_check,
+            birthday_check,
             rest,
         } => {
             if !rest.is_empty() {
@@ -213,6 +237,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let checks = Checks {
                 hosted: hosted_check,
                 evidence: evidence_check,
+                birthday: birthday_check,
             };
             let accounts = Accounts::read(&keys_from, &checks)?;
             let url = secrets::load(&lightwalletd_url_file).context("lightwalletd URL")?;
@@ -236,6 +261,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             );
         }
         Command::Merchant { command } => merchant(command)?,
+        Command::Other(words) => {
+            // Dropped unread: it may be a pasted key.
+            drop(words);
+            anyhow::bail!("the command must be check, restored, import-accounts or merchant");
+        }
     }
     Ok(())
 }
@@ -351,4 +381,56 @@ fn print_list(restored: &Restored, out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(out, "invoices refused in all: {}", restored.refused.len())?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    fn options(command: &clap::Command, all: &mut Vec<String>) {
+        for option in command.get_arguments() {
+            all.push(format!("{} {}", command.get_name(), option.get_id()));
+        }
+        for below in command.get_subcommands() {
+            options(below, all);
+        }
+    }
+
+    /// Every option of the service, the hidden ones and those without a name too. A new one is added
+    /// here after a look at what it asks for: never a seed and never the key of a shop's owner.
+    #[test]
+    fn no_option_of_the_service_asks_for_a_seed() {
+        let mut all = Vec::new();
+        options(&Cli::command(), &mut all);
+        let expected = [
+            "check settler_key_file",
+            "check bsc_rpc_url_file",
+            "check rest",
+            "restored data_dir",
+            "restored rest",
+            "import-accounts data_dir",
+            "import-accounts keys_from",
+            "import-accounts lightwalletd_url_file",
+            "import-accounts hosted_check",
+            "import-accounts evidence_check",
+            "import-accounts birthday_check",
+            "import-accounts rest",
+            "register data_dir",
+            "register merchant_keys_dir",
+            "register key_id",
+            "register payee",
+            "register open_cap",
+            "register daily_count_cap",
+            "register daily_value_cap_zat",
+            "register address",
+            "register rest",
+            "new-key data_dir",
+            "new-key merchant_keys_dir",
+            "new-key key_id",
+            "new-key rest",
+        ];
+        assert_eq!(all, expected);
+    }
 }

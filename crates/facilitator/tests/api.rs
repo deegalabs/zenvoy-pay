@@ -109,7 +109,7 @@ fn register(db: &Db, n: u32) {
     let new = NewMerchant {
         key_id: format!("shop-{n}"),
         account: n,
-        diversifier_index: 0,
+        diversifier_index: world::FIRST,
         payee: PAYEE.to_owned(),
         open_cap: 3,
         daily_count_cap: 100,

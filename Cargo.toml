@@ -61,7 +61,8 @@ anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # The account number of a key, a type that `zcash_keys` takes and does not give back out. It is the
-# version `zcash_keys` itself uses. Shipped only in `bootstrap`, which derives keys from the seed.
+# version `zcash_keys` itself uses. Of our crates only `bootstrap` names it in what it ships, to derive
+# keys from the seed.
 zip32 = "=0.3.0"
 
 # Dev

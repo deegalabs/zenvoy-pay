@@ -6,7 +6,7 @@
 | `bootstrap` | the operator's tool: makes the seed and the folder of viewing keys. It runs on the operator's machine, and no image of the service may hold it | written: the commands `seed` and `keys` (see [`facilitator/README.md`](facilitator/README.md)) |
 | `bsc-settle` | the settlement adapter for BNB Smart Chain; the only crate that may use EVM code | written |
 | `facilitator` | the service: invoices, verification, serve once, the payout queue | the command `check`, for the settler key, the BSC node and the contract; the command `restored`, which is run after a restore of the database, the command `import-accounts`, which puts the viewing keys into the wallet, and the commands `merchant register` and `merchant new-key`, for the shops (see [`facilitator/README.md`](facilitator/README.md)); the database, issuing an invoice, and the watcher that syncs the wallet and moves invoices by what it found, as a library, with no command yet; and the API for merchants, with `POST /v1/invoices`, `POST /v1/invoices/read` and `POST /v1/verify`, as a library that listens on a loopback address, with no command that starts it yet |
-| `zcash-watch` | view-only Zcash scanning and memo reading | a library: the wallet database, the lightwalletd client, a sync step that checks blocks before they are scanned, viewing key files and reading what one transaction pays; putting accounts into the wallet; the watcher of `facilitator` calls it, and no command runs that yet; `facilitator import-accounts` imports the accounts. See [`zcash-watch/README.md`](zcash-watch/README.md) |
+| `zcash-watch` | view-only Zcash scanning and memo reading | a library: the wallet database, the lightwalletd client, a sync step that checks blocks before they are scanned, viewing key files, reading what one transaction pays, and putting accounts into the wallet, which `facilitator import-accounts` does. The watcher of `facilitator` calls it too, and no command runs that yet. See [`zcash-watch/README.md`](zcash-watch/README.md) |
 | `merchant-client` | canonical bytes of the request digest and of the API MAC, the decoder of the API key file, and the names and bodies of the API | written; `merchant` decodes the key and calls the API with it, and the API of `facilitator` reads its calls with it |
 | `merchant` | the merchant command, with the reverse proxy `merchant serve` | `merchant init` writes the configuration and the key file (mode 0600; the key is read from standard input and never printed from there, and `merchant --help` names the arguments an error prints); `serve` asks the facilitator and forwards paid requests, see below |
 | `verify-evidence` | checks a published payment against its settlement | prints "not implemented yet" |
@@ -15,7 +15,7 @@ Known limits of the watcher in `facilitator`:
 
 - Only one watcher may run on a database at a time. The lock on the data directory refuses a second
   process. Inside one process nothing refuses a second watcher: the command that starts it has to.
-- `CONFIRMED` rests on what one chain source answers. A payout needs a second source that says the same first.
+- See [who is trusted](../README.md#who-is-trusted) for the limits of the Zcash source.
 - While the source does not answer, the transactions the wallet lists can use the whole time of every step, and the
   known payments are not read again. Before a loop runs the steps, a step has to ask first for what was asked for
   longest ago, and to keep a part of its time for the known payments.

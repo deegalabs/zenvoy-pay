@@ -3,6 +3,7 @@
 //! A merchant row names the wallet account that reads its payments, so every later step takes the
 //! viewing key through the row and never from a single key of the service.
 
+use pay_core::key_folder::CHECK_POSITION;
 use pay_core::params::ChainParams;
 use pay_core::settlement::Settlement;
 use rusqlite::{named_params, Connection, OptionalExtension, Row};
@@ -69,6 +70,8 @@ pub enum MerchantError {
     Wallet(#[from] WalletError),
     #[error("the address of the merchant: {0}")]
     Key(#[from] KeyError),
+    #[error("the address at position {CHECK_POSITION} is the check address of its account, which no shop has")]
+    CheckAddress,
     #[error("the wallet does not give Unified Addresses of this network")]
     Address,
     #[error("the payee is not an account of the payout chain: {0}")]
@@ -133,6 +136,9 @@ pub(crate) fn register_in<S: Settlement>(
     if !params.merchant_daily_cap_fits(new.daily_value_cap_zat) {
         return Err(MerchantError::DailyValueCap);
     }
+    if new.diversifier_index == CHECK_POSITION {
+        return Err(MerchantError::CheckAddress);
+    }
     let key = wallet
         .viewing_key(new.account)?
         .ok_or(MerchantError::NoAccount)?;
@@ -185,6 +191,15 @@ pub fn with_the_payee_of(db: &Db, merchant: &Merchant) -> Result<Vec<String>, Db
     let sql = "SELECT key_id FROM merchant WHERE payee = ?1 AND id <> ?2 ORDER BY id";
     let mut statement = db.conn().prepare(sql)?;
     let rows = statement.query_map((&merchant.payee, merchant.id.0), |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Every merchant, the oldest first.
+pub(crate) fn all(db: &Db) -> Result<Vec<Merchant>, DbError> {
+    let sql = "SELECT id, key_id, account, diversifier_index, address, receiver, payee, open_cap, \
+        daily_count_cap, daily_value_cap_zat, created_at_ms FROM merchant ORDER BY id";
+    let mut statement = db.conn().prepare(sql)?;
+    let rows = statement.query_map([], read)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 

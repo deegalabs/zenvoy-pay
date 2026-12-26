@@ -63,7 +63,7 @@ fn new_merchant(n: u32) -> NewMerchant {
     NewMerchant {
         key_id: format!("shop-{n}"),
         account: n,
-        diversifier_index: 0,
+        diversifier_index: world::FIRST,
         payee: PAYEE.to_owned(),
         open_cap: 10,
         daily_count_cap: 100,
@@ -485,7 +485,10 @@ fn a_merchant_is_registered_once_and_read_back() {
     let stored = merchant::by_id(&shop.db, shop.merchant).unwrap().unwrap();
     let asked = new_merchant(1);
     assert_eq!(stored.key_id, asked.key_id);
-    assert_eq!((stored.account, stored.diversifier_index), (1, 0));
+    assert_eq!(
+        (stored.account, stored.diversifier_index),
+        (1, world::FIRST)
+    );
     assert_eq!(stored.address, world::address(1, 0));
     assert_eq!(stored.receiver, world::receiver(1, 0));
     assert_eq!(stored.payee, PAYEE);
@@ -513,7 +516,7 @@ fn a_merchant_is_registered_once_and_read_back() {
     // The same account at another index is another address.
     let mut sibling = second.clone();
     sibling.account = 1;
-    sibling.diversifier_index = 1;
+    sibling.diversifier_index = world::FIRST + 1;
     assert!(register(&shop.db, &sibling).is_ok());
 
     // The longest key id.
@@ -546,6 +549,11 @@ fn a_merchant_with_a_wrong_field_is_refused() {
             Err(MerchantError::KeyId)
         ));
     }
+    // The check address of an account is no shop's.
+    let mut wrong = new_merchant(2);
+    wrong.diversifier_index = 0;
+    let refused = register(&shop.db, &wrong);
+    assert!(matches!(refused, Err(MerchantError::CheckAddress)));
     // A wallet without the account, and one of another network than the service.
     let (new, now_ms) = (new_merchant(2), AT.now_ms);
     let empty = Said::default();

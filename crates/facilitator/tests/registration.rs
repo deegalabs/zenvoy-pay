@@ -276,7 +276,7 @@ fn the_same_shop_twice_changes_nothing() {
 #[test]
 fn a_generator_that_does_not_work_gives_no_shop() {
     let host = host();
-    // The check position; then a position, with a key that is refused.
+    // Both give a key that is refused.
     for bytes in [[0; 4], [0x11; 4]] {
         let refused = host.register_with(&mut Fixed(bytes), &new("shop-1"));
         assert!(matches!(refused, Err(RegistrationError::Generator)));
@@ -314,7 +314,10 @@ fn an_address_that_no_shop_can_have_had_is_refused() {
     let host = host();
     let text = |seed, position| key(seed).address(position).unwrap().text;
     let check = host.register(&at("shop-1", &text(HOSTED, 0)));
-    assert!(matches!(check, Err(RegistrationError::CheckAddress)));
+    assert!(matches!(
+        check,
+        Err(RegistrationError::Merchant(MerchantError::CheckAddress))
+    ));
     let others = [
         text(EVIDENCE, 7),
         text(9, 7),

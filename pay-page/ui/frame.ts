@@ -4,7 +4,7 @@ import { div, el, icon } from "./elements.ts";
 
 export const orderReminder = "Pay only if you started this order.";
 
-function summary(invoice: Invoice, merchant: string, paying: boolean) {
+export function summary(invoice: Invoice, merchant: string, paying: boolean) {
   const amount = amountZec(paying ? due(invoice) : invoice.amountZatoshis);
   const caption = paying ? invoice.state === "UNDERPAID" ? "Remaining balance" : "You pay"
     : "Order total";
