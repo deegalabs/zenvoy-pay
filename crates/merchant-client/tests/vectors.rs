@@ -3,7 +3,7 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used)]
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use merchant_client::digest::{self, Body, Request};
 use merchant_client::mac::{self, Call, Key};
 use merchant_client::Error;
