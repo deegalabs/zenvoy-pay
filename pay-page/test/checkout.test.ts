@@ -2528,6 +2528,16 @@ test("Unknown outcome limits new invoice advice to payers who have never sent an
   assert.doesNotMatch(view.textContent, /another browser/);
 });
 
+for (const state of ["OFFLINE", "EMPTY"]) {
+  test("a stored marker offers no new invoice when the first read is " + state, async () => {
+    local.set(marker(), String(Date.now()));
+    const { view } = await mount("state=" + state);
+    assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+    assert.doesNotMatch(view.textContent, /new invoice/i);
+    noRequest(view);
+  });
+}
+
 test("Unknown outcome drops new invoice advice when a partial payment arrives and keeps it off after reload", async () => {
   const source = new FakeInvoiceSource();
   const { view } = await mount("wallet=unknown", source);
@@ -2546,6 +2556,52 @@ test("Unknown outcome drops new invoice advice when a partial payment arrives an
     assert.doesNotMatch(screen.textContent, /new invoice/i);
   }
 });
+
+for (const storage of ["working", "unavailable"]) {
+  async function unknownOutcome(t: TestContext) {
+    if (storage === "working") local.set(marker("shop"), String(Date.now()));
+    else t.mock.method(globals.window.localStorage, "getItem", () => { throw Error(); });
+    let body: object = answer();
+    t.mock.method(globalThis, "fetch", async () => Response.json(body));
+    const view = hosted();
+    await setImmediate();
+    assert.match(view.textContent, storage === "working" ? /new invoice/i : /another browser/i);
+    async function check(next: object) {
+      body = next;
+      view.clickButton("Check status");
+      await setImmediate();
+    }
+    return { view, check };
+  }
+
+  for (const state of ["SEEN", "CONFIRMED", "UNDER_REVIEW"] as const) {
+    test(`Unknown outcome removes advice on malformed ${state} with storage ${storage}`, async t => {
+      const { view, check } = await unknownOutcome(t);
+      await check({ ...answer(state), server_time_ms: -1 });
+      assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+      assert.doesNotMatch(view.textContent, /new invoice|another browser/i);
+      noRequest(view);
+    });
+  }
+
+  for (const [reason, warning] of [
+    ["changed", /This invoice changed/],
+    ["regressed", /Payment status moved backwards/],
+  ] as const) {
+    test(`Unknown outcome gives no advice after a ${reason} answer with storage ${storage}`, async t => {
+      const { view, check } = await unknownOutcome(t);
+      if (reason === "regressed") {
+        // Remember expiry without a valid final record ending the polls.
+        await check({ ...answer("EXPIRED"), server_time_ms: -1 });
+        await check(answer());
+      } else await check({ ...answer(), payout_amount: "1" });
+      assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+      assert.match(view.textContent, warning);
+      assert.doesNotMatch(view.textContent, /new invoice|another browser/i);
+      noRequest(view);
+    });
+  }
+}
 
 test("Unknown outcome offers only Check status and never restores a pay action", async () => {
   local.set(marker(), String(Date.now()));
@@ -2699,6 +2755,39 @@ test("Unknown outcome suggests another browser only for an unpaid invoice when p
     assert.doesNotMatch(view.textContent, /new invoice/i);
     noRequest(view);
   }
+});
+
+for (const state of ["UNDERPAID", "EXPIRED"] as const) {
+  for (const when of ["first read", "poll"]) {
+    test(`unavailable storage offers no other browser or payment for ${state} on ${when}`, async t => {
+      t.mock.method(globals.window.localStorage, "getItem", () => { throw Error(); });
+      const source = new FakeInvoiceSource(when === "first read" ? state : "CREATED");
+      const { view, encoded } = await mount("", source);
+      if (when === "poll") {
+        assert.match(view.textContent, /another browser/i);
+        source.state = state;
+        poll();
+        await setImmediate();
+      }
+      assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+      assert.doesNotMatch(view.textContent, /another browser/i);
+      assert.deepEqual(encoded, []);
+      noRequest(view);
+    });
+  }
+}
+
+test("unavailable storage drops other-browser advice at the payment deadline between polls", async t => {
+  fakeTimers(t);
+  t.mock.method(globals.window.localStorage, "getItem", () => { throw Error(); });
+  const source = new FakeInvoiceSource();
+  source.expiresAt = Date.now() + 1000;
+  const { view } = await mount("", source);
+  assert.match(view.textContent, /another browser/i);
+  t.mock.timers.tick(1000);
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.doesNotMatch(view.textContent, /another browser/i);
+  noRequest(view);
 });
 
 test("missing hashing or storage keeps payment blocked", async t => {
