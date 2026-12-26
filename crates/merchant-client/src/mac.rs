@@ -2,9 +2,11 @@
 
 use std::fmt;
 
+use hmac::block_api::HmacCore;
+use hmac::digest::block_api::{Buffer, CoreProxy};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{line, Error};
 
@@ -112,6 +114,16 @@ fn request_id(id: &str) -> Result<&str, Error> {
         Err(Error::RequestId)
     }
 }
+
+/// The state of the hash and of the MAC is cleared on drop only with the feature `zeroize` of the hash
+/// libraries. Without it this does not compile. `Hmac` itself does not say that it is cleared, so what it
+/// holds is asked: the state of two hashes, and the bytes that do not fill a block yet.
+const _: () = {
+    const fn cleared_on_drop<T: ZeroizeOnDrop>() {}
+    cleared_on_drop::<Sha256>();
+    cleared_on_drop::<<Sha256 as CoreProxy>::Core>();
+    cleared_on_drop::<Buffer<HmacCore<Sha256>>>();
+};
 
 fn over(key: &Key, bytes: &[u8]) -> Result<Hmac<Sha256>, Error> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key.bytes()).map_err(|_| Error::KeyText)?;
