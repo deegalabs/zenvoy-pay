@@ -664,6 +664,10 @@ fn the_command_prints_no_key_and_no_url_wherever_they_are_given() {
             let text = [out.stdout, out.stderr].concat();
             let text = String::from_utf8(text).unwrap();
             assert!(!text.contains("uviewtest"), "{before:?}: {text}");
+            // With its options in place, only the word is wrong, and the command says so.
+            if before.len() > 2 {
+                assert!(text.contains("takes no other argument"), "{text}");
+            }
         }
     }
     let text = refused(&args(&good));
