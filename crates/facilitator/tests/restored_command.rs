@@ -123,6 +123,23 @@ fn a_data_directory_that_is_in_use_is_refused_and_nothing_is_marked() {
     assert_eq!(refused(dir.path()), 0);
 }
 
+/// Taken for any state of this program, it would tell the operator something the file does not say.
+#[test]
+fn a_state_that_the_program_does_not_know_stops_the_command_and_nothing_is_marked() {
+    let dir = closed();
+    let raw = Connection::open(dir.path().join(FILE)).unwrap();
+    raw.execute_batch(
+        "DROP TRIGGER invoice_state_moves_forward; \
+        UPDATE invoice SET state = 'ELSEWHERE' WHERE id = 3",
+    )
+    .unwrap();
+    drop(raw);
+    let why = "facilitator: no invoice was refused: \
+        the database holds a state this program did not write\n";
+    assert_eq!(restored(dir.path()), (false, why.to_owned()));
+    assert_eq!(refused(dir.path()), 0);
+}
+
 #[test]
 fn the_cause_of_a_failure_is_printed_once() {
     let missing = closed();

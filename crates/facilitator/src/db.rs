@@ -1114,6 +1114,44 @@ mod tests {
     }
 
     #[test]
+    fn the_time_of_a_refusal_is_not_below_zero() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        db.conn().execute(INVOICE, [1]).unwrap();
+        let set = |time: i64| {
+            let sql = "UPDATE invoice SET refused_at_ms = ?1 WHERE id = 1";
+            db.conn().execute(sql, [time])
+        };
+        let error = set(-1).unwrap_err().to_string();
+        assert!(error.contains("CHECK constraint failed"), "{error}");
+        assert_eq!(set(0), Ok(1));
+    }
+
+    /// The library is told to give rows in the other order where a statement asks for none.
+    #[test]
+    fn the_restore_rule_writes_the_time_it_is_given_and_lists_by_row() {
+        let (_tmp, dir) = dir();
+        let mut db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        for id in [2, 3, 1] {
+            db.conn().execute(INVOICE, [id]).unwrap();
+        }
+        db.conn()
+            .pragma_update(None, "reverse_unordered_selects", true)
+            .unwrap();
+        let restored = db.write(|tx| refuse_unserved(tx, 1_234)).unwrap();
+        let listed: Vec<_> = restored.refused.iter().map(|refused| refused.row).collect();
+        assert_eq!(listed, [1, 2, 3]);
+        let at_that_time = "SELECT count(*) FROM invoice WHERE refused_at_ms = 1234";
+        let marked: i64 = db
+            .conn()
+            .query_row(at_that_time, [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(marked, 3);
+    }
+
+    #[test]
     fn no_statement_marks_a_refused_invoice_as_served() {
         let (_tmp, dir) = dir();
         let db = Db::open(&dir).unwrap();
