@@ -123,6 +123,29 @@ fn a_data_directory_that_is_in_use_is_refused_and_nothing_is_marked() {
     assert_eq!(refused(dir.path()), 0);
 }
 
+#[test]
+fn the_cause_of_a_failure_is_printed_once() {
+    let missing = closed();
+    std::fs::remove_dir_all(missing.path()).unwrap();
+    let why = "facilitator: no invoice was refused: \
+        cannot read the data directory: No such file or directory (os error 2)\n";
+    assert_eq!(restored(missing.path()), (false, why.to_owned()));
+
+    for (mode, cause) in [
+        (0o000, "Permission denied"),
+        (0o400, "attempt to write a readonly database"),
+    ] {
+        let dir = closed();
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(dir.path().join(FILE), mode).unwrap();
+        let (is_done, said) = restored(dir.path());
+        assert!(!is_done);
+        assert!(said.starts_with("facilitator: no invoice was refused: "));
+        assert_eq!(said.matches(cause).count(), 1, "{said}");
+        assert_eq!(said.lines().count(), 1, "{said}");
+    }
+}
+
 /// The names and the bytes of the files in a directory.
 fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let entries = std::fs::read_dir(dir).unwrap().map(|entry| {

@@ -81,7 +81,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Restored { data_dir } => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now_ms = i64::try_from(now.context("clock")?.as_millis()).context("clock")?;
-            let restored = restore::run(&data_dir, now_ms).context("no invoice was refused")?;
+            // The text of this error ends with that of its cause, so the cause is not added again.
+            let restored = restore::run(&data_dir, now_ms)
+                .map_err(|e| anyhow::anyhow!("no invoice was refused: {e}"))?;
             print_list(&restored, &mut io::stdout().lock()).context(
                 "the invoices are refused, but the list was not printed to its end: run the \
                 command again before the service starts, and it prints the whole list",
