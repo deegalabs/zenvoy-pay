@@ -7,6 +7,7 @@ import { HttpInvoiceSource, invoiceMemo, states, type InvoiceSource, type Invoic
 import { answer, serveShop } from "./shop.ts";
 import { demoOptions } from "../hosted/demo.ts";
 import { FakeInvoiceSource, sampleAddress, sampleNonce } from "../hosted/fake-source.ts";
+import { canSuggestNewInvoice } from "../ui/recovery.ts";
 import { noirWallet } from "../wallets/noir.ts";
 import { paymentUri, zip321Wallet } from "../wallets/zip321.ts";
 
@@ -2049,6 +2050,18 @@ test("a late answer of a previous start is ignored", async () => {
   }
 });
 
+test("returning to a tab without a countdown leaves wallet help open", async t => {
+  fakeTimers(t);
+  const { view } = await mount("state=SEEN");
+  view.clickButton("Wallet help");
+  const dialog = view.querySelector("dialog");
+  setHidden(true);
+  setHidden(false);
+  await setImmediate();
+  assert.equal(dialog.open, true);
+  assert.equal(globals.document.activeElement, dialog.querySelector("h2"));
+});
+
 test("the deadline does not redraw an invoice that no longer asks for payment", async t => {
   const { view, options } = await mount("state=SEEN");
   const { expiresAt } = (await options.source.get(sampleNonce))!;
@@ -2538,6 +2551,28 @@ for (const state of ["OFFLINE", "EMPTY"]) {
   });
 }
 
+test("a stored marker offers a new invoice for a valid EXPIRED answer", async () => {
+  local.set(marker(), String(Date.now()));
+  const { view } = await mount("state=EXPIRED");
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.match(view.textContent, /ask the shop for a new invoice/);
+  noRequest(view);
+});
+
+test("expiry alone cannot justify new invoice advice without a validated quote", () => {
+  assert.equal(canSuggestNewInvoice(undefined, "EXPIRED"), false);
+});
+
+test("a stored marker offers no new invoice for a malformed first EXPIRED answer", async t => {
+  local.set(marker("shop"), String(Date.now()));
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ...answer("EXPIRED"), server_time_ms: -1 }));
+  const view = hosted();
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.doesNotMatch(view.textContent, /new invoice|another browser/i);
+  noRequest(view);
+});
+
 test("Unknown outcome drops new invoice advice when a partial payment arrives and keeps it off after reload", async () => {
   const source = new FakeInvoiceSource();
   const { view } = await mount("wallet=unknown", source);
@@ -2757,6 +2792,35 @@ test("Unknown outcome suggests another browser only for an unpaid invoice when p
   }
 });
 
+test("unavailable storage offers another browser while the first read is offline", async t => {
+  t.mock.method(globals.window.localStorage, "getItem", () => { throw Error(); });
+  const { view } = await mount("state=OFFLINE");
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.match(view.textContent, /another browser/i);
+  assert.doesNotMatch(view.textContent, /new invoice/i);
+  noRequest(view);
+});
+
+test("unavailable storage offers neither recovery option for an already closed CREATED invoice", async t => {
+  t.mock.method(globals.window.localStorage, "getItem", () => { throw Error(); });
+  const { view } = await mount("state=CLOSED");
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.doesNotMatch(view.textContent, /new invoice|another browser/i);
+  noRequest(view);
+});
+
+for (const state of ["SEEN", "CONFIRMED", "UNDER_REVIEW", "EXPIRED"] as const) {
+  test(`unavailable storage drops browser advice on a malformed first ${state} answer`, async t => {
+    t.mock.method(globals.window.localStorage, "getItem", () => { throw Error(); });
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...answer(state), server_time_ms: -1 }));
+    const view = hosted();
+    await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+    assert.doesNotMatch(view.textContent, /another browser|new invoice/i);
+    noRequest(view);
+  });
+}
+
 for (const state of ["UNDERPAID", "EXPIRED"] as const) {
   for (const when of ["first read", "poll"]) {
     test(`unavailable storage offers no other browser or payment for ${state} on ${when}`, async t => {
@@ -2770,25 +2834,56 @@ for (const state of ["UNDERPAID", "EXPIRED"] as const) {
         await setImmediate();
       }
       assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
-      assert.doesNotMatch(view.textContent, /another browser/i);
+      assert.doesNotMatch(view.textContent, /another browser|new invoice/i);
       assert.deepEqual(encoded, []);
       noRequest(view);
     });
   }
 }
 
-test("unavailable storage drops other-browser advice at the payment deadline between polls", async t => {
-  fakeTimers(t);
-  t.mock.method(globals.window.localStorage, "getItem", () => { throw Error(); });
-  const source = new FakeInvoiceSource();
-  source.expiresAt = Date.now() + 1000;
-  const { view } = await mount("", source);
-  assert.match(view.textContent, /another browser/i);
-  t.mock.timers.tick(1000);
-  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
-  assert.doesNotMatch(view.textContent, /another browser/i);
-  noRequest(view);
-});
+for (const when of [
+  "at the deadline", "on tab return", "on Check status after sleep", "on Check status after a partial payment",
+]) {
+  test(`unavailable storage drops browser advice in place ${when}`, async t => {
+    const pending = fakeTimers(t);
+    t.mock.method(globals.window.localStorage, "getItem", () => { throw Error(); });
+    const source = new FakeInvoiceSource();
+    source.expiresAt = Date.now() + 1000;
+    const { view } = await mount("", source);
+    assert.match(view.textContent, /another browser/i);
+    const heading = view.querySelector("h1");
+    const check = view.querySelector("button");
+    check.focus();
+    const live = view.querySelector(".announcements");
+    const announcements = t.mock.setter(live, "textContent");
+
+    if (when === "at the deadline") t.mock.timers.tick(1000);
+    else if (when === "on tab return") {
+      setHidden(true);
+      t.mock.timers.setTime(source.expiresAt);
+      t.mock.method(source, "get", () => new Promise(() => {}));
+      setHidden(false);
+    } else {
+      if (when === "on Check status after sleep") t.mock.timers.setTime(source.expiresAt);
+      else source.state = "UNDERPAID";
+      view.clickButton("Check status");
+    }
+    await setImmediate();
+
+    assert.doesNotMatch(view.textContent, /another browser|new invoice/i);
+    assert.equal(globals.document.activeElement, check);
+    assert.equal(view.querySelector("button"), check);
+    assert.equal(view.querySelector("h1"), heading);
+    assert.equal(heading.textContent, "Unknown outcome");
+    const messages = announcements.mock.calls.map(call => call.arguments[0]);
+    if (when.startsWith("on Check status")) {
+      assert.match(view.querySelector(".feedback").textContent, /Checked at .* UTC\. No change\./);
+      assert.deepEqual(messages, [view.querySelector(".feedback").textContent]);
+    } else assert.deepEqual(messages, []);
+    assert.equal(pending.size, 1, "only the next poll or the in-flight read timeout remains");
+    noRequest(view);
+  });
+}
 
 test("missing hashing or storage keeps payment blocked", async t => {
   fakeTimers(t);

@@ -1,8 +1,14 @@
+import type { Invoice, State } from "../core/invoice-source.ts";
 import type { WalletError } from "../wallets/types.ts";
 import { button, contact, div, el, p } from "./elements.ts";
 import { skeleton } from "./frame.ts";
 
 export type Issue = WalletError["reason"] | "REGRESSED" | "CHANGED" | "LOADING" | "EMPTY" | "INVALID_MEMO" | "INVALID" | "OFFLINE" | "PENDING" | "OPENED";
+
+// A malformed answer can establish expiry without establishing the invoice terms.
+export function canSuggestNewInvoice(quote: Invoice | undefined, progress: State | undefined) {
+  return !!quote && (progress === "CREATED" || progress === "EXPIRED");
+}
 
 function recoveryCopy(wallet: string) {
   return {
@@ -42,7 +48,7 @@ export function recovery(issue: Issue, wallet: string, check: () => void, resume
   const card = div("stack", el("h1", "", title), p(body));
   if (issue === "UNKNOWN") {
     if (advice === "browser") {
-      card.append(p("This browser cannot save the payment state, so open the shop's link in another browser only if you have never sent anything for this invoice."));
+      card.append(p("This browser cannot save the payment state, so open the shop's link in another browser only if you have never sent anything for this invoice.", "other-browser"));
     } else if (advice === "invoice") {
       card.append(p("If you have never sent anything for this invoice, ask the shop for a new invoice and do not pay this one again.", "new-invoice"));
     }
