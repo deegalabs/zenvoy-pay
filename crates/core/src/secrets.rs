@@ -3,9 +3,11 @@
 //!
 //! Secret files are text. The code that uses one decodes it and checks its exact length.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -92,6 +94,20 @@ impl Folder {
         let uid = rustix::process::geteuid().as_raw();
         let (_, held) = open_private(path, uid)?;
         Ok(Self { held, uid })
+    }
+
+    /// The name of everything in this directory, in no order.
+    pub fn names(&self) -> Result<Vec<OsString>, SecretError> {
+        let mut names = Vec::new();
+        // Read through the open directory, so it is the one that was checked.
+        for entry in rustix::fs::Dir::read_from(&self.held).map_err(io::Error::from)? {
+            let entry = entry.map_err(io::Error::from)?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(OsStr::from_bytes(name).to_owned());
+            }
+        }
+        Ok(names)
     }
 
     /// [`load`] for the file `name` of this directory. `name` is one file name, not a path.
@@ -191,6 +207,23 @@ mod tests {
         fs::write(&path, content).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn a_folder_names_everything_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(Folder::open(dir.path())
+            .unwrap()
+            .names()
+            .unwrap()
+            .is_empty());
+        fs::write(dir.path().join(".hidden"), b"a").unwrap();
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        std::os::unix::fs::symlink("absent", dir.path().join("link")).unwrap();
+        let mut names = Folder::open(dir.path()).unwrap().names().unwrap();
+        names.sort();
+        assert_eq!(names, [".hidden", "folder", "link"]);
     }
 
     #[test]
