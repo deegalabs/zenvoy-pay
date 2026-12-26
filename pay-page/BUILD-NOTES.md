@@ -1,5 +1,35 @@
 # Pay page build and audit fixes
 
+## Fourth run on the invoice page
+
+All 22 new tests failed an assertion when I removed or changed the rule they check. I restored each file after each change and ran the tests again. All passed.
+
+| Test | Change that made it fail |
+| --- | --- |
+| Hosted path and query (2) | Removed each guard separately. A valid fragment started checkout on the wrong path or with a query. |
+| Build flag | Forced development mode in the build and then separately in the entry. Production accepted `http://localhost`. |
+| Fragment change | Dropped the reload from the `hashchange` handler. |
+| Valid hosted link | Left the shop, shop ID or nonce out of the call to `start`, one at a time. |
+| Fractional times (2) | Skipped the raw number check for each time in turn. JSON rounded the fraction away and the read succeeded. |
+| Restart | Kept the failure count on `start()`. The next retry missed the first retry time. |
+| Empty answer | Kept the longer wait after `none`. |
+| Removed checkout | Dropped the connection check. A queued poll made another read. |
+| Recovery | Stopped passing the registered support email to the recovery screen. |
+| Target bytes (3) | Allowed a space, bytes above visible ASCII or a backslash, one at a time. |
+| Testnet timeout | Changed the page limit to 301. The test read 300 from `TESTNET.invoice.max_timeout_secs` in Rust. |
+| Review reasons | Removed `underpaid` from the type, then tried an extra reason. Both differed from the shared table. |
+| Shop origin | Allowed a bracketed host again. The registry accepted `https://[::1]`. |
+| Repeated ID, origin, address and name (4) | Skipped each duplicate check in turn. Comparing names with case also failed the name test. |
+| Outer spaces | Dropped the existing trim check. A repeated name with a trailing space passed. |
+
+The shop list uses pairs so repeated IDs reach validation. The hosted tests add a shop in memory and run the built script with a small stand-in for the browser. The shipped list stays empty. The policy test still checks repeated origins using a map. Removing origin deduplication failed that test. The link tests keep percent escapes intact. Allowing raw spaces or non-ASCII also failed the checkout test for bad links.
+
+### Local checks
+
+Node 24.21.0 and npm 11.19.0 passed `npm test` (10 files including the shop helper), `npm run check`, `npm run build` and `npm run test:qr` (1 file). Counting tests in one process gave 251 passes with no failures or skips, including 4 QR tests. Production grew from 82,790 to 83,114 bytes (+324). The demo grew from 79,448 to 79,490 bytes (+42).
+
+The sandbox denied a loopback port, so the local HTTP test used its stream pair. I did not test a live shop, a browser deployment or a payment with a real wallet.
+
 ## Checks before asking for payment
 
 The baseline was `b78556f`. The [page rules](spec/v1.md#reading-and-paying) cover the final read, shared marker and countdown. The review read still cancels when the page hides. After the wallet reports its network, a new read replaces any unfinished poll. A failed final read leaves a notice visible on return. If the invoice has closed by then, payment stays closed.

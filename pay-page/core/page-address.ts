@@ -14,11 +14,10 @@ export function pageAddress(hash: string, shops: Registry) {
   if (version !== "#1" || !merchant || !validNonce(nonce) ||
       encoded.length > maxEncoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
   try {
-    const raw = atob(encoded.replaceAll("-", "+").replaceAll("_", "/"));
-    const bytes = Uint8Array.from(raw, c => c.charCodeAt(0));
+    const target = atob(encoded.replaceAll("-", "+").replaceAll("_", "/"));
+    const bytes = Uint8Array.from(target, c => c.charCodeAt(0));
     if (base64url(bytes) !== encoded) return null;
-    const target = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    if (!target.startsWith("/") || target.startsWith("//") || /[\p{Cc}\\#]/u.test(target)) return null;
+    if (!target.startsWith("/") || target.startsWith("//") || /[^\x21-\x7e]|[#\\]/.test(target)) return null;
     return { merchant, merchantId: id, nonce, target };
   } catch {
     return null;

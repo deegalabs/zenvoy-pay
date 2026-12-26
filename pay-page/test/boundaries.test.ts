@@ -4,11 +4,26 @@ import { fileURLToPath } from "node:url";
 import { join, resolve, sep } from "node:path";
 import { test } from "node:test";
 import ts from "typescript";
+import table from "../../spec/vectors/states.json" with { type: "json" };
 import { bundles, buildPage } from "../build.mjs";
 import { registry } from "../core/registry.ts";
 import { sampleAddress } from "../hosted/fake-source.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+
+test("ReviewReason has exactly the reasons in the shared table", () => {
+  const path = join(root, "core/invoice.ts");
+  const program = ts.createProgram([path], { noLib: true, noResolve: true });
+  const alias = program.getSourceFile(path)!.statements.find(node =>
+    ts.isTypeAliasDeclaration(node) && node.name.text === "ReviewReason");
+  assert.ok(alias);
+  const reasons = program.getTypeChecker().getTypeAtLocation(alias);
+  assert.ok(reasons.isUnion());
+  assert.deepEqual(reasons.types.map(type => {
+    assert.ok(type.isStringLiteral());
+    return type.value;
+  }).sort(), [...table.review_reasons].sort());
+});
 
 test("runtime budget and exact pins", () => {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -128,9 +143,10 @@ test("Vercel covers every hosted path with the page policy and framing protectio
   const fixed = "script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'";
   assert.equal(headers["Content-Security-Policy"], fixed + "; frame-ancestors 'none'");
   const shop = { origin: "https://shop.example", name: "Shop", address: sampleAddress };
-  const injected = registry({ one: shop, two: { ...shop, origin: "https://other.example" }, three: shop });
+  // Exercise policy deduplication even though the registry now rejects duplicate origins.
+  const injected = new Map([["one", shop], ["two", { ...shop, origin: "https://other.example" }], ["three", shop]]);
   for (const name of ["index.html", "production.html", "demo.html"]) {
-    for (const shops of [registry(), injected]) {
+    for (const shops of [registry(), registry({ one: shop }), injected]) {
       const expected = name === "demo.html" ? "'none'" : [...new Set(Array.from(shops.values(), s => s.origin))].join(" ") || "'none'";
       const policy = (await buildPage(name, shops)).match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1];
       assert.equal(policy, "default-src 'none'; connect-src " + expected + "; " + fixed);

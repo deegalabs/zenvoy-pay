@@ -10,11 +10,11 @@ export async function buildPage(name, shops) {
   return html.replace("default-src 'none'", "default-src 'none'; connect-src " + connect);
 }
 
-export function bundles(development = false) {
+export function bundles(development = false, plugins = []) {
   return build({
     entryPoints: ["hosted/main.ts", "hosted/production.ts"], bundle: true, minifyWhitespace: true,
     define: { DEVELOPMENT: String(development) }, format: "esm", target: "es2022",
-    outdir: "dist/assets", write: false, metafile: true,
+    plugins, outdir: "dist/assets", write: false, metafile: true,
   });
 }
 

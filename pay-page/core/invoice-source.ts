@@ -1,5 +1,5 @@
 import {
-  clock, endsPayment, InvalidInvoice, states, validNonce, validateInvoice, type Invoice, type State,
+  clock, endsPayment, InvalidInvoice, invoiceNetwork, states, validNonce, validateInvoice, type Invoice, type State,
 } from "./invoice.ts";
 import type { Merchant } from "./registry.ts";
 export * from "./invoice.ts";
@@ -14,6 +14,8 @@ export class InvalidAnswer extends InvalidInvoice {
   mismatch = false;
 }
 
+// TESTNET.invoice.max_timeout_secs in crates/core/src/params.rs
+export const maxTimeoutSeconds = 300;
 export const readTimeoutMs = 10_000;
 const maxBytes = 16 * 1024;
 const fields = new Set(["result", "state", "challenge", "closes_at_ms", "server_time_ms",
@@ -78,8 +80,8 @@ function decode(body: Uint8Array, requestedAt: Invoice["requestedAt"], nonce: st
     object(extra, ["memoBinding"]);
     const binding = extra.memoBinding;
     object(binding, ["nonce", "version"]);
-    if (binding.nonce !== nonce || binding.version !== 1 || network !== "zcash:testnet" ||
-        challenge.scheme !== "exact" || challenge.asset !== "ZEC" || challenge.maxTimeoutSeconds !== 300 ||
+    if (binding.nonce !== nonce || binding.version !== 1 || network !== invoiceNetwork ||
+        challenge.scheme !== "exact" || challenge.asset !== "ZEC" || challenge.maxTimeoutSeconds !== maxTimeoutSeconds ||
         payTo !== merchant.address) {
       error.mismatch = true;
       throw error;

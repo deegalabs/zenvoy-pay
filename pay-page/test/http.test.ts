@@ -5,6 +5,7 @@ import { HttpInvoiceSource, InvalidInvoice } from "../core/invoice-source.ts";
 import { pageAddress } from "../core/page-address.ts";
 import { registry } from "../core/registry.ts";
 import { sampleAddress, sampleNonce } from "../hosted/fake-source.ts";
+import example from "../../spec/vectors/x402/accept-spec-example.json" with { type: "json" };
 import { answer } from "./shop.ts";
 
 const shop = { name: "Test Shop", origin: "https://shop.example", address: sampleAddress };
@@ -25,8 +26,26 @@ test("the registry accepts only exact HTTPS origins or development loopback", ()
   assert.throws(() => registry({ shop: { ...shop, address: "u1mainnet" } }));
 });
 
+test("the registry refuses a bracketed IP even over HTTPS", () => {
+  assert.throws(() => registry({ shop: { ...shop, origin: "https://[::1]" } }));
+});
+
+const other = { name: "Other Shop", origin: "https://other.example", address: example.body.accepts[0].payTo };
+for (const [field, id, entry] of [
+  ["id", "shop", other],
+  ["origin", "other", { ...other, origin: shop.origin }],
+  ["address", "other", { ...other, address: shop.address }],
+  ["name", "other", { ...other, name: shop.name.toUpperCase() }],
+  ["name with outer spaces", "other", { ...other, name: "test shop " }],
+] as const) {
+  test("the registry refuses a repeated " + field, () => {
+    assert.equal(registry([["shop", shop], ["other", other]]).size, 2);
+    assert.throws(() => registry([["shop", shop], [id, entry]]));
+  });
+}
+
 test("page address keeps the path and query byte for byte and checks nonce boundaries", () => {
-  const target = "/a/../café?a=1&b=%2f&a=2";
+  const target = "/a/../caf%C3%A9?a=1&b=%2f&a=2";
   const url = (nonce: string) => "#1.shop." + nonce + "." + Buffer.from(target).toString("base64url");
   for (const size of [1, 22, 64]) {
     const nonce = "_".repeat(size);
@@ -34,6 +53,13 @@ test("page address keeps the path and query byte for byte and checks nonce bound
   }
   for (const nonce of ["", "-".repeat(65), "x!"]) assert.equal(pageAddress(url(nonce), shops), null);
 });
+
+for (const [kind, target] of [["space", "/a b"], ["non-ASCII", "/café"], ["backslash", "/a\\b"]]) {
+  test("page address refuses " + kind + " in the target", () => {
+    const hash = "#1.shop.N." + Buffer.from(target).toString("base64url");
+    assert.equal(pageAddress(hash, shops), null);
+  });
+}
 
 test("the sole request is a credential-free POST of the nonce to the registered origin", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ result: "none", future: 1 }));
@@ -89,6 +115,16 @@ for (const [name, response, failed = false] of [
     t.mock.method(globalThis, "fetch", response);
     await assert.rejects(source.get(sampleNonce), error =>
       error instanceof Error && (error instanceof InvalidInvoice) === !failed && !String(error).includes(sampleNonce));
+  });
+}
+
+for (const field of ["closes_at_ms", "server_time_ms"] as const) {
+  test("the source refuses a fraction in " + field + " even if JSON rounds it away", async t => {
+    const base = answer();
+    const text = JSON.stringify(base).replace(String(base[field]), base[field] + ".00001");
+    assert.deepEqual(JSON.parse(text), base);
+    t.mock.method(globalThis, "fetch", async () => new Response(text, { headers: json }));
+    await assert.rejects(source.get(sampleNonce), InvalidInvoice);
   });
 }
 

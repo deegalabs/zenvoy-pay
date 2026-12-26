@@ -293,6 +293,26 @@ test("failed reads double the last state's delay up to thirty seconds and a good
   await nextRead(t, () => get.mock.callCount(), 10_000);
 });
 
+test("start resets the failure count on the same checkout", async t => {
+  fakeTimers(t);
+  const get = mock.fn(async () => { throw new Error("offline"); });
+  const { view, options } = await mount("", { get });
+  (view as unknown as ZenvoyCheckout).start(options);
+  await setImmediate();
+  assert.equal(get.mock.callCount(), 2);
+  await nextRead(t, () => get.mock.callCount(), 6000);
+});
+
+test("a none answer resets the retry wait", async t => {
+  fakeTimers(t);
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ result: "none" }));
+  fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
+  hosted();
+  await setImmediate();
+  await nextRead(t, () => fetch.mock.callCount(), 6000);
+  await nextRead(t, () => fetch.mock.callCount(), 3000);
+});
+
 test("Check status shares a slow read and starts just one wait when it finishes", async t => {
   const pending = fakeTimers(t);
   const source = new FakeInvoiceSource("SEEN");
@@ -375,6 +395,17 @@ test("hiding during the last check cancels the read and cannot authorize the wal
   assert.equal(view.querySelector("dialog"), undefined);
   assert.ok(view.querySelector(".qr"));
   await nextRead(t, () => get.mock.callCount(), 3000);
+});
+
+test("a queued poll cannot read after the checkout is removed", async () => {
+  const get = mock.fn(async () => null);
+  const { view } = await mount("", { get });
+  const queued = poll;
+  view.remove();
+  (view as unknown as ZenvoyCheckout).disconnectedCallback();
+  queued();
+  await setImmediate();
+  assert.equal(get.mock.callCount(), 1);
 });
 
 test("removing checkout aborts the read, stops the clock and removes the visibility listener", async t => {
@@ -2216,6 +2247,16 @@ test("native copy of abbreviated text also respects the full value and cutoff", 
   assert.equal(view.querySelector("h1").textContent, "Payment window closed");
 });
 
+test("the recovery screen shows the registered support contact", async t => {
+  const supportContact = "orders@shop.example";
+  const registered = registry({ shop: { ...shop, supportContact } });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ result: "none" }));
+  const view = startProduction(new ElementStub("main"), linkHash, registered)! as unknown as ElementStub;
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Invoice not found");
+  assert.ok(view.textContent.includes(supportContact));
+});
+
 test("unlisted shops and bad links keep the unavailable screen and ask nobody", async t => {
   const get = t.mock.method(HttpInvoiceSource.prototype, "get", async () => null);
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ result: "none" }));
@@ -2225,7 +2266,7 @@ test("unlisted shops and bad links keep the unavailable screen and ask nobody", 
     "#1.other.N.Lw", "#1.constructor.N.Lw", "#1.__proto__.N.Lw", "#2.shop.N.Lw",
     "#1.shop.N", "#1.shop.N.Lw.extra", "#1..N.Lw", "#1.shop..Lw", base,
     base + "Lw==", base + "Lx", base + "Lw+", base + "Lw%", base + "L_8",
-    ...["//other", "relative", "/a\\b", "/x#y", "/\n", "/\u0000", "/\u007f", "/\u0085", "/" + "x".repeat(8192)]
+    ...["//other", "relative", "/café?b=2&a=1", "/a b", "/a\\b", "/x#y", "/\n", "/\u0000", "/\u007f", "/\u0085", "/" + "x".repeat(8192)]
       .map(target => base + encode(target)),
     ...["x".repeat(65), "x!"].map(nonce => "#1.shop." + nonce + ".Lw"),
   ];
@@ -2239,7 +2280,7 @@ test("unlisted shops and bad links keep the unavailable screen and ask nobody", 
   assert.equal(get.mock.callCount(), 0);
   for (const size of [1, 22, 64]) {
     const nonce = "x".repeat(size);
-    const target = size === 64 ? "/" + "a".repeat(8191) : "/café?b=2&a=1";
+    const target = size === 64 ? "/" + "a".repeat(8191) : "/caf%C3%A9?b=2&a=1";
     const hash = "#1.shop." + nonce + "." + encode(target);
     assert.ok(startProduction(new ElementStub("main"), hash, shops));
     assert.equal(get.mock.calls.at(-1)!.arguments[0], nonce);

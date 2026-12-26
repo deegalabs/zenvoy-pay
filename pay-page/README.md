@@ -27,7 +27,7 @@ The build writes the static site to `dist/`. Only `demo.html` loads `assets/main
 
 ## Connect a shop
 
-Add a public entry to `shops` in [core/registry.ts](core/registry.ts). Use the shop ID as the key and set `origin`, `name`, the pinned testnet `address` and optionally `supportContact`. Rebuild the site. For a local HTTP proxy on `localhost` or `127.0.0.1`, run `npm run build -- --development`. Keep all signing keys at the proxy. Configure the proxy to allow the pay page's origin.
+Add a public entry to `shops` in [core/registry.ts](core/registry.ts). Use a pair `[id, settings]` so the build can catch repeated IDs. Set `origin`, `name`, the pinned testnet `address` and optionally `supportContact` in the settings. Rebuild the site. For a local HTTP proxy on `localhost` or `127.0.0.1`, run `npm run build -- --development`. Keep all signing keys at the proxy. Configure the proxy to allow the pay page's origin.
 
 Open `/#1.<merchant-id>.<nonce>.<base64url(target)>` on the pay page host. The [v1 page rules](spec/v1.md) describe the link. Keep its contents out of paths, queries and logs. Only the nonce goes to the shop, in the POST body. This version validates the return target and leaves navigation to the payer.
 
@@ -35,7 +35,7 @@ Open `/#1.<merchant-id>.<nonce>.<base64url(target)>` on the pay page host. The [
 
 The first valid read pins the terms in memory. A changed quote or a state that cannot follow the previous state stops payment. A partial balance follows each read. When enough has been received the page asks the payer to wait. The countdown starts when the page requests the invoice. It counts time asleep. A later read can shorten the time left but cannot extend it. At zero, the checkout stops asking for payment and keeps reading. The shop alone decides access.
 
-While visible, the page waits 3 seconds between reads while waiting for payment or confirmation, 10 seconds after confirmation and 30 seconds during review or a payout failure. The [polling rules](spec/v1.md#polling) use the shared state table to stop at a final state. Each wait starts when the read ends. A failed read, including a 503 or a proxy HTML page, doubles the wait up to 30 seconds. A valid answer resets it. **Check status** skips the wait. Hiding the page pauses polling and leaves the payment deadline in force. Returning checks the time and reads at once.
+See the [polling rules](spec/v1.md#polling) for read intervals, retries and when checks stop. **Check status** skips the wait. Hiding the page pauses polling and leaves the payment deadline in force. Returning checks the time and reads at once.
 
 The **Payment complete** receipt shows the shop payout. Open **Technical details** for the memo, nonce, `invoiceKey` and viewing key note. A BscScan testnet link appears there only when the shop supplies a valid payout transaction. The page never asks for or shows a Zcash transaction ID.
 

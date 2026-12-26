@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import deadline from "../../spec/vectors/deadline.json" with { type: "json" };
 import keys from "../../spec/vectors/keys.json" with { type: "json" };
 import memo from "../../spec/vectors/memo.json" with { type: "json" };
 import table from "../../spec/vectors/states.json" with { type: "json" };
 import {
-  canPay, InvalidInvoice, invoiceMemo, payoutExplorer, reviewReasons, validateInvoice, type Invoice,
+  canPay, InvalidInvoice, invoiceMemo, maxTimeoutSeconds, payoutExplorer, reviewReasons, validateInvoice, type Invoice,
 } from "../core/invoice-source.ts";
 import { FakeInvoiceSource, sampleNonce } from "../hosted/fake-source.ts";
 
@@ -13,6 +14,14 @@ import { FakeInvoiceSource, sampleNonce } from "../hosted/fake-source.ts";
 async function invoice(state: Invoice["state"]) {
   return (await new FakeInvoiceSource(state).get(sampleNonce))!;
 }
+
+test("the challenge timeout matches the Rust testnet invoice limit", () => {
+  const params = readFileSync(new URL("../../crates/core/src/params.rs", import.meta.url), "utf8");
+  const testnet = params.match(/pub const TESTNET: ChainParams = ChainParams \{([^;]+)\};/);
+  const limit = testnet?.[1].match(/invoice:\s*InvoiceParams\s*\{[^}]*max_timeout_secs:\s*(\d+),/);
+  assert.ok(limit, "missing TESTNET.invoice.max_timeout_secs");
+  assert.equal(maxTimeoutSeconds, Number(limit[1]));
+});
 
 test("the payment window closes as in the shared vectors", async () => {
   const sample = await invoice("CREATED");

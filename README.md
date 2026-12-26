@@ -6,8 +6,8 @@ Zcash testnet and BSC testnet only.
 **Status: foundations, testnet only. Not audited by a third party.** The rules, the pins, the checks and the settlement
 contract are here. The service that takes payments does not run yet: its server and its watcher are libraries that no
 command starts. `facilitator` has only the command `check` and the command `restored`, which is run after a restore of
-the database ([state of each crate](crates/README.md)). The pay page is a demo on fictional invoices; outside the demo it shows
-"Payments unavailable" ([pay page](pay-page/README.md)).
+the database ([state of each crate](crates/README.md)). The [pay page](pay-page/README.md) reads invoices from a registered shop
+on testnet only. No shop is registered yet. No one has tested a payment through the page with a real wallet.
 
 - [`spec/v1.md`](spec/v1.md): the rules, who enforces each one, and the parameters.
 - [`docs/adr/0001-scope.md`](docs/adr/0001-scope.md): scope, rejected options and trade-offs (Proposed).
@@ -19,7 +19,7 @@ the database ([state of each crate](crates/README.md)). The pay page is a demo o
 | `spec/` | specification, the memo-binding rules it builds on, test vectors, contract ABI |
 | `crates/` | Rust workspace ([list](crates/README.md)) |
 | `contracts/` | settlement contract and mock token (Foundry) |
-| `pay-page/` | the pay page, a demo for now (TypeScript) |
+| `pay-page/` | the testnet checkout and a local demo (TypeScript) |
 | `deploy/` | the pinned container image for the hosted testnet demo, which is not written yet |
 | `evidence/` | the main claims with their proofs, and how the contract was funded |
 | `docs/adr/` | decision records |

@@ -11,6 +11,9 @@ export const states = Object.keys(graph) as State[];
 export type ReviewReason = "late" | "dropped" | "underpaid";
 export const reviewReasons = table.review_reasons;
 
+export const paymentNetwork = "testnet";
+export const invoiceNetwork = `zcash:${paymentNetwork}`;
+
 export const clock = () => ({ mono: performance.now(), wall: Date.now() });
 export const openCutoff = () => ({ mono: Infinity, wall: Infinity });
 type Time = ReturnType<typeof clock>;
@@ -61,12 +64,11 @@ export function invoiceMemo(nonce: string): string {
   return `x402:v1:nonce=${nonce}`;
 }
 
-export const paymentNetwork = "testnet";
 const hash = (value: unknown) => typeof value === "string" && /^0x[0-9a-f]{64}$/.test(value);
 const time = (value: number) => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 
 export function validateInvoice(invoice: Invoice, requestedNonce: string): void {
-  if (!validNonce(requestedNonce) || invoice.nonce !== requestedNonce || invoice.network !== "zcash:testnet" ||
+  if (!validNonce(requestedNonce) || invoice.nonce !== requestedNonce || invoice.network !== invoiceNetwork ||
       !states.includes(invoice.state) || !time(invoice.expiresAt) || !time(invoice.serverTimeMs) ||
       !Number.isFinite(invoice.requestedAt?.mono) || !Number.isFinite(invoice.requestedAt.wall) ||
       invoice.expiresAt - invoice.serverTimeMs > 2_147_483_647 ||
@@ -103,7 +105,7 @@ export function remainingMs(invoice: Invoice, now = clock(), cutoff = openCutoff
 }
 
 export function canPay(invoice: Invoice, now = clock()): boolean {
-  return invoice.network === "zcash:testnet" && remainingMs(invoice, now) > 0 &&
+  return invoice.network === invoiceNetwork && remainingMs(invoice, now) > 0 &&
     asksForPayment(invoice.state) && due(invoice) > 0n;
 }
 
