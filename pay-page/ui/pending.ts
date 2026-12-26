@@ -11,6 +11,7 @@ function live(value: string | null) {
 }
 
 export class Pending {
+  unavailable = false;
   #key?: string;
   #written?: string;
 
@@ -24,6 +25,7 @@ export class Pending {
       this.#key = await pendingKey(nonce, merchantId);
       return live(storage.getItem(this.#key));
     } catch {
+      this.unavailable = true;
       return true;
     }
   }
@@ -33,11 +35,16 @@ export class Pending {
   }
 
   claim() {
-    if (!this.#key || live(window.localStorage.getItem(this.#key))) return false;
-    const value = String(Date.now());
-    window.localStorage.setItem(this.#key, value);
-    this.#written = value;
-    return true;
+    try {
+      if (!this.#key || live(window.localStorage.getItem(this.#key))) return false;
+      const value = String(Date.now());
+      window.localStorage.setItem(this.#key, value);
+      this.#written = value;
+      return true;
+    } catch {
+      this.unavailable = true;
+      return false;
+    }
   }
 
   clear() {

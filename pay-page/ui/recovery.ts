@@ -35,11 +35,18 @@ function recoveryCopy(wallet: string) {
   } satisfies Record<Exclude<Issue, "LOADING">, [string, string, "" | "check" | "back"]>;
 }
 
-export function recovery(issue: Issue, wallet: string, check: () => void, resume: () => void, stopped = false, email?: string) {
+export function recovery(issue: Issue, wallet: string, check: () => void, resume: () => void,
+  stopped = false, email?: string, advice: "browser" | "invoice" | "none" = "invoice") {
   if (issue === "LOADING") return div("stack", el("h1", "", "Retrieving your invoice"), skeleton());
   const [title, body, action] = recoveryCopy(wallet)[issue];
   const card = div("stack", el("h1", "", title), p(body));
-  if (issue === "UNKNOWN") card.append(p("If you sent nothing, ask the shop for a new invoice and do not pay this one again."));
+  if (issue === "UNKNOWN") {
+    if (advice === "browser") {
+      card.append(p("This browser cannot save the payment state, so open the shop's link in another browser only if you have never sent anything for this invoice."));
+    } else if (advice === "invoice") {
+      card.append(p("If you have never sent anything for this invoice, ask the shop for a new invoice and do not pay this one again.", "new-invoice"));
+    }
+  }
   if (!stopped && action === "back") card.append(button("Back to invoice", resume));
   if (!stopped && action === "check") card.append(button("Check status", check));
   if (issue === "OPENED" && !stopped) card.append(button("I did not send. Back to invoice", resume, "quiet"));

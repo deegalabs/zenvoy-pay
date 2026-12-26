@@ -113,9 +113,9 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#live.setAttribute("aria-atomic", "true");
     this.replaceChildren(this.#content, this.#live);
     this.#issue = undefined;
-    this.#render();
     const pending = new Pending();
     this.#pending = pending;
+    this.#render();
     this.#ready = pending.load(options.nonce, options.merchantId).then(blocked => {
       if (blocked && this.isConnected && this.#pending === pending) this.#unknown();
     });
@@ -252,6 +252,7 @@ export class ZenvoyCheckout extends HTMLElement {
       issue = "UNKNOWN";
     } else if (uncertain && (!invoice || asksForPayment(invoice.state))) {
       if ((!hadQuote && this.#quote) || (this.#issue === "PENDING" && this.#windowClosed)) this.#render();
+      else if (invoice?.state === "UNDERPAID") this.#content.querySelector(".new-invoice")?.remove();
       return;
     }
     // Keep the quote that was actually rendered, even if a source reuses objects.
@@ -328,7 +329,10 @@ export class ZenvoyCheckout extends HTMLElement {
     if (this.#issue === "PENDING" && this.#windowClosed) this.#issue = "UNKNOWN";
     let view: HTMLElement;
     if (!invoice || this.#issue) {
-      view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume, this.#stopped, this.#options.merchant.supportContact);
+      const advice = this.#pending.unavailable ? "browser"
+        : !this.#quote || this.#progress === "UNDERPAID" ? "none" : "invoice";
+      view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume,
+        this.#stopped, this.#options.merchant.supportContact, advice);
     } else {
       const actions: Actions = {
         walletName, detected, phone: !!this.#phone?.matches, encoder, check: this.#check, notices: this.#options.notices,
