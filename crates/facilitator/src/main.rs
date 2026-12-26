@@ -37,8 +37,11 @@ enum Command {
     /// invoices is served from now on. This cannot be taken back, and there is no preview: check the
     /// path first. Prints how many invoices the database holds; then, for each one that is refused, its
     /// row, the row of its merchant and its state; then how many this run refused and how many are
-    /// refused in all. Run again before the service starts, it prints the same list. Do not run it
-    /// again after that: it would refuse the invoices issued since.
+    /// refused in all. Run again before the service starts, it prints the same list.
+    ///
+    /// Run it after every new restore. If the service started on a restored file before this command
+    /// ran, stop it and run the command: it also refuses the invoices issued since, and that is the
+    /// lesser loss. Otherwise do not run it again once the service has started.
     Restored {
         /// The data directory of the service, mode 0700. The service must be stopped.
         #[arg(long, value_name = "PATH")]

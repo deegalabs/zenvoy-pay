@@ -15,7 +15,10 @@ facilitator restored --data-dir <PATH>
 It is mandatory. Nothing else detects a restore: the service starts on a restored file as on any other. The file does
 not hold what was served after the backup, so without the command such an invoice can be served a second time.
 
-A volume, a virtual machine or a disk snapshot that is rolled back is a restore too.
+A volume, a virtual machine or a disk snapshot that is rolled back is a restore too. Switch off any automatic start of
+the service before you roll one back: otherwise the service can start on the old file before you run the command.
+
+Run the command again after every new restore, also when an earlier one was already dealt with.
 
 The command refuses every invoice that the file holds as not served, and this cannot be taken back. A merchant that
 asks for such an invoice gets the answer for a nonce that nobody has. Do not run it on a database that was not
@@ -34,8 +37,12 @@ invoices refused in all: 2
 
 The numbers of an invoice and of a merchant are those of their rows. The list holds every refused invoice, also those
 of an earlier run. When the list was lost or could not be printed, run the command again before the service starts: it
-prints the whole list. Do not run it again after the service has started, since it would refuse the invoices issued
-since then.
+prints the whole list. Once the service has started after the command, do not run it again until the next restore: it
+would refuse the invoices issued since.
+
+If the service started on a restored file before the command ran, stop it and run the command now. It also refuses the
+invoices issued since that start. That is the lesser loss: without it, an invoice that was already served can be served
+again.
 
 ### The refused invoices
 
