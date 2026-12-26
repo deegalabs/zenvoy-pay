@@ -1,5 +1,8 @@
 //! The folder of viewing keys, made from the seed. The files in it cannot spend; they show every
 //! payment of their account, so they are handled like secrets.
+//!
+//! The seed and the text of a key are cleared from memory after use. The library's own form of the
+//! spending key is not, so this belongs on a machine that nobody else uses.
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -114,12 +117,11 @@ fn derive(seed: &Seed, file: &'static str, account: u32) -> anyhow::Result<Deriv
         .ok()
         .context("this seed gives no key; make another")?;
     let viewing = spending.to_unified_full_viewing_key();
-    let mut text = Zeroizing::new(
-        viewing
-            .encode(&TEST_NETWORK)
-            .ok()
-            .context("the viewing key has no text")?,
-    );
+    let encoded = viewing.encode(&TEST_NETWORK).ok().map(Zeroizing::new);
+    let encoded = encoded.context("the viewing key has no text")?;
+    // With room for the line feed: a text that grows leaves a copy that nothing clears.
+    let mut text = Zeroizing::new(String::with_capacity(encoded.len() + 1));
+    text.push_str(&encoded);
     text.push('\n');
     let check = viewing
         .address(0u32.into(), UnifiedAddressRequest::ORCHARD)

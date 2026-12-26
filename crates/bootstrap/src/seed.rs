@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use anyhow::{bail, Context};
-use pay_core::{folders, secrets};
+use pay_core::{folders, key_folder, secrets};
 use rand::TryRng;
 use zeroize::Zeroizing;
 
@@ -13,9 +13,16 @@ use zeroize::Zeroizing;
 const BYTES: usize = 32;
 
 /// The seed. It has no `Debug`, so no output can show it by accident.
-pub struct Seed(Zeroizing<[u8; BYTES]>);
+///
+/// On the heap: it is cleared when it is dropped, and moving it leaves no copy behind.
+pub struct Seed(Box<Zeroizing<[u8; BYTES]>>);
 
 impl Seed {
+    /// Room for a seed, all zero.
+    fn empty() -> Self {
+        Self(Box::new(Zeroizing::new([0; BYTES])))
+    }
+
     /// The seed itself. It goes to the derivation and nowhere else.
     pub fn expose(&self) -> &[u8; BYTES] {
         &self.0
@@ -27,27 +34,35 @@ impl Seed {
         if text.iter().any(u8::is_ascii_uppercase) {
             return None;
         }
-        let mut seed = Self(Zeroizing::new([0; BYTES]));
+        let mut seed = Self::empty();
         hex::decode_to_slice(text, &mut seed.0[..]).ok()?;
         // What a source that gave nothing would leave.
-        (*seed.0 != [0; BYTES]).then_some(seed)
+        (*seed.expose() != [0; BYTES]).then_some(seed)
     }
 }
 
 /// Makes a new seed from `source` and writes it to a new file at `path`.
 pub fn create(path: &Path, source: &mut impl TryRng) -> anyhow::Result<()> {
-    let mut seed = Seed(Zeroizing::new([0; BYTES]));
+    let mut seed = Seed::empty();
     // Its error says nothing of use, and could come from any source.
     let filled = source.try_fill_bytes(&mut seed.0[..]);
-    if filled.is_err() || *seed.0 == [0; BYTES] {
+    if filled.is_err() || *seed.expose() == [0; BYTES] {
         bail!("the system gave no random bytes; nothing was written");
     }
     let mut text = Zeroizing::new([b'\n'; 2 * BYTES + 1]);
     hex::encode_to_slice(&seed.0[..], &mut text[..2 * BYTES]).context("the seed as text")?;
     // The path as it was checked, so that what is read back and removed is what was made.
     let path = folders::checked(path).context("the seed file")?;
+    // That folder goes to the machine of the service, and the seed would go with it.
+    let beside = path.parent().context("the seed file")?;
+    if key_folder::FILES
+        .iter()
+        .any(|name| beside.join(name).symlink_metadata().is_ok())
+    {
+        bail!("this folder holds viewing keys for the service; give the seed another folder");
+    }
     secrets::create(&path, &text[..]).context("the seed file")?;
-    let same = load(&path).is_ok_and(|read| *read.0 == *seed.0);
+    let same = load(&path).is_ok_and(|read| read.expose() == seed.expose());
     if !same {
         let _ = std::fs::remove_file(&path);
         bail!("the seed file did not read back as it was written; it was removed");
@@ -113,7 +128,7 @@ pub mod tests {
 
     /// The seed 00 01 .. 1f, the one of the published ZIP 32 vectors.
     pub fn counted() -> Seed {
-        Seed(Zeroizing::new(std::array::from_fn(|i| i as u8)))
+        Seed(Box::new(Zeroizing::new(std::array::from_fn(|i| i as u8))))
     }
 
     pub fn put(path: &Path, text: &[u8], mode: u32) {
@@ -180,6 +195,16 @@ pub mod tests {
         std::fs::set_permissions(&open, PermissionsExt::from_mode(0o777)).unwrap();
         assert!(create(&open.join("seed"), &mut Same(1)).is_err());
         assert_eq!(std::fs::read_dir(&open).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn no_seed_is_put_beside_the_keys_that_leave() {
+        for name in key_folder::FILES {
+            let dir = folder();
+            put(&dir.path().join(name), b"x", 0o600);
+            assert!(create(&dir.path().join("seed"), &mut Same(1)).is_err());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "{name}");
+        }
     }
 
     #[test]
