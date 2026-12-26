@@ -720,6 +720,11 @@ mod tests {
         }
         run("UPDATE accepted SET latest_ms = 3").unwrap();
         assert_eq!(accepted(&db), (3, 2));
+        // The count is not below 0 without the trigger either.
+        run("DROP TRIGGER accepted_time_goes_forward").unwrap();
+        let error = run("UPDATE accepted SET resets = -1").unwrap_err();
+        assert!(error.to_string().contains("CHECK"), "{error}");
+        assert_eq!(accepted(&db), (3, 2));
     }
 
     #[test]
