@@ -575,7 +575,7 @@ fn a_merchant_with_a_wrong_field_is_refused() {
     let refused =
         merchant::register::<FakeSettlement>(&shop.db, &other, &EveryAccount, &new, now_ms);
     assert!(matches!(refused, Err(MerchantError::Address)));
-    for payee in ["", "0x1234", "alice", "utest1shop2"] {
+    for payee in ["", "0x1234", "alice", "utest1shop2", &PAYEE[2..]] {
         let mut wrong = new_merchant(2);
         wrong.payee = payee.to_owned();
         assert!(
@@ -593,7 +593,6 @@ fn a_merchant_with_a_wrong_field_is_refused() {
     for payee in [
         PAYEE.to_lowercase(),
         PAYEE.to_uppercase().replace("0X", "0x"),
-        PAYEE[2..].to_owned(),
     ] {
         let mut wrong = new_merchant(2);
         wrong.payee.clone_from(&payee);
