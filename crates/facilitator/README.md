@@ -74,9 +74,10 @@ the key file and the payout address, and never the key. It warns when another sh
    shop on. After a restore, only this record brings the address of a shop back.
 2. The owner of the payout contract registers the payout address there, with the owner key and never on this machine:
    [`contracts/README.md`](../../contracts/README.md#deploy-and-register). They take the address from the shop itself.
-   The one that the command prints is only to compare. When the two differ, the owner does not register it, and the
-   shop does not get the key: find out why they differ, then register the shop again under another key id, with the
-   right address. The first registration stays in the database and cannot be changed, so leave its key file where it is.
+   The one that the command prints is only to compare. When the two differ, the owner does not register it. Then, and
+   also when the contract refuses the address, the shop does not get the key: find out why, then register the shop again
+   under another key id, with the right address. The first registration stays in the database and cannot be changed, so
+   leave its key file where it is.
 3. Take the key file to the shop over an encrypted channel, straight into the standard input of `merchant init`. Whoever
    has the key can make invoices as the shop. The service keeps its own copy of the file.
 4. Start the service. It reads the keys at its start.
