@@ -6,6 +6,7 @@
 
 use std::convert::Infallible;
 use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -232,6 +233,9 @@ fn a_shop_gets_an_address_of_the_hosted_account_and_a_private_key_file() {
     let two = host.register(&new("shop-2")).unwrap();
     assert_eq!(one.same_payee, [""; 0]);
     assert_eq!(two.same_payee, ["shop-1"]);
+    let mut other = new("shop-3");
+    other.payee = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed".to_owned();
+    assert_eq!(host.register(&other).unwrap().same_payee, [""; 0]);
     let mut texts = Vec::new();
     for shop in [&one, &two] {
         let position = shop.shop.diversifier_index;
@@ -388,6 +392,9 @@ fn a_host_that_is_not_ready_is_refused_and_not_changed() {
             RegistrationError::Merchant(MerchantError::KeyId)
         ));
     }
+    // A new key makes no database, as in a directory that is not the one of the service.
+    let refused = registration::new_key(host.place(), &mut SysRng, "shop-1");
+    assert!(matches!(refused, Err(RegistrationError::Db(_))));
     assert!(!host.data.join(FILE).exists());
     // While the service runs.
     let running = DataDir::open(&host.data).unwrap();
@@ -577,7 +584,8 @@ fn no_command_prints_a_key_wherever_it_is_given() {
     // The file that is there is not used, not changed and not printed.
     let good = host.args("shop-1").to_vec();
     assert!(refused(&line("register", &good)).contains("--address"));
-    for secret in [put_there.clone(), key_text(HOSTED)].map(OsString::from) {
+    let not_text = OsString::from_vec([put_there.as_bytes(), &[0xff]].concat());
+    for secret in [put_there.clone().into(), key_text(HOSTED).into(), not_text] {
         let mut all = good.clone();
         all.push(("--address", OsString::new()));
         for (command, pairs) in [("register", &all[..]), ("new-key", &good[..3])] {
@@ -593,6 +601,9 @@ fn no_command_prints_a_key_wherever_it_is_given() {
                 assert!(text.contains("takes no other argument"), "{text}");
             }
         }
-        assert!(refused(&[secret]).contains("register and new-key"));
+        // A word that is not text is refused before the command sees it.
+        let is_text = secret.to_str().is_some();
+        let text = refused(&[secret]);
+        assert!(!is_text || text.contains("register and new-key"), "{text}");
     }
 }
