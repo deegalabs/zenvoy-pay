@@ -11,6 +11,10 @@ use crate::{line, Error};
 /// First line of the canonical string. A change of the string is a new label.
 pub const LABEL: &str = "zenvoy-pay-mac-v1";
 
+/// What [`fingerprint`] puts through the key. It has no line feed and every canonical string has one, so
+/// no call has a fingerprint as its MAC.
+pub const FINGERPRINT_LABEL: &str = "zenvoy-pay-key-fingerprint-v1";
+
 /// How long a key is. There is no other length.
 pub const KEY_BYTES: usize = 32;
 const MIN_REQUEST_ID: usize = 22;
@@ -109,10 +113,31 @@ fn request_id(id: &str) -> Result<&str, Error> {
     }
 }
 
-fn keyed(key: &Key, call: &Call<'_>) -> Result<Hmac<Sha256>, Error> {
+fn over(key: &Key, bytes: &[u8]) -> Result<Hmac<Sha256>, Error> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key.bytes()).map_err(|_| Error::KeyText)?;
-    mac.update(&canonical(call)?);
+    mac.update(bytes);
     Ok(mac)
+}
+
+fn keyed(key: &Key, call: &Call<'_>) -> Result<Hmac<Sha256>, Error> {
+    over(key, &canonical(call)?)
+}
+
+/// What the facilitator remembers a key by when it has let the key go. It says whether two keys are the
+/// same one, and gives nothing of the key. Never log or format it: it has no `Debug`.
+#[derive(Clone, Copy)]
+pub struct Fingerprint([u8; 32]);
+
+impl Fingerprint {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// The fingerprint of a key.
+pub fn fingerprint(key: &Key) -> Result<Fingerprint, Error> {
+    let mac = over(key, FINGERPRINT_LABEL.as_bytes())?;
+    Ok(Fingerprint(mac.finalize().into_bytes().into()))
 }
 
 /// The MAC of a call under a merchant's key.

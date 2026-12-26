@@ -63,6 +63,25 @@ fn a_key_from_its_text_signs_as_the_vectors_say() {
     assert_eq!(key.bytes().len(), mac::KEY_BYTES);
 }
 
+/// The value was made outside this crate. Another one would make every key that is written down as used
+/// look like one that never was.
+#[test]
+fn a_fingerprint_says_whether_two_keys_are_the_same() {
+    let of = |text: &str| {
+        let key = Key::from_hex(text.as_bytes()).unwrap();
+        hex::encode(mac::fingerprint(&key).unwrap().bytes())
+    };
+    let first = of(HEX);
+    assert_eq!(
+        first,
+        "6eaae6d550c02a79bcde2ae4012b9eedc820553633456f5d0bdb3f92e72f0ad2"
+    );
+    assert_eq!(of(HEX), first);
+    // One bit is another key, wherever it is.
+    assert_ne!(of(&format!("1{}", &HEX[1..])), first);
+    assert_ne!(of(&format!("{}e", &HEX[..63])), first);
+}
+
 #[test]
 fn a_key_id_is_lower_case_letters_digits_and_dashes() {
     let longest = "a".repeat(merchant_client::MAX_KEY_ID);

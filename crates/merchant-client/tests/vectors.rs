@@ -384,6 +384,23 @@ fn a_call_that_cannot_be_signed_has_no_mac_and_verifies_nothing() {
     }
 }
 
+/// So no call can be made whose MAC is the fingerprint of the key.
+#[test]
+fn the_label_of_a_fingerprint_is_no_canonical_string() {
+    let label = mac::FINGERPRINT_LABEL;
+    assert!(!label.contains('\n') && !label.is_empty());
+    for entry in vectors("mac")["accepted"].as_array().unwrap() {
+        let body = bytes(entry, "body_hex");
+        let (key, call) = call_of(entry, &body).unwrap();
+        let signed = mac::canonical(&call).unwrap();
+        assert!(signed.ends_with(b"\n"));
+        assert_ne!(
+            mac::fingerprint(&key).unwrap().bytes(),
+            mac::tag(&key, &call).unwrap()
+        );
+    }
+}
+
 #[test]
 fn a_key_has_32_bytes_and_no_other_length() {
     for len in [0, 1, 16, 31, 32, 33, 64, 65, 1000] {
