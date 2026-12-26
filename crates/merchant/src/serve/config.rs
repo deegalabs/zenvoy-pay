@@ -5,7 +5,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,7 +15,6 @@ use hyper::header::{HeaderName, HeaderValue};
 use merchant_client::digest;
 use pay_core::endpoint::{https_or_loopback_http, loopback_ip};
 use pay_core::folders;
-use reqwest::Url;
 use rustix::fs::OFlags;
 use serde::Deserialize;
 
@@ -265,15 +264,27 @@ fn unchangeable(owner: u32, mode: u32, uid: u32) -> bool {
 
 /// An origin in the one spelling a browser sends: any other would match no page.
 fn page_origin(text: &str) -> Result<HeaderValue> {
-    let refused = "pay_page_origin must be https, or http to a loopback address, written as a \
-                   browser writes an origin: scheme and host in lower case, a port only when it is \
-                   not the usual one, and nothing after it";
-    let url = Url::parse(text).ok().context(refused)?;
-    let host = url.host_str().unwrap_or_default();
-    // A `*` would be a letter like any other to a browser, and not what its writer meant.
-    let named = loopback_ip(host).is_some() || digest::host(host).is_ok();
-    let written = url.origin().ascii_serialization() == text;
-    if !named || !written || !https_or_loopback_http(url.scheme(), host) {
+    let refused = "pay_page_origin must be https to a name, or https or http to a loopback address, \
+                   written as a browser writes an origin: scheme and host in lower case, a port only \
+                   when it is not the usual one, and nothing after it";
+    let (scheme, rest) = text.split_once("://").context(refused)?;
+    // The last colon of an address in brackets is not that of a port.
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) if !port.ends_with(']') => (host, Some(port)),
+        _ => (rest, None),
+    };
+    let address = loopback_ip(host).map(|ip| match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    });
+    // A name is letters, digits and hyphens, so a `*` is none.
+    let spelled = address.or_else(|| digest::host(host).ok());
+    let usual = if scheme == "https" { 443 } else { 80 };
+    let port_is_one = port.is_none_or(|port| {
+        let number = port.parse::<u16>();
+        number.is_ok_and(|n| n != 0 && n != usual && n.to_string() == port)
+    });
+    if !https_or_loopback_http(scheme, host) || spelled.as_deref() != Some(host) || !port_is_one {
         bail!("{refused}");
     }
     HeaderValue::from_str(text).ok().context(refused)
