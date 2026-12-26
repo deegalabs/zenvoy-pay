@@ -95,19 +95,28 @@ Restore in this order, as the user of the service:
 3. Copy the backup in, with its `-wal` file when it has one.
 4. Run the command. It refuses to run while the service holds the directory, and when there is no database in the
    directory. The directory must have mode 0700, and the database must not be writable by other users.
-5. If the clock had run ahead before the restore, also change the key of every merchant, as the clock recovery in
+5. Register the merchants again that the restore lost, each with the same account and address as before. See the next
+   section. No command registers a merchant yet.
+6. If the clock had run ahead before the restore, also change the key of every merchant, as the clock recovery in
    [`crates/README.md`](../README.md) says.
-6. Start the service.
+7. Start the service.
 
 ### What a restore also loses
 
 The command cannot bring this back:
 
-- The invoices that were issued after the backup. Their payments are then reported as payments that name no invoice.
-- The merchants that were registered after the backup. What was changed for a merchant since then, such as its key id,
-  its payee or its limits, goes back to the older value. Check the merchants before you start the service.
+- The invoices that were issued after the backup. When their merchant is still in the file, their payments are reported
+  as payments that name no invoice.
+- The merchants that were registered after the backup. The service reads only the wallet accounts of the merchants in
+  the file. So a payment to a lost merchant is not reported, unless a merchant in the file has the same account.
+  Register the lost merchants before the service starts: a transaction that it has handled by then may not be read
+  again.
+- What was changed for a merchant since the backup, such as its key id, its payee or its limits. It goes back to the
+  older value. Check the merchants before you start the service.
 - The ids of the calls accepted after the backup, and the latest time at which a call was accepted. A call that was
   recorded can be accepted once more while its time is within 60 seconds of the clock.
+
+A new merchant can get the row number of a lost one, so a merchant number in an older log may name another merchant.
 
 ## Backup
 
