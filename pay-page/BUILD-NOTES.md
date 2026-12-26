@@ -1,5 +1,13 @@
 # Pay page build and audit fixes
 
+## Checkout reminders and payment checks
+
+All 4 new tests failed when I removed the rule each one checks. Clearing a request deleted a replacement marker. Keeping only the latest wall clock cutoff left payment open after sleep. For both changed terms and a backward state, clearing the marker after the last read failed the test. Each test also failed when I let the wallet send or skipped the check for that change. I restored each file after each run.
+
+Node 24.21.0 and npm 11.19.0 passed `npm test` (10 files including the shop helper), `npm run check`, `npm run build` and `npm run test:qr` (1 file). Running the tests in one process counted 255 passes, including 155 checkout tests and 4 QR tests, with no failures or skips. Production grew to 83,293 bytes and the demo to 79,669 bytes, up 179 bytes each.
+
+The tests simulated browser tabs, storage, sleep and wallet calls. The sandbox denied a loopback port, so the local HTTP test used paired streams. I did not test a live shop or send a payment.
+
 ## Fourth run on the invoice page
 
 All 22 new tests failed an assertion when I removed or changed the rule they check. I restored each file after each change and ran the tests again. All passed.

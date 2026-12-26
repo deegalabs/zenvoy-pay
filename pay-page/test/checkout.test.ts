@@ -786,6 +786,7 @@ function assertTestnetButton(root: ElementStub, label: string) {
 function assertTestnetReview(review: ElementStub) {
   assert.equal(review.querySelectorAll(".tag").length, 1);
   assert.match(review.textContent, /Shielded Zcash/);
+  assert.match(review.textContent, /Pay only if you started this order\.Cancel/);
   assert.equal(review.textContent.match(/testnet/gi)?.length, 1);
   const details = review.querySelector("details");
   assert.equal(details.open, false);
@@ -814,6 +815,7 @@ for (const state of ["CREATED", "UNDERPAID"]) {
     await setImmediate();
     assert.equal(opened.length, 1);
     assert.equal(view.querySelector(".pay-control"), undefined);
+    assert.doesNotMatch(view.textContent, /ask the shop for a new invoice/i);
     const source = options.source;
     options.source = { async get() { throw new Error("offline"); } };
     view.clickButton("I did not send. Back to invoice");
@@ -2488,6 +2490,35 @@ test("the read after network detection replaces an unfinished poll", async t => 
   assert.equal(local.size, 0);
 });
 
+for (const [reason, warning] of [
+  ["changed terms", "This invoice changed."],
+  ["a backward state", "Payment status moved backwards."],
+]) {
+  test("the final read stops payment and keeps the marker on " + reason, async t => {
+    const source = new FakeInvoiceSource("UNDERPAID");
+    const { view, options } = await mount("", source);
+    const network = Promise.withResolvers<string>();
+    t.mock.method(options.browser, "network", () => network.promise);
+    const pay = t.mock.method(options.browser, "pay");
+    startWallet(view);
+    await setImmediate();
+    assertMarked();
+    const written = local.get(marker());
+    if (reason === "changed terms") source.expiresAt++;
+    else source.state = "CREATED";
+    network.resolve("testnet");
+    await setImmediate();
+    assert.equal(pay.mock.callCount(), 0);
+    assert.ok(view.textContent.includes(warning));
+    assert.equal(local.get(marker()), written);
+    noRequest(view);
+    const reload = await mount("", source);
+    assert.equal(reload.view.querySelector("h1").textContent, "Unknown outcome");
+    assert.deepEqual(reload.encoded, []);
+    noRequest(reload.view);
+  });
+}
+
 test("another tab sees the unknown outcome after the first closes and no stored data contains the nonce", async t => {
   fakeTimers(t);
   const first = await mount("wallet=unknown");
@@ -2509,6 +2540,8 @@ test("another tab sees the unknown outcome after the first closes and no stored 
   const source = new FakeInvoiceSource();
   const second = await mount("", source);
   assert.equal(second.view.querySelector("h1").textContent, "Unknown outcome");
+  assert.match(second.view.textContent, /If you sent nothing, ask the shop for a new invoice and do not pay this one again\./);
+  assert.doesNotMatch(second.view.textContent, /I did not send/);
   assert.deepEqual(second.encoded, []);
   noRequest(second.view);
   source.state = "SEEN";
@@ -2554,6 +2587,23 @@ test("a marker written during review is checked before writing even without an e
   assert.equal(local.get(marker()), written);
   assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
   noRequest(view);
+});
+
+test("clearing a wallet request leaves a replacement marker in place", async t => {
+  fakeTimers(t);
+  const { view, options } = await mount();
+  const network = Promise.withResolvers<string>();
+  t.mock.method(options.browser, "network", () => network.promise);
+  startWallet(view);
+  await setImmediate();
+  assert.equal(local.get(marker()), String(Date.now()));
+  t.mock.timers.tick(1);
+  const replacement = String(Date.now());
+  local.set(marker(), replacement);
+  network.resolve("mainnet");
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Switch to testnet");
+  assert.equal(local.get(marker()), replacement);
 });
 
 test("checkout waits for the marker lookup before offering payment", async t => {
@@ -2628,6 +2678,26 @@ test("a repeated server time cannot move the earliest deadline later", async t =
     assert.equal(view.querySelector(".countdown").textContent, remaining);
   }
   t.mock.timers.tick(1000);
+  assert.equal(view.querySelector("h1").textContent, "Payment window closed");
+  noRequest(view);
+});
+
+test("sleep after a second read with more time closes payment at the first cutoff", async t => {
+  const start = Date.now();
+  fakeTimers(t, start, () => Math.min(Date.now() - start, 3000));
+  const body = answer("UNDERPAID");
+  body.closes_at_ms = body.server_time_ms + 5000;
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(body));
+  const view = hosted();
+  await setImmediate();
+  // The balance changes, but the shop still reports five seconds left.
+  body.received = "2";
+  await nextRead(t, () => fetch.mock.callCount(), 3000);
+  assert.equal(view.querySelector(".countdown").textContent, "00:02 left");
+  t.mock.timers.tick(1999);
+  assert.ok(view.querySelector(".pay-control"));
+  t.mock.timers.tick(1);
+  assert.equal(fetch.mock.callCount(), 2);
   assert.equal(view.querySelector("h1").textContent, "Payment window closed");
   noRequest(view);
 });

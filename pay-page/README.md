@@ -39,7 +39,7 @@ See the [polling rules](spec/v1.md#polling) for read intervals, retries and when
 
 The **Payment complete** receipt shows the shop payout. Open **Technical details** for the memo, nonce, `invoiceKey` and viewing key note. A BscScan testnet link appears there only when the shop supplies a valid payout transaction. The page never asks for or shows a Zcash transaction ID.
 
-Before showing payment options, the page checks for a marker in `localStorage`. It checks again and writes the marker before connecting to a wallet. The key uses a SHA-256 hash of the shop ID and nonce. The value is the time the page wrote the marker. The marker lasts 24 hours and survives closing the tab. Other tabs on the same site show **Unknown outcome** and keep checking the invoice. Check wallet history and contact the shop if unsure. This does not cover a QR code scanned by another device, another browser or a private window.
+Before showing payment options, the page checks for a marker in `localStorage`. It checks again and writes the marker before connecting to a wallet. The key uses a SHA-256 hash of the shop ID and nonce. The value is the time the page wrote the marker. The marker lasts 24 hours and survives closing the tab. Other tabs open to the same invoice on this site show **Unknown outcome** and keep checking its status. Check wallet history and contact the shop if unsure. This does not cover a QR code scanned by another device, another browser or a private window.
 
 If hashing or storage is unavailable, the page shows **Unknown outcome** and blocks wallet requests. The demo resets only its own sample marker.
 

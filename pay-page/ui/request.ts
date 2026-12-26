@@ -1,6 +1,7 @@
 import { due, invoiceMemo, type Invoice } from "../core/invoice-source.ts";
 import { amountZec, decimal } from "../core/zip321.ts";
 import { button, controlIcon, disclosure, div, el, notice, p } from "./elements.ts";
+import { orderReminder } from "./frame.ts";
 import { renderQr, type Encoder } from "./qr.ts";
 
 export type Route = "mobile" | "browser";
@@ -168,6 +169,7 @@ export function reviewDialog(
     disclosure("Payment details", p("Invoice expires at " + expiry(invoice), "small"), controls),
     p("Nothing is sent until you confirm in your wallet.", "small"),
     ...(notice ? [p(notice, "small")] : []),
+    p(orderReminder, "small"),
     div("controls row", button("Cancel", () => dialog.close()), div("row pay-control", submit, el("span", "tag", "Testnet")))));
   dialog.setAttribute("aria-labelledby", title.id);
   dialog.addEventListener("close", () => {

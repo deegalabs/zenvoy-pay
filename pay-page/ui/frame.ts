@@ -2,6 +2,8 @@ import { due, type Invoice } from "../core/invoice-source.ts";
 import { amountZec } from "../core/zip321.ts";
 import { div, el, icon } from "./elements.ts";
 
+export const orderReminder = "Pay only if you started this order.";
+
 function summary(invoice: Invoice, merchant: string, paying: boolean) {
   const amount = amountZec(paying ? due(invoice) : invoice.amountZatoshis);
   const caption = paying ? invoice.state === "UNDERPAID" ? "Remaining balance" : "You pay"
@@ -15,7 +17,7 @@ function summary(invoice: Invoice, merchant: string, paying: boolean) {
     const timer = el("span", "countdown");
     timer.setAttribute("role", "timer");
     timer.setAttribute("aria-live", "off");
-    order.append(div("timer row", icon("clock"), timer), el("small", "reminder", "Pay only if you started this order."));
+    order.append(div("timer row", icon("clock"), timer), el("small", "reminder", orderReminder));
   }
   order.setAttribute("aria-label", "Order summary");
   return order;

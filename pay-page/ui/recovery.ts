@@ -39,6 +39,7 @@ export function recovery(issue: Issue, wallet: string, check: () => void, resume
   if (issue === "LOADING") return div("stack", el("h1", "", "Retrieving your invoice"), skeleton());
   const [title, body, action] = recoveryCopy(wallet)[issue];
   const card = div("stack", el("h1", "", title), p(body));
+  if (issue === "UNKNOWN") card.append(p("If you sent nothing, ask the shop for a new invoice and do not pay this one again."));
   if (!stopped && action === "back") card.append(button("Back to invoice", resume));
   if (!stopped && action === "check") card.append(button("Check status", check));
   if (issue === "OPENED" && !stopped) card.append(button("I did not send. Back to invoice", resume, "quiet"));
