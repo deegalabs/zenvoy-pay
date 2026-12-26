@@ -7,7 +7,8 @@
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use facilitator::db::FILE;
 use pay_core::datadir::DataDir;
@@ -18,17 +19,35 @@ mod world;
 use world::support::{data_dir, put, HEIGHT};
 use world::{world, World};
 
+/// Held while a test starts a command, and while a test holds a directory that must be free after it.
+///
+/// The tests run as threads of one process. A child has a copy of every open file of the process until
+/// its own program starts, and with a copy of the directory that another test holds, it keeps the lock
+/// on it for that moment after the test let it go.
+static STARTS: Mutex<()> = Mutex::new(());
+
+fn no_start_meanwhile() -> MutexGuard<'static, ()> {
+    STARTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn output(command: &mut Command) -> Output {
+    let _alone = no_start_meanwhile();
+    command.output().unwrap()
+}
+
 /// Runs the command, and gives whether it succeeded and all that it printed.
 fn restored(data_dir: &Path) -> (bool, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
     command.arg("restored").arg("--data-dir").arg(data_dir);
-    let out = command.output().unwrap();
+    let out = output(&mut command);
     let text = [out.stdout, out.stderr].map(|bytes| String::from_utf8(bytes).unwrap());
     (out.status.success(), text.concat())
 }
 
 /// A data directory that nothing holds, with a served invoice in row 2 and two that were not.
 fn closed() -> tempfile::TempDir {
+    // Dropped last, after the directory.
+    let _alone = no_start_meanwhile();
     let mut world = world();
     for merchant in [0, 0, 1] {
         world.issue(merchant, HEIGHT);
@@ -89,7 +108,7 @@ fn a_list_that_cannot_be_printed_is_printed_by_the_next_run() {
         let dir = closed();
         let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
         command.arg("restored").arg("--data-dir").arg(dir.path());
-        let out = command.stdout(to).output().unwrap();
+        let out = output(command.stdout(to));
         let said = format!(
             "facilitator: the invoices are refused, but the list was not printed to its end: \
             run the command again before the service starts, and it prints the whole list: {why}\n"
@@ -189,8 +208,10 @@ fn a_data_directory_without_a_database_is_refused_and_stays_as_it_was() {
         (Some(marked.as_str()), true),
     ];
     for (made, has_bytes) in cases {
+        let alone = no_start_meanwhile();
         let (tmp, dir) = data_dir();
         drop(dir);
+        drop(alone);
         let path = tmp.path().join(FILE);
         if let Some(sql) = made {
             put(&path, b"", 0o600);
@@ -203,7 +224,7 @@ fn a_data_directory_without_a_database_is_refused_and_stays_as_it_was() {
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
         command.arg("restored").arg("--data-dir").arg(tmp.path());
-        let out = command.output().unwrap();
+        let out = output(&mut command);
         let why = "facilitator: no invoice was refused: \
             no database was found in the data directory\n";
         assert_eq!(String::from_utf8(out.stderr).unwrap(), why, "{made:?}");
@@ -216,7 +237,7 @@ fn a_data_directory_without_a_database_is_refused_and_stays_as_it_was() {
 #[test]
 fn the_help_says_that_every_invoice_not_yet_served_is_refused() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
-    let out = command.args(["restored", "--help"]).output().unwrap();
+    let out = output(command.args(["restored", "--help"]));
     let help = String::from_utf8(out.stdout).unwrap();
     assert!(
         help.contains("refuses every invoice that was not served yet"),
