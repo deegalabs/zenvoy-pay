@@ -8,7 +8,8 @@ mod support;
 use orchard::keys::Scope;
 use pay_core::secrets::SecretError;
 use support::{key, key_text, put};
-use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
+use zcash_keys::address::UnifiedAddress;
+use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_protocol::consensus::{MAIN_NETWORK, TEST_NETWORK};
 use zcash_watch::{load_viewing_key, KeyError, ViewingKey};
 
@@ -163,4 +164,82 @@ fn every_position_gives_the_address_of_that_position() {
     }
     assert_ne!(receivers[0], receivers[1]);
     assert_ne!(key.address(0).unwrap(), support::key(2).address(0).unwrap());
+}
+
+/// The position is that of the whole text: no other address with the same receiver has it.
+#[test]
+fn a_position_is_found_only_for_an_address_the_account_gives_out() {
+    let key = key(1);
+    for position in [0, 1, 7, 65_536, u32::MAX] {
+        let address = key.address(position).unwrap();
+        assert_eq!(key.position_of(&address.text).unwrap(), position);
+    }
+
+    let full = UnifiedFullViewingKey::decode(&TEST_NETWORK, &key_text(1)).unwrap();
+    let pool = full.orchard().unwrap();
+    let text = |address| {
+        UnifiedAddress::from_receivers(Some(address), None, None, None, None)
+            .unwrap()
+            .encode(&TEST_NETWORK)
+    };
+    let (both, _) = support::positions_with_and_without_an_older_address(1);
+    let more = full.address(both.into(), UnifiedAddressRequest::AllAvailableKeys);
+    let ours = key.address(7).unwrap().text;
+    let mut changed = ours.clone().into_bytes();
+    let last = changed.len() - 1;
+    changed[last] = if changed[last] == b'q' { b'p' } else { b'q' };
+    let above = u64::from(u32::MAX) + 1;
+    let others = [
+        (
+            "the change of the account",
+            text(pool.address_at(7u32, Scope::Internal)),
+        ),
+        (
+            "a position above u32",
+            text(pool.address_at(above, Scope::External)),
+        ),
+        ("another key", support::key(2).address(7).unwrap().text),
+        ("more receivers", more.unwrap().encode(&TEST_NETWORK)),
+        (
+            "the main network",
+            UnifiedAddress::from_receivers(
+                Some(pool.address_at(7u32, Scope::External)),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .encode(&MAIN_NETWORK),
+        ),
+        ("a changed character", String::from_utf8(changed).unwrap()),
+        ("capital letters", ours.to_uppercase()),
+        ("a space", format!("{ours} ")),
+        ("a viewing key", key_text(1)),
+        ("nothing", String::new()),
+    ];
+    for (what, text) in others {
+        assert!(
+            matches!(key.position_of(&text), Err(KeyError::NotOurs)),
+            "{what}"
+        );
+    }
+}
+
+/// What a shop is given has one receiver and the first form of the encoding, and the text is the one
+/// that a decoder writes back.
+#[test]
+fn an_address_has_one_receiver_and_the_first_revision() {
+    use zcash_address::unified::{self, Container, Encoding, Receiver, Uitem};
+
+    for position in [0, 1, u32::MAX] {
+        let address = key(1).address(position).unwrap();
+        let (network, revision, decoded) = unified::Address::decode(&address.text).unwrap();
+        assert_eq!(revision, unified::Revision::R0);
+        let items = decoded.items_as_parsed();
+        assert!(
+            matches!(items, [Uitem::Data(Receiver::Orchard(bytes))] if bytes == &address.receiver)
+        );
+        assert_eq!(decoded.encode(&network), address.text);
+    }
 }

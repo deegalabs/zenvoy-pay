@@ -1,8 +1,8 @@
 import { MemoTooLong, states, validateInvoice, type InvoiceSource } from "../core/invoice-source.ts";
 import type { CheckoutOptions, ZenvoyCheckout } from "../ui/checkout.ts";
 import { frame } from "../ui/frame.ts";
-import { pendingKey } from "../ui/pending.ts";
-import { recovery } from "../ui/recovery.ts";
+import { invoiceKeys } from "../ui/pending.ts";
+import { recovery, updateAdvice } from "../ui/recovery.ts";
 import { encodeQr } from "../ui/qr.ts";
 import { noirWallet, paymentUri, zip321Wallet } from "../wallets/index.ts";
 import { WalletError } from "../wallets/types.ts";
@@ -16,7 +16,9 @@ const wallets = ["testnet", "missing", "mainnet", "declined", "unknown", "no-han
 export async function startDemo(checkout: ZenvoyCheckout, params: URLSearchParams) {
   // Each load creates a new sample invoice with the same nonce.
   try {
-    window.localStorage.removeItem(await pendingKey(sampleNonce));
+    const keys = await invoiceKeys(sampleNonce);
+    window.localStorage.removeItem(keys.marker);
+    window.localStorage.removeItem(keys.progress);
   } catch {
     // Leave the checkout's storage safeguards in place.
   }
@@ -32,6 +34,7 @@ export async function startDemo(checkout: ZenvoyCheckout, params: URLSearchParam
     feedback.setAttribute("role", "status");
     feedback.textContent = "Demo status unchanged.";
   }, start, false, options.merchant.supportContact);
+  if (initialIssue === "UNKNOWN") updateAdvice(card, "new-invoice");
   checkout.replaceChildren(frame(card, options.merchant.name, invoice));
   document.title = "Demo · " + card.querySelector("h1")!.textContent + " · ZenvoyPay";
 }

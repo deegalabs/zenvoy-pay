@@ -78,6 +78,8 @@ fn text(out: &Output) -> String {
     )
 }
 
+const WRONG_KEY_ID: &str = "key-id: the key id is not 1 to 64 of lower-case letters, digits and '-', or starts with '-', or is 64 hexadecimal digits";
+
 /// Fails with this line on standard error and nothing else.
 fn refused(out: &Output, line: &str) {
     assert_eq!(text(out), format!("merchant: {line}\n"));
@@ -239,7 +241,6 @@ fn init_refuses_a_terminal_for_the_key() {
 fn values_that_do_not_fit_one_line_of_text_are_refused() {
     let address =
         "must be 1 to 256 visible ASCII characters, without a space, a quote, '@', '?' or '#'";
-    let key_id = "key-id: the key id is not 1 to 64 of lower-case letters, digits and '-', not starting with '-'";
     let long_id = "a".repeat(65);
     let long_address = format!("https://{}", "a".repeat(MAX_VALUE + 1 - 8));
     for (flag, value) in [
@@ -265,7 +266,7 @@ fn values_that_do_not_fit_one_line_of_text_are_refused() {
         let mut cmd = command_with(&f.config, &f.key, &[(flag, value)]);
         let out = cmd.stdin(Stdio::null()).output().unwrap();
         let line = match flag {
-            "--key-id" => key_id.to_owned(),
+            "--key-id" => WRONG_KEY_ID.to_owned(),
             _ => format!("{} {address}", flag.trim_start_matches("--")),
         };
         refused(&out, &line);
@@ -278,7 +279,8 @@ fn values_that_do_not_fit_one_line_of_text_are_refused() {
 fn the_longest_values_are_written() {
     let f = files();
     let address = format!("https://{}", "a".repeat(MAX_VALUE - 8));
-    let id = "a".repeat(64);
+    // Not 64 hexadecimal digits, which are a key.
+    let id = "z".repeat(64);
     let changed = [("--facilitator", address.as_str()), ("--key-id", &id)];
     let out = run_with_key(command_with(&f.config, &f.key, &changed));
     assert!(out.status.success(), "{}", text(&out));
@@ -342,14 +344,18 @@ fn run_with_key(mut cmd: Command) -> Output {
 fn a_key_pasted_into_an_argument_is_refused_and_not_printed() {
     let in_argument = "an argument holds the key given on standard input; nothing was written";
     let upper = KEY.to_uppercase();
-    for (flag, value) in [
-        ("--key-id", KEY),
-        ("--facilitator", &format!("https://f.example/{KEY}") as &str),
-        ("--upstream", &upper),
+    for (flag, value, line) in [
+        ("--key-id", KEY, WRONG_KEY_ID),
+        (
+            "--facilitator",
+            &format!("https://f.example/{KEY}") as &str,
+            in_argument,
+        ),
+        ("--upstream", &upper, in_argument),
     ] {
         let f = files();
         let out = run_with_key(command_with(&f.config, &f.key, &[(flag, value)]));
-        refused(&out, in_argument);
+        refused(&out, line);
         assert!(!f.key.exists() && !f.config.exists());
     }
     // As either path.

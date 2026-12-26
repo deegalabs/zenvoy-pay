@@ -3,9 +3,11 @@
 //!
 //! Secret files are text. The code that uses one decodes it and checks its exact length.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -94,6 +96,20 @@ impl Folder {
         Ok(Self { held, uid })
     }
 
+    /// The name of everything in this directory, in no order.
+    pub fn names(&self) -> Result<Vec<OsString>, SecretError> {
+        let mut names = Vec::new();
+        // Read through the open directory, so it is the one that was checked.
+        for entry in rustix::fs::Dir::read_from(&self.held).map_err(io::Error::from)? {
+            let entry = entry.map_err(io::Error::from)?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(OsStr::from_bytes(name).to_owned());
+            }
+        }
+        Ok(names)
+    }
+
     /// [`load`] for the file `name` of this directory. `name` is one file name, not a path.
     pub fn load(&self, name: &str) -> Result<Secret, SecretError> {
         if name.contains('/') {
@@ -172,6 +188,27 @@ pub fn create(path: &Path, value: &[u8]) -> Result<(), SecretError> {
     })
 }
 
+/// Puts a secret file at `path` in the place of the one that is there, if any. Whoever opens the path
+/// finds the old file or the new one, whole. The new one is written by [`create`] beside it, at the
+/// same name with `.new` after it; what a stopped run left there is removed first.
+pub fn replace(path: &Path, value: &[u8]) -> Result<(), SecretError> {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".new");
+    let beside = Path::new(&beside);
+    match create(beside, value) {
+        Err(SecretError::Exists) => {
+            std::fs::remove_file(beside).map_err(SecretError::Write)?;
+            create(beside, value)?;
+        }
+        done => done?,
+    }
+    std::fs::rename(beside, path).map_err(|e| {
+        let _ = std::fs::remove_file(beside);
+        SecretError::Write(e)
+    })?;
+    sync_directory_of(path).map_err(SecretError::Write)
+}
+
 /// So the new name survives a crash as well as the bytes.
 fn sync_directory_of(path: &Path) -> io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -191,6 +228,23 @@ mod tests {
         fs::write(&path, content).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn a_folder_names_everything_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(Folder::open(dir.path())
+            .unwrap()
+            .names()
+            .unwrap()
+            .is_empty());
+        fs::write(dir.path().join(".hidden"), b"a").unwrap();
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        std::os::unix::fs::symlink("absent", dir.path().join("link")).unwrap();
+        let mut names = Folder::open(dir.path()).unwrap().names().unwrap();
+        names.sort();
+        assert_eq!(names, [".hidden", "folder", "link"]);
     }
 
     #[test]
@@ -344,6 +398,38 @@ mod tests {
             ),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn replace_leaves_one_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        let beside = dir.path().join("key.new");
+        let only_the_key = || fs::read_dir(dir.path()).unwrap().count() == 1;
+        replace(&path, b"first").unwrap();
+        // What a stopped run leaves.
+        fs::write(&beside, b"half").unwrap();
+        replace(&path, b"second").unwrap();
+        assert_eq!(load(&path).unwrap().expose(), b"second");
+        assert_eq!(mode_of(&path), 0o600);
+        assert!(only_the_key());
+        // A link at the path is replaced, and what it names is left as it is.
+        let (_dir, other) = file(b"other", 0o600);
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        replace(&path, b"third").unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        assert_eq!(load(&path).unwrap().expose(), b"third");
+        // A failure at either step keeps what was there.
+        assert!(replace(&path, b"").is_err());
+        assert_eq!(load(&path).unwrap().expose(), b"third");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            replace(&path, b"fourth"),
+            Err(SecretError::Write(_))
+        ));
+        assert!(only_the_key());
     }
 
     #[test]

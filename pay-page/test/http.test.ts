@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { HttpInvoiceSource, InvalidInvoice } from "../core/invoice-source.ts";
+import { HttpInvoiceSource, InvalidAnswer, InvalidInvoice } from "../core/invoice-source.ts";
 import { pageAddress } from "../core/page-address.ts";
 import { registry } from "../core/registry.ts";
 import { sampleAddress, sampleNonce } from "../hosted/fake-source.ts";
@@ -77,6 +77,14 @@ test("the sole request is a credential-free POST of the nonce to the registered 
     });
     assert.doesNotMatch(JSON.stringify(sent), /zenvoy-(?:mac|key-id|timestamp|request-id)|secret|api.key|authorization/i);
   }
+});
+
+test("a rejected answer retains UNDERPAID progress but not CREATED", async t => {
+  let state: "CREATED" | "UNDERPAID" = "CREATED";
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ...answer(state), server_time_ms: -1 }));
+  await assert.rejects(source.get(sampleNonce), error => error instanceof InvalidAnswer && error.progress === undefined);
+  state = "UNDERPAID";
+  await assert.rejects(source.get(sampleNonce), error => error instanceof InvalidAnswer && error.progress === "UNDERPAID");
 });
 
 test("response times start at request, extra fields are ignored and large values stay exact", async t => {
@@ -185,3 +193,27 @@ for (const stop of ["timeout", "caller"]) {
     assert.equal(signal.aborted, true);
   });
 }
+
+test("progress requires a complete bounded object", async t => {
+  const partial = '{"state":"UNDERPAID"';
+  let text: string;
+  t.mock.method(globalThis, "fetch", async () => new Response(text, { headers: json }));
+  for (text of [partial, '[' + partial + '}]', partial + '}'.padEnd(16384)]) {
+    await assert.rejects(source.get(sampleNonce), error =>
+      error instanceof InvalidInvoice && (!(error instanceof InvalidAnswer) || !error.progress));
+  }
+});
+
+test("an array rejects the answer but keeps its progress", async t => {
+  let text: string;
+  t.mock.method(globalThis, "fetch", async () => new Response(text, { headers: json }));
+  for (const [body, progress] of [
+    ['{"state":"SETTLED","list":[]}', "SETTLED"],
+    ['{"list":[{"state":"SETTLED"}],"state":"UNDERPAID"}', "UNDERPAID"],
+    ['{"state":"SETTLED","list":[{}],"state":"CREATED"}', "UNDERPAID"],
+    ['{"state":"CREATED","list":[{"received":"1"}]}', undefined],
+  ]) {
+    text = body!;
+    await assert.rejects(source.get(sampleNonce), error => error instanceof InvalidAnswer && error.progress === progress);
+  }
+});

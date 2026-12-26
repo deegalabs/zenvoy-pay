@@ -4,6 +4,8 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used)]
 
+use std::sync::LazyLock;
+
 use bsc_settle::fake::FakeSettlement;
 use bsc_settle::ChainId;
 use facilitator::db::{Db, DbError, FILE};
@@ -19,13 +21,17 @@ use pay_core::params::TESTNET;
 use rand::rngs::SysRng;
 use rusqlite::{params, Connection};
 
+mod world;
+
+use world::EveryAccount;
+
 const AT: IssuedAt = IssuedAt {
     height: 3_000_000,
     now_ms: 1_800_000_000_000,
 };
 const AMOUNT: u64 = 1_000_000;
-const RECEIVER: [u8; 43] = [1; 43];
-const OTHER_RECEIVER: [u8; 43] = [2; 43];
+static RECEIVER: LazyLock<[u8; 43]> = LazyLock::new(|| world::receiver(0, 1));
+static OTHER_RECEIVER: LazyLock<[u8; 43]> = LazyLock::new(|| world::receiver(0, 2));
 
 struct Shop {
     tmp: tempfile::TempDir,
@@ -42,21 +48,19 @@ fn shop() -> Shop {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let db = Db::open(&std::sync::Arc::new(DataDir::open(tmp.path()).unwrap())).unwrap();
-    let register = |n: u32, receiver| {
+    let register = |n: u32| {
         let new = NewMerchant {
             key_id: format!("shop-{n}"),
             account: 0,
-            diversifier_index: n,
-            address: format!("utest1shop{n}"),
-            receiver,
+            diversifier_index: world::FIRST + n,
             payee: "0x00000000000000000000000000000000000A11cE".to_owned(),
             open_cap: 10,
             daily_count_cap: 100,
             daily_value_cap_zat: 50_000_000,
         };
-        merchant::register::<FakeSettlement>(&db, &TESTNET, &new, AT.now_ms).unwrap()
+        merchant::register::<FakeSettlement>(&db, &TESTNET, &EveryAccount, &new, AT.now_ms).unwrap()
     };
-    let (merchant, other) = (register(1, RECEIVER), register(2, OTHER_RECEIVER));
+    let (merchant, other) = (register(1), register(2));
     let since = invoice::begin_reading(&db).unwrap();
     Shop {
         since,
@@ -168,7 +172,7 @@ fn output(memo: &str, receiver: [u8; 43], value_zat: u64) -> Output {
 }
 
 fn pays(invoice: &Invoice, value: u64) -> Output {
-    output(&memo::for_nonce(&invoice.nonce).unwrap(), RECEIVER, value)
+    output(&memo::for_nonce(&invoice.nonce).unwrap(), *RECEIVER, value)
 }
 
 fn reasons(applied: &Applied) -> Vec<ReportReason> {
@@ -184,14 +188,14 @@ fn only_outputs_to_the_payee_with_the_exact_memo_count() {
     let memo = memo::for_nonce(&invoice.nonce).unwrap();
     let earlier = shop.issue();
     let refused = [
-        output(&invoice.nonce, RECEIVER, AMOUNT),
-        output(&format!(" {memo}"), RECEIVER, AMOUNT),
-        output(&format!("{memo} "), RECEIVER, AMOUNT),
-        output(&format!("{memo}\0x"), RECEIVER, AMOUNT),
-        output(&memo.to_uppercase(), RECEIVER, AMOUNT),
-        output("", RECEIVER, AMOUNT),
+        output(&invoice.nonce, *RECEIVER, AMOUNT),
+        output(&format!(" {memo}"), *RECEIVER, AMOUNT),
+        output(&format!("{memo} "), *RECEIVER, AMOUNT),
+        output(&format!("{memo}\0x"), *RECEIVER, AMOUNT),
+        output(&memo.to_uppercase(), *RECEIVER, AMOUNT),
+        output("", *RECEIVER, AMOUNT),
         pays(&earlier, AMOUNT),
-        output(&memo, OTHER_RECEIVER, AMOUNT),
+        output(&memo, *OTHER_RECEIVER, AMOUNT),
     ];
     for (n, output) in refused.into_iter().enumerate() {
         let reading = shop.reading(n as u8, place, vec![output]);
@@ -203,8 +207,8 @@ fn only_outputs_to_the_payee_with_the_exact_memo_count() {
     // Beside an output that counts, the others add nothing.
     let mixed = vec![
         pays(&invoice, AMOUNT - 1),
-        output(&memo, OTHER_RECEIVER, 5),
-        output("", RECEIVER, 5),
+        output(&memo, *OTHER_RECEIVER, 5),
+        output("", *RECEIVER, 5),
     ];
     let reading = shop.reading(50, place, mixed);
     let applied = shop.apply(&invoice, &[reading]).unwrap();
@@ -218,9 +222,9 @@ fn an_output_with_the_memo_to_another_receiver_is_reported() {
     let invoice = shop.issue();
     let memo = memo::for_nonce(&invoice.nonce).unwrap();
     let place = Place::Mined(AT.height + 1);
-    let mut wrong = output(&memo, OTHER_RECEIVER, 7);
+    let mut wrong = output(&memo, *OTHER_RECEIVER, 7);
     wrong.action = 3;
-    let nothing = output(&memo, OTHER_RECEIVER, 0);
+    let nothing = output(&memo, *OTHER_RECEIVER, 0);
     let reading = shop.reading(9, place, vec![nothing, wrong]);
     let applied = shop.apply(&invoice, &[reading]).unwrap();
     let [report] = applied.reports[..] else {
@@ -497,8 +501,8 @@ fn one_transaction_pays_the_invoices_of_two_merchants_together_or_not_at_all() {
     let (one, two) = (shop.issue(), shop.issue_for(shop.other));
     let memo = |invoice: &Invoice| memo::for_nonce(&invoice.nonce).unwrap();
     let outputs = vec![
-        output(&memo(&one), RECEIVER, AMOUNT),
-        output(&memo(&two), OTHER_RECEIVER, AMOUNT),
+        output(&memo(&one), *RECEIVER, AMOUNT),
+        output(&memo(&two), *OTHER_RECEIVER, AMOUNT),
     ];
     let reading = [shop.reading(1, Place::Mempool, outputs)];
 

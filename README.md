@@ -5,8 +5,9 @@ Zcash testnet and BSC testnet only.
 
 **Status: foundations, testnet only. Not audited by a third party.** The rules, the pins, the checks and the settlement
 contract are here. The service that takes payments does not run yet: its server and its watcher are libraries that no
-command starts. `facilitator` has only the command `check`, the command `restored`, which is run after a restore of
-the database, and the command `clock-reset`, which is run after its clock was ahead
+command starts. `facilitator` has only five commands: `check`, `restored`, which is run after a restore of the
+database, `clock-reset`, which is run after its clock was ahead, `import-accounts`, which puts the viewing keys into
+the wallet, and `merchant`, which registers a shop or gives it a new API key
 ([state of each crate](crates/README.md)). The [pay page](pay-page/README.md) reads invoices from a registered shop
 on testnet only. No shop is registered yet. No one has tested a payment through the page with a real wallet.
 

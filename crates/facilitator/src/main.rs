@@ -1,21 +1,32 @@
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use bsc_settle::BscSettlement;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use facilitator::accounts::{self, Accounts, Checks};
 use facilitator::clock_reset::{self, ClockReset};
 use facilitator::db::Restored;
+use facilitator::registration::{self, NewShop, Place, Registered};
 use facilitator::restore;
+use facilitator::sync::QUESTION_LIMIT;
 use pay_core::params::TESTNET;
 use pay_core::secrets;
 use pay_core::settlement::Settlement;
+use rand::rngs::SysRng;
+use zcash_watch::Lightwalletd;
 
 /// Zenvoy Pay facilitator (testnets only).
+///
+/// No key and no URL is an argument: each is in a file. A word in the wrong place is refused without
+/// being printed. A flag in the place of the command, and a value given to `--help` or `--version`,
+/// are printed in the error: never give a key as a flag or as the value of one.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, disable_help_subcommand = true)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -31,6 +42,9 @@ enum Command {
         /// File with the URL of the BSC node, mode 0600: a provider's URL often holds a key.
         #[arg(long, value_name = "PATH")]
         bsc_rpc_url_file: PathBuf,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
     },
     /// Run it only after a restore of the database: it refuses every invoice that was not served yet.
     ///
@@ -47,6 +61,9 @@ enum Command {
         /// The data directory of the service, mode 0700. The service must be stopped.
         #[arg(long, value_name = "PATH")]
         data_dir: PathBuf,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
     },
     /// Run it only after the clock was ahead and was set right: it lets the service accept calls again.
     ///
@@ -69,6 +86,112 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         merchant_keys_dir: PathBuf,
     },
+    /// Puts the viewing keys that `bootstrap keys` made into the wallet of the service.
+    ///
+    /// Nothing is written unless both keys give the check addresses that `bootstrap keys` printed.
+    /// Bring the two addresses another way than the folder. An account that is there already with the
+    /// same key and birthday is left as it is, so a run that stopped can be repeated. Delete the folder
+    /// from this machine afterwards. Prints no key.
+    ImportAccounts {
+        /// The data directory of the service, mode 0700. The service must be stopped.
+        #[arg(long, value_name = "PATH")]
+        data_dir: PathBuf,
+        /// The folder of viewing keys, mode 0700, with its three files and nothing else.
+        #[arg(long, value_name = "PATH")]
+        keys_from: PathBuf,
+        /// File with the https URL of the lightwalletd server, mode 0600: it can hold a key.
+        #[arg(long, value_name = "PATH")]
+        lightwalletd_url_file: PathBuf,
+        /// The hosted check address, as `bootstrap keys` printed it.
+        #[arg(long, value_name = "ADDRESS")]
+        hosted_check: OsString,
+        /// The evidence check address, as `bootstrap keys` printed it.
+        #[arg(long, value_name = "ADDRESS")]
+        evidence_check: OsString,
+        /// The birthday that was given to `bootstrap keys`, from the same note as the addresses.
+        #[arg(long, value_name = "HEIGHT")]
+        birthday_check: OsString,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
+    },
+    /// Registers a shop, or gives it a new API key. The service must be stopped.
+    Merchant {
+        #[command(subcommand)]
+        command: MerchantCommand,
+    },
+    /// Any other word in the place of the command, refused without being printed.
+    #[command(external_subcommand)]
+    Other(Vec<OsString>),
+}
+
+#[derive(Subcommand)]
+enum MerchantCommand {
+    /// Registers a shop with a new Zcash address and writes its API key to a new file.
+    ///
+    /// Prints the key id, the address, the path of the key file and the payout address, and never the
+    /// key. The service knows the shop from its next start on. It cannot be paid out before the owner
+    /// of the payout contract has registered the payout address there, which this command does not do.
+    ///
+    /// Write the first two and the payout address down away from this machine: a restore of an older
+    /// database loses the shop, and only that record brings its address back.
+    Register {
+        #[command(flatten)]
+        shop: ShopArgs,
+        /// The BSC address the shop is paid at, with the capital and small letters its wallet shows.
+        #[arg(long, value_name = "ADDRESS")]
+        payee: OsString,
+        /// The most invoices that may be open at once.
+        #[arg(long, value_name = "NUMBER")]
+        open_cap: OsString,
+        /// The most invoices in any 24 hours.
+        #[arg(long, value_name = "NUMBER")]
+        daily_count_cap: OsString,
+        /// The most zatoshis the shop is paid for per day, and the largest invoice.
+        #[arg(long, value_name = "ZATOSHIS")]
+        daily_value_cap_zat: OsString,
+        /// Only for a shop that a restore lost: the address it had, from your record. It gets a new API key.
+        #[arg(long, value_name = "ADDRESS")]
+        address: Option<OsString>,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
+    },
+    /// Puts a new API key in the place of the one a shop has, and prints what `register` prints.
+    ///
+    /// The old key is refused from the next start of the service on.
+    NewKey {
+        #[command(flatten)]
+        shop: ShopArgs,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
+    },
+    /// Any other command, refused without being printed.
+    #[command(external_subcommand)]
+    Other(Vec<OsString>),
+}
+
+#[derive(Args)]
+struct ShopArgs {
+    /// The data directory of the service, mode 0700. The service must be stopped.
+    #[arg(long, value_name = "PATH")]
+    data_dir: PathBuf,
+    /// The directory of the API keys, mode 0700, with one file for each shop.
+    #[arg(long, value_name = "PATH")]
+    merchant_keys_dir: PathBuf,
+    /// The name of the shop: a-z, 0-9 and `-`. It is public, and also the name of the key file.
+    #[arg(long, value_name = "NAME")]
+    key_id: OsString,
+}
+
+impl ShopArgs {
+    fn place(&self) -> Place<'_> {
+        Place {
+            data_dir: &self.data_dir,
+            keys_dir: &self.merchant_keys_dir,
+        }
+    }
 }
 
 // The one line a user reads when it fails.
@@ -89,7 +212,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Check {
             settler_key_file,
             bsc_rpc_url_file,
+            rest,
         } => {
+            if !rest.is_empty() {
+                anyhow::bail!("check takes no other argument");
+            }
             let key = secrets::load(&settler_key_file).context("settler key")?;
             let url = secrets::load(&bsc_rpc_url_file).context("BSC node URL")?;
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -103,7 +230,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("settlement through {}: ok", settlement.deployment());
             }
         }
-        Command::Restored { data_dir } => {
+        Command::Restored { data_dir, rest } => {
+            if !rest.is_empty() {
+                anyhow::bail!("restored takes no other argument; no invoice was refused");
+            }
             // The text of this error ends with that of its cause, so the cause is not added again.
             let restored = restore::run(&data_dir, now_ms()?)
                 .map_err(|e| anyhow::anyhow!("no invoice was refused: {e}"))?;
@@ -123,6 +253,52 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 "the time of the last accepted call is 0 now, but the list was not printed to its \
                 end: run the command again before the service starts, and it prints the whole list",
             )?;
+        }
+        Command::ImportAccounts {
+            data_dir,
+            keys_from,
+            lightwalletd_url_file,
+            hosted_check,
+            evidence_check,
+            birthday_check,
+            rest,
+        } => {
+            if !rest.is_empty() {
+                anyhow::bail!("import-accounts takes no other argument; nothing was written");
+            }
+            let checks = Checks {
+                hosted: hosted_check,
+                evidence: evidence_check,
+                birthday: birthday_check,
+            };
+            let accounts = Accounts::read(&keys_from, &checks)?;
+            let url = secrets::load(&lightwalletd_url_file).context("lightwalletd URL")?;
+            let url = std::str::from_utf8(url.expose())
+                .ok()
+                .context("the lightwalletd URL is not text")?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let imported = runtime.block_on(async {
+                let server = Lightwalletd::new(url, QUESTION_LIMIT)?;
+                accounts::import(&data_dir, &accounts, &server).await
+            })?;
+            // The accounts are in the wallet: a closed standard output is no failure.
+            let _ = writeln!(
+                io::stdout(),
+                "accounts imported by this run: {}; both accounts are in the wallet with the \
+                birthday {}. Delete the folder of viewing keys from this machine now",
+                imported.len(),
+                accounts.birthday()
+            );
+        }
+        Command::Merchant { command } => merchant(command)?,
+        Command::Other(words) => {
+            // Dropped unread: it may be a pasted key.
+            drop(words);
+            anyhow::bail!(
+                "the command must be check, restored, clock-reset, import-accounts or merchant"
+            );
         }
     }
     Ok(())
@@ -146,6 +322,103 @@ fn print_reset(reset: &ClockReset, out: &mut impl Write) -> io::Result<()> {
     out.flush()
 }
 
+fn merchant(command: MerchantCommand) -> anyhow::Result<()> {
+    match command {
+        MerchantCommand::Register {
+            shop,
+            payee,
+            open_cap,
+            daily_count_cap,
+            daily_value_cap_zat,
+            address,
+            rest,
+        } => {
+            if !rest.is_empty() {
+                anyhow::bail!("merchant register takes no other argument; nothing was written");
+            }
+            let new = NewShop {
+                key_id: text("--key-id", &shop.key_id)?.to_owned(),
+                payee: text("--payee", &payee)?.to_owned(),
+                open_cap: number("--open-cap", &open_cap)?,
+                daily_count_cap: number("--daily-count-cap", &daily_count_cap)?,
+                daily_value_cap_zat: number("--daily-value-cap-zat", &daily_value_cap_zat)?,
+                address: match &address {
+                    Some(address) => Some(text("--address", address)?.to_owned()),
+                    None => None,
+                },
+            };
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let now_ms = u64::try_from(now.context("clock")?.as_millis()).context("clock")?;
+            let place = shop.place();
+            let done = registration::register::<BscSettlement>(
+                place,
+                &TESTNET,
+                &mut SysRng,
+                &new,
+                now_ms,
+            )?;
+            print_shop("registered", &done, &mut io::stdout().lock()).context(
+                "the shop is registered, but that was not printed to its end: run `facilitator \
+                merchant new-key`, which prints it with a new API key",
+            )
+        }
+        MerchantCommand::NewKey { shop, rest } => {
+            if !rest.is_empty() {
+                anyhow::bail!("merchant new-key takes no other argument; nothing was written");
+            }
+            let key_id = text("--key-id", &shop.key_id)?;
+            let done = registration::new_key(shop.place(), &mut SysRng, key_id)?;
+            print_shop("given a new API key", &done, &mut io::stdout().lock()).context(
+                "the shop has a new API key, but that was not printed to its end: run the command \
+                again",
+            )
+        }
+        MerchantCommand::Other(words) => {
+            // Dropped unread: it may be a pasted key.
+            drop(words);
+            anyhow::bail!("the commands of merchant are register and new-key; nothing was written")
+        }
+    }
+}
+
+/// The value of an option, whose text no error repeats: it may be a pasted key.
+fn text<'a>(option: &str, value: &'a OsStr) -> anyhow::Result<&'a str> {
+    value
+        .to_str()
+        .with_context(|| format!("{option} is not text; nothing was written"))
+}
+
+fn number<N: FromStr>(option: &str, value: &OsStr) -> anyhow::Result<N> {
+    let number = text(option, value)?.parse().ok();
+    number.with_context(|| {
+        format!("{option} is not a whole number that fits there; nothing was written")
+    })
+}
+
+/// What the operator writes down, and never the key. The payout address is one to compare, not to copy:
+/// whoever changed this machine could have changed it.
+fn print_shop(done: &str, registered: &Registered, out: &mut impl Write) -> io::Result<()> {
+    let shop = &registered.shop;
+    writeln!(out, "shop {done}: {}", shop.key_id)?;
+    writeln!(out, "Zcash address: {}", shop.address)?;
+    writeln!(out, "API key file: {}", registered.key_file.display())?;
+    writeln!(out, "payout address, for comparison only: {}", shop.payee)?;
+    if !registered.same_payee.is_empty() {
+        let others = registered.same_payee.join(", ");
+        writeln!(out, "warning: also the payout address of {others}")?;
+    }
+    for note in &registered.notes {
+        writeln!(out, "note: {note}")?;
+    }
+    writeln!(
+        out,
+        "The service knows this from its next start on. Before it pays the shop, the owner of the \
+        payout contract registers the payout address that the shop gave them, on another machine: \
+        contracts/README.md, \"Deploy and register\"."
+    )?;
+    out.flush()
+}
+
 fn print_list(restored: &Restored, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "invoices in the database: {}", restored.invoices)?;
     for invoice in &restored.refused {
@@ -163,4 +436,58 @@ fn print_list(restored: &Restored, out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(out, "invoices refused in all: {}", restored.refused.len())?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    fn options(command: &clap::Command, all: &mut Vec<String>) {
+        for option in command.get_arguments() {
+            all.push(format!("{} {}", command.get_name(), option.get_id()));
+        }
+        for below in command.get_subcommands() {
+            options(below, all);
+        }
+    }
+
+    /// Every option of the service, the hidden ones and those without a name too. A new one is added
+    /// here after a look at what it asks for: never a seed and never the owner key of the payout contract.
+    #[test]
+    fn no_option_of_the_service_asks_for_a_seed() {
+        let mut all = Vec::new();
+        options(&Cli::command(), &mut all);
+        let expected = [
+            "check settler_key_file",
+            "check bsc_rpc_url_file",
+            "check rest",
+            "restored data_dir",
+            "restored rest",
+            "clock-reset data_dir",
+            "clock-reset merchant_keys_dir",
+            "import-accounts data_dir",
+            "import-accounts keys_from",
+            "import-accounts lightwalletd_url_file",
+            "import-accounts hosted_check",
+            "import-accounts evidence_check",
+            "import-accounts birthday_check",
+            "import-accounts rest",
+            "register data_dir",
+            "register merchant_keys_dir",
+            "register key_id",
+            "register payee",
+            "register open_cap",
+            "register daily_count_cap",
+            "register daily_value_cap_zat",
+            "register address",
+            "register rest",
+            "new-key data_dir",
+            "new-key merchant_keys_dir",
+            "new-key key_id",
+            "new-key rest",
+        ];
+        assert_eq!(all, expected);
+    }
 }

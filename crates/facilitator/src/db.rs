@@ -349,6 +349,32 @@ pub(crate) fn refuse_unserved(tx: &Transaction<'_>, now_ms: i64) -> Result<Resto
     })
 }
 
+/// What the database holds that a wallet has to agree with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Followed {
+    /// The lowest height an invoice was issued at.
+    pub oldest_invoice: Option<u32>,
+    /// Whether a wallet was followed already: heights it scanned, or anything it found, are kept.
+    pub a_wallet: bool,
+}
+
+/// Reads [`Followed`]. Every table that is written from what a wallet found is asked;
+/// a row of `review_tx` needs one of `review`.
+pub(crate) fn followed(db: &Db) -> Result<Followed, DbError> {
+    let sql = "SELECT (SELECT min(issued_height) FROM invoice), \
+        EXISTS(SELECT 1 FROM scan WHERE scanned_height IS NOT NULL) \
+        OR EXISTS(SELECT 1 FROM payment) OR EXISTS(SELECT 1 FROM detection) \
+        OR EXISTS(SELECT 1 FROM review) \
+        OR EXISTS(SELECT 1 FROM reported) OR EXISTS(SELECT 1 FROM listed)";
+    let read = db.conn().query_row(sql, [], |row| {
+        Ok(Followed {
+            oldest_invoice: row.get(0)?,
+            a_wallet: row.get(1)?,
+        })
+    });
+    Ok(read?)
+}
+
 /// Whether a statement failed on a UNIQUE or PRIMARY KEY constraint.
 pub(crate) fn is_unique_violation(error: &rusqlite::Error) -> bool {
     use rusqlite::ffi::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE};
