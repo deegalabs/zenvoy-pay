@@ -1,5 +1,32 @@
 # Pay page build and audit fixes
 
+## Polling and receipt
+
+The baseline was `594f40b`. The [page rules](spec/v1.md#polling) describe the waits. A failed read doubles the wait from the last known state, up to 30 seconds. A valid answer, including `none`, resets it. Hiding the page cancels the current read. A cancelled final check cannot start a wallet request. The countdown runs separately and catches up on return before the shop answers.
+
+Node 24.21.0 and npm 11.19.0 passed `npm test` (9 files, including the shop helper), `npm run check`, `npm run build` and `npm run test:qr` (1 file). Running each `test/*.test.ts` file directly counted 211 passing tests, including 130 checkout tests and 4 QR tests. None failed or skipped. The uncompressed production bundle went from 79,553 to 80,045 bytes, up 492. The demo went from 76,322 to 76,765 bytes, up 443.
+
+The timing tests use a fake clock and the recording DOM. The sandbox denied a loopback port, so the local HTTP test used its stream pair. This run did not check a real browser, background tab throttling, a live shop, a real wallet or an on chain payout.
+
+### Tests with a rule removed in this run
+
+Each of the 11 new tests in `test/checkout.test.ts` failed with its rule removed or a forbidden value added. The last row covers updated source tests in `test/http.test.ts`. Each of the 31 changes was made separately. The selected test failed an assertion each time. The file was restored and checked against its original contents before the next change.
+
+| Test | Temporary changes that made it fail |
+| --- | --- |
+| CREATED through SETTLED | Changed the 3 second wait to 2 and the 10 second wait to 3. Removed the nonce or invoiceKey. Moved the explorer link outside the details. Put the shop evidence claim back. Removed the viewing key sentence. |
+| Receipt without a payout transaction | Added an empty payout transaction field. |
+| Empty, partial, review, payout and final reads | Shortened the 30 second wait to 10. Removed the shared final state check. |
+| 503, HTML, bad JSON and oversized JSON | Made a missing answer invalid. Removed the content type check. Doubled the size limit. |
+| Failed reads and recovery | Removed doubling, raised the cap to 60 seconds or removed the reset after a good answer. |
+| Check status during a slow read | Started a second read or left the previous wait running. |
+| Hidden page and stalled return | Allowed a read while hidden. Skipped the clock update on return. Removed the read timeout. |
+| Hiding during the last wallet check | Left the read active or let a cancelled check authorize the wallet. |
+| Removing checkout | Left the visibility listener attached or skipped cancellation of the read. |
+| Zcash transaction ID | Restored the request to keep the ID in wallet help. Printed the wallet result in status feedback. |
+| Equal and excess credit | Removed the zero floor from the difference in `core/invoice.ts`. |
+| Source rejection of 503, 201 and wrong content type | Removed the status check, allowed all success statuses or removed the content type check. |
+
 ## Shop invoice reads
 
 The [page rules](spec/v1.md) link to the shared protocol. The root uses the shop proxy only for a valid link and a registered shop. The shipped registry is empty. Build and serve `dist/`. The build adds `connect-src` to the early HTML policy from the same registry as the checkout. The header keeps the fixed rules and framing protection. The HTML policy keeps `default-src 'none'`. Putting that default in a second policy without a shop list would block every read.

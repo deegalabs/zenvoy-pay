@@ -35,6 +35,10 @@ Open `/#1.<merchant-id>.<nonce>.<base64url(target)>` on the pay page host. The [
 
 The first valid read pins the terms in memory. A changed quote or a state that cannot follow the previous state stops payment. A partial balance follows each read. When enough has been received the page asks the payer to wait. The timer uses the server's remaining time and a monotonic clock. At zero, the checkout stops asking for payment and keeps reading. The shop alone decides access.
 
+While visible, the page waits 3 seconds between reads while waiting for payment or confirmation, 10 seconds after confirmation and 30 seconds during review or a payout failure. The [polling rules](spec/v1.md#polling) use the shared state table to stop at a final state. Each wait starts when the read ends. A failed read, including a 503 or a proxy HTML page, doubles the wait up to 30 seconds. A valid answer resets it. **Check status** skips the wait. Hiding the page pauses reads and leaves the payment deadline in force. Returning checks the time and reads at once.
+
+The **Payment complete** receipt shows the shop payout. Open **Technical details** for the memo, nonce, `invoiceKey` and viewing key note. A BscScan testnet link appears there only when the shop supplies a valid payout transaction. The page never asks for or shows a Zcash transaction ID.
+
 Before contacting a wallet the checkout records a shop and nonce marker in tab session storage. A reload with that marker blocks another payment even if the shop reports a balance. Check wallet history and contact the shop when uncertain. The marker stores no address or amount. It does not coordinate separate tabs or survive clearing session data. If storage is unavailable the checkout blocks payment. The demo resets only its own marker.
 
 NoirWallet must report a testnet Orchard account. A ZIP-321 link carries the validated testnet address. The page cannot see which network an external app uses. Check testnet in that app before paying.

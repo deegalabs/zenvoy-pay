@@ -139,7 +139,7 @@ export function checkout(invoice: Invoice, actions: Actions, ...intro: Node[]) {
       disclosure("Payment details",
         field("What the shop receives", payoutText(invoice), "payout"),
         p("Mock token on BSC. The shop and payout amount are public.", "small"),
-        p("Your address, amount and memo are shielded on Zcash. The facilitator sees each payment.", "small"),
+        p("Check that your wallet uses shielded funds. The facilitator sees the amount and memo.", "small"),
         p("Expires " + expiry(invoice), "small"))),
     div("check small", "Already paid? ", button("Check status", actions.check, "quiet")));
 }

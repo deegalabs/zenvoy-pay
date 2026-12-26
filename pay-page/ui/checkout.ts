@@ -1,6 +1,6 @@
 import {
   asksForPayment, canPay, endsPayment, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong, regressed, validateInvoice,
-  remainingMs, InvalidAnswer, type Invoice, type InvoiceSource, type State,
+  remainingMs, readTimeoutMs, InvalidAnswer, type Invoice, type InvoiceSource, type State,
 } from "../core/invoice-source.ts";
 import type { Merchant } from "../core/registry.ts";
 import { ConnectionTimeout, preparePayment, sendPayment } from "../core/payment.ts";
@@ -40,17 +40,15 @@ function changedQuote(first: Invoice, next: Invoice) {
     first.payoutAmount !== next.payoutAmount || first.payoutDecimals !== next.payoutDecimals;
 }
 
-async function readWithTimeout(source: InvoiceSource, nonce: string) {
-  const controller = new AbortController();
-  let timer: number | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = window.setTimeout(() => {
-      reject(new Error("Invoice read timed out"));
-      controller.abort();
-    }, 10_000);
+async function readWithTimeout(source: InvoiceSource, nonce: string, controller: AbortController) {
+  const { signal } = controller;
+  const timer = window.setTimeout(() => controller.abort(), readTimeoutMs);
+  // Even a source that ignores the signal must release the checkout.
+  const aborted = new Promise<never>((_, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
   });
   try {
-    return await Promise.race([source.get(nonce, controller.signal), timeout]);
+    return await Promise.race([source.get(nonce, signal), aborted]);
   } finally {
     window.clearTimeout(timer);
   }
@@ -72,7 +70,9 @@ export class ZenvoyCheckout extends HTMLElement {
   #phone = window.matchMedia?.("(width < 48rem)");
   #announced = new Set<number>();
   #windowClosed = false;
-  #reading?: Promise<void>;
+  #failures = 0;
+  #controller?: AbortController;
+  #reading?: Promise<boolean>;
   #content = div("");
   #live = el("div", "sr-only announcements");
 
@@ -90,7 +90,9 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   start(options: CheckoutOptions) {
-    window.clearInterval(this.#poll);
+    this.#pause();
+    this.#failures = 0;
+    document.addEventListener("visibilitychange", this.#visibility);
     this.#phone?.addEventListener("change", this.#resize);
     this.#announced.clear();
     this.#invoice = null;
@@ -100,7 +102,6 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#clock = undefined;
     this.#latest = null;
     this.#windowClosed = false;
-    this.#reading = undefined;
     this.#options = options;
     this.#live.setAttribute("role", "status");
     this.#live.setAttribute("aria-live", "polite");
@@ -113,7 +114,6 @@ export class ZenvoyCheckout extends HTMLElement {
     }
     this.#render();
     void this.#refresh();
-    this.#poll = window.setInterval(() => void this.#refresh(), 2000);
   }
 
   #resize = () => {
@@ -122,7 +122,8 @@ export class ZenvoyCheckout extends HTMLElement {
 
   disconnectedCallback() {
     this.#phone?.removeEventListener("change", this.#resize);
-    window.clearInterval(this.#poll);
+    document.removeEventListener("visibilitychange", this.#visibility);
+    this.#pause();
     window.clearTimeout(this.#deadline);
     this.#revision++;
   }
@@ -131,26 +132,64 @@ export class ZenvoyCheckout extends HTMLElement {
     return !!this.#stopReason || (!!this.#invoice && isFinal(this.#invoice.state));
   }
 
-  #refresh(): Promise<void> {
-    if (this.#stopped) return Promise.resolve();
-    const options = this.#options;
-    this.#reading ??= this.#read().finally(() => {
-      if (options === this.#options) this.#reading = undefined;
+  #pause() {
+    window.clearTimeout(this.#poll);
+    this.#controller?.abort();
+    this.#controller = undefined;
+    this.#reading = undefined;
+  }
+
+  #visibility = () => {
+    if (document.hidden) return this.#pause();
+    // Background timers may have been delayed. Withdraw an expired request
+    // before waiting for the shop, even if the next read stalls.
+    if (this.#deadline !== undefined && this.#invoice) {
+      window.clearTimeout(this.#deadline);
+      this.#tick(this.#invoice);
+    }
+    void this.#refresh();
+  };
+
+  get #canRead() {
+    return !this.#stopped && !document.hidden && this.isConnected;
+  }
+
+  #schedule() {
+    if (!this.#canRead) return;
+    const state = this.#progress;
+    const seconds = !state || asksForPayment(state) || state === "SEEN" ? 3
+      : state === "CONFIRMED" || state === "SETTLING" ? 10 : 30;
+    const delay = Math.min(30, seconds * 2 ** this.#failures);
+    this.#poll = window.setTimeout(() => void this.#refresh(), delay * 1000);
+  }
+
+  // False means the read was skipped or cancelled. A completed read can still report an issue.
+  #refresh(): Promise<boolean> {
+    if (!this.#canRead) return Promise.resolve(false);
+    if (this.#reading) return this.#reading;
+    window.clearTimeout(this.#poll);
+    const controller = new AbortController();
+    this.#controller = controller;
+    this.#reading = this.#read(controller).then(() => {
+      if (controller !== this.#controller) return false;
+      this.#controller = undefined;
+      this.#reading = undefined;
+      this.#schedule();
+      return true;
     });
     return this.#reading;
   }
 
-  async #read() {
-    const options = this.#options;
-    const { source, nonce } = options;
+  async #read(controller: AbortController) {
+    const { source, nonce } = this.#options;
     const hadQuote = !!this.#quote;
     let invoice: Invoice | null = null;
     let issue: Issue | undefined;
     try {
       if (nonce) {
         invoiceMemo(nonce);
-        invoice = structuredClone(await readWithTimeout(source, nonce));
-        if (this.#stopped || !this.isConnected || options !== this.#options) return;
+        invoice = structuredClone(await readWithTimeout(source, nonce, controller));
+        if (this.#stopped || !this.isConnected || controller !== this.#controller) return;
         // Only a valid first read may establish the terms. On later reads
         // even a malformed replacement must stop the checkout.
         if (invoice && !this.#quote) validateInvoice(invoice, nonce);
@@ -162,7 +201,7 @@ export class ZenvoyCheckout extends HTMLElement {
       }
       if (!invoice) issue ??= "EMPTY";
     } catch (error) {
-      if (options !== this.#options || !this.isConnected) return;
+      if (controller !== this.#controller || !this.isConnected) return;
       const closing = error instanceof InvalidAnswer ? error.closingState :
         invoice?.nonce === nonce && endsPayment(invoice.state) ? invoice.state : undefined;
       if (closing && !(this.#progress && regressed(this.#progress, closing))) this.#progress = closing;
@@ -171,12 +210,13 @@ export class ZenvoyCheckout extends HTMLElement {
         : error instanceof MemoTooLong ? "INVALID_MEMO"
         : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
     }
-    if (this.#stopped || !this.isConnected || options !== this.#options) return;
     if (invoice && this.#progress && regressed(this.#progress, invoice.state)) {
       invoice = null;
       issue = "REGRESSED";
     }
     if (invoice) this.#progress = invoice.state;
+    if (issue === "OFFLINE") this.#failures++;
+    else if (!issue || issue === "EMPTY") this.#failures = 0;
     this.#latest = invoice;
     // The timer can be late, for example after the computer slept, and another view can hide the cutoff.
     const wasClosed = this.#windowClosed;
@@ -214,13 +254,12 @@ export class ZenvoyCheckout extends HTMLElement {
     // Keep the quote that was actually rendered, even if a source reuses objects.
     this.#invoice = this.#latest;
     this.#issue = issue;
-    if (this.#stopped) window.clearInterval(this.#poll);
     this.#render();
   }
 
   #check = async () => {
     const revision = this.#revision;
-    await this.#refresh();
+    if (!await this.#refresh()) return;
     // A changed view already announces its new heading.
     if (revision !== this.#revision) return;
     const time = new Date().toISOString().slice(11, 19);
@@ -237,7 +276,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #resume = async () => {
     if (this.#stopped || this.#busy || this.#issue === "UNKNOWN" || this.#issue === "PENDING") return;
     const revision = this.#revision;
-    await this.#refresh();
+    if (!await this.#refresh()) return;
     if (revision !== this.#revision) return;
     if (!this.#latest) {
       this.#feedback("Cannot check invoice status. Try again before returning to the invoice.");
@@ -265,6 +304,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #render(explanation = "") {
     this.#revision++;
     window.clearTimeout(this.#deadline);
+    this.#deadline = undefined;
     const dialog = this.#content.querySelector("dialog");
     const focused = this.#content.contains(document.activeElement) || !!dialog?.open;
     if (dialog?.open) {
@@ -295,8 +335,8 @@ export class ZenvoyCheckout extends HTMLElement {
     }
     if (this.#stopReason && this.#issue === "UNKNOWN") {
       explanation = this.#stopReason === "REGRESSED"
-        ? "Payment status moved backwards. Contact the shop. Do not send again."
-        : "This invoice changed. Contact the shop. Do not send again.";
+        ? "Payment status moved backwards."
+        : "This invoice changed.";
     }
     if (explanation) view.prepend(notice(explanation));
     const paying = payable && !this.#issue;
@@ -373,7 +413,10 @@ export class ZenvoyCheckout extends HTMLElement {
   async #handoff(invoice: Invoice, route: Route, dialog: HTMLDialogElement) {
     // Keep Cancel and Escape available through the final read. A changed
     // invoice closes the review with the same notice as an automatic poll.
-    await this.#refresh();
+    if (!await this.#refresh()) {
+      if (this.isConnected && dialog.open) dialog.close();
+      return;
+    }
     if (!dialog.open || !this.isConnected || this.#busy || this.#invoice !== invoice || this.#issue) return;
     dialog.close("continue");
     this.#busy = true;

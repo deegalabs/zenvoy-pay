@@ -22,7 +22,7 @@ function steps(invoice: Invoice) {
 function progress(invoice: Invoice, actions: Actions) {
   const title = invoice.state === "SEEN" ? "Payment found" : invoice.state === "CONFIRMED" ? "Confirmed on Zcash"
     : invoice.state === "SETTLING" ? "Paying the shop" : "Payment complete";
-  const view = div("stack", el("h1", "", title), p("You do not need to do anything. Do not pay again."));
+  const view = div("stack", el("h1", "", title), p("Do not pay again."));
   if (!isFinal(invoice.state)) view.append(p("This page updates by itself.", "small"));
   if (invoice.state === "SETTLED") view.append(p("Return to the shop."));
   view.append(steps(invoice));
@@ -33,19 +33,19 @@ function progress(invoice: Invoice, actions: Actions) {
         button("Wallet help", () => walletHelp(actions.container), "quiet")));
     return view;
   }
-  view.append(div("stack compact amounts", field("You paid", amountZec(invoice.amountZatoshis) + " ZEC"),
-    field("Shop received on BSC", payoutText(invoice), "payout")));
+  view.append(div("stack compact amounts", field("Shop received on BSC", payoutText(invoice), "payout")));
+  if (actions.notices) view.append(p(actions.notices.receipt, "small"));
+  const details = disclosure("Technical details", memo,
+    field("Nonce", invoice.nonce, "code"), field("invoiceKey", invoice.invoiceKey, "code"),
+    p("Your wallet shows the Zcash payment you made. This shows the payout it caused. The published viewing key does not open payments made here.", "small"));
   const url = payoutExplorer(invoice);
   if (url) {
     const explorer = el("a", "quiet", "View payout on BscScan", el("bdi", "sr-only", url.host), controlIcon("external"));
     explorer.href = url.href;
     explorer.referrerPolicy = "no-referrer";
-    view.append(explorer);
+    details.append(explorer);
   }
-  if (actions.notices) view.append(p(actions.notices.receipt, "small"));
-  view.append(disclosure("Technical details", memo,
-    field("Nonce", invoice.nonce, "code"), field("invoiceKey", invoice.invoiceKey, "code"),
-    p("Evidence is available from the shop. Your wallet shows the Zcash payment you made. This shows the payout it caused. The published viewing key does not open payments made here.", "small")));
+  view.append(details);
   return view;
 }
 
@@ -82,9 +82,9 @@ export function statusView(invoice: Invoice, actions: Actions, payable: boolean)
     case "UNDERPAID": {
       const partial = invoice.state === "UNDERPAID" ? [credit(invoice)] : [];
       if (due(invoice) === 0n) return attention(invoice, actions, "Checking your payment", ...partial,
-        p("Your payment is being checked. Do not pay again."));
+        p("Do not pay again."));
       if (!payable) return attention(invoice, actions, "Payment window closed", ...partial,
-        p("Do not send to this invoice now. If you already paid, keep this page open. We are still checking for your payment."));
+        p("Do not send to this invoice now. If you already paid, keep this page open for updates."));
       if (invoice.state === "CREATED") return checkout(invoice, actions);
       const view = checkout(invoice, actions, ...partial,
         p("Check for pending payments first. Pay only the difference with the same memo.", "small"));
@@ -102,9 +102,7 @@ export function statusView(invoice: Invoice, actions: Actions, payable: boolean)
     case "FAILED_PAYOUT":
     case "PAYOUT_MISMATCH": return attention(invoice, actions,
       invoice.state === "FAILED_PAYOUT" ? "Payment received, shop payout failed" : "Payment received, payout mismatch",
-      p("We received your Zcash payment. Do not send more."),
-      p((invoice.state === "PAYOUT_MISMATCH" ? "The payout does not match this invoice. " : "") +
-        "This is between us and the shop. Keep your invoice."));
+      p("Do not send more. Keep your invoice."));
     case "EXPIRED": return attention(invoice, actions, "Invoice expired",
       p("Do not send to this invoice. If you already paid, check with the shop before starting over."),
       p("A new invoice needs a new memo. Late payments may be lost.", "small"));

@@ -73,10 +73,10 @@ test("response times start at arrival, extra fields are ignored and large values
 
 const json = { "Content-Type": "application/json" };
 const none = '{"result":"none"}';
-for (const [name, response] of [
-  ["503", () => new Response(none, { status: 503, headers: json })],
-  ["another success status", () => new Response(none, { status: 201, headers: json })],
-  ["wrong content type", () => new Response(none, { headers: { "Content-Type": "application/jsonp" } })],
+for (const [name, response, failed = false] of [
+  ["503", () => new Response(none, { status: 503, headers: json }), true],
+  ["another success status", () => new Response(none, { status: 201, headers: json }), true],
+  ["wrong content type", () => new Response(none, { headers: { "Content-Type": "application/jsonp" } }), true],
   ["oversized streamed body", () => new Response(new ReadableStream({
     start(c) { c.enqueue(new TextEncoder().encode(none)); c.enqueue(new Uint8Array(16384).fill(32)); c.close(); },
   }), { headers: json })],
@@ -86,7 +86,8 @@ for (const [name, response] of [
 ] as const) {
   test("the source rejects " + name + " without quoting the body", async t => {
     t.mock.method(globalThis, "fetch", response);
-    await assert.rejects(source.get(sampleNonce), error => error instanceof InvalidInvoice && !String(error).includes(sampleNonce));
+    await assert.rejects(source.get(sampleNonce), error =>
+      error instanceof Error && (error instanceof InvalidInvoice) === !failed && !String(error).includes(sampleNonce));
   });
 }
 

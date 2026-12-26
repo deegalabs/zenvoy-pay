@@ -5,7 +5,7 @@ import { div, el, icon } from "./elements.ts";
 function summary(invoice: Invoice, merchant: string, paying: boolean) {
   const amount = amountZec(paying ? due(invoice) : invoice.amountZatoshis);
   const caption = paying ? invoice.state === "UNDERPAID" ? "Remaining balance" : "You pay"
-    : invoice.state === "UNDER_REVIEW" ? "Amount due" : "Order total";
+    : "Order total";
   const order = el("aside", "summary",
     div("product row", div("tile", icon("file", 22)),
       el("strong", "", merchant)),

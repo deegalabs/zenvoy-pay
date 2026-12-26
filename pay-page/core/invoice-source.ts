@@ -14,6 +14,7 @@ export class InvalidAnswer extends InvalidInvoice {
   mismatch = false;
 }
 
+export const readTimeoutMs = 10_000;
 const maxBytes = 16 * 1024;
 const fields = new Set(["result", "state", "challenge", "closes_at_ms", "server_time_ms",
   "payout_amount", "payout_decimals", "invoice_key", "received", "reason", "payout_tx"]);
@@ -107,8 +108,8 @@ function decode(body: Uint8Array, arrivedAt: number, nonce: string, merchant: Me
 
 async function readBody(response: Response) {
   const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
-  if (response.status !== 200 || type !== "application/json" || !response.body ||
-      Number(response.headers.get("content-length")) > maxBytes) throw new InvalidInvoice();
+  if (response.status !== 200 || type !== "application/json") throw new Error("No invoice answer");
+  if (!response.body || Number(response.headers.get("content-length")) > maxBytes) throw new InvalidInvoice();
   const reader = response.body.getReader();
   const buffer = new Uint8Array(maxBytes);
   let size = 0;
@@ -132,7 +133,7 @@ export class HttpInvoiceSource implements InvoiceSource {
     if (!validNonce(nonce)) throw new InvalidInvoice();
     const controller = new AbortController();
     const signal = caller ? AbortSignal.any([caller, controller.signal]) : controller.signal;
-    const timer = setTimeout(() => controller.abort(), 10_000);
+    const timer = setTimeout(() => controller.abort(), readTimeoutMs);
     try {
       signal.throwIfAborted();
       const response = await fetch(this.#merchant.origin + "/.zenvoy/v1/invoice", {
