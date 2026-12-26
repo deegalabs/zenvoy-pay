@@ -8,7 +8,7 @@
     "test:qr": "node --test test/qr.test.ts",
     "audit:deps": "npm audit --audit-level=high",
     "check": "tsc --noEmit",
-    "build": "esbuild hosted/main.ts hosted/production.ts --bundle --minify-whitespace --format=esm --target=es2022 --outdir=hosted/assets"
+    "build": "node build.mjs"
   },
   "dependencies": {
     "qrcode-generator": "2.0.4"

@@ -13,8 +13,13 @@ export function amountZec(zatoshis: bigint | number): string {
     throw new RangeError("Expected whole zatoshis");
   }
   const value = positive(BigInt(zatoshis));
-  const fraction = (value % UNIT).toString().padStart(8, "0").replace(/0+$/, "");
-  return String(value / UNIT) + (fraction ? "." + fraction : "");
+  return decimal(value, 8);
+}
+
+export function decimal(value: bigint, places: number): string {
+  const unit = 10n ** BigInt(places);
+  const fraction = (value % unit).toString().padStart(places, "0").replace(/0+$/, "");
+  return String(value / unit) + (fraction ? "." + fraction : "");
 }
 
 export function parseAmount(decimal: string): bigint {
@@ -26,7 +31,10 @@ export function parseAmount(decimal: string): bigint {
 }
 
 export function encodeMemo(memo: Uint8Array | string): string {
-  const bytes = memoBytes(memo);
+  return base64url(memoBytes(memo));
+}
+
+export function base64url(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 

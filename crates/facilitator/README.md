@@ -3,6 +3,10 @@
 The service that issues invoices, checks their payments and says once that a request may be served. The rules are in
 [`spec/v1.md`](../../spec/v1.md), and what each crate does is in [`crates/README.md`](../README.md).
 
+For the watcher, see [restart](../zcash-watch/README.md#restart),
+[choosing the birthday](../zcash-watch/README.md#the-birthday-of-an-account) and
+[scanning again](../zcash-watch/README.md#scanning-again).
+
 ## After a restore
 
 After any restore of the database file `invoices.sqlite`, whatever the age of the backup, run this before the service

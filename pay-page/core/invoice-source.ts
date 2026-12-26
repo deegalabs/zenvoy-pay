@@ -1,152 +1,157 @@
-import table from "../../spec/vectors/states.json" with { type: "json" };
-import { InvalidInvoice, memoBytes, validateRecipient } from "./validation.ts";
-import { amountZec } from "./zip321.ts";
-export { InvalidInvoice, MemoTooLong } from "./validation.ts";
-
-// Section 3 of the facilitator spec owns the states. This page reads the same file as the facilitator's tests.
-export type State = keyof typeof table.states;
-const graph: Record<State, { payable: boolean; next: readonly string[] }> = table.states;
-export const states = Object.keys(graph) as State[];
-
-export const reviewReasons = ["late", "dropped", "underpaid"] as const;
-export type ReviewReason = typeof reviewReasons[number];
-
-type Quote = {
-  nonce: string;
-  network: string;
-  merchant: string;
-  resource: string;
-  supportContact?: string;
-  amountZatoshis: bigint;
-  address: string;
-  memo: string;
-  expiresAt: number; // Unix milliseconds
-  payout: { chain: string; network: string; amount: string; assetLabel: string };
-};
-
-export type Invoice = Quote & (
-  | { state: Exclude<State, "UNDERPAID" | "UNDER_REVIEW" | "SETTLED"> }
-  | { state: "UNDERPAID"; receivedZatoshis: bigint }
-  | { state: "UNDER_REVIEW"; reason: ReviewReason; transactionIds: string[]; receivedZatoshis: bigint }
-  | { state: "SETTLED"; explorerUrl: string; invoiceKey: string }
-);
-
-export const asksForPayment = (state: State) => graph[state].payable;
-// Also for a record that failed validation: a known state that ends payment counts whatever its details are.
-export const endsPayment = (state: State) => states.includes(state) && !asksForPayment(state);
-export const isFinal = (state: State) => graph[state].next.length === 0;
-
-// Polls can skip intermediate states, so every state that a path leads to is accepted.
-function canReach(from: State, to: State): boolean {
-  const reached = new Set<string>([from]);
-  // The loop also visits the states that it adds.
-  for (const state of reached) for (const next of graph[state as State].next) reached.add(next);
-  return reached.has(to);
-}
-
-export function regressed(previous: Invoice, next: Invoice): boolean {
-  return (previous.state === "UNDERPAID" && next.state === "UNDERPAID" &&
-      next.receivedZatoshis < previous.receivedZatoshis) ||
-    !canReach(previous.state, next.state);
-}
+import {
+  clock, endsPayment, InvalidInvoice, invoiceNetwork, states, validNonce, validateInvoice, type Invoice, type State,
+} from "./invoice.ts";
+import type { Merchant } from "./registry.ts";
+export * from "./invoice.ts";
 
 export interface InvoiceSource {
   get(nonce: string, signal?: AbortSignal): Promise<Invoice | null>;
 }
 
-export class HttpInvoiceSource implements InvoiceSource {
-  async get(_nonce: string): Promise<Invoice> {
-    throw new Error("not wired yet");
-  }
+// Keep the state alone when a closing answer has bad details. Never expose the body in an error.
+export class InvalidAnswer extends InvalidInvoice {
+  closingState?: State;
+  mismatch = false;
 }
 
-export function invoiceMemo(nonce: string): string {
-  if (typeof nonce !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(nonce)) {
-    throw new InvalidInvoice("Invalid nonce");
-  }
-  return `x402:v1:nonce=${nonce}`;
-}
+// TESTNET.invoice.max_timeout_secs in crates/core/src/params.rs
+export const maxTimeoutSeconds = 300;
+export const readTimeoutMs = 10_000;
+const maxBytes = 16 * 1024;
+const fields = new Set(["result", "state", "challenge", "closes_at_ms", "server_time_ms",
+  "payout_amount", "payout_decimals", "invoice_key", "received", "reason", "payout_tx"]);
 
-// Restrict names to precomposed Latin text and simple punctuation. Keep
-// contact information, token denominations and receipt IDs out of free text.
-function displayText(value: unknown): boolean {
-  return typeof value === "string" && value.length <= 128 &&
-    /^[\p{Script=Latin}0-9][\p{Script=Latin}0-9 ._'&-]*$/u.test(value) &&
-    !/\p{M}/u.test(value) && value === value.trim();
-}
-
-function validContact(value: unknown): boolean {
-  return typeof value === "string" && value.length <= 128 &&
-    /^[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(value);
-}
-
-function supportedPayout({ payout }: Invoice): boolean {
-  return payout?.assetLabel === "Mock token" && typeof payout.amount === "string" &&
-    payout.amount.length <= 128 && /^(?:0|[1-9][0-9]*)(?:\.[0-9]+)? tUSDT$/.test(payout.amount) &&
-    /[1-9]/.test(payout.amount);
-}
-
-// The payments found so far. A dropped payment can leave nothing received.
-function validReview({ reason, transactionIds, receivedZatoshis }: Invoice & { state: "UNDER_REVIEW" }) {
-  if (receivedZatoshis !== 0n) amountZec(receivedZatoshis);
-  return reviewReasons.includes(reason) && typeof receivedZatoshis === "bigint" &&
-    Array.isArray(transactionIds) && transactionIds.length > 0 &&
-    new Set(transactionIds).size === transactionIds.length &&
-    Array.from(transactionIds).every(id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id));
-}
-
-// Keep a payable deadline within one browser timer interval.
-export const maxDelay = 2_147_483_647;
-
-export const paymentNetwork = "testnet";
-
-function supportedRoute({ network, payout }: Invoice) {
-  return network === paymentNetwork && payout?.chain === "BSC" && payout.network === "testnet";
-}
-
-export function validateInvoice(invoice: Invoice, requestedNonce: string, now = Date.now()): void {
-  const expected = invoiceMemo(requestedNonce);
-  memoBytes(invoice.memo);
-  if (invoice.nonce !== requestedNonce || invoice.memo !== expected ||
-      !states.includes(invoice.state) || !Number.isFinite(new Date(invoice.expiresAt).valueOf()) ||
-      typeof invoice.expiresAt !== "number" || invoice.expiresAt - now > maxDelay ||
-      typeof invoice.amountZatoshis !== "bigint" ||
-      (invoice.supportContact !== undefined && !validContact(invoice.supportContact)) ||
-      !displayText(invoice.merchant) || !displayText(invoice.resource) || !supportedPayout(invoice) ||
-      !supportedRoute(invoice)) {
+function object(value: unknown, keys?: string[]): asserts value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      (keys && (Object.keys(value).length !== keys.length || !keys.every(key => Object.hasOwn(value, key))))) {
     throw new InvalidInvoice();
   }
-  try {
-    validateRecipient(invoice.address);
-    amountZec(invoice.amountZatoshis);
-    if (invoice.state === "UNDERPAID") {
-      amountZec(invoice.receivedZatoshis);
-      amountZec(due(invoice));
+}
+
+// JSON.parse checks the grammar but keeps only the last occurrence of a name.
+// Walk the valid JSON tokens as well, including escaped spellings of names.
+function readObject(text: string, error: InvalidAnswer) {
+  const result: unknown = JSON.parse(text);
+  object(result);
+  if (knownState(result.state) && endsPayment(result.state)) error.closingState = result.state;
+  const stack: Set<string>[] = [];
+  let inChallenge = false;
+  const tokens = /"(?:[^"\\]|\\.)*"(\s*:)?|[{}\[]/g;
+  for (const match of text.matchAll(tokens)) {
+    const [token, colon] = match;
+    if (token === "[") throw new InvalidInvoice();
+    if (token === "{") stack.push(new Set());
+    if (token === "}") stack.pop();
+    if (!colon) continue;
+    const name = JSON.parse(token.slice(0, -colon.length));
+    const seen = stack.at(-1)!;
+    if (stack.length === 1) inChallenge = name === "challenge";
+    if (seen.has(name) && (inChallenge || (stack.length === 1 && fields.has(name)))) throw new InvalidInvoice();
+    // Do not let JSON.parse round a fractional version, time or decimal count to an integer.
+    if ((inChallenge && (name === "version" || name === "maxTimeoutSeconds")) ||
+        (stack.length === 1 && ["closes_at_ms", "server_time_ms", "payout_decimals"].includes(name))) {
+      if (!/^\s*[0-9]+\s*[,}]/.test(text.slice(match.index + token.length))) throw new InvalidInvoice();
     }
-    if (invoice.state === "UNDER_REVIEW" && !validReview(invoice)) throw new InvalidInvoice();
-    if (invoice.state === "SETTLED" && (typeof invoice.invoiceKey !== "string" ||
-        !/^0x[0-9a-fA-F]{64}$/.test(invoice.invoiceKey))) throw new InvalidInvoice();
-  } catch {
+    seen.add(name);
+  }
+  return result;
+}
+
+function knownState(value: unknown): value is State {
+  return typeof value === "string" && states.includes(value as State);
+}
+
+function amount(value: unknown, zero = false) {
+  if (typeof value !== "string" || !/^(0|[1-9][0-9]*)$/.test(value) || (!zero && value === "0")) {
     throw new InvalidInvoice();
+  }
+  return BigInt(value);
+}
+
+function decode(body: Uint8Array, requestedAt: Invoice["requestedAt"], nonce: string, merchant: Merchant): Invoice | null {
+  const error = new InvalidAnswer();
+  try {
+    const data = readObject(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body), error);
+    const { result, state, challenge } = data;
+    if (result === "none" && !Object.keys(data).some(key => key !== "result" && fields.has(key))) return null;
+    if (result !== "invoice" || !knownState(state)) throw error;
+    object(challenge, ["scheme", "network", "asset", "amount", "payTo", "maxTimeoutSeconds", "extra"]);
+    const { extra, network, payTo } = challenge;
+    object(extra, ["memoBinding"]);
+    const binding = extra.memoBinding;
+    object(binding, ["nonce", "version"]);
+    if (binding.nonce !== nonce || binding.version !== 1 || network !== invoiceNetwork ||
+        challenge.scheme !== "exact" || challenge.asset !== "ZEC" || challenge.maxTimeoutSeconds !== maxTimeoutSeconds ||
+        payTo !== merchant.address) {
+      error.mismatch = true;
+      throw error;
+    }
+
+    const received = state === "UNDERPAID" || state === "UNDER_REVIEW";
+    if (received !== Object.hasOwn(data, "received") ||
+        (state === "UNDER_REVIEW") !== Object.hasOwn(data, "reason") ||
+        (state !== "SETTLED" && Object.hasOwn(data, "payout_tx"))) throw error;
+
+    // Select only protocol fields. validateInvoice checks the decoded types and bounds.
+    const invoice = {
+      state, nonce, network, address: payTo, amountZatoshis: amount(challenge.amount),
+      expiresAt: data.closes_at_ms, serverTimeMs: data.server_time_ms, requestedAt,
+      payoutAmount: amount(data.payout_amount), payoutDecimals: data.payout_decimals, invoiceKey: data.invoice_key,
+      ...(received && { receivedZatoshis: amount(data.received, true) }),
+      ...(state === "UNDER_REVIEW" && { reason: data.reason }),
+      ...(Object.hasOwn(data, "payout_tx") && { payoutTx: data.payout_tx }),
+    } as Invoice;
+    validateInvoice(invoice, nonce);
+    return invoice;
+  } catch {
+    throw error;
   }
 }
 
-export function payoutExplorer(invoice: Invoice & { state: "SETTLED" }): URL | null {
-  if (!supportedRoute(invoice) || typeof invoice.explorerUrl !== "string" ||
-      !/^https:\/\/testnet\.bscscan\.com\/tx\/0x[0-9a-f]{64}$/.test(invoice.explorerUrl)) return null;
-  return new URL(invoice.explorerUrl);
+async function readBody(response: Response) {
+  const type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (response.status !== 200 || type !== "application/json") throw new Error("No invoice answer");
+  if (!response.body || Number(response.headers.get("content-length")) > maxBytes) throw new InvalidInvoice();
+  const reader = response.body.getReader();
+  const buffer = new Uint8Array(maxBytes);
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) return buffer.subarray(0, size);
+    if (size + value.length > maxBytes) throw new InvalidInvoice();
+    buffer.set(value, size);
+    size += value.length;
+  }
 }
 
-export function paymentWindowOpen(invoice: Invoice, now: number): boolean {
-  return now < invoice.expiresAt;
-}
+export class HttpInvoiceSource implements InvoiceSource {
+  #merchant: Merchant;
 
-export function canPay(invoice: Invoice, now = Date.now()): boolean {
-  return supportedRoute(invoice) && paymentWindowOpen(invoice, now) && asksForPayment(invoice.state);
-}
+  constructor(merchant: Merchant) {
+    this.#merchant = merchant;
+  }
 
-export function due(invoice: Invoice): bigint {
-  return invoice.state === "UNDERPAID"
-    ? invoice.amountZatoshis - invoice.receivedZatoshis
-    : invoice.amountZatoshis;
+  async get(nonce: string, caller?: AbortSignal): Promise<Invoice | null> {
+    if (!validNonce(nonce)) throw new InvalidInvoice();
+    const controller = new AbortController();
+    const signal = caller ? AbortSignal.any([caller, controller.signal]) : controller.signal;
+    const timer = setTimeout(() => controller.abort(), readTimeoutMs);
+    try {
+      signal.throwIfAborted();
+      const requestedAt = clock();
+      const response = await fetch(this.#merchant.origin + "/.zenvoy/v1/invoice", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nonce }),
+        credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer", signal,
+      });
+      const body = await readBody(response);
+      signal.throwIfAborted();
+      return decode(body, requestedAt, nonce, this.#merchant);
+    } catch (error) {
+      controller.abort();
+      if (error instanceof InvalidInvoice) throw error;
+      throw new Error("Invoice read failed");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
