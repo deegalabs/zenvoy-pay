@@ -3,6 +3,53 @@
 The service that issues invoices, checks their payments and says once that a request may be served. The rules are in
 [`spec/v1.md`](../../spec/v1.md), and what each crate does is in [`crates/README.md`](../README.md).
 
+## The keys of the wallet
+
+The service only sees payments. It never holds the seed, which can spend them. The operator makes the seed and the
+viewing keys on another machine with `bootstrap`, a tool that no image of the service may hold.
+
+On the operator's machine, with a private folder `<KEYS>` for the seed and another one, `<OUT>`, for what leaves:
+
+```
+bootstrap seed --seed-file <KEYS>/seed
+bootstrap keys --seed-file <KEYS>/seed --birthday <HEIGHT> --out-dir <OUT>/viewing-keys
+```
+
+1. `<HEIGHT>` is a testnet block height at least 100 blocks below the tip, and below the first payment. A payment
+   under it is never seen.
+2. The second command prints two check addresses. Write them down with `<HEIGHT>`, apart from the folder.
+3. Copy the seed file to a backup that is not on this machine, and write the first birthday next to it. Run
+   `bootstrap keys` on the copy, with another `--out-dir`: the same two addresses prove the copy.
+   Delete that second folder at once. Whenever a wallet is made again from this seed, use the first birthday: one that
+   is too low only costs time.
+4. Take the folder `viewing-keys`, and nothing else, to the machine of the service. Who has it can see every payment
+   to every shop, so take it over an encrypted channel, and keep any copy of it encrypted. A drive without Unix file
+   modes does not keep the modes that the import asks for: set them again after the copy.
+
+On the machine of the service, as its user, with the service stopped:
+
+```
+facilitator import-accounts --data-dir <PATH> --keys-from <PATH>/viewing-keys \
+  --lightwalletd-url-file <FILE> --hosted-check <ADDRESS> --evidence-check <ADDRESS> \
+  --birthday-check <HEIGHT>
+```
+
+The folder must have mode 0700, and its three files and the file with the URL mode 0600. Take the two addresses
+and the height from your note, not from anything that came with the folder: the command writes nothing when one of them
+differs.
+
+When it says that both accounts are in the wallet, delete the folder from this machine and from the operator's: the seed
+makes it again. When it stopped before that, run it again before the service starts: an account that is already there is
+left as it is. The key of an account and its birthday cannot be changed later. When the command says that an account has
+another key or birthday and the service never ran on this wallet, move the files whose names start with `wallet.sqlite`
+out of the data directory and run it again.
+
+The command refuses a birthday above the height of the oldest invoice, and keys that do not give the address of every
+shop in the database. When the database has already followed a wallet, it also refuses a wallet that is new or lacks an
+account: restore `wallet.sqlite` from its [backup](#backup) then. Without a backup of it the wallet has to be
+[scanned again](../zcash-watch/README.md#scanning-again), and no command does that yet. Do not move `invoices.sqlite`
+away to get past the refusal: the service would then miss payments without a word.
+
 For the watcher, see [restart](../zcash-watch/README.md#restart),
 [choosing the birthday](../zcash-watch/README.md#the-birthday-of-an-account) and
 [scanning again](../zcash-watch/README.md#scanning-again).
@@ -96,7 +143,8 @@ Restore in this order, as the user of the service:
 1. Stop the service.
 2. Move `invoices.sqlite` and the files `invoices.sqlite-wal`, `invoices.sqlite-shm` and `invoices.sqlite-journal`,
    those that are there, out of the data directory. A log that stays behind belongs to another file.
-3. Copy the backup in, with its `-wal` file when it has one.
+3. Copy the backup in, with its `-wal` file when it has one. Leave `wallet.sqlite` as it is. When it was lost too,
+   copy in the one from the same backup, also with its `-wal` file.
 4. Run the command. It refuses to run while the service holds the directory, and when there is no database in the
    directory. The directory must have mode 0700, and the database must not be writable by other users.
 5. Register the merchants again that the restore lost, each with the same account and address as before. See the next
@@ -126,3 +174,6 @@ A new merchant can get the row number of a lost one, so a merchant number in an 
 
 No command makes a backup yet. Stop the service and copy `invoices.sqlite`, together with `invoices.sqlite-wal` when
 that file is there. A copy made while the service runs can be torn.
+
+Copy `wallet.sqlite`, with `wallet.sqlite-wal` when that file is there, in the same stop, and keep the two copies
+together. It holds the viewing keys, so encrypt the copy and keep it as private as the keys.

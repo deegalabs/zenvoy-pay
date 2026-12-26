@@ -1,8 +1,8 @@
 # zcash-watch
 
 Reads Zcash testnet payments with viewing keys only. No seed and no key that spends is read, held or derived
-here. The watcher in `facilitator` calls this library. Commands to restart the watcher, set a birthday
-or scan again are not built yet.
+here. The watcher in `facilitator` calls this library. `facilitator import-accounts` sets the birthday.
+Commands to restart the watcher or scan again are not built yet.
 
 ## The parts
 
@@ -119,7 +119,8 @@ questions. The client bounds the time of each; a limit for the whole step is the
    The birthday is the first height scanned. The scan misses payments mined below it.
    A lower height only costs scan time.
 2. Pass that height to `Lightwalletd::birthday`. Give the result to `Wallet::import` with the account
-   number and its viewing key.
+   number and its viewing key. `facilitator import-accounts` does both for the two accounts of the
+   service, and refuses a birthday less than 100 blocks below the tip.
 
 ### What the wallet checks
 
@@ -138,9 +139,10 @@ birthday, and other note tree sizes than another account of the same birthday wa
 1. Stop the process. Move `wallet.sqlite`, together with any `wallet.sqlite-journal`, `wallet.sqlite-wal` and
    `wallet.sqlite-shm` files, out of the data directory to a place that only the service user can read. Leave
    `invoices.sqlite` in place.
-2. Create a fresh wallet with `Wallet::open`. [Import each account](#the-birthday-of-an-account) that a merchant in
+2. Create a fresh wallet with `Wallet::open`. `facilitator import-accounts` refuses this step beside a database that
+   has followed a wallet; there is no command for it yet. [Import each account](#the-birthday-of-an-account) that a merchant in
    `invoices.sqlite` is paid in, with its original number and viewing key. Its birthday must not be above the height
-   at which its oldest open invoice was issued. Choose an earlier birthday if the old one missed payments.
+   at which its oldest invoice was issued. Choose an earlier birthday if the old one missed payments.
 3. Run `facilitator::sync::turn` repeatedly until the wallet reaches the tip. Until the scan passes their payments
    again, `CONFIRMED` invoices can go back to `SEEN`. Keep the old files until then.
 

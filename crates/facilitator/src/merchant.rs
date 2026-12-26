@@ -148,6 +148,15 @@ pub fn by_id(db: &Db, id: MerchantId) -> Result<Option<Merchant>, DbError> {
     Ok(db.conn().query_row(sql, [id.0], read).optional()?)
 }
 
+/// Every merchant, the oldest first.
+pub(crate) fn all(db: &Db) -> Result<Vec<Merchant>, DbError> {
+    let sql = "SELECT id, key_id, account, diversifier_index, address, receiver, payee, open_cap, \
+        daily_count_cap, daily_value_cap_zat, created_at_ms FROM merchant ORDER BY id";
+    let mut statement = db.conn().prepare(sql)?;
+    let rows = statement.query_map([], read)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// The key id of every merchant. A key id names a file, so one that is not written by the rule is not
 /// given out.
 pub(crate) fn key_ids(db: &Db) -> Result<Vec<(MerchantId, String)>, DbError> {

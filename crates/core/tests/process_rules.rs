@@ -298,6 +298,7 @@ const DEPENDENCIES: &[&str] = &[
     "zcash_protocol",
     "zcash_watch",
     "zeroize",
+    "zip32",
 ];
 
 /// The features of the dependencies whose features decide how a client connects, whom it trusts or
@@ -556,6 +557,29 @@ fn the_shipped_dependencies_are_the_listed_ones() {
         let of_it = root.iter().chain(&members).filter(|(n, _)| n == name);
         let on: BTreeSet<_> = of_it.flat_map(|(_, f)| f).map(String::as_str).collect();
         assert_eq!(on, expected.iter().copied().collect(), "features of {name}");
+    }
+}
+
+/// The service holds viewing keys only: what makes a spending key is in the operator's tool.
+#[test]
+fn only_the_operators_tool_can_make_a_spending_key() {
+    let mut in_the_tool = std::collections::BTreeSet::new();
+    for (path, source) in common::product_sources() {
+        for name in ["SpendingKey", "from_seed", "zip32"] {
+            if !source.contains(name) {
+                continue;
+            }
+            assert!(path.starts_with("crates/bootstrap/"), "{path} names {name}");
+            in_the_tool.insert(name);
+        }
+    }
+    assert_eq!(in_the_tool.len(), 3, "the names are those the code uses");
+    // No crate that ships takes the tool in.
+    for dir in std::fs::read_dir(common::root().join("crates")).unwrap() {
+        let manifest = std::fs::read_to_string(dir.unwrap().path().join("Cargo.toml"));
+        let Ok(manifest) = manifest else { continue };
+        let names = shipped_dependencies(&manifest);
+        assert!(names.iter().all(|(name, _)| name != "bootstrap"));
     }
 }
 

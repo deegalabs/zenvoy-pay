@@ -18,6 +18,7 @@
 //! keys in clear text, so its file is created for its owner alone and refused when anyone else can
 //! read it.
 
+mod accounts;
 mod blocks;
 mod keys;
 mod lightwalletd;
@@ -26,6 +27,7 @@ mod source;
 mod sync;
 mod wallet;
 
+pub use accounts::{import_accounts, BirthdaySource, ImportError, MIN_DEPTH};
 pub use blocks::{
     check, BlockError, BlockFeed, CheckedBlocks, Flaw, Prior, HASH_BYTES, MAX_BLOCKS, MAX_BYTES,
     MAX_REWIND,
