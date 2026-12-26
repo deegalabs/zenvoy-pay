@@ -136,6 +136,7 @@ test("Vercel covers every hosted path with the page policy and framing protectio
       assert.equal(policy, "default-src 'none'; connect-src " + expected + "; " + fixed);
     }
   }
+  assert.equal(headers["Cross-Origin-Opener-Policy"], "same-origin");
   assert.equal(headers["X-Frame-Options"], "DENY");
   assert.equal(headers["Referrer-Policy"], "no-referrer");
   assert.equal(headers["X-Content-Type-Options"], "nosniff");

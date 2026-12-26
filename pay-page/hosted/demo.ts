@@ -1,6 +1,7 @@
 import { MemoTooLong, states, validateInvoice, type InvoiceSource } from "../core/invoice-source.ts";
 import type { CheckoutOptions, ZenvoyCheckout } from "../ui/checkout.ts";
 import { frame } from "../ui/frame.ts";
+import { pendingKey } from "../ui/pending.ts";
 import { recovery } from "../ui/recovery.ts";
 import { encodeQr } from "../ui/qr.ts";
 import { noirWallet, paymentUri, zip321Wallet } from "../wallets/index.ts";
@@ -15,7 +16,7 @@ const wallets = ["testnet", "missing", "mainnet", "declined", "unknown", "no-han
 export async function startDemo(checkout: ZenvoyCheckout, params: URLSearchParams) {
   // Each load creates a new sample invoice with the same nonce.
   try {
-    window.sessionStorage.removeItem("zenvoy:pending:" + sampleNonce);
+    window.localStorage.removeItem(await pendingKey(sampleNonce));
   } catch {
     // Leave the checkout's storage safeguards in place.
   }

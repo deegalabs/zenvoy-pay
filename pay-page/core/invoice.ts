@@ -11,6 +11,10 @@ export const states = Object.keys(graph) as State[];
 export type ReviewReason = "late" | "dropped" | "underpaid";
 export const reviewReasons = table.review_reasons;
 
+export const clock = () => ({ mono: performance.now(), wall: Date.now() });
+export const openCutoff = () => ({ mono: Infinity, wall: Infinity });
+type Time = ReturnType<typeof clock>;
+
 type Quote = {
   nonce: string;
   network: string;
@@ -18,7 +22,7 @@ type Quote = {
   address: string;
   expiresAt: number; // closes_at_ms, for display and pinning
   serverTimeMs: number;
-  arrivedAt: number; // performance.now() when the answer arrived
+  requestedAt: Time;
   payoutAmount: bigint;
   payoutDecimals: number;
   invoiceKey: string;
@@ -64,7 +68,8 @@ const time = (value: number) => Number.isSafeInteger(value) && value >= 0 && val
 export function validateInvoice(invoice: Invoice, requestedNonce: string): void {
   if (!validNonce(requestedNonce) || invoice.nonce !== requestedNonce || invoice.network !== "zcash:testnet" ||
       !states.includes(invoice.state) || !time(invoice.expiresAt) || !time(invoice.serverTimeMs) ||
-      !Number.isFinite(invoice.arrivedAt) || invoice.expiresAt - invoice.serverTimeMs > 2_147_483_647 ||
+      !Number.isFinite(invoice.requestedAt?.mono) || !Number.isFinite(invoice.requestedAt.wall) ||
+      invoice.expiresAt - invoice.serverTimeMs > 2_147_483_647 ||
       typeof invoice.amountZatoshis !== "bigint" || !hash(invoice.invoiceKey) ||
       typeof invoice.payoutAmount !== "bigint" || invoice.payoutAmount <= 0n ||
       !Number.isInteger(invoice.payoutDecimals) || invoice.payoutDecimals < 0 || invoice.payoutDecimals > 255 ||
@@ -88,11 +93,16 @@ export function payoutExplorer(invoice: Invoice & { state: "SETTLED" }): URL | n
   return hash(invoice.payoutTx) ? new URL("https://testnet.bscscan.com/tx/" + invoice.payoutTx) : null;
 }
 
-export function remainingMs(invoice: Invoice, now = performance.now()): number {
-  return (invoice.expiresAt - invoice.serverTimeMs) + invoice.arrivedAt - now;
+// A checkout shares the earliest cutoff across reads. Measure from the request
+// on both clocks and carry any time spent asleep onto the monotonic clock.
+export function remainingMs(invoice: Invoice, now = clock(), cutoff = openCutoff()) {
+  const duration = invoice.expiresAt - invoice.serverTimeMs;
+  cutoff.wall = Math.min(cutoff.wall, invoice.requestedAt.wall + duration);
+  cutoff.mono = Math.min(cutoff.mono, invoice.requestedAt.mono + duration, now.mono + (cutoff.wall - now.wall));
+  return cutoff.mono - now.mono;
 }
 
-export function canPay(invoice: Invoice, now = performance.now()): boolean {
+export function canPay(invoice: Invoice, now = clock()): boolean {
   return invoice.network === "zcash:testnet" && remainingMs(invoice, now) > 0 &&
     asksForPayment(invoice.state) && due(invoice) > 0n;
 }

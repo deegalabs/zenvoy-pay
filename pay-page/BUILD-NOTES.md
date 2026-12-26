@@ -1,5 +1,41 @@
 # Pay page build and audit fixes
 
+## Checks before asking for payment
+
+The baseline was `b78556f`. The [page rules](spec/v1.md#reading-and-paying) cover the final read, shared marker and countdown. The review read still cancels when the page hides. After the wallet reports its network, a new read replaces any unfinished poll. A failed final read leaves a notice visible on return. If the invoice has closed by then, payment stays closed.
+
+The earlier spec left the marker format open. The page hashes the shop ID, a colon and the nonce as UTF-8 and uses lowercase hex after `zenvoy:pending:`. The demo uses an empty shop ID. The value is the write time in milliseconds. Cleanup runs on checkout start.
+
+### Tests with a rule removed in this run
+
+All 18 new tests failed with their rule removed. The final set of 35 separate checks also covered the updated HTTP time, header and payment screen tests. Each change caused an assertion failure. After each run the changed file was restored and checked against its saved contents.
+
+| Test | Temporary change |
+| --- | --- |
+| Hidden connection with `SEEN`, offline, timeout, cancellation or a payable invoice (five tests) | Skipped the new read in each test. Also blocked the hidden read, treated cancellation as success, kept the marker, removed the notice, dropped it on return or extended the timeout. |
+| Unfinished poll during network detection | Joined the earlier poll. |
+| Timeout after the payment window closes | Left the unknown outcome in place after the read timed out. |
+| Final check and wallet call in the same turn | Removed the last check or added an asynchronous wait before the call. |
+| Another tab after closing the first | Used session storage, included the nonce in the key, changed the prefix or wrote the wrong time. |
+| Another tab already in review | Removed the storage listener or ignored the event. |
+| Marker written during review | Skipped the lookup just before writing. |
+| Waiting for the marker lookup | Let the invoice render before the lookup finished. |
+| Marker lifetime and cleanup | Kept entries at 24 hours, accepted invalid or future times as expired, or skipped removal. |
+| Missing hashing or storage | Allowed payment after a lookup error. |
+| Delayed answer and HTTP request time | Sampled the clocks on arrival in each test. |
+| Repeated server time | Reset the cutoff on each sample. |
+| Sleep and a backward wall clock | Ignored the wall clock. |
+| Malformed `SETTLED` challenge followed by `CREATED` | Dropped the closing state. |
+| Vercel headers and payment options | Removed the opener policy or the order reminder. |
+
+### Local verification
+
+Node 24.21.0 and npm 11.19.0 passed `npm test` (9 files including the shop helper), `npm run check`, `npm run build` and `npm run test:qr` (1 file). Running the test files together in one process counted 229 passes, including 147 checkout and 4 QR tests, with no failures or skips. Production grew from 80,045 to 82,790 bytes (+2,745). The demo grew from 76,765 to 79,448 bytes (+2,683).
+
+The HTTP timing test now checks both clocks at request start. The clock fixtures use those same units. Marker tests check local storage, hashed keys and timestamps. Wallet and demo tests pass the new read callback. The header and payment screen tests also check the opener policy and order reminder. No tests were removed.
+
+The checkout tests use fake clocks, a recording DOM and simulated storage events. Node Web Crypto also produced the expected keys in a separate check. The sandbox denied loopback binding, so the local HTTP test used paired streams. No actual browser tabs, device sleep, live shop, real wallet, deployed headers or on-chain payment were tested.
+
 ## Polling and receipt
 
 The baseline was `594f40b`. The [page rules](spec/v1.md#polling) describe the waits. A failed read doubles the wait from the last known state, up to 30 seconds. A valid answer, including `none`, resets it. Hiding the page cancels the current read. A cancelled final check cannot start a wallet request. The countdown runs separately and catches up on return before the shop answers.
@@ -134,7 +170,7 @@ The four earlier audits covered `df726aa`. The summary below includes later chan
 | 2 | The only runtime dependency is qrcode-generator 2.0.4. TypeScript 6.0.3 and esbuild 0.28.2 are pinned. The lockfile also pins jsQR 1.4.0 for tests. |
 | 3 | ZIP-321 and the injected NoirWallet adapter share a wallet contract. Hosted checkout detects `window.noirwallet` and calls its Zcash provider directly. Tests simulate provider requests. See the [binding and manual checks](../docs/spikes/2026-12-22-noirwallet-sdk.md). |
 | 4 | Only BSC testnet payouts and the approved testnet explorer are supported. |
-| 5 | The checkout polls every two seconds and covers all shared states and the recovery screens. The demo simulates both wallets and the source. |
+| 5 | The checkout follows the [polling rules](spec/v1.md#polling) for each state and covers all shared states and recovery screens. The demo simulates both wallets and the source. |
 | 6 | ZIP-321 tests cover integer amounts, unpadded base64url and the 512-byte memo limit. The page checks the testnet Unified Address checksum and receiver list. The wallet validates the receiver key. |
 | 7 | The nonce and exact versioned memo are checked before connecting. A changed quote stops the handoff. |
 | 8 | Payment controls carry testnet badges and switch instructions. NoirWallet requires a testnet Orchard account. Hosted and demo ZIP-321 handoffs use the validated invoice network. Payers must verify testnet in the receiving wallet. |

@@ -15,6 +15,7 @@ const expected = {
   address: sample.address, amountZec: "0.0412", memo: "x402:v1:nonce=report-7J4D-6TW3",
 };
 const current = () => true;
+const refresh = async () => true;
 // Same Orchard receiver as sample.address, re-encoded with "u" padding,
 // F4Jumble and a fresh Bech32m checksum for the mainnet HRP "u".
 const mainnet = "u1fyqq5fr7d6e78tag3qfv69ey3tw6rs7d5qpm8ge3uy2vrjgykhc5jyrkmz6d09kawzdagft7wxwe397zx8f4yaqa4mrkj8apl502mq4u";
@@ -65,7 +66,7 @@ for (const adapter of ["zip321", "noir"]) {
 test("mainnet blocks pay, even after a successful connection", async () => {
   const pay = mock.fn(async () => ({ txid: "unexpected" }));
   const wallet: Wallet = { async connect() {}, async network() { return "mainnet"; }, pay };
-  await assert.rejects(sendPayment(sample, sampleNonce, wallet, current), { reason: "WRONG_NETWORK" });
+  await assert.rejects(sendPayment(sample, sampleNonce, wallet, current, refresh), { reason: "WRONG_NETWORK" });
   assert.equal(pay.mock.callCount(), 0);
 });
 
@@ -73,8 +74,8 @@ test("a changed quote during network detection or a closed invoice blocks pay", 
   let valid = true;
   const pay = mock.fn(async () => ({ txid: "unexpected" }));
   const wallet: Wallet = { async connect() {}, async network() { valid = false; return "testnet"; }, pay };
-  await assert.rejects(sendPayment(sample, sampleNonce, wallet, () => valid), InvalidInvoice);
-  await assert.rejects(sendPayment({ ...sample, expiresAt: sample.serverTimeMs }, sampleNonce, wallet, current), InvalidInvoice);
+  await assert.rejects(sendPayment(sample, sampleNonce, wallet, () => valid, refresh), InvalidInvoice);
+  await assert.rejects(sendPayment({ ...sample, expiresAt: sample.serverTimeMs }, sampleNonce, wallet, current, refresh), InvalidInvoice);
   assert.equal(pay.mock.callCount(), 0);
 });
 
@@ -83,14 +84,14 @@ test("bad nonce, recipient or amount fails before any wallet call", async () => 
   for (const nonce of ["", "a".repeat(65), "a+b", "a:b", "a=b", "x\n", "x ", "x/y", "é", "%20"]) {
     assert.throws(() => invoiceMemo(nonce));
     await assert.rejects(sendPayment({ ...sample, nonce },
-      nonce, wallet, current), InvalidInvoice);
+      nonce, wallet, current, refresh), InvalidInvoice);
   }
   assert.equal(invoiceMemo("aZ_-00".padEnd(64, "0")).length, 78);
   for (const override of [
     { nonce: "other" }, { address: "u1main" },
     { amountZatoshis: 0n }, { expiresAt: NaN },
   ]) {
-    await assert.rejects(sendPayment({ ...sample, ...override }, sampleNonce, wallet, current), InvalidInvoice);
+    await assert.rejects(sendPayment({ ...sample, ...override }, sampleNonce, wallet, current, refresh), InvalidInvoice);
   }
   for (const method of Object.values(wallet)) assert.equal(method.mock.callCount(), 0);
 });
@@ -129,7 +130,7 @@ test("only Zcash testnet can reach a wallet", async () => {
   const wallet = { connect: mock.fn(), network: mock.fn(), pay: mock.fn() };
   for (const network of ["mainnet", "unknown", "not-mainnet", "testnet2", ""]) {
     assert.equal(canPay({ ...sample, network }), false);
-    await assert.rejects(sendPayment({ ...sample, network }, sampleNonce, wallet, current), InvalidInvoice);
+    await assert.rejects(sendPayment({ ...sample, network }, sampleNonce, wallet, current, refresh), InvalidInvoice);
   }
   assert.equal(wallet.connect.mock.callCount(), 0);
 });
@@ -153,7 +154,7 @@ test("only the primary shielded testnet Orchard address permits a Noir payment",
     { transparent: sample.address }, { shielded: 1 }, null,
   ]) {
     request.mock.resetCalls();
-    await assert.rejects(sendPayment(sample, sampleNonce, browser, current), { reason: "WRONG_NETWORK" });
+    await assert.rejects(sendPayment(sample, sampleNonce, browser, current, refresh), { reason: "WRONG_NETWORK" });
     assert.deepEqual(request.mock.calls.map(call => call.arguments), [[{ method: "zcash_requestAccounts" }]]);
   }
 });
@@ -166,12 +167,12 @@ test("a late connection cannot authorize a retry on the same Noir adapter", asyn
   const request = mock.fn(async ({ method }) =>
     method === "zcash_requestAccounts" ? answers.shift()!.promise : "unexpected send");
   const wallet = noirWallet({ request });
-  const stalled = sendPayment(sample, sampleNonce, wallet, current);
+  const stalled = sendPayment(sample, sampleNonce, wallet, current, refresh);
   t.mock.timers.tick(60_000);
   // A longer timeout leaves stalled pending on the mock clock. Give it one turn to reject.
   await assert.rejects(Promise.race([stalled, setImmediate()]), ConnectionTimeout);
 
-  const second = sendPayment(sample, sampleNonce, wallet, current);
+  const second = sendPayment(sample, sampleNonce, wallet, current, refresh);
   first.resolve({ shielded: sample.address });
   await setImmediate();
   const duringRetry = await wallet.network();
@@ -213,7 +214,7 @@ for (const order of ["first", "last"]) {
     const request = mock.fn(async ({ method }) =>
       method === "zcash_requestAccounts" ? queue.shift()!.promise : "txid");
     const wallet = noirWallet({ request });
-    const payments = answers.map(() => sendPayment(sample, sampleNonce, wallet, current));
+    const payments = answers.map(() => sendPayment(sample, sampleNonce, wallet, current, refresh));
     if (newestFirst) {
       answers[2].resolve({ shielded: sample.address });
       assert.deepEqual(await payments[2], { txid: "txid" });
@@ -241,7 +242,7 @@ for (const order of ["first", "last"]) {
 
 test("an unknown network blocks the protocol handler", async () => {
   const open = mock.fn();
-  await assert.rejects(sendPayment(sample, sampleNonce, zip321Wallet(open), current), { reason: "WRONG_NETWORK" });
+  await assert.rejects(sendPayment(sample, sampleNonce, zip321Wallet(open), current, refresh), { reason: "WRONG_NETWORK" });
   assert.equal(open.mock.callCount(), 0);
 });
 
@@ -268,16 +269,17 @@ test("Noir sends without a non-empty string txid have an unknown outcome", async
 
 test("the payment deadline passes during network detection with the same invoice", async t => {
   // 128.2 - 28.2 rounds below 100. The exact cutoff must still stop payment.
-  const invoice = { ...sample, arrivedAt: 28.2, expiresAt: sample.serverTimeMs + 100 };
+  t.mock.method(Date, "now", () => sample.serverTimeMs);
+  const invoice = { ...sample, requestedAt: { mono: 28.2, wall: Date.now() }, expiresAt: sample.serverTimeMs + 100 };
   let elapsed = 0;
-  t.mock.method(performance, "now", () => invoice.arrivedAt + elapsed);
+  t.mock.method(performance, "now", () => invoice.requestedAt.mono + elapsed);
   const pay = mock.fn();
   const wallet: Wallet = {
     async connect() {},
     async network() { elapsed = 100; return "testnet"; },
     pay,
   };
-  await assert.rejects(sendPayment(invoice, sampleNonce, wallet, current), InvalidInvoice);
+  await assert.rejects(sendPayment(invoice, sampleNonce, wallet, current, refresh), InvalidInvoice);
   assert.equal(pay.mock.callCount(), 0);
 });
 
@@ -320,7 +322,7 @@ test("both wallets carry the longest invoice memo and 512 UTF-8 bytes intact", a
 
 test("only an account rejection is treated as a decline", async () => {
   const wallet = noirWallet({ async request() { throw "denied"; } });
-  await assert.rejects(sendPayment(sample, sampleNonce, wallet, current), { reason: "DECLINED" });
+  await assert.rejects(sendPayment(sample, sampleNonce, wallet, current, refresh), { reason: "DECLINED" });
 });
 
 test("a rejected or thrown send leaves the outcome unknown", async () => {
@@ -331,7 +333,7 @@ test("a rejected or thrown send leaves the outcome unknown", async () => {
         return method === "zcash_requestAccounts" ? Promise.resolve({ shielded: sample.address }) : fail();
       },
     });
-    await assert.rejects(sendPayment(sample, sampleNonce, wallet, current), { reason: "UNKNOWN" });
+    await assert.rejects(sendPayment(sample, sampleNonce, wallet, current, refresh), { reason: "UNKNOWN" });
   }
 });
 
@@ -373,5 +375,29 @@ test("a provider cannot turn a failed send into a decline by changing its reques
       throw "locked";
     },
   });
-  await assert.rejects(sendPayment(sample, sampleNonce, wallet, current), { reason: "UNKNOWN" });
+  await assert.rejects(sendPayment(sample, sampleNonce, wallet, current, refresh), { reason: "UNKNOWN" });
+});
+
+test("the last review check and pay run in the same turn after the new read", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: sample.serverTimeMs });
+  t.mock.method(performance, "now", () => sample.requestedAt.mono);
+  const order: string[] = [];
+  const wallet: Wallet = {
+    async connect() { order.push("connect"); },
+    async network() { order.push("network"); return "testnet"; },
+    async pay() { order.push("pay"); return { txid: "sent" }; },
+  };
+  let read = false;
+  await sendPayment(sample, sampleNonce, wallet, () => {
+    if (read) {
+      order.push("check");
+      queueMicrotask(() => order.push("next"));
+    }
+    return true;
+  }, async () => {
+    order.push("read");
+    read = true;
+    return true;
+  });
+  assert.deepEqual(order, ["connect", "network", "read", "check", "pay", "next"]);
 });

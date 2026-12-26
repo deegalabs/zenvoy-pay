@@ -33,13 +33,17 @@ Open `/#1.<merchant-id>.<nonce>.<base64url(target)>` on the pay page host. The [
 
 ## Invoice and retry rules
 
-The first valid read pins the terms in memory. A changed quote or a state that cannot follow the previous state stops payment. A partial balance follows each read. When enough has been received the page asks the payer to wait. The timer uses the server's remaining time and a monotonic clock. At zero, the checkout stops asking for payment and keeps reading. The shop alone decides access.
+The first valid read pins the terms in memory. A changed quote or a state that cannot follow the previous state stops payment. A partial balance follows each read. When enough has been received the page asks the payer to wait. The countdown starts when the page requests the invoice. It counts time asleep. A later read can shorten the time left but cannot extend it. At zero, the checkout stops asking for payment and keeps reading. The shop alone decides access.
 
-While visible, the page waits 3 seconds between reads while waiting for payment or confirmation, 10 seconds after confirmation and 30 seconds during review or a payout failure. The [polling rules](spec/v1.md#polling) use the shared state table to stop at a final state. Each wait starts when the read ends. A failed read, including a 503 or a proxy HTML page, doubles the wait up to 30 seconds. A valid answer resets it. **Check status** skips the wait. Hiding the page pauses reads and leaves the payment deadline in force. Returning checks the time and reads at once.
+While visible, the page waits 3 seconds between reads while waiting for payment or confirmation, 10 seconds after confirmation and 30 seconds during review or a payout failure. The [polling rules](spec/v1.md#polling) use the shared state table to stop at a final state. Each wait starts when the read ends. A failed read, including a 503 or a proxy HTML page, doubles the wait up to 30 seconds. A valid answer resets it. **Check status** skips the wait. Hiding the page pauses polling and leaves the payment deadline in force. Returning checks the time and reads at once.
 
 The **Payment complete** receipt shows the shop payout. Open **Technical details** for the memo, nonce, `invoiceKey` and viewing key note. A BscScan testnet link appears there only when the shop supplies a valid payout transaction. The page never asks for or shows a Zcash transaction ID.
 
-Before contacting a wallet the checkout records a shop and nonce marker in tab session storage. A reload with that marker blocks another payment even if the shop reports a balance. Check wallet history and contact the shop when uncertain. The marker stores no address or amount. It does not coordinate separate tabs or survive clearing session data. If storage is unavailable the checkout blocks payment. The demo resets only its own marker.
+Before showing payment options, the page checks for a marker in `localStorage`. It checks again and writes the marker before connecting to a wallet. The key uses a SHA-256 hash of the shop ID and nonce. The value is the time the page wrote the marker. The marker lasts 24 hours and survives closing the tab. Other tabs on the same site show **Unknown outcome** and keep checking the invoice. Check wallet history and contact the shop if unsure. This does not cover a QR code scanned by another device, another browser or a private window.
+
+If hashing or storage is unavailable, the page shows **Unknown outcome** and blocks wallet requests. The demo resets only its own sample marker.
+
+After connecting and checking the wallet network, the page reads the invoice again, even while hidden. It asks the wallet to pay only if the reviewed terms and balance still match and payment is still open. If that read fails, times out or is cancelled, the page clears the marker and says no payment was sent. Check the invoice again before retrying.
 
 NoirWallet must report a testnet Orchard account. A ZIP-321 link carries the validated testnet address. The page cannot see which network an external app uses. Check testnet in that app before paying.
 
@@ -47,7 +51,7 @@ NoirWallet must report a testnet Orchard account. A ZIP-321 link carries the val
 
 Use `pay-page/` as the Vercel project root and keep the files outside it available to the build (**Include source files outside of the Root Directory in the Build Step**), because the bundle includes `../spec/vectors/states.json`. The install runs `npm ci` with dependency scripts disabled. The output directory is `dist/`, which includes the labelled preview at `/demo.html`. Restrict preview access and exclude the demo and its bundle before enabling live payments.
 
-The build writes the full page policy into each HTML file before any assets load. The checkout allows connections only to registry origins. The demo allows none. `vercel.json` adds framing denial, fixed script, style, image, base, form and object rules, no referrer, MIME sniffing protection and restricted permissions. A second default or connection rule in the header would also apply to shop reads. Verify deployed responses before release. The local Python server supplies no framing headers.
+The build writes the full page policy into each HTML file before any assets load. The checkout allows connections only to registry origins. The demo allows none. `vercel.json` adds a same-origin opener policy, framing denial, fixed script, style, image, base, form and object rules, no referrer, MIME sniffing protection and restricted permissions. A second default or connection rule in the header would also apply to shop reads. Verify deployed responses before release. The local Python server supplies no framing headers.
 
 ## Folders
 

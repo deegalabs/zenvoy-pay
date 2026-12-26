@@ -15,7 +15,7 @@ function summary(invoice: Invoice, merchant: string, paying: boolean) {
     const timer = el("span", "countdown");
     timer.setAttribute("role", "timer");
     timer.setAttribute("aria-live", "off");
-    order.append(div("timer row", icon("clock"), timer));
+    order.append(div("timer row", icon("clock"), timer), el("small", "reminder", "Pay only if you started this order."));
   }
   order.setAttribute("aria-label", "Order summary");
   return order;

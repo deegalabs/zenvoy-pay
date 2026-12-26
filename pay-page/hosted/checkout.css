@@ -136,6 +136,7 @@ summary::-webkit-details-marker { display: none; }
   border: 1px solid #49505b;
 }
 .balance { margin-top: 30px; }
+.reminder { display: block; grid-column: 1 / -1; margin-top: 8px; font-size: var(--small); }
 .caption { font-weight: 500; }
 .amount { font-size: clamp(2.25rem, 4vw, 3rem); line-height: 1.25; font-weight: 650; letter-spacing: -.055em; }
 .amount.long { font-size: 1.55rem; }

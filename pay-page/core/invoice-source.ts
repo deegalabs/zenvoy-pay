@@ -1,5 +1,5 @@
 import {
-  endsPayment, InvalidInvoice, states, validNonce, validateInvoice, type Invoice, type State,
+  clock, endsPayment, InvalidInvoice, states, validNonce, validateInvoice, type Invoice, type State,
 } from "./invoice.ts";
 import type { Merchant } from "./registry.ts";
 export * from "./invoice.ts";
@@ -28,9 +28,10 @@ function object(value: unknown, keys?: string[]): asserts value is Record<string
 
 // JSON.parse checks the grammar but keeps only the last occurrence of a name.
 // Walk the valid JSON tokens as well, including escaped spellings of names.
-function readObject(text: string) {
+function readObject(text: string, error: InvalidAnswer) {
   const result: unknown = JSON.parse(text);
   object(result);
+  if (knownState(result.state) && endsPayment(result.state)) error.closingState = result.state;
   const stack: Set<string>[] = [];
   let inChallenge = false;
   const tokens = /"(?:[^"\\]|\\.)*"(\s*:)?|[{}\[]/g;
@@ -65,10 +66,10 @@ function amount(value: unknown, zero = false) {
   return BigInt(value);
 }
 
-function decode(body: Uint8Array, arrivedAt: number, nonce: string, merchant: Merchant): Invoice | null {
+function decode(body: Uint8Array, requestedAt: Invoice["requestedAt"], nonce: string, merchant: Merchant): Invoice | null {
   const error = new InvalidAnswer();
   try {
-    const data = readObject(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body));
+    const data = readObject(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body), error);
     const { result, state, challenge } = data;
     if (result === "none" && !Object.keys(data).some(key => key !== "result" && fields.has(key))) return null;
     if (result !== "invoice" || !knownState(state)) throw error;
@@ -84,7 +85,6 @@ function decode(body: Uint8Array, arrivedAt: number, nonce: string, merchant: Me
       throw error;
     }
 
-    if (endsPayment(state)) error.closingState = state;
     const received = state === "UNDERPAID" || state === "UNDER_REVIEW";
     if (received !== Object.hasOwn(data, "received") ||
         (state === "UNDER_REVIEW") !== Object.hasOwn(data, "reason") ||
@@ -93,7 +93,7 @@ function decode(body: Uint8Array, arrivedAt: number, nonce: string, merchant: Me
     // Select only protocol fields. validateInvoice checks the decoded types and bounds.
     const invoice = {
       state, nonce, network, address: payTo, amountZatoshis: amount(challenge.amount),
-      expiresAt: data.closes_at_ms, serverTimeMs: data.server_time_ms, arrivedAt,
+      expiresAt: data.closes_at_ms, serverTimeMs: data.server_time_ms, requestedAt,
       payoutAmount: amount(data.payout_amount), payoutDecimals: data.payout_decimals, invoiceKey: data.invoice_key,
       ...(received && { receivedZatoshis: amount(data.received, true) }),
       ...(state === "UNDER_REVIEW" && { reason: data.reason }),
@@ -136,13 +136,14 @@ export class HttpInvoiceSource implements InvoiceSource {
     const timer = setTimeout(() => controller.abort(), readTimeoutMs);
     try {
       signal.throwIfAborted();
+      const requestedAt = clock();
       const response = await fetch(this.#merchant.origin + "/.zenvoy/v1/invoice", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nonce }),
         credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer", signal,
       });
       const body = await readBody(response);
       signal.throwIfAborted();
-      return decode(body, performance.now(), nonce, this.#merchant);
+      return decode(body, requestedAt, nonce, this.#merchant);
     } catch (error) {
       controller.abort();
       if (error instanceof InvalidInvoice) throw error;

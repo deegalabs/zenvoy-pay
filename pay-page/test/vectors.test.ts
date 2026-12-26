@@ -18,13 +18,14 @@ test("the payment window closes as in the shared vectors", async () => {
   const sample = await invoice("CREATED");
   assert.ok(deadline.payment_window.some(row => row.open) && deadline.payment_window.some(row => !row.open));
   for (const { closes_ms, now_ms, open } of deadline.payment_window) {
-    assert.equal(canPay({ ...sample, expiresAt: closes_ms, arrivedAt: 0, serverTimeMs: 0 }, now_ms), open, `${now_ms} of ${closes_ms}`);
+    assert.equal(canPay({ ...sample, expiresAt: closes_ms, requestedAt: { mono: 0, wall: 0 }, serverTimeMs: 0 },
+      { mono: now_ms, wall: now_ms }), open, `${now_ms} of ${closes_ms}`);
   }
 });
 
 test("only the payable states of the shared table allow payment", async () => {
   for (const [state, { payable }] of Object.entries(table.states)) {
-    assert.equal(canPay(await invoice(state as Invoice["state"]), 0), payable, state);
+    assert.equal(canPay(await invoice(state as Invoice["state"]), { mono: 0, wall: 0 }), payable, state);
   }
 });
 

@@ -53,9 +53,10 @@ test("the sole request is a credential-free POST of the nonce to the registered 
   }
 });
 
-test("response times start at arrival, extra fields are ignored and large values stay exact", async t => {
+test("response times start at request, extra fields are ignored and large values stay exact", async t => {
   let now = 1;
   t.mock.method(performance, "now", () => now);
+  t.mock.method(Date, "now", () => now + 100);
   const body = { ...answer("UNDERPAID"), received: "18446744073709551615",
     future: { value: "ignored" }, memo: "other", merchant: "Other", supportContact: "nobody", resource: "x" };
   t.mock.method(globalThis, "fetch", async () => {
@@ -67,7 +68,7 @@ test("response times start at arrival, extra fields are ignored and large values
   assert.equal(result.receivedZatoshis, 18446744073709551615n);
   assert.equal(result.amountZatoshis, 100000000n);
   assert.equal(result.payoutAmount, 123456789012345678901234n);
-  assert.equal(result.arrivedAt, 9000);
+  assert.deepEqual(result.requestedAt, { mono: 1, wall: 101 });
   for (const key of ["future", "memo", "merchant", "supportContact", "resource"]) assert.ok(!(key in result));
 });
 
