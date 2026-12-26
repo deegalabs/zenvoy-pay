@@ -200,6 +200,22 @@ pub fn with_the_payee_of(db: &Db, merchant: &Merchant) -> Result<Vec<String>, Db
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The key id of the first of `shops` whose address `keys` do not give. The wallet alone decides which
+/// payments are seen: with these keys, those of that shop are not.
+pub(crate) fn not_given(
+    shops: &[Merchant],
+    keys: &impl AccountKeys,
+) -> Result<Option<String>, WalletError> {
+    for shop in shops {
+        let key = keys.viewing_key(shop.account)?;
+        let address = key.and_then(|key| key.address(shop.diversifier_index).ok());
+        if !address.is_some_and(|a| a.text == shop.address && a.receiver == shop.receiver) {
+            return Ok(Some(shop.key_id.clone()));
+        }
+    }
+    Ok(None)
+}
+
 /// Every merchant, the oldest first.
 pub(crate) fn all(db: &Db) -> Result<Vec<Merchant>, DbError> {
     let sql = "SELECT id, key_id, account, diversifier_index, address, receiver, payee, open_cap, \

@@ -49,7 +49,19 @@ pub struct Registered {
     pub key_file: PathBuf,
     /// The key ids of the other shops that are paid at the same address.
     pub same_payee: Vec<String>,
+    /// What the operator has to look at before the service starts.
+    pub note: Option<&'static str>,
 }
+
+/// The command cannot tell a first shop from a database that was lost or is in another directory.
+const FIRST: &str =
+    "there was no other shop in the database. If this is not the first shop of the \
+    service, do not start it: restore the database first";
+/// The keys prove that the address is of this service, and not which shop had it.
+const COMPARE: &str = "compare the key id, the Zcash address and the payout address with your own \
+    record before the service starts. If one differs, do not start it: restore the database again";
+const NO_OLD_KEY: &str = "there was no key file to replace: check that --merchant-keys-dir is the \
+    directory the service reads. If it is not, the old key still works";
 
 /// Why a shop was not registered, or was not given a new key.
 #[derive(Debug, thiserror::Error)]
@@ -60,7 +72,7 @@ pub enum RegistrationError {
     Path(#[from] FolderError),
     #[error("the file of the API key: {0}")]
     KeyFile(SecretError),
-    #[error("there is an API key for {0} already, and no shop with this key id. When a restore lost the shop, run the command again with --address and the address from your record. Otherwise choose another key id")]
+    #[error("there is an API key for {0} already, and no shop with this key id. When a restore lost the shop, run the command again with --address and the address from your record. When an earlier run was stopped before its end, remove the file. Otherwise choose another key id")]
     KeyExists(String),
     #[error(
         "the data directory has no {WALLET_FILE}: run `facilitator import-accounts` first, or \
@@ -75,6 +87,10 @@ pub enum RegistrationError {
     Address(KeyError),
     #[error("the system gave no random bytes")]
     Generator,
+    #[error("the keys in the wallet do not give the address of the shop {0}, which is in the database: the wallet and the database do not belong together. The shop is not registered")]
+    OtherShop(String),
+    #[error("{0}. The file may hold the old key or a new one: run the command again before the service starts")]
+    NotReplaced(SecretError),
     #[error("no shop has this key id")]
     NoShop,
     #[error(transparent)]
@@ -138,6 +154,14 @@ pub fn register<S: Settlement>(
         daily_value_cap_zat: new.daily_value_cap_zat,
     };
     let mut db = Db::open(&dir)?;
+    let shops = merchant::all(&db)?;
+    if let Some(shop) = merchant::not_given(&shops, &wallet)? {
+        return Err(RegistrationError::OtherShop(shop));
+    }
+    let note = match new.address {
+        Some(_) => Some(COMPARE),
+        None => shops.is_empty().then_some(FIRST),
+    };
     let mut written = false;
     let done = db.write(|tx| {
         merchant::register_in::<S>(tx, params, &wallet, &row, now_ms)?;
@@ -166,7 +190,10 @@ pub fn register<S: Settlement>(
             _ => RegistrationError::Unknown { error },
         });
     }
-    registered(&db, stored?, file)
+    // The shop is there: an error from here on is not that it was refused.
+    let read = stored.map_err(RegistrationError::from);
+    let read = read.and_then(|shop| registered(&db, shop, file, note));
+    read.map_err(|e| RegistrationError::Unknown { error: Box::new(e) })
 }
 
 /// Gives the shop `key_id` a new API key in the place of the one it has. The service knows the old one
@@ -178,9 +205,13 @@ pub fn new_key(
 ) -> Result<Registered, RegistrationError> {
     let file = key_file(place.keys_dir, key_id)?;
     let db = Db::open_existing(&Arc::new(DataDir::open(place.data_dir)?))?;
-    let shop = registered(&db, merchant::by_key_id(&db, key_id)?, file)?;
+    let note = match file.try_exists() {
+        Ok(false) => Some(NO_OLD_KEY),
+        _ => None,
+    };
+    let shop = registered(&db, merchant::by_key_id(&db, key_id)?, file, note)?;
     let key = Keys::new_text(rng).ok_or(RegistrationError::Generator)?;
-    secrets::replace(&shop.key_file, &key[..]).map_err(RegistrationError::KeyFile)?;
+    secrets::replace(&shop.key_file, &key[..]).map_err(RegistrationError::NotReplaced)?;
     Ok(shop)
 }
 
@@ -188,11 +219,13 @@ fn registered(
     db: &Db,
     shop: Option<Merchant>,
     key_file: PathBuf,
+    note: Option<&'static str>,
 ) -> Result<Registered, RegistrationError> {
     let shop = shop.ok_or(RegistrationError::NoShop)?;
     Ok(Registered {
         same_payee: merchant::with_the_payee_of(db, &shop)?,
         shop,
         key_file,
+        note,
     })
 }

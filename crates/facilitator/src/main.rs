@@ -355,6 +355,9 @@ fn print_shop(done: &str, registered: &Registered, out: &mut impl Write) -> io::
         let others = registered.same_payee.join(", ");
         writeln!(out, "warning: also the payout address of {others}")?;
     }
+    if let Some(note) = registered.note {
+        writeln!(out, "note: {note}")?;
+    }
     writeln!(
         out,
         "The service knows this from its next start on. Before it pays the shop, the owner of the \

@@ -297,7 +297,11 @@ fn a_lost_shop_gets_its_address_back_and_a_new_key() {
     // Without the address it would be another shop with the old name.
     let refused = host.register(&new("shop-1")).unwrap_err();
     assert!(matches!(&refused, RegistrationError::KeyExists(name) if name == "shop-1"));
-    assert!(refused.to_string().contains("--address"), "{refused}");
+    let text = refused.to_string();
+    assert!(
+        text.contains("--address") && text.contains("earlier run"),
+        "{text}"
+    );
     assert_eq!(std::fs::read(&lost.key_file).unwrap(), old);
     assert!(host.all().0.is_empty());
 
@@ -428,14 +432,23 @@ fn a_new_key_replaces_the_one_of_a_shop() {
     let shop = host.register(&new("shop-1")).unwrap();
     let old = std::fs::read(&shop.key_file).unwrap();
     let same = registration::new_key(host.place(), &mut SysRng, "shop-1").unwrap();
-    assert_eq!(same, shop);
+    // The note is of the first registration.
+    assert!(shop.note.is_some() && same.note.is_none());
+    assert_eq!((&same.shop, &same.key_file), (&shop.shop, &shop.key_file));
     let text = std::fs::read(&shop.key_file).unwrap();
     assert_ne!(text, old);
     assert!(Key::from_hex(&text).is_ok());
     // Also when the file is gone.
     std::fs::remove_file(&shop.key_file).unwrap();
-    registration::new_key(host.place(), &mut SysRng, "shop-1").unwrap();
+    let again = registration::new_key(host.place(), &mut SysRng, "shop-1").unwrap();
+    assert!(again.note.unwrap().contains("--merchant-keys-dir"));
     assert!(host.loads());
+    // Whether the file was changed is not known to whoever reads the error, so it says what to do.
+    std::fs::create_dir(host.keys.join("shop-1.new")).unwrap();
+    let stopped = registration::new_key(host.place(), &mut SysRng, "shop-1").unwrap_err();
+    assert!(matches!(stopped, RegistrationError::NotReplaced(_)));
+    assert!(stopped.to_string().contains("again"), "{stopped}");
+    std::fs::remove_dir(host.keys.join("shop-1.new")).unwrap();
 
     let before = host.all();
     let nobody = registration::new_key(host.place(), &mut SysRng, "shop-2");
@@ -443,11 +456,50 @@ fn a_new_key_replaces_the_one_of_a_shop() {
     assert_eq!(host.all(), before);
 }
 
+/// With the wallet of another service the new shop would get an address whose payments this one loses.
+#[test]
+fn a_wallet_that_does_not_give_the_shops_of_the_database_is_refused() {
+    let theirs = host_with(Some(&[(0, 9), (1, EVIDENCE)]));
+    let bytes = std::fs::read(theirs.data.join(WALLET_FILE)).unwrap();
+    drop(theirs);
+    let host = host();
+    host.register(&new("shop-1")).unwrap();
+    let before = host.all();
+    for entry in std::fs::read_dir(&host.data).unwrap().map(Result::unwrap) {
+        if entry.file_name().to_string_lossy().starts_with(WALLET_FILE) {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    put(&host.data.join(WALLET_FILE), &bytes, 0o600);
+    let address = key(9).address(7).unwrap().text;
+    for shop in [new("shop-2"), at("shop-2", &address)] {
+        let refused = host.register(&shop);
+        assert!(
+            matches!(&refused, Err(RegistrationError::OtherShop(name)) if name == "shop-1"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(host.all(), before);
+}
+
+/// A run that was refused can have made the database: the next one still says that it had no shop.
+#[test]
+fn a_shop_in_a_database_without_another_comes_with_a_note() {
+    let host = host();
+    let mut wrong = new("shop-1");
+    wrong.open_cap = 0;
+    host.register(&wrong).unwrap_err();
+    let first = host.register(&new("shop-1")).unwrap();
+    assert!(first.note.unwrap().contains("no other shop"));
+    assert_eq!(host.register(&new("shop-2")).unwrap().note, None);
+}
+
 /// All that the commands print, and no more: nothing to run, and no key.
 #[test]
 fn the_commands_print_what_the_operator_writes_down() {
     let host = host();
-    let expected = |done: &str, name: &str, warning: &str| {
+    // `more` is the lines that not every run prints.
+    let expected = |done: &str, name: &str, more: &str| {
         let (shops, files) = host.all();
         let shop = shops.iter().find(|shop| shop.0 == name).unwrap();
         for (_, key) in files {
@@ -459,7 +511,7 @@ fn the_commands_print_what_the_operator_writes_down() {
             Zcash address: {}\n\
             API key file: {}\n\
             payout address, for comparison only: {PAYEE}\n\
-            {warning}\
+            {more}\
             The service knows this from its next start on. Before it pays the shop, the owner of the \
             payout contract registers the payout address that the shop gave them, on another \
             machine: contracts/README.md, \"Deploy and register\".\n",
@@ -468,7 +520,10 @@ fn the_commands_print_what_the_operator_writes_down() {
         )
     };
     let done = host.command(&line("register", &host.args("shop-1")));
-    assert_eq!(done, (true, expected("registered", "shop-1", "")));
+    let first =
+        "note: there was no other shop in the database. If this is not the first shop of the \
+        service, do not start it: restore the database first\n";
+    assert_eq!(done, (true, expected("registered", "shop-1", first)));
     let backup = host.database();
     let done = host.command(&line("register", &host.args("shop-2")));
     let warning = "warning: also the payout address of shop-1\n";
@@ -482,10 +537,17 @@ fn the_commands_print_what_the_operator_writes_down() {
     host.restore(&backup);
     let mut args = host.args("shop-2").to_vec();
     args.push(("--address", address.clone().into()));
-    let (done, text) = host.command(&line("register", &args));
-    assert!(done && text.contains(&address), "{text}");
+    let done = host.command(&line("register", &args));
+    let compare = format!(
+        "{warning}note: compare the key id, the Zcash address and the payout address with your own \
+        record before the service starts. If one differs, do not start it: restore the database \
+        again\n"
+    );
+    assert_eq!(done, (true, expected("registered", "shop-2", &compare)));
+    assert_eq!(host.all().0[1].2, address);
 }
 
+/// But for the value of `--help` or `--version`, which the help of the program warns of.
 #[test]
 fn no_command_prints_a_key_wherever_it_is_given() {
     let host = host();
