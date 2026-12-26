@@ -817,7 +817,7 @@ fn a_clock_that_is_behind_an_accepted_call_is_told_once_in_a_while() {
     // What the operator does when the time is too far away.
     shop.running = None;
     shop.raw()
-        .execute("UPDATE accepted SET latest_ms = 0", [])
+        .execute("UPDATE accepted SET latest_ms = 0, resets = resets + 1", [])
         .unwrap();
     shop.start();
     shop.set_tip(Some((TIP, NOW + 60_000)));

@@ -18,6 +18,7 @@ use facilitator::api::{Config, Keys, Limit, Timing};
 use facilitator::db::{Db, Refused, Restored, FILE};
 use facilitator::invoice::Invoice;
 use merchant_client::api::{INVOICES, READ, VERIFY};
+use merchant_client::mac;
 use pay_core::invoice::State;
 use pay_core::params::TESTNET;
 use rusqlite::Connection;
@@ -1844,8 +1845,8 @@ fn a_read_changes_no_row() {
         .iter()
         .map(|state| shop.paid_in_part(*state).0)
         .collect();
-    // What the call itself leaves: its id, and the time of the last accepted call.
-    let of_the_call = ["seen_request", "accepted"];
+    // What the call itself leaves: its id, its key, and the time of the last accepted call.
+    let of_the_call = ["seen_request", "accepted", "used_key"];
     let before = shop.everything(&of_the_call);
     assert!(before.iter().any(|row| row.starts_with("payment ")));
     for invoice in &invoices {
@@ -1855,6 +1856,44 @@ fn a_read_changes_no_row() {
     }
     assert_eq!(shop.everything(&of_the_call), before);
     assert_eq!(shop.chain.take_questions(), [""; 0]);
+}
+
+/// Whichever of the three routes a key is first used on, a later start knows it.
+#[test]
+fn an_accepted_call_of_each_route_writes_down_its_key_and_a_refused_one_does_not() {
+    let shop = shop();
+    let used = || {
+        let sql = "SELECT merchant_id || ' ' || resets || ' ' || lower(hex(fingerprint)) \
+            FROM used_key ORDER BY merchant_id";
+        shop.world.texts(sql)
+    };
+    let fingerprint = |n| {
+        let key = mac::Key::from_hex(key(n).as_bytes()).unwrap();
+        hex::encode(mac::fingerprint(&key).unwrap().bytes())
+    };
+    let mut written = Vec::new();
+    for (n, path) in [(1, INVOICES), (2, READ), (3, VERIFY)] {
+        let mut wrong_key = ask_with(n, NOW, "POST", path, Vec::new());
+        wrong_key.sign(n + 10);
+        assert_eq!(shop.send(&wrong_key).status, 401, "{path}");
+        let old = ask_with(n, NOW - 60_001, "POST", path, Vec::new());
+        assert_eq!(shop.send(&old).status, 401, "{path}");
+        let no_body = ask_with(n, NOW, "POST", path, Vec::new());
+        assert_eq!(shop.send(&no_body).status, 400, "{path}");
+        assert_eq!(used(), written, "{path}");
+
+        let calls = [(); 2].map(|()| match n {
+            1 => ask_invoice(n),
+            2 => ask_read(n, NOBODYS),
+            _ => proof(n, NOBODYS, None),
+        });
+        written.push(format!("{n} 0 {}", fingerprint(n)));
+        for call in &calls {
+            assert_eq!(call.target, path);
+            assert_eq!(shop.send(call).status, 200, "{path}");
+            assert_eq!(used(), written, "{path}");
+        }
+    }
 }
 
 /// The call of merchant `n` for an invoice.

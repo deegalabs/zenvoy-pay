@@ -5,6 +5,7 @@
 
 mod common;
 
+const ACCEPTED: &str = "crates/facilitator/src/accepted.rs";
 const DB: &str = "crates/facilitator/src/db.rs";
 const INVOICE: &str = "crates/facilitator/src/invoice.rs";
 const VERIFY: &str = "crates/facilitator/src/verify.rs";
@@ -31,6 +32,8 @@ const ONCE: &[(&str, &[&str])] = &[
     ("INTOlisted", &[WATCH]),
     ("DELETEFROMlisted", &[WATCH]),
     ("UPDATEscanSETscanned_height", &[WATCH]),
+    ("UPDATEaccepted", &[ACCEPTED]),
+    ("INTOused_key", &[ACCEPTED]),
 ];
 
 /// As [`ONCE`], for a condition on a column: it is also found after the name of a table, and in any

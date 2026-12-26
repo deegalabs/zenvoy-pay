@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0006.sql"),
     include_str!("../migrations/0007.sql"),
     include_str!("../migrations/0008.sql"),
+    include_str!("../migrations/0009.sql"),
 ];
 
 /// How long a statement waits for another connection of this process before it fails.
@@ -495,7 +496,7 @@ mod tests {
     }
 
     /// The tables of the version of this program.
-    const TABLES: [&str; 11] = [
+    const TABLES: [&str; 12] = [
         "accepted",
         "detection",
         "invoice",
@@ -507,6 +508,7 @@ mod tests {
         "review_tx",
         "scan",
         "seen_request",
+        "used_key",
     ];
 
     /// The version after the one of this program.
@@ -543,6 +545,10 @@ mod tests {
                 }
                 kept = rows(&before);
                 assert_eq!(kept.len(), if target > 4 { 3 } else { 2 });
+                if target > 6 {
+                    let accept = "UPDATE accepted SET latest_ms = 7";
+                    before.conn().execute(accept, []).unwrap();
+                }
             }
             let after = Db::open_with(&dir, &MIGRATIONS[..target], false).unwrap();
             assert_eq!(after.schema_version().unwrap(), target as i64);
@@ -553,6 +559,10 @@ mod tests {
                     || ifnull(refused_at_ms, '-')) FROM invoice";
                 let marks: String = after.conn().query_row(sql, [], |row| row.get(0)).unwrap();
                 assert_eq!(marks, "- -,5 -");
+            }
+            if target == 9 {
+                // The time stays, and it was never set back.
+                assert_eq!(accepted(&after), (7, 0));
             }
         }
         let (_tmp, dir) = dir();
@@ -609,6 +619,136 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
         assert_eq!(tables(&db), TABLES);
+    }
+
+    /// The time of the last accepted call, and how often it was set back.
+    fn accepted(db: &Db) -> (i64, i64) {
+        let sql = "SELECT latest_ms, resets FROM accepted";
+        let mut statement = db.conn().prepare(sql).unwrap();
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+        let rows: Vec<_> = rows.unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows.len(), 1);
+        rows[0]
+    }
+
+    #[test]
+    fn the_time_of_the_last_accepted_call_goes_back_only_to_0_and_that_is_counted() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        let run = |sql: &str| db.conn().execute(sql, []);
+        for forward in ["latest_ms = 5", "latest_ms = 5", "latest_ms = 9"] {
+            run(&format!("UPDATE accepted SET {forward}")).unwrap();
+        }
+        let refused = [
+            ("UPDATE accepted SET latest_ms = 8", "goes back only to 0"),
+            ("UPDATE accepted SET latest_ms = 0", "goes back only to 0"),
+            (
+                "UPDATE accepted SET latest_ms = NULL",
+                "goes back only to 0",
+            ),
+            ("UPDATE accepted SET resets = NULL", "goes back only to 0"),
+            ("UPDATE accepted SET resets = 1", "goes back only to 0"),
+            (
+                "UPDATE accepted SET latest_ms = 1, resets = resets + 1",
+                "goes back only to 0",
+            ),
+            (
+                "UPDATE accepted SET latest_ms = 10, resets = resets + 1",
+                "goes back only to 0",
+            ),
+            (
+                "UPDATE accepted SET latest_ms = 0, resets = resets + 2",
+                "goes back only to 0",
+            ),
+            (
+                "UPDATE accepted SET latest_ms = 0, resets = NULL",
+                "goes back only to 0",
+            ),
+            (
+                "UPDATE accepted SET latest_ms = 0, resets = resets - 1",
+                "goes back only to 0",
+            ),
+            (
+                "UPDATE OR REPLACE accepted SET latest_ms = 8",
+                "goes back only to 0",
+            ),
+            ("DELETE FROM accepted", "never deleted"),
+            (
+                "INSERT INTO accepted (id, latest_ms) VALUES (1, 0)",
+                "has one row",
+            ),
+            (
+                "INSERT OR REPLACE INTO accepted (id, latest_ms) VALUES (1, 0)",
+                "has one row",
+            ),
+            (
+                "REPLACE INTO accepted (latest_ms, resets) VALUES (0, 1)",
+                "has one row",
+            ),
+        ];
+        // A tool that is not the service may leave this setting off.
+        for recursive in [true, false] {
+            let set = db
+                .conn()
+                .pragma_update(None, "recursive_triggers", recursive);
+            set.unwrap();
+            for (sql, why) in refused {
+                let error = run(sql).unwrap_err().to_string();
+                assert!(error.contains(why), "{sql}: {error}");
+                assert_eq!(accepted(&db), (9, 0), "{sql}");
+            }
+        }
+        for resets in [1, 2] {
+            run("UPDATE accepted SET latest_ms = 0, resets = resets + 1").unwrap();
+            assert_eq!(accepted(&db), (0, resets));
+        }
+        run("UPDATE accepted SET latest_ms = 3").unwrap();
+        assert_eq!(accepted(&db), (3, 2));
+    }
+
+    #[test]
+    fn a_used_key_is_written_once_and_kept() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        for id in [1, 2] {
+            db.conn().execute(MERCHANT, [id]).unwrap();
+        }
+        let run = |sql: &str| db.conn().execute(sql, []);
+        let insert = "INSERT INTO used_key (fingerprint, merchant_id, resets) VALUES";
+        run(&format!("{insert} (zeroblob(32), 1, 0)")).unwrap();
+        let used = || -> String {
+            let sql =
+                "SELECT group_concat(hex(fingerprint) || merchant_id || resets) FROM used_key";
+            db.conn().query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        let before = used();
+        let replace = insert.replace("INSERT", "INSERT OR REPLACE");
+        for recursive in [true, false] {
+            let set = db
+                .conn()
+                .pragma_update(None, "recursive_triggers", recursive);
+            set.unwrap();
+            for (sql, why) in [
+                (format!("{insert} (zeroblob(32), 1, 0)"), "written once"),
+                (format!("{replace} (zeroblob(32), 2, 1)"), "written once"),
+                ("UPDATE used_key SET resets = 1".to_owned(), "never changes"),
+                (
+                    "UPDATE used_key SET fingerprint = randomblob(32)".to_owned(),
+                    "never changes",
+                ),
+                ("DELETE FROM used_key".to_owned(), "never deleted"),
+                (format!("{insert} (zeroblob(31), 1, 0)"), "CHECK"),
+                (format!("{insert} (NULL, 1, 0)"), "NOT NULL"),
+                (format!("{insert} (randomblob(32), 3, 0)"), "FOREIGN KEY"),
+                (format!("{insert} (randomblob(32), 1, -1)"), "CHECK"),
+            ] {
+                let error = run(&sql).unwrap_err().to_string();
+                assert!(error.contains(why), "{sql}: {error}");
+                assert_eq!(used(), before, "{sql}");
+            }
+        }
+        run(&format!("{insert} (randomblob(32), 1, 0)")).unwrap();
+        assert_ne!(used(), before);
     }
 
     #[test]

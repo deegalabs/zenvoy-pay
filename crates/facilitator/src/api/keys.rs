@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use merchant_client::mac::{Key, KEY_BYTES};
+use merchant_client::mac::{self, Fingerprint, Key, KEY_BYTES};
 use pay_core::secrets::{Folder, SecretError};
 
 use crate::db::{Db, DbError};
@@ -31,8 +31,16 @@ pub enum KeysError {
 /// The key of every merchant, by its key id. The memory of a key is cleared on drop
 /// ([`Key`]). It has no `Debug`.
 pub struct Keys {
-    of: HashMap<String, (MerchantId, Key)>,
+    of: HashMap<String, Known>,
     nobodys: Key,
+}
+
+/// The key of one merchant.
+pub(super) struct Known {
+    pub(super) merchant: MerchantId,
+    pub(super) key: Key,
+    /// Made at the start, since the record of every accepted call asks for it.
+    pub(super) fingerprint: Fingerprint,
 }
 
 /// The text of the key that stands in for that of a key id nobody has. [`Keys::load`] gives it to no
@@ -47,7 +55,7 @@ impl Keys {
     /// directory [`Folder`] takes.
     pub fn load(db: &Db, dir: &Path) -> Result<Self, KeysError> {
         let nobodys = Key::from_hex(&NOBODYS).map_err(|_| KeysError::Text("nobody".to_owned()))?;
-        let mut keys = HashMap::<String, (MerchantId, Key)>::new();
+        let mut keys = HashMap::<String, Known>::new();
         let folder = Folder::open(dir).map_err(KeysError::Folder)?;
         for (merchant, key_id) in merchant::key_ids(db)? {
             let text = folder
@@ -57,16 +65,23 @@ impl Keys {
             if key.bytes() == nobodys.bytes() {
                 return Err(KeysError::Text(key_id));
             }
-            if keys.values().any(|(_, other)| other.bytes() == key.bytes()) {
+            if keys.values().any(|other| other.key.bytes() == key.bytes()) {
                 return Err(KeysError::Shared(key_id));
             }
-            keys.insert(key_id, (merchant, key));
+            let fingerprint =
+                mac::fingerprint(&key).map_err(|_| KeysError::Text(key_id.clone()))?;
+            let known = Known {
+                merchant,
+                key,
+                fingerprint,
+            };
+            keys.insert(key_id, known);
         }
         Ok(Self { of: keys, nobodys })
     }
 
-    pub(super) fn get(&self, key_id: &str) -> Option<(MerchantId, &Key)> {
-        self.of.get(key_id).map(|(merchant, key)| (*merchant, key))
+    pub(super) fn get(&self, key_id: &str) -> Option<&Known> {
+        self.of.get(key_id)
     }
 
     /// A key to do the work of a check with when a key id is nobody's.
