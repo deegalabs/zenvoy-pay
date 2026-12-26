@@ -72,11 +72,13 @@ the key file and the payout address, and never the key. It warns when another sh
 
 1. Write down the key id, the Zcash address, the payout address and the limits, apart from this machine, from the first
    shop on. After a restore, only this record brings the address of a shop back.
-2. Take the key file to the shop over an encrypted channel, straight into the standard input of `merchant init`. Whoever
-   has the key can make invoices as the shop. The service keeps its own copy of the file.
-3. The owner of the payout contract registers the payout address there, with the owner key and never on this machine:
+2. The owner of the payout contract registers the payout address there, with the owner key and never on this machine:
    [`contracts/README.md`](../../contracts/README.md#deploy-and-register). They take the address from the shop itself.
-   The one that the command prints is only to compare: when the two differ, do not register it.
+   The one that the command prints is only to compare. When the two differ, the owner does not register it, and the
+   shop does not get the key: find out why they differ, then register the shop again under another key id, with the
+   right address. The first registration stays in the database and cannot be changed, so leave its key file where it is.
+3. Take the key file to the shop over an encrypted channel, straight into the standard input of `merchant init`. Whoever
+   has the key can make invoices as the shop. The service keeps its own copy of the file.
 4. Start the service. It reads the keys at its start.
 
 To give a shop another key, also when the old one may be known to others, stop the service, run this, take the new file
@@ -86,7 +88,8 @@ to the shop and start the service:
 facilitator merchant new-key --data-dir <PATH> --merchant-keys-dir <PATH> --key-id <NAME>
 ```
 
-The old key is refused from that start on. The address of the shop stays.
+The old key is refused from that start on, unless a rollback brings its file back: see [the steps](#steps) after a
+restore. The address of the shop stays.
 
 ## After a restore
 
@@ -182,11 +185,14 @@ Restore in this order, as the user of the service:
 4. Run the command. It refuses to run while the service holds the directory, and when there is no database in the
    directory. The directory must have mode 0700, and the database must not be writable by other users.
 5. Register the merchants again that the restore lost, from your record: `facilitator merchant register` as for a new
-   shop, with `--address` and the Zcash address the shop had. The command gives each a new key, which replaces the file
-   that is still there: take it to the shop. Without `--address` the shop would get another address, and payments to
-   the old one would not be found.
-6. If the clock had run ahead before the restore, also change the key of every other merchant with
-   `facilitator merchant new-key`, as the clock recovery in
+   shop, with `--address` and the Zcash address the shop had. Take that address from your record and never from the
+   shop: the command cannot tell whose address it was, and it cannot be changed later. Compare the key id, the Zcash
+   address and the payout address that it prints with the record. The command gives each a new key, which replaces the
+   file that is still there: take it to the shop. Without `--address` the shop would get another address, and payments
+   to the old one would not be found.
+6. Change the key of every other merchant with `facilitator merchant new-key`, and take each file to its merchant, in
+   two cases: when the directory of the API keys was rolled back or restored too, because a key that was replaced since
+   is then accepted again; and when the clock had run ahead before the restore, as the clock recovery in
    [`crates/README.md`](../README.md) says.
 7. Start the service.
 
@@ -202,6 +208,8 @@ The command cannot bring this back:
   again.
 - What was changed for a merchant since the backup, such as its key id, its payee or its limits. It goes back to the
   older value. Check the merchants before you start the service.
+- The API keys that were replaced since the backup, when the directory of the API keys went back too, as with a volume or
+  a virtual machine that is rolled back. The service then accepts the old key and refuses the new one: step 6.
 - The ids of the calls accepted after the backup, and the latest time at which a call was accepted. A call that was
   recorded can be accepted once more while its time is within 60 seconds of the clock.
 
@@ -214,3 +222,6 @@ that file is there. A copy made while the service runs can be torn.
 
 Copy `wallet.sqlite`, with `wallet.sqlite-wal` when that file is there, in the same stop, and keep the two copies
 together. It holds the viewing keys, so encrypt the copy and keep it as private as the keys.
+
+The directory of the API keys is not part of the backup. When it is lost, give every shop a new key with
+`facilitator merchant new-key`: an old copy can hold a key that was replaced.
