@@ -2,7 +2,7 @@ import { MemoTooLong, states, validateInvoice, type InvoiceSource } from "../cor
 import type { CheckoutOptions, ZenvoyCheckout } from "../ui/checkout.ts";
 import { frame } from "../ui/frame.ts";
 import { pendingKey } from "../ui/pending.ts";
-import { recovery } from "../ui/recovery.ts";
+import { recovery, updateAdvice } from "../ui/recovery.ts";
 import { encodeQr } from "../ui/qr.ts";
 import { noirWallet, paymentUri, zip321Wallet } from "../wallets/index.ts";
 import { WalletError } from "../wallets/types.ts";
@@ -32,6 +32,7 @@ export async function startDemo(checkout: ZenvoyCheckout, params: URLSearchParam
     feedback.setAttribute("role", "status");
     feedback.textContent = "Demo status unchanged.";
   }, start, false, options.merchant.supportContact);
+  if (initialIssue === "UNKNOWN") updateAdvice(card, "new-invoice");
   checkout.replaceChildren(frame(card, options.merchant.name, invoice));
   document.title = "Demo · " + card.querySelector("h1")!.textContent + " · ZenvoyPay";
 }

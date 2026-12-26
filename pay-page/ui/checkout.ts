@@ -1,15 +1,15 @@
 import {
-  asksForPayment, canPay, clock, endsPayment, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong, regressed, validateInvoice,
-  openCutoff, remainingMs, readTimeoutMs, InvalidAnswer, type Invoice, type InvoiceSource, type State,
+  asksForPayment, canPay, clock, due, endsPayment, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong, regressed,
+  rejectedProgress, validateInvoice, openCutoff, remainingMs, readTimeoutMs, InvalidAnswer, type Invoice, type InvoiceSource, type State,
 } from "../core/invoice-source.ts";
 import type { Merchant } from "../core/registry.ts";
 import { ConnectionTimeout, ReadFailed, preparePayment, sendPayment } from "../core/payment.ts";
 import { WalletError, type Payment, type Wallet } from "../wallets/types.ts";
 import { div, el, notice } from "./elements.ts";
-import { frame } from "./frame.ts";
+import { frame, summary } from "./frame.ts";
 import { Pending } from "./pending.ts";
 import type { Encoder } from "./qr.ts";
-import { recovery, type Issue } from "./recovery.ts";
+import { recovery, updateAdvice, type Advice, type Issue } from "./recovery.ts";
 import { reviewDialog, type Actions, type Notices, type Route } from "./request.ts";
 import { statusView } from "./status.ts";
 
@@ -64,12 +64,14 @@ export class ZenvoyCheckout extends HTMLElement {
   #cutoff!: ReturnType<typeof openCutoff>;
   #stopReason?: "CHANGED" | "REGRESSED";
   #revision = 0;
+  #checks = 0;
   #busy = false;
   #latest: Invoice | null = null;
+  #lastReportedAmount = 0n;
   #readIssue?: Issue;
   #unsent = false;
   #poll?: number;
-  #deadline?: number;
+  #deadline?: { timer: number; invoice: Invoice };
   #phone = window.matchMedia?.("(width < 48rem)");
   #announced = new Set<number>();
   #windowClosed = false;
@@ -105,6 +107,7 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#progress = undefined;
     this.#cutoff = openCutoff();
     this.#latest = null;
+    this.#lastReportedAmount = 0n;
     this.#unsent = false;
     this.#windowClosed = false;
     this.#options = options;
@@ -131,7 +134,7 @@ export class ZenvoyCheckout extends HTMLElement {
     window.removeEventListener("storage", this.#storage);
     document.removeEventListener("visibilitychange", this.#visibility);
     this.#pause();
-    window.clearTimeout(this.#deadline);
+    window.clearTimeout(this.#deadline?.timer);
     this.#revision++;
   }
 
@@ -139,14 +142,28 @@ export class ZenvoyCheckout extends HTMLElement {
     return !!this.#stopReason || (!!this.#invoice && isFinal(this.#invoice.state));
   }
 
-  get #offerNewInvoice() {
-    return !!this.#quote && !this.#stopReason && !this.#pending.unavailable &&
-      (this.#progress === "CREATED" || this.#progress === "EXPIRED");
+  get #advice(): Advice {
+    if (this.#stopReason) return "none";
+    if (this.#pending.unavailable) {
+      return !this.#progress || (this.#progress === "CREATED" && !this.#windowClosed) ? "other-browser" : "none";
+    }
+    // A malformed answer can establish expiry without establishing the invoice terms.
+    return this.#quote && (this.#progress === "CREATED" || this.#progress === "EXPIRED") ? "new-invoice" : "none";
   }
 
-  get #offerOtherBrowser() {
-    return this.#pending.unavailable && !this.#stopReason &&
-      (!this.#quote || (this.#progress === "CREATED" && !this.#windowClosed));
+  #updateAdvice() {
+    if (this.#issue !== "UNKNOWN") return;
+    const advice = this.#advice;
+    updateAdvice(this.#content.querySelector(".recovery")!, advice);
+    const placeholder = this.#content.querySelector(".placeholder");
+    if (placeholder && this.#quote) {
+      placeholder.remove();
+      this.#content.querySelector(".frame")!.prepend(summary(this.#quote, this.#options.merchant.name, false));
+    }
+    if (advice !== "other-browser") {
+      window.clearTimeout(this.#deadline?.timer);
+      this.#deadline = undefined;
+    } else if (this.#quote && !this.#deadline) this.#tick(this.#quote);
   }
 
   #pause() {
@@ -160,10 +177,9 @@ export class ZenvoyCheckout extends HTMLElement {
     if (document.hidden) return this.#pause();
     // Background timers may have been delayed. Withdraw an expired request
     // before waiting for the shop, even if the next read stalls.
-    const invoice = this.#invoice ?? this.#quote;
-    if (this.#deadline !== undefined && invoice) {
-      window.clearTimeout(this.#deadline);
-      this.#tick(invoice);
+    if (this.#deadline) {
+      window.clearTimeout(this.#deadline.timer);
+      this.#tick(this.#deadline.invoice);
     }
     void this.#refresh();
   };
@@ -201,10 +217,9 @@ export class ZenvoyCheckout extends HTMLElement {
 
   async #read(controller: AbortController) {
     const { source, nonce } = this.#options;
-    const hadQuote = !!this.#quote;
-    const offeredBrowser = this.#offerOtherBrowser;
     let invoice: Invoice | null = null;
     let issue: Issue | undefined;
+    let rejected: State | undefined;
     try {
       if (nonce) {
         invoiceMemo(nonce);
@@ -224,19 +239,18 @@ export class ZenvoyCheckout extends HTMLElement {
     } catch (error) {
       await this.#ready;
       if (controller !== this.#controller || !this.isConnected) return;
-      const closing = error instanceof InvalidAnswer ? error.closingState :
-        invoice?.nonce === nonce && endsPayment(invoice.state) ? invoice.state : undefined;
-      if (closing && !(this.#progress && regressed(this.#progress, closing))) this.#progress = closing;
+      rejected = error instanceof InvalidAnswer ? error.progress :
+        invoice?.nonce === nonce ? rejectedProgress(invoice.state) : undefined;
       invoice = null;
       issue = error instanceof InvalidAnswer && error.mismatch ? "CHANGED"
         : error instanceof MemoTooLong ? "INVALID_MEMO"
         : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
     }
-    if (invoice && this.#progress && regressed(this.#progress, invoice.state)) {
+    const next = invoice?.state ?? rejected;
+    if (next && this.#progress && regressed(this.#progress, next)) {
       invoice = null;
-      issue = "REGRESSED";
-    }
-    if (invoice) this.#progress = invoice.state;
+      issue ??= "REGRESSED";
+    } else if (next) this.#progress = next;
     if (issue === "OFFLINE") this.#failures++;
     else if (!issue || issue === "EMPTY") this.#failures = 0;
     this.#latest = invoice;
@@ -248,7 +262,7 @@ export class ZenvoyCheckout extends HTMLElement {
         (wasClosed === this.#windowClosed || !asksForPayment(invoice.state))) {
       // Keep the reviewed object and its handlers, but use the latest clock sample.
       if ((!this.#issue || this.#issue === "PENDING") && this.#payable(this.#invoice)) {
-        window.clearTimeout(this.#deadline);
+        window.clearTimeout(this.#deadline?.timer);
         this.#tick(this.#invoice);
       }
       return;
@@ -261,12 +275,11 @@ export class ZenvoyCheckout extends HTMLElement {
       this.#stopReason = issue;
       if (uncertain) issue = "UNKNOWN";
     } else if (uncertain && invoice?.state === "EXPIRED") {
-      issue = "UNKNOWN";
+      this.#invoice = invoice;
+      return this.#issue === "UNKNOWN" ? this.#updateAdvice() : this.#unknown();
     } else if (uncertain && (!invoice || asksForPayment(invoice.state))) {
-      if ((!hadQuote && this.#quote) || (this.#issue === "PENDING" && this.#windowClosed) ||
-          (offeredBrowser && !this.#offerOtherBrowser)) this.#render();
-      else if (!this.#offerNewInvoice) this.#content.querySelector(".new-invoice")?.remove();
-      return;
+      if (this.#issue === "PENDING" && this.#windowClosed) return this.#render();
+      return this.#updateAdvice();
     }
     // Keep the quote that was actually rendered, even if a source reuses objects.
     this.#invoice = this.#latest;
@@ -275,10 +288,19 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   #check = async () => {
+    if (this.#stopped) return this.#feedback("Invoice expired. This page no longer checks it.");
     const revision = this.#revision;
-    if (!await this.#refresh()) return;
+    const turn = ++this.#checks;
+    if (!await this.#refresh() || turn !== this.#checks) return;
     // A changed view already announces its new heading.
     if (revision !== this.#revision) return;
+    if (this.#latest?.state === "EXPIRED") return this.#feedback("Invoice expired.");
+    const previous = this.#lastReportedAmount;
+    this.#lastReportedAmount = this.#latest?.state === "UNDERPAID" ? this.#latest.receivedZatoshis : 0n;
+    if (this.#latest && this.#lastReportedAmount > 0n && this.#lastReportedAmount !== previous) {
+      if (due(this.#latest) === 0n) return this.#feedback("The shop is checking your payment.");
+      return this.#feedback("The shop reports a partial payment.");
+    }
     const time = new Date().toISOString().slice(11, 19);
     const message = this.#latest ? `Checked at ${time} UTC. No change.`
       : "Cannot check invoice status.";
@@ -322,7 +344,7 @@ export class ZenvoyCheckout extends HTMLElement {
 
   #render(explanation = "") {
     this.#revision++;
-    window.clearTimeout(this.#deadline);
+    window.clearTimeout(this.#deadline?.timer);
     this.#deadline = undefined;
     const dialog = this.#content.querySelector("dialog");
     const focused = this.#content.contains(document.activeElement) || !!dialog?.open;
@@ -342,9 +364,8 @@ export class ZenvoyCheckout extends HTMLElement {
     if (this.#issue === "PENDING" && this.#windowClosed) this.#issue = "UNKNOWN";
     let view: HTMLElement;
     if (!invoice || this.#issue) {
-      const advice = this.#offerOtherBrowser ? "browser" : this.#offerNewInvoice ? "invoice" : "none";
       view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume,
-        this.#stopped, this.#options.merchant.supportContact, advice);
+        this.#stopped, this.#options.merchant.supportContact);
     } else {
       const actions: Actions = {
         walletName, detected, phone: !!this.#phone?.matches, encoder, check: this.#check, notices: this.#options.notices,
@@ -376,8 +397,7 @@ export class ZenvoyCheckout extends HTMLElement {
       title.focus();
     }
     if (invoice && payable && (paying || this.#issue === "PENDING")) this.#tick(invoice, now);
-    // A blocked checkout can have a pinned quote without a displayed invoice.
-    else if (this.#issue === "UNKNOWN" && this.#offerOtherBrowser && this.#quote) this.#tick(this.#quote, now);
+    else if (this.#issue === "UNKNOWN") this.#updateAdvice();
     // Give the mounted live region a frame before its first message. A
     // focused heading speaks for itself, so announce only additional context.
     const revision = this.#revision;
@@ -391,7 +411,8 @@ export class ZenvoyCheckout extends HTMLElement {
   // request at the cutoff, including while wallet confirmation is pending.
   #tick(invoice: Invoice, now = clock()) {
     if (!this.#payable(invoice, now)) {
-      this.#render();
+      if (this.#issue === "UNKNOWN") this.#updateAdvice();
+      else this.#render();
       return;
     }
     const remaining = this.#remaining(invoice, now);
@@ -406,7 +427,7 @@ export class ZenvoyCheckout extends HTMLElement {
       timer.textContent = pad(Math.floor(seconds / 60)) + ":" + pad(seconds % 60) + " left";
     }
     const delay = Math.ceil(remaining % 1000 || 1000);
-    this.#deadline = window.setTimeout(() => this.#tick(invoice), delay);
+    this.#deadline = { invoice, timer: window.setTimeout(() => this.#tick(invoice), delay) };
   }
 
   // If this check notices the cutoff before the timer, render the closed window now.
