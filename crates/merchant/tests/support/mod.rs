@@ -223,12 +223,27 @@ pub fn not_yet() -> Value {
     answer
 }
 
+/// What the payer of `NONCE` may see of its invoice, while it is open.
+pub fn read_invoice() -> Value {
+    json!({
+        "result": "invoice",
+        "state": "ISSUED",
+        "challenge": option(),
+        "closes_at_ms": 2,
+        "server_time_ms": 1,
+        "payout_amount": "350000000000000000",
+        "payout_decimals": 18,
+        "invoice_key": format!("0x{}", "ab".repeat(32)),
+    })
+}
+
 pub struct Facilitator {
     pub address: SocketAddr,
     log: Log,
     bad_mac: Arc<Mutex<Vec<String>>>,
     pub invoices: Arc<Mutex<Reply>>,
     pub verify: Arc<Mutex<Reply>>,
+    pub read: Arc<Mutex<Reply>>,
 }
 
 /// Whether the call is signed with `KEY` over the bytes that arrived.
@@ -249,8 +264,10 @@ impl Facilitator {
     pub fn start() -> Self {
         let invoices = Arc::new(Mutex::new(Reply::json(&invoice())));
         let verify = Arc::new(Mutex::new(Reply::json(&served())));
+        let read = Arc::new(Mutex::new(Reply::json(&read_invoice())));
         let bad_mac = Arc::new(Mutex::new(Vec::new()));
-        let (i, v, bad) = (invoices.clone(), verify.clone(), bad_mac.clone());
+        let (i, v, r) = (invoices.clone(), verify.clone(), read.clone());
+        let bad = bad_mac.clone();
         let (address, log) = serve(move |seen| {
             if !signed(seen) {
                 bad.lock().unwrap().push(seen.line.clone());
@@ -259,6 +276,7 @@ impl Facilitator {
             match seen.target() {
                 "/v1/invoices" => i.lock().unwrap().clone(),
                 "/v1/verify" => v.lock().unwrap().clone(),
+                "/v1/invoices/read" => r.lock().unwrap().clone(),
                 _ => Reply::of(404, b""),
             }
         });
@@ -268,6 +286,7 @@ impl Facilitator {
             bad_mac,
             invoices,
             verify,
+            read,
         }
     }
 
