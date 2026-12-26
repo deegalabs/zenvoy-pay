@@ -25,7 +25,7 @@ use zcash_watch::Lightwalletd;
 /// being printed. A flag in the place of the command, and a value given to `--help` or `--version`,
 /// are printed in the error: never give a key as a flag or as the value of one.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, disable_help_subcommand = true)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
