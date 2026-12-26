@@ -113,9 +113,9 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#live.setAttribute("aria-atomic", "true");
     this.replaceChildren(this.#content, this.#live);
     this.#issue = undefined;
-    this.#render();
     const pending = new Pending();
     this.#pending = pending;
+    this.#render();
     this.#ready = pending.load(options.nonce, options.merchantId).then(blocked => {
       if (blocked && this.isConnected && this.#pending === pending) this.#unknown();
     });
@@ -139,6 +139,16 @@ export class ZenvoyCheckout extends HTMLElement {
     return !!this.#stopReason || (!!this.#invoice && isFinal(this.#invoice.state));
   }
 
+  get #offerNewInvoice() {
+    return !!this.#quote && !this.#stopReason && !this.#pending.unavailable &&
+      (this.#progress === "CREATED" || this.#progress === "EXPIRED");
+  }
+
+  get #offerOtherBrowser() {
+    return this.#pending.unavailable && !this.#stopReason &&
+      (!this.#quote || (this.#progress === "CREATED" && !this.#windowClosed));
+  }
+
   #pause() {
     window.clearTimeout(this.#poll);
     this.#controller?.abort();
@@ -150,9 +160,10 @@ export class ZenvoyCheckout extends HTMLElement {
     if (document.hidden) return this.#pause();
     // Background timers may have been delayed. Withdraw an expired request
     // before waiting for the shop, even if the next read stalls.
-    if (this.#deadline !== undefined && this.#invoice) {
+    const invoice = this.#invoice ?? this.#quote;
+    if (this.#deadline !== undefined && invoice) {
       window.clearTimeout(this.#deadline);
-      this.#tick(this.#invoice);
+      this.#tick(invoice);
     }
     void this.#refresh();
   };
@@ -191,6 +202,7 @@ export class ZenvoyCheckout extends HTMLElement {
   async #read(controller: AbortController) {
     const { source, nonce } = this.#options;
     const hadQuote = !!this.#quote;
+    const offeredBrowser = this.#offerOtherBrowser;
     let invoice: Invoice | null = null;
     let issue: Issue | undefined;
     try {
@@ -251,7 +263,9 @@ export class ZenvoyCheckout extends HTMLElement {
     } else if (uncertain && invoice?.state === "EXPIRED") {
       issue = "UNKNOWN";
     } else if (uncertain && (!invoice || asksForPayment(invoice.state))) {
-      if ((!hadQuote && this.#quote) || (this.#issue === "PENDING" && this.#windowClosed)) this.#render();
+      if ((!hadQuote && this.#quote) || (this.#issue === "PENDING" && this.#windowClosed) ||
+          (offeredBrowser && !this.#offerOtherBrowser)) this.#render();
+      else if (!this.#offerNewInvoice) this.#content.querySelector(".new-invoice")?.remove();
       return;
     }
     // Keep the quote that was actually rendered, even if a source reuses objects.
@@ -328,7 +342,9 @@ export class ZenvoyCheckout extends HTMLElement {
     if (this.#issue === "PENDING" && this.#windowClosed) this.#issue = "UNKNOWN";
     let view: HTMLElement;
     if (!invoice || this.#issue) {
-      view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume, this.#stopped, this.#options.merchant.supportContact);
+      const advice = this.#offerOtherBrowser ? "browser" : this.#offerNewInvoice ? "invoice" : "none";
+      view = recovery(this.#issue ?? "LOADING", walletName, this.#check, this.#resume,
+        this.#stopped, this.#options.merchant.supportContact, advice);
     } else {
       const actions: Actions = {
         walletName, detected, phone: !!this.#phone?.matches, encoder, check: this.#check, notices: this.#options.notices,
@@ -360,6 +376,8 @@ export class ZenvoyCheckout extends HTMLElement {
       title.focus();
     }
     if (invoice && payable && (paying || this.#issue === "PENDING")) this.#tick(invoice, now);
+    // A blocked checkout can have a pinned quote without a displayed invoice.
+    else if (this.#issue === "UNKNOWN" && this.#offerOtherBrowser && this.#quote) this.#tick(this.#quote, now);
     // Give the mounted live region a frame before its first message. A
     // focused heading speaks for itself, so announce only additional context.
     const revision = this.#revision;

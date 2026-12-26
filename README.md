@@ -5,12 +5,29 @@ Zcash testnet and BSC testnet only.
 
 **Status: foundations, testnet only. Not audited by a third party.** The rules, the pins, the checks and the settlement
 contract are here. The service that takes payments does not run yet: its server and its watcher are libraries that no
-command starts. `facilitator` has only the command `check` and the command `restored`, which is run after a restore of
-the database ([state of each crate](crates/README.md)). The [pay page](pay-page/README.md) reads invoices from a registered shop
+command starts. `facilitator` has only three commands: `check`, `restored`, which is run after a restore of the
+database, and `import-accounts`, which puts the viewing keys into the wallet
+([state of each crate](crates/README.md)). The [pay page](pay-page/README.md) reads invoices from a registered shop
 on testnet only. No shop is registered yet. No one has tested a payment through the page with a real wallet.
+
+The watcher, a library that no command starts yet, can confirm a payment without a proof from the buyer. The payout
+worker is not built yet. This is the rule it will follow ([rule F4](spec/v1.md#1-rules-and-owners)):
+
+> A payment made in time is settled to the merchant even if nobody presents it; it is not served after the nonce's lifetime ends.
 
 - [`spec/v1.md`](spec/v1.md): the rules, who enforces each one, and the parameters.
 - [`docs/adr/0001-scope.md`](docs/adr/0001-scope.md): scope, rejected options and trade-offs (Proposed).
+  See [one address per merchant](docs/adr/0001-scope.md#one-address-per-merchant).
+
+## Who is trusted
+
+Outside inputs and keys. What a merchant trusts the service itself with is in the [ADR](docs/adr/0001-scope.md).
+
+| Who | What depends on them | Limits |
+|---|---|---|
+| Zcash testnet lightwalletd ([`TESTNET.zcash.lightwalletd`](crates/core/src/params.rs)) | Serving and `CONFIRMED` depend on one server's tip, blocks and transactions. A server that reports a payment that never happened can get it confirmed and served. | The watcher checks [block consistency](crates/zcash-watch/README.md#sync) and [payment details](spec/v1.md#1-rules-and-owners). It does not verify transaction proofs, signatures or inclusion in a block. See the [rule for a second source before payout](spec/v1.md#24-confirmations-payment-deadline-and-nonce-lifetime). |
+| BSC testnet RPC chosen by the operator | The adapter reads `paymentOf(invoiceKey)` at the latest block. A false match would mean `SETTLED` without a payout, and the merchant unpaid. No payout runs yet. | No second node checks the answer. The adapter compares it with the [hash of the payee and amount](spec/v1.md#22-nonce-and-invoice-key), which a lying node can compute too. The [connection checks](spec/v1.md#1-rules-and-owners) rely on the same node. |
+| [Merchant API key](spec/v1.md#if-a-merchant-key-leaks) | A leaked key lets its holder issue invoices, use up the merchant's open and 24-hour invoice caps and, for a nonce they know, read the invoice or use its `serve` answer. | The holder cannot read another merchant's invoices or redirect payouts. |
 
 ## Layout
 

@@ -40,15 +40,19 @@ differs.
 
 When it says that both accounts are in the wallet, delete the folder from this machine and from the operator's: the seed
 makes it again. When it stopped before that, run it again before the service starts: an account that is already there is
-left as it is. The key of an account and its birthday cannot be
-changed later. When the command says that an account has another key or birthday and the service never ran on this
-wallet, move the files whose names start with `wallet.sqlite` out of the data directory and run it again.
+left as it is. The key of an account and its birthday cannot be changed later. When the command says that an account has
+another key or birthday and the service never ran on this wallet, move the files whose names start with `wallet.sqlite`
+out of the data directory and run it again.
 
 The command refuses a birthday above the height of the oldest invoice, and keys that do not give the address of every
 shop in the database. When the database has already followed a wallet, it also refuses a wallet that is new or lacks an
 account: restore `wallet.sqlite` from its [backup](#backup) then. Without a backup of it the wallet has to be
-[scanned again](../zcash-watch/README.md#scanning-again), and no command does that yet. Do not move `invoices.sqlite` away to get past the refusal: the service would then miss
-payments without a word.
+[scanned again](../zcash-watch/README.md#scanning-again), and no command does that yet. Do not move `invoices.sqlite`
+away to get past the refusal: the service would then miss payments without a word.
+
+For the watcher, see [restart](../zcash-watch/README.md#restart),
+[choosing the birthday](../zcash-watch/README.md#the-birthday-of-an-account) and
+[scanning again](../zcash-watch/README.md#scanning-again).
 
 ## After a restore
 
