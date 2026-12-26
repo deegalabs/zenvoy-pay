@@ -15,14 +15,51 @@ facilitator restored --data-dir <PATH>
 It is mandatory. Nothing else detects a restore: the service starts on a restored file as on any other. The file does
 not hold what was served after the backup, so without the command such an invoice can be served a second time.
 
-The command refuses every invoice that the file holds as not served, and this cannot be taken back. A merchant that
-asks for such an invoice gets the answer for a nonce that nobody has. The command prints the row number and the state
-of each invoice that it refused, and how many they are. Some of them may be paid: look at those, since their payers
-are not served by the service any more. Do not run it on a database that was not restored: it cannot tell, and it
-refuses the invoices that payers are about to use.
+A volume, a virtual machine or a disk snapshot that is rolled back is a restore too.
 
-A refused invoice still counts as an open invoice of its merchant until its state ends by itself, and a paid one that
-was refused reads as `none`, so the operator settles it with the merchant from the list that the command printed.
+The command refuses every invoice that the file holds as not served, and this cannot be taken back. A merchant that
+asks for such an invoice gets the answer for a nonce that nobody has. Do not run it on a database that was not
+restored: it cannot tell, and it refuses the invoices that payers are about to use.
+
+It changes the directory it is given, with no preview. Check the path before you run it, and check the first line,
+the number of invoices in the file, against what you expect. It prints this:
+
+```
+invoices in the database: 3
+invoice 1 of merchant 1: CREATED
+invoice 3 of merchant 3: UNDERPAID
+invoices refused by this run: 2
+invoices refused in all: 2
+```
+
+The numbers of an invoice and of a merchant are those of their rows. The list holds every refused invoice, also those
+of an earlier run. When the list was lost or could not be printed, run the command again before the service starts: it
+prints the whole list. Do not run it again after the service has started, since it would refuse the invoices issued
+since then.
+
+### The refused invoices
+
+The states in the list are those of the restored file. Any invoice in the list may have been paid since the backup,
+and any of them may already have been served before the loss, whatever its state. So look at all of them again after
+the watcher has caught up with the chain, and once more when the lifetimes of these invoices have ended. Stop the
+service for this, and run the query as the user of the service. It changes no row, and it shows the key id of the
+merchant beside the row numbers:
+
+```
+sqlite3 -readonly <PATH>/invoices.sqlite "SELECT invoice.id, merchant_id, key_id, state FROM invoice
+  JOIN merchant ON merchant.id = merchant_id WHERE refused_at_ms IS NOT NULL ORDER BY invoice.id"
+```
+
+Before you serve or refund anything by hand, compare with the file that was moved away, if it can still be read, and
+with the merchant's own records. The payout of a paid invoice still follows by its state, so do not also pay the
+merchant by hand.
+
+A refused invoice reads as `none` for its merchant, also when it is paid. It still counts as an open invoice of its
+merchant until its state ends by itself.
+
+Row numbers are used again after a restore, so a number in an older log may name another invoice.
+
+### Steps
 
 Restore in this order, as the user of the service:
 
@@ -30,11 +67,15 @@ Restore in this order, as the user of the service:
 2. Move `invoices.sqlite` and the files `invoices.sqlite-wal`, `invoices.sqlite-shm` and `invoices.sqlite-journal`,
    those that are there, out of the data directory. A log that stays behind belongs to another file.
 3. Copy the backup in, with its `-wal` file when it has one.
-4. Run the command. It refuses to run while the service holds the directory, when the directory or the
-   database is open to other users, and when there is no database in the directory.
-5. Start the service.
+4. Run the command. It refuses to run while the service holds the directory, and when there is no database in the
+   directory. The directory must have mode 0700, and the database must not be writable by other users.
+5. If the clock had run ahead before the restore, also change the key of every merchant, as the clock recovery in
+   [`crates/README.md`](../README.md) says.
+6. Start the service.
 
-What a restore also loses, and the command cannot bring back:
+### What a restore also loses
+
+The command cannot bring this back:
 
 - The invoices that were issued after the backup. Their payments are then reported as payments that name no invoice.
 - The ids of the calls accepted after the backup, and the latest time at which a call was accepted. A call that was
