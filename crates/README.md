@@ -106,8 +106,8 @@ Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight 
   build](../docs/spikes/2026-12-24-merchant-serve-memory.md)). Answers that buyers have not taken yet come on
   top: up to 10 MiB each, for up to `write_timeout_ms`.
 - Over `max_verifies_per_second`, a request with a proof gets 503 and nothing is asked of the facilitator.
-- Over `max_reads_per_second`, the pay page gets 503 and nothing is asked of the facilitator. The facilitator's own
-  limit is also 10 per second by default, for all proxies that use one key.
+- Over `max_reads_per_second`, the pay page gets 503 and nothing is asked of the facilitator. The facilitator has a
+  limit of its own for each merchant, 10 per second by default after the first 60.
 - `write_timeout_ms` is the time a client has to take an answer.
 - `connection_timeout_ms` is how long a connection takes new requests. After it, the request in progress is
   answered and the connection closed, so a client that keeps asking does not keep its place among
@@ -120,8 +120,8 @@ Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight 
 With `pay_page_origin`, the proxy also answers `POST /.zenvoy/v1/invoice`, where the page that shows an invoice to its
 payer asks for it by its nonce (`spec/v1.md`, section 4). The proxy signs the question, so the page needs no key, and
 passes on what the facilitator answered. Browsers let only a page of that origin read the answer. Write the origin as
-a browser does: `https`, or `http` to a loopback address, with nothing after the host and port, not even a `/`.
-Without the setting there is no such route.
+a browser does: `https` to a name, or either of `https` and `http` to a loopback address, with nothing after the host
+and port, not even a `/`. Without the setting there is no such route.
 
 Who can change the configuration or the key file decides where your money goes. Neither group nor others may
 write the configuration, it must belong to root or to the user running the proxy, and every folder on the way
@@ -142,8 +142,8 @@ What you must know before you run it:
   can try again. Limit clients in front of the proxy.
 - **The pay page's reads have no key and one cap for everyone.** `pay_page_origin` binds browsers only: any program
   can call the route. It learns nothing without a nonce, but enough calls use up `max_reads_per_second`, and then the
-  page of every buyer gets 503 until they stop. Payments have caps of their own; reads share only `max_in_flight` with
-  them. Limit clients in front of the proxy.
+  page of every buyer gets 503 until they stop. Payments have a cap of their own per second, but share
+  `max_connections` and `max_in_flight` with the reads. Limit clients in front of the proxy.
 - **Your server takes the method and the path from the request line only.** A server or framework that lets a
   header, a query parameter or a body field replace them (method override, URL rewrite) serves another route
   than the one that was paid for.
