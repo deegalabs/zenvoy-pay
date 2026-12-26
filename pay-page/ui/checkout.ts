@@ -1,5 +1,5 @@
 import {
-  asksForPayment, canPay, clock, endsPayment, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong, regressed,
+  asksForPayment, canPay, clock, due, endsPayment, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong, regressed,
   rejectedProgress, validateInvoice, openCutoff, remainingMs, readTimeoutMs, InvalidAnswer, type Invoice, type InvoiceSource, type State,
 } from "../core/invoice-source.ts";
 import type { Merchant } from "../core/registry.ts";
@@ -66,6 +66,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #revision = 0;
   #busy = false;
   #latest: Invoice | null = null;
+  #lastReportedAmount = 0n;
   #readIssue?: Issue;
   #unsent = false;
   #poll?: number;
@@ -105,6 +106,7 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#progress = undefined;
     this.#cutoff = openCutoff();
     this.#latest = null;
+    this.#lastReportedAmount = 0n;
     this.#unsent = false;
     this.#windowClosed = false;
     this.#options = options;
@@ -285,15 +287,16 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   #check = async () => {
-    if (this.#stopped) return this.#feedback("This invoice is closed. This page no longer checks it.");
-    const previous = this.#latest;
+    if (this.#stopped) return this.#feedback("Invoice expired. This page no longer checks it.");
     const revision = this.#revision;
     if (!await this.#refresh()) return;
     // A changed view already announces its new heading.
     if (revision !== this.#revision) return;
     if (this.#latest?.state === "EXPIRED") return this.#feedback("Invoice expired.");
-    if (this.#latest?.state === "UNDERPAID" &&
-        (previous?.state !== "UNDERPAID" || previous.receivedZatoshis !== this.#latest.receivedZatoshis)) {
+    const previous = this.#lastReportedAmount;
+    this.#lastReportedAmount = this.#latest?.state === "UNDERPAID" ? this.#latest.receivedZatoshis : 0n;
+    if (this.#latest && this.#lastReportedAmount > 0n && this.#lastReportedAmount !== previous) {
+      if (due(this.#latest) === 0n) return this.#feedback("The shop is checking your payment.");
       return this.#feedback("The shop reports a partial payment.");
     }
     const time = new Date().toISOString().slice(11, 19);

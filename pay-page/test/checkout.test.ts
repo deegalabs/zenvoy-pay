@@ -2677,11 +2677,35 @@ test("Check status reports expiry once and explains subsequent checks without an
   view.clickButton("Check status");
   await setImmediate();
   assert.equal(reads.mock.callCount(), 2);
-  assertUnchanged("This invoice is closed. This page no longer checks it.");
+  assertUnchanged("Invoice expired. This page no longer checks it.");
 });
 
 const noChange = /Checked at .* UTC\. No change\./;
 const partialPayment = "The shop reports a partial payment.";
+
+for (const state of ["EXPIRED", "UNDERPAID"] as const) {
+  test(`Check status reports ${state} after a background read`, async t => {
+    fakeTimers(t);
+    local.set(marker(), String(Date.now()));
+    const source = new FakeInvoiceSource();
+    const reads = t.mock.method(source, "get");
+    const { view } = await mount("", source);
+    const assertUnchanged = trackUnknown(t, view);
+    source.state = state;
+    await nextRead(t, () => reads.mock.callCount(), 3000);
+    assertUnchanged();
+    view.clickButton("Check status");
+    await setImmediate();
+    if (state === "EXPIRED") {
+      assert.equal(reads.mock.callCount(), 2);
+      return assertUnchanged("Invoice expired. This page no longer checks it.");
+    }
+    assertUnchanged(partialPayment);
+    view.clickButton("Check status");
+    await setImmediate();
+    assertUnchanged(noChange);
+  });
+}
 
 function trackUnknown(t: TestContext, view: ElementStub) {
   const heading = view.querySelector("h1");
@@ -2715,6 +2739,20 @@ for (const storage of ["working", "unavailable"]) {
       await setImmediate();
     }
     return { view, check };
+  }
+
+  for (const [received, expected] of [
+    ["0", noChange],
+    ["1", partialPayment],
+    ["100000000", "The shop is checking your payment."],
+    ["100000001", "The shop is checking your payment."],
+  ] as const) {
+    test(`Check status for UNDERPAID with ${received} received and storage ${storage}`, async t => {
+      const { view, check } = await unknownOutcome(t);
+      const assertUnchanged = trackUnknown(t, view);
+      await check({ ...answer("UNDERPAID"), received });
+      assertUnchanged(expected);
+    });
   }
 
   test(`Check status reports a new or changed partial payment with storage ${storage}`, async t => {
