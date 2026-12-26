@@ -1,4 +1,5 @@
-//! The request digest and the canonical bytes of an authenticated merchant request.
+//! The request digest, the canonical bytes of an authenticated merchant request, and the wire types
+//! of the facilitator's API.
 //!
 //! The proxy, the command line and the facilitator are to use this crate, so the bytes are
 //! built in one place: `spec/v1.md` sections 2.7 and 2.8. A port to another language must

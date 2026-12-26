@@ -1,5 +1,5 @@
-//! Merchant command line. `init` writes the configuration and the key file; `serve` is not built
-//! yet.
+//! Merchant command line. `init` writes the configuration and the key file; `serve` is the reverse
+//! proxy in front of the merchant's server.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -10,6 +10,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 mod init;
+mod serve;
 
 /// Zenvoy Pay merchant (testnets only).
 ///
@@ -41,10 +42,20 @@ enum Command {
         /// The shop's server, which only the proxy may reach.
         #[arg(long, value_name = "URL")]
         upstream: String,
-        /// The key file to make, mode 0600. Its folder, and the configuration's, must be ones
-        /// only this user can change.
+        /// The key file to make, mode 0600. The folders above it, and above the configuration,
+        /// must belong to root or to this user, and no one else may change what is in them.
         #[arg(long, value_name = "PATH")]
         key_file: PathBuf,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
+    },
+    /// Serves the priced routes of the configuration until stopped. It speaks plain HTTP: put what
+    /// ends TLS in front of it.
+    Serve {
+        /// The configuration file.
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
         /// Anything else, refused without being printed: it may be a pasted key.
         #[arg(hide = true, allow_hyphen_values = true)]
         rest: Vec<OsString>,
@@ -92,10 +103,16 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 "wrote the configuration and the key file"
             );
         }
+        Command::Serve { config, rest } => {
+            if !rest.is_empty() {
+                anyhow::bail!("serve takes no other argument");
+            }
+            serve::run(&config)?;
+        }
         Command::Other(words) => {
             // Dropped unread: it may be a pasted key.
             drop(words);
-            anyhow::bail!("the command must be init; nothing was written");
+            anyhow::bail!("the command must be init or serve; nothing was written");
         }
     }
     Ok(())

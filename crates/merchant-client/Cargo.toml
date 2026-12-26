@@ -1,6 +1,6 @@
 [package]
 name = "merchant-client"
-description = "The one implementation of the request digest and of the bytes a merchant request signs."
+description = "The request digest, the bytes a merchant request signs and the wire types of the facilitator's API."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

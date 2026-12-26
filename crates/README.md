@@ -6,8 +6,8 @@
 | `bsc-settle` | the settlement adapter for BNB Smart Chain; the only crate that may use EVM code | written |
 | `facilitator` | the service: invoices, verification, serve once, the payout queue | the command `check`, for the settler key, the BSC node and the contract; the database, merchants, issuing an invoice, and the watcher that syncs the wallet and moves invoices by what it found, as a library, with no command yet; and the API for merchants, with `POST /v1/invoices`, `POST /v1/invoices/read` and `POST /v1/verify`, as a library that listens on a loopback address, with no command that starts it yet |
 | `zcash-watch` | view-only Zcash scanning and memo reading | a library: the wallet database, the lightwalletd client, a sync step that checks blocks before they are scanned, viewing key files and reading what one transaction pays; the watcher of `facilitator` calls it, and no command runs that yet. See [`zcash-watch/README.md`](zcash-watch/README.md) |
-| `merchant-client` | canonical bytes of the request digest and of the API MAC, the decoder of the API key file, and the names and bodies of the API | written; `merchant init` decodes the key with it, and the API of `facilitator` reads its calls with it |
-| `merchant` | the merchant command, with the reverse proxy `merchant serve` | `merchant init` writes the configuration and the key file (mode 0600; the key is read from standard input and never printed from there, and `merchant --help` names the arguments an error prints); `serve` is not written yet |
+| `merchant-client` | canonical bytes of the request digest and of the API MAC, the decoder of the API key file, and the names and bodies of the API | written; `merchant` decodes the key and calls the API with it, and the API of `facilitator` reads its calls with it |
+| `merchant` | the merchant command, with the reverse proxy `merchant serve` | `merchant init` writes the configuration and the key file (mode 0600; the key is read from standard input and never printed from there, and `merchant --help` names the arguments an error prints); `serve` asks the facilitator and forwards paid requests, see below |
 | `verify-evidence` | checks a published payment against its settlement | prints "not implemented yet" |
 
 Known limits of the watcher in `facilitator`:
@@ -56,3 +56,107 @@ network that takes legacy transactions and supports the `cancun` EVM version nee
 
 The adapter trusts the latest block, which is acceptable only on a test network. A main network also needs a rule
 for how many blocks to wait.
+
+## `merchant serve`
+
+A reverse proxy in front of your server. A request to a priced route reaches the server only after the
+facilitator has answered `serve` for that request: its method, host, path, query and, unless the route says
+otherwise, its body. It speaks plain HTTP/1.1 and ends no TLS, so put what ends TLS in front of it.
+
+```sh
+merchant serve --config merchant.toml
+```
+
+`merchant init` writes the first four lines. Add the rest:
+
+```toml
+facilitator = "https://facilitator.example"
+key_id = "shop-key-id"
+upstream = "http://127.0.0.1:8080"          # your server: http to a loopback address
+key_file = "/home/shop/.config/merchant/api.key"
+listen = "127.0.0.1:8402"
+allowed_hosts = ["shop.example"]            # the Host a request must name, without a port
+
+[[route]]
+method = "GET"
+path = "/report"                            # matched exactly; the query is free and is paid for
+amount_zat = 100000
+body = "bytes"                              # "not-part" if neither the price nor the response depends on it
+# max_body_bytes = 1048576                  # default: this, and 0 for GET, HEAD, OPTIONS and DELETE
+# forward_headers = ["X-Order"]             # beyond Accept, Accept-Encoding, Accept-Language,
+                                            # Content-Type and User-Agent
+```
+
+Caps and timeouts, with their defaults: `max_connections = 512`, `max_in_flight = 64`,
+`max_invoices_per_second = 10`, `max_verifies_per_second = 20`, `connection_timeout_ms = 60000`,
+`header_timeout_ms = 10000`,
+`body_timeout_ms = 10000`, `write_timeout_ms = 60000`, `facilitator_timeout_ms = 10000`,
+`upstream_timeout_ms = 30000`.
+
+- `max_connections` is how many clients are held at once; the next one waits. It is lowered at start, with a
+  line in the log, to what the limit of open files (`ulimit -n`) leaves beside two for each request in
+  flight, and the proxy does not start when that leaves none.
+- `max_in_flight` counts requests that have arrived whole: an invoice or a payment being checked and
+  forwarded.
+- Request bodies, those still arriving included, hold at most `max_in_flight` times the largest `max_body_bytes`
+  of your routes (64 MiB at the defaults); over that, a request with a body gets 503. The memory of the process
+  runs above that figure: each connection also reads through a buffer of up to 16 KiB, and a body may be kept in
+  more room than its length. With the defaults and 511 connections whose bodies never end, the whole process was
+  measured at 83 to 144 MiB, up to 2.3 times that figure ([debug
+  build](../docs/spikes/2026-12-24-merchant-serve-memory.md)). Answers that buyers have not taken yet come on
+  top: up to 10 MiB each, for up to `write_timeout_ms`.
+- Over `max_verifies_per_second`, a request with a proof gets 503 and nothing is asked of the facilitator.
+- `write_timeout_ms` is the time a client has to take an answer.
+- `connection_timeout_ms` is how long a connection takes new requests. After it, the request in progress is
+  answered and the connection closed, so a client that keeps asking does not keep its place among
+  `max_connections`. A client can still open new ones: limit connections per client in front of the proxy.
+- After the proxy has closed a connection it reads and discards what the client still sends, for 2 s, and the
+  connection keeps its place until then or until the client closes it. A paid answer is cut short, with the
+  payment spent, if the client does not take it within `write_timeout_ms`, or if it sends more on that
+  connection after those 2 s and before it has the whole answer.
+
+Who can change the configuration or the key file decides where your money goes. Neither group nor others may
+write the configuration, it must belong to root or to the user running the proxy, and every folder on the way
+to either file, through links too, must be one that only those two can rename things in (or sticky).
+
+What you must know before you run it:
+
+- **Request bodies share one budget.** A client that pays nothing can fill it with bodies it never finishes,
+  and then requests with a body get 503 for as long as it keeps sending them; each is ended after
+  `body_timeout_ms`, and it can open new ones. Requests with no body are not affected. Limit clients, or the
+  rate of their uploads, in front of the proxy.
+- **A request that pays nothing still costs you.** Each request to a priced route without a proof issues an
+  invoice, and the facilitator limits how many invoices a merchant has open and issues in a day. Anyone who
+  sends such requests can use them up, and then no buyer gets one until invoices close or the day ends.
+  `max_invoices_per_second` slows this down and does not prevent it: limit clients in front of the proxy.
+- **The cap on payment checks is shared by everyone.** `max_verifies_per_second` counts every request with a
+  proof, made up or not, so anyone who sends enough of them makes buyers get 503. Nothing is spent and a buyer
+  can try again. Limit clients in front of the proxy.
+- **Your server takes the method and the path from the request line only.** A server or framework that lets a
+  header, a query parameter or a body field replace them (method override, URL rewrite) serves another route
+  than the one that was paid for.
+- **No route may vary its price or its content by a header the proxy forwards**, `Content-Type` and your
+  `forward_headers` included: the payment is not for them, so the buyer chooses them freely.
+- **Your server must honour `Content-Length` on every method.** A route takes no body on `GET`, `HEAD`,
+  `OPTIONS` and `DELETE` (400) unless it sets `max_body_bytes`.
+- **Your server must not be reachable from outside.** Whoever reaches it directly pays nothing. Have it listen
+  on a loopback address.
+- The proxy re-frames every request and never passes the client's framing on. Each goes over its own
+  connection, opened before the payment is checked and left unused unless the answer is `serve`; a server that
+  cannot be reached is a 503 and the payment is not spent.
+- The proxy alone says what may be cached: it answers `Cache-Control: no-store`. Of your server's headers only
+  these reach the buyer, and every other one is dropped, your own included: `Accept-Ranges`,
+  `Access-Control-Allow-Credentials`, `Access-Control-Allow-Origin`, `Access-Control-Expose-Headers`, `Allow`,
+  `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Content-Range`, `Content-Security-Policy`,
+  `Content-Type`, `ETag`, `Last-Modified`, `Link`, `Location`, `Referrer-Policy`, `Retry-After`, `Set-Cookie`,
+  `Strict-Transport-Security`, `Vary`, `WWW-Authenticate`, `X-Content-Type-Options` and `X-Frame-Options` (and
+  `Content-Length` on `HEAD`). One that your `Connection` header lists is dropped too.
+- An answer of your server over 10 MiB is not passed on: the buyer gets 502.
+- A path with a `.` or `..` segment, an empty segment (a trailing `/` too), a `\` or an encoded dot, slash or
+  backslash is refused, on every route.
+- An invoice whose time to pay is over is not offered again. A buyer whose payment is still on its way then gets
+  503, with `facilitator=closed-invoice` in the log, and not a 402 to pay a second time. It sends the same proof
+  again, while the facilitator still takes that proof (`spec/v1.md`, section 2.4): a payment mined in time is
+  then served.
+- When the facilitator has said `serve` and your server then fails, the payment is spent: the buyer gets 502
+  with the payment answer.

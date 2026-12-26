@@ -2,8 +2,9 @@
 //! made, the files this run made are removed; a process stopped half way can still leave one, and
 //! the next run then refuses to write over it.
 //!
-//! Nothing checks the folders of the two paths: they must be ones only the service user can
-//! change. The key file is read back, and either file removed on a failure, through its path.
+//! The folders of both paths are checked by `pay_core::folders` before anything is written, so no
+//! one else can rename what is in them: the key file is read back, and either file removed on a
+//! failure, through its checked path.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -14,7 +15,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context};
 use merchant_client::mac::{Key, KEY_BYTES};
-use pay_core::secrets;
+use pay_core::{folders, secrets};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -77,11 +78,16 @@ pub fn run(config: &Path, key_file: &Path, values: &Values) -> anyhow::Result<()
         bail!("an argument holds the key given on standard input; nothing was written");
     }
     let key_file = std::path::absolute(key_file).context("key file")?;
-    if std::path::absolute(config).context("configuration")? == key_file {
+    let given = std::path::absolute(config).context("configuration")?;
+    if given == key_file {
         bail!("the configuration and the key file must be two files");
     }
     absent(config, "the configuration")?;
     absent(&key_file, "the key file")?;
+    // Each file is used through the path that was checked; the key file's is checked again where
+    // it is made.
+    let config = &folders::checked(&given).context("configuration")?;
+    let key_file = folders::checked(&key_file).context("key file")?;
     // Before any file is made, so nothing that needs no disk can fail after.
     let written = toml::to_string(&Config {
         facilitator: &values.facilitator,

@@ -62,6 +62,8 @@ pub enum SecretError {
     Exists,
     #[error("cannot write the secret file: {0}")]
     Write(io::Error),
+    #[error(transparent)]
+    Folder(#[from] crate::folders::FolderError),
 }
 
 /// Reads a secret file. One trailing line feed is dropped; everything else is kept as it is.
@@ -133,9 +135,10 @@ fn read(file: File, uid: u32) -> Result<Secret, SecretError> {
 }
 
 /// Writes a new secret file that `load` reads back: mode 0600 from the moment it exists, never
-/// over a file or through a link at its name. Nothing checks the folders above it: they must be
-/// ones only the caller's user can change, since a failed write removes the entry at the path,
-/// which is the file this call made only while no one else can rename those folders.
+/// over a file or through a link at its name. The folders above it must pass
+/// [`folders::checked`](crate::folders::checked): a failed write removes the entry at the path,
+/// which is the file this call made only while no one else can rename those folders or repoint a
+/// link among them. The file is made and removed through the path that was checked.
 pub fn create(path: &Path, value: &[u8]) -> Result<(), SecretError> {
     if value.is_empty() {
         return Err(SecretError::Empty);
@@ -143,6 +146,10 @@ pub fn create(path: &Path, value: &[u8]) -> Result<(), SecretError> {
     if value.len() as u64 > MAX_SECRET_BYTES {
         return Err(SecretError::TooLarge);
     }
+    let path = &crate::folders::checked(path).map_err(|e| match e {
+        crate::folders::FolderError::Io(e) => SecretError::Write(e),
+        refused => refused.into(),
+    })?;
     // `create_new` refuses any entry at the path, a link to nothing included; `NOFOLLOW` repeats
     // that for the name. No umask can widen the mode given here.
     let opened = OpenOptions::new()
@@ -184,6 +191,23 @@ mod tests {
         fs::write(&path, content).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn create_refuses_a_link_in_a_folder_others_may_change() {
+        let top = tempfile::tempdir().unwrap();
+        let (private, shared) = (top.path().join("private"), top.path().join("shared"));
+        fs::create_dir(&private).unwrap();
+        fs::create_dir(&shared).unwrap();
+        std::os::unix::fs::symlink(&private, shared.join("link")).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let path = shared.join("link").join("key");
+        let refused = create(&path, b"value");
+        assert!(
+            matches!(refused, Err(SecretError::Folder(_))),
+            "{refused:?}"
+        );
+        assert!(!private.join("key").exists());
     }
 
     #[test]
@@ -283,6 +307,43 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(matches!(create(&link, b"new"), Err(SecretError::Exists)));
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn create_refuses_a_folder_others_may_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        let below = open.join("below");
+        fs::create_dir(&below).unwrap();
+        for path in [open.join("key"), below.join("key")] {
+            assert!(create(&path, b"value").is_err(), "{path:?}");
+            assert!(!path.exists(), "{path:?}");
+        }
+        // Sticky, as a shared temporary folder is: others cannot rename what is ours in it.
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).unwrap();
+        create(&below.join("key"), b"value").unwrap();
+    }
+
+    #[test]
+    fn a_directory_of_secrets_below_a_folder_others_may_change_is_refused() {
+        let top = tempfile::tempdir().unwrap();
+        let shared = top.path().join("shared");
+        let keys = shared.join("keys");
+        fs::create_dir_all(&keys).unwrap();
+        fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(Folder::open(&keys).is_ok());
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let refused = Folder::open(&keys).err();
+        assert!(
+            matches!(
+                refused,
+                Some(SecretError::Directory(PrivateError::Folder(_)))
+            ),
+            "{refused:?}"
+        );
     }
 
     #[test]
