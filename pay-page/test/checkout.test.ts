@@ -70,6 +70,7 @@ function setHidden(hidden: boolean) {
 const local = new Map<string, string>();
 const storageListeners = new Set<(event: StorageEvent) => void>();
 const marker = (merchant = "") => "zenvoy:pending:" + createHash("sha256").update(merchant + ":" + sampleNonce).digest("hex");
+const progressKey = (merchant = "") => marker(merchant).replace(":pending:", ":progress:");
 function assertMarked(merchant = "") {
   assert.match(local.get(marker(merchant)) ?? "", /^\d+$/);
 }
@@ -243,6 +244,7 @@ test("empty and partial reads wait three seconds, reviews and payout failures wa
   t.mock.timers.tick(60_000);
   assert.equal(fetch.mock.callCount(), 5);
   body = answer("EXPIRED");
+  local.clear();
   hosted();
   await setImmediate();
   assert.equal(pending.size, 0);
@@ -451,6 +453,7 @@ test("no state, wallet help or recovery asks for or displays a Zcash transaction
     for (const link of view.querySelectorAll("a")) assert.ok(!link.href.includes(txid));
   }
   for (state of states) {
+    local.clear();
     const view = hosted();
     await setImmediate();
     if (view.querySelectorAll("button").some(b => b.textContent === "Wallet help")) view.clickButton("Wallet help");
@@ -536,6 +539,7 @@ test("each state renders and announces its heading, including the receipt", asyn
   };
   assert.deepEqual(Object.keys(titles).sort(), [...states].sort());
   for (const state of states) {
+    local.clear();
     const source = new FakeInvoiceSource(state);
     const { view, encoded } = await mount("", source);
     assert.equal(view.querySelector("h1").textContent, titles[state]);
@@ -591,7 +595,7 @@ test("the final status check keeps the review cancellable and explains a changed
     if (cancel) view.clickButton("Cancel");
     read.resolve(cancel ? invoice : { ...invoice, amountZatoshis: 1n });
     await setImmediate();
-    assert.equal(mark.mock.callCount(), 0);
+    assert.equal(mark.mock.calls.some(call => call.arguments[0] === marker()), false);
     assert.equal(connect.mock.callCount(), 0);
     assert.equal(view.querySelector("dialog"), undefined);
     if (cancel) {
@@ -788,6 +792,7 @@ test("only the demo wiring supplies preview notices, including in dialogs and re
   const request = mock.fn(async () => ({ shielded: sampleAddress }));
   const open = mock.fn();
   for (const state of states) {
+    local.clear();
     checkout.start({
       nonce: sampleNonce, merchant: shop, source: new FakeInvoiceSource(state), walletName: "NoirWallet", detected: true,
       browser: noirWallet({ request }),
@@ -1372,6 +1377,7 @@ test("backward invoice transitions stop payment even across unavailable reads", 
   ];
   for (const [state, refused] of earlierStates) {
     for (const earlier of refused) {
+      local.clear();
       const source = new FakeInvoiceSource(state);
       const { view, options, encoded } = await mount("", source);
       for (const gap of [{ async get() { throw Error(); } }, { async get() { return null; } }]) {
@@ -1483,7 +1489,8 @@ test("the balance follows each read even after an outage, a fall or full credit"
   await setImmediate();
   options.source = source;
   for (const [received, amount] of [
-    [1_000_000n, "0.0312"], [0n, "0.0412"], [4_120_000n, ""], [4_120_001n, ""], [4_119_999n, "0.00000001"],
+    [1_000_000n, ""], [0n, ""], [2_000_000n, "0.0212"], [4_119_999n, "0.00000001"],
+    [4_120_000n, ""], [4_120_001n, ""], [4_119_999n, ""],
   ] as const) {
     receivedZatoshis = received;
     poll();
@@ -1523,6 +1530,7 @@ test("every pair of invoice states follows the shared table", async () => {
   assert.deepEqual([...states].sort(), Object.keys(graph).sort());
   for (const state of states) {
     for (const next of states) {
+      local.clear();
       const source = new FakeInvoiceSource(state);
       const { view } = await mount("", source);
       const initial = view.querySelector("h1").textContent;
@@ -1813,6 +1821,7 @@ test("a reorganisation, a payout retry and a resolved review do not stop the che
     ["CONFIRMED", "SEEN", "Payment found"], ["FAILED_PAYOUT", "SETTLING", "Paying the shop"],
     ["UNDER_REVIEW", "SEEN", "Payment found"],
   ] as const) {
+    local.clear();
     const source = new FakeInvoiceSource(from);
     const { view } = await mount("", source);
     source.state = to;
@@ -2016,6 +2025,7 @@ test("malformed details do not let payment progress return to CREATED", async ()
     for (const first of [true, false]) {
       const invalid = { ...(await new FakeInvoiceSource(state).get(sampleNonce))!, ...change,
         expiresAt: created.expiresAt } as unknown as Invoice;
+      local.clear();
       const { view, options } = await mount("", { async get() { return first ? invalid : created; } });
       options.source = { async get() { return invalid; } };
       poll();
@@ -2039,10 +2049,12 @@ test("the views that end payment keep their warnings, support contact and eviden
     ["FAILED_PAYOUT", [/Do not send more\. Keep your invoice/, support], true],
     ["PAYOUT_MISMATCH", [/Do not send more\. Keep your invoice/, /payout mismatch/, support], false],
   ] as const) {
+    local.clear();
     const view = await text("state=" + state);
     for (const pattern of wanted) assert.match(view.textContent, pattern, state);
     assert.equal(view.querySelectorAll("button").some(b => b.textContent === "Check status"), canCheck, state);
   }
+  local.clear();
   const { view, options } = await mount();
   const { expiresAt } = (await options.source.get(sampleNonce))!;
   t.mock.method(performance, "now", () => expiresAt);
@@ -2181,6 +2193,7 @@ test("only pinned terms survive unavailable, malformed and changed reads", async
   const malformed = { ...quote, state: "SETTLED" as const, invoiceKey: "bad" };
   const invalid = await mount("", { async get() { return malformed; } });
   assertFrame(invalid.view, false);
+  local.clear();
   const { view, options } = await mount("", { async get() { return quote; } });
   for (const source of [
     { async get() { return null; } },
@@ -2370,7 +2383,7 @@ test("a fixed wall clock offset does not change payment time and a new read upda
 test("the local HTTP shop serves all shared states to the production checkout", { timeout: 10_000 }, async t => {
   let current: State = "CREATED";
   const { origin, calls } = await serveShop(t, () => answer(current));
-  const local = registry({ shop: { ...shop, origin } }, true);
+  const localShops = registry({ shop: { ...shop, origin } }, true);
   const titles: Record<State, string> = {
     CREATED: "Scan with your Zcash wallet", UNDERPAID: "Amount still due", SEEN: "Payment found",
     CONFIRMED: "Confirmed on Zcash", UNDER_REVIEW: "Payment under review", SETTLING: "Paying the shop",
@@ -2378,8 +2391,9 @@ test("the local HTTP shop serves all shared states to the production checkout", 
     PAYOUT_MISMATCH: "Payment received, payout mismatch", EXPIRED: "Invoice expired",
   };
   for (const state of Object.keys(sharedStates.states) as State[]) {
+    local.clear();
     current = state;
-    const view = startProduction(new ElementStub("main"), linkHash, local)! as unknown as ElementStub;
+    const view = startProduction(new ElementStub("main"), linkHash, localShops)! as unknown as ElementStub;
     while (view.querySelector("h1").textContent === "Retrieving your invoice") await setImmediate();
     assert.equal(view.querySelector("h1").textContent, titles[state], state);
     assert.equal(!!view.querySelector(".pay-control"), sharedStates.states[state].payable);
@@ -2584,7 +2598,7 @@ test("the read after network detection replaces an unfinished poll", async t => 
   await setImmediate();
   assert.equal(pay.mock.callCount(), 0);
   assert.equal(view.querySelector("h1").textContent, "Amount still due");
-  assert.equal(local.size, 0);
+  assert.equal(local.has(marker()), false);
 });
 
 for (const [reason, warning] of [
@@ -2762,7 +2776,7 @@ for (const storage of ["working", "unavailable"]) {
 
   for (const [from, to, expected] of [
     ["1", "0", noChange],
-    ["2", "1", partialPayment],
+    ["2", "1", "The shop is checking your payment."],
   ] as const) {
     test(`Check status when received drops from ${from} to ${to} with storage ${storage}`, async t => {
       const { view, check } = await unknownOutcome(t);
@@ -3230,4 +3244,390 @@ test("a final read timeout reports no payment even if the window closes during t
   assert.equal(local.size, 0);
   assert.match(view.textContent, /No payment was sent/);
   noRequest(view);
+});
+
+for (const first of ["valid", "rejected", "settled"]) {
+  test("reload refuses CREATED after " + first + " progress", async t => {
+    const body = first === "settled" ? answer("SETTLED") : answer("UNDERPAID");
+    if (first === "rejected") body.server_time_ms = -1;
+    t.mock.method(globalThis, "fetch", async () => Response.json(body));
+    await mount("", new HttpInvoiceSource(shop));
+    const { view, encoded } = await mount();
+    assert.equal(view.querySelector("h1").textContent, "Payment status moved backwards");
+    assert.deepEqual(encoded, []);
+    noRequest(view);
+    if (first === "settled") assertReceipt((await mount("", new HttpInvoiceSource(shop))).view);
+  });
+}
+
+test("reload keeps the difference and memo, and isolates progress by shop and nonce", async () => {
+  const options = demoOptions(new URLSearchParams());
+  const sample = (await options.source.get(sampleNonce))!;
+  const open = async (merchantId: string, nonce: string, state: "CREATED" | "UNDERPAID") => {
+    const checkout = new ZenvoyCheckout();
+    checkout.start({ ...options, merchantId, nonce, source: {
+      async get() { return state === "CREATED" ? { ...sample, nonce } : { ...sample, nonce, state, receivedZatoshis: 4_000_000n }; },
+    } });
+    await setImmediate();
+    return checkout as unknown as ElementStub;
+  };
+  await open("shop", sampleNonce, "UNDERPAID");
+  const view = await open("shop", sampleNonce, "UNDERPAID");
+  assert.equal(view.querySelector(".amount").textContent, "0.0012 ZEC");
+  assert.ok(view.textContent.includes(invoiceMemo(sampleNonce)));
+  assert.ok((await open("other", sampleNonce, "CREATED")).querySelector(".qr"));
+  assert.ok((await open("shop", "other", "CREATED")).querySelector(".qr"));
+  assert.deepEqual([...local.keys()], [progressKey("shop")]);
+  assert.match(local.get(progressKey("shop"))!, /^\d+:UNDERPAID:4000000$/);
+});
+
+test("progress expires at 24 hours without renewal by unchanged reads", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  await mount("state=UNDERPAID");
+  t.mock.timers.tick(86_399_999);
+  await mount("state=UNDERPAID");
+  noRequest((await mount()).view);
+  local.set(progressKey("other"), local.get(progressKey())!);
+  t.mock.timers.tick(1);
+  assert.ok((await mount()).view.querySelector(".qr"));
+  assert.equal(local.size, 0);
+});
+
+for (const [kind, value] of [
+  ["malformed", "broken"], ["unknown", Date.now() + ":OTHER:0"],
+  ["bad maximum", Date.now() + ":UNDERPAID:-1"],
+  ["oversized maximum", Date.now() + ":UNDERPAID:" + (1n << 64n)],
+]) {
+  test(kind + " progress cannot authorize a request", async () => {
+    local.set(progressKey(), value);
+    const { view, encoded } = await mount("state=UNDERPAID");
+    assert.equal(view.querySelector("h1").textContent, "Invalid invoice");
+    assert.deepEqual(encoded, []);
+    noRequest(view);
+    assert.equal(local.get(progressKey()), value);
+    noRequest((await mount()).view);
+  });
+}
+
+test("a failed progress write blocks the partial request", async t => {
+  t.mock.method(globals.window.localStorage, "setItem", () => { throw Error("quota"); });
+  const { view, encoded } = await mount("state=UNDERPAID");
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.deepEqual(encoded, []);
+  noRequest(view);
+});
+
+for (const order of ["earlier first", "later first"]) {
+  test("two tabs preserve progress with " + order, async t => {
+    Object.assign(window, { navigator });
+    t.after(() => { Reflect.deleteProperty(window, "navigator"); });
+    const early = new FakeInvoiceSource();
+    const late = new FakeInvoiceSource();
+    const a = await mount("", early);
+    const b = await mount("", late);
+    early.state = "UNDERPAID";
+    late.state = "CONFIRMED";
+    for (const tab of order === "earlier first" ? [a, b] : [b, a]) {
+      tab.view.clickButton("Check status");
+      await setImmediate();
+    }
+    assert.match(local.get(progressKey()) ?? "", /:CONFIRMED:/);
+    noRequest((await mount("state=UNDERPAID")).view);
+    late.state = "SEEN";
+    b.view.clickButton("Check status");
+    await setImmediate();
+    assert.match(local.get(progressKey())!, /:SEEN:/);
+    assert.equal(b.view.querySelector("h1").textContent, "Payment found");
+  });
+}
+
+test("a fall to zero stays withdrawn on reload until the previous high returns", async () => {
+  const partial = (await new FakeInvoiceSource("UNDERPAID").get(sampleNonce))!;
+  let receivedZatoshis = 2_000_000n;
+  const source = { async get() { return { ...partial, state: "UNDERPAID" as const, receivedZatoshis }; } };
+  const first = await mount("", source);
+  receivedZatoshis = 0n;
+  poll();
+  await setImmediate();
+  const reload = await mount("", source);
+  for (const { view } of [first, reload]) {
+    assert.match(view.textContent, /Checking your payment.*0\.0000 of 0\.0412 ZEC received/);
+    assert.doesNotMatch(view.textContent, /Copy address/);
+    noRequest(view);
+  }
+  assert.deepEqual(reload.encoded, []);
+  receivedZatoshis = 2_000_000n;
+  poll();
+  await setImmediate();
+  assert.deepEqual(reload.encoded, first.encoded);
+});
+
+test("a fall at the last wallet check never asks the wallet to pay", async t => {
+  const { view, options, encoded } = await mount("state=UNDERPAID");
+  const partial = (await options.source.get(sampleNonce))!;
+  t.mock.method(options.browser, "network", async () => {
+    options.source = { async get() { return { ...partial, receivedZatoshis: 1n }; } };
+    return "testnet";
+  });
+  const pay = t.mock.method(options.browser, "pay");
+  startWallet(view);
+  await setImmediate();
+  assert.equal(pay.mock.callCount(), 0);
+  assert.equal(view.querySelector("h1").textContent, "Checking your payment");
+  assert.equal(encoded.length, 1);
+  noRequest(view);
+});
+
+for (const [kind, fields] of [
+  ["duplicate state", '"state":"SEEN","st\\u0061te":"CREATED"'],
+  ["positive received", '"st\\u0061te":"CREATED","rec\\u0065ived":"99999999"'],
+]) {
+  test("rejected " + kind + " counts only as UNDERPAID", async t => {
+    const invalid = JSON.stringify(answer()).replace('"state":"CREATED"', fields);
+    let body = invalid;
+    t.mock.method(globalThis, "fetch", async () => new Response(body, { headers: { "Content-Type": "application/json" } }));
+    const source = new HttpInvoiceSource(shop);
+    const first = await mount("", source);
+    assert.equal(first.view.querySelector("h1").textContent, "Invalid invoice");
+    assert.equal(first.view.querySelector(".amount"), undefined);
+    noRequest(first.view);
+    body = JSON.stringify(answer());
+    const reload = await mount("", source);
+    assert.equal(reload.view.querySelector("h1").textContent, "Payment status moved backwards");
+    assert.deepEqual(reload.encoded, []);
+    body = JSON.stringify(answer("UNDERPAID"));
+    assert.match((await mount("", source)).encoded[0], /amount=0\.99999999&/);
+  });
+}
+
+for (const rejected of ["UNDERPAID", "CREATED"] as const) {
+  test("unreachable rejected " + rejected + " withdraws new invoice advice for the page", async t => {
+    local.set(marker("shop"), String(Date.now()));
+    let body = answer();
+    t.mock.method(globalThis, "fetch", async () => Response.json(body));
+    const view = hosted();
+    await setImmediate();
+    for (const [state, advice] of [["EXPIRED", true], [rejected, false], ["EXPIRED", false]] as const) {
+      body = { ...answer(state), server_time_ms: -1 };
+      view.clickButton("Check status");
+      await setImmediate();
+      assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+      assert.equal(view.textContent.includes("new invoice"), advice);
+    }
+    assert.match(local.get(progressKey("shop"))!, /:EXPIRED:/);
+    noRequest(view);
+  });
+}
+
+test("a higher credit from another tab withdraws an unchanged partial request", async () => {
+  const source = new FakeInvoiceSource("UNDERPAID");
+  const partial = (await source.get(sampleNonce))!;
+  const first = await mount("", source);
+  const [notify] = storageListeners;
+  await mount("", { async get() { return { ...partial, receivedZatoshis: 4_100_000n }; } });
+  notify({ key: progressKey(), newValue: local.get(progressKey()) } as StorageEvent);
+  await setImmediate();
+  assert.equal(first.view.querySelector("h1").textContent, "Checking your payment");
+  noRequest(first.view);
+  noRequest((await mount("", source)).view);
+});
+
+test("a fall above zero is reported as being checked", async () => {
+  const partial = (await new FakeInvoiceSource("UNDERPAID").get(sampleNonce))!;
+  let receivedZatoshis = 2_000_000n;
+  const { view } = await mount("", { async get() { return { ...partial, receivedZatoshis }; } });
+  receivedZatoshis = 1_000_000n;
+  poll();
+  await setImmediate();
+  view.clickButton("Check status");
+  await setImmediate();
+  assert.match(view.textContent, /The shop is checking your payment\./);
+  assert.doesNotMatch(view.textContent, /partial payment/);
+});
+
+for (const last of ["SEEN", "SETTLED"]) {
+  test("a repeated state ending in " + last + " keeps payment closed", async t => {
+    let body = JSON.stringify(answer()).replace('"state":"CREATED"', '"state":"CREATED","state":"' + last + '"');
+    t.mock.method(globalThis, "fetch", async () => new Response(body, { headers: { "Content-Type": "application/json" } }));
+    const source = new HttpInvoiceSource(shop);
+    const first = await mount("", source);
+    body = JSON.stringify(answer("UNDERPAID"));
+    poll();
+    await setImmediate();
+    const reload = await mount("", source);
+    for (const { view, encoded } of [first, reload]) {
+      assert.equal(view.querySelector("h1").textContent, "Payment status moved backwards");
+      assert.deepEqual(encoded, []);
+      noRequest(view);
+    }
+  });
+}
+
+test("progress from another tab withdraws a first request before the next read", async () => {
+  const source = new FakeInvoiceSource();
+  const first = await mount("", source);
+  const [notify] = storageListeners;
+  assert.ok(first.view.querySelector(".qr"));
+  await mount("state=UNDERPAID");
+  source.state = "UNDERPAID";
+  notify({ key: progressKey(), newValue: local.get(progressKey()) } as StorageEvent);
+  noRequest(first.view);
+  await setImmediate();
+  assert.equal(first.view.querySelector(".amount").textContent, "0.0012 ZEC");
+});
+
+const json = (body: string) => new Response(body, { headers: { "Content-Type": "application/json" } });
+
+test("a first partial answer with nothing received waits instead of asking for payment", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ...answer("UNDERPAID"), received: "0" }));
+  const { view, encoded } = await mount("", new HttpInvoiceSource(shop));
+  assert.equal(view.querySelector("h1").textContent, "Checking your payment");
+  assert.deepEqual(encoded, []);
+  noRequest(view);
+});
+
+for (const state of ["CREATED", "EXPIRED", "UNDERPAID"] as const) {
+  test("an answer for another nonce with " + state + " leaves no progress", async t => {
+    const other = structuredClone(answer(state));
+    other.challenge.extra.memoBinding.nonce = "another-invoice";
+    let body: string = JSON.stringify(other);
+    if (state === "CREATED") body = body.replace('"state":"CREATED"', '"state":"CREATED","received":"5"');
+    t.mock.method(globalThis, "fetch", async () => json(body));
+    const source = new HttpInvoiceSource(shop);
+    noRequest((await mount("", source)).view);
+    assert.equal(local.get(progressKey()), undefined);
+    body = JSON.stringify(answer());
+    assert.ok((await mount("", source)).view.querySelector(".qr"));
+  });
+}
+
+const credits = [
+  ["a number", '"received":30000000'], ["leading zeros", '"received":"030000000"'], ["a fraction", '"received":"0.3"'],
+  ["a repeated name", '"received":"5","rec\\u0065ived":"0"'], ["a reason", '"reason":"late"'], ["a payout", '"payout_tx":"0x1"'],
+];
+for (const [kind, field] of credits) {
+  test("CREATED with " + kind + " closes payment after a reload", async t => {
+    let body = JSON.stringify(answer()).replace('"state":"CREATED"', '"state":"CREATED",' + field);
+    t.mock.method(globalThis, "fetch", async () => json(body));
+    const source = new HttpInvoiceSource(shop);
+    noRequest((await mount("", source)).view);
+    assert.match(local.get(progressKey()) ?? "", /:UNDERPAID:0$/);
+    body = JSON.stringify(answer());
+    noRequest((await mount("", source)).view);
+  });
+}
+
+test("CREATED rejected with zero received keeps no progress", async t => {
+  t.mock.method(globalThis, "fetch", async () => json(JSON.stringify(answer()).replace('"state":"CREATED"', '"state":"CREATED","received":"0"')));
+  noRequest((await mount("", new HttpInvoiceSource(shop))).view);
+  assert.equal(local.get(progressKey()), undefined);
+});
+
+for (const [kind, field] of [...credits, ["a repeated state", '"st\\u0061te":"EXPIRED"']]) {
+  test("EXPIRED with " + kind + " withdraws new invoice advice", async t => {
+    local.set(marker("shop"), String(Date.now()));
+    let body = JSON.stringify(answer());
+    t.mock.method(globalThis, "fetch", async () => json(body));
+    const view = hosted();
+    await setImmediate();
+    assert.match(view.textContent, /new invoice/);
+    body = JSON.stringify(answer("EXPIRED")).replace('"state":"EXPIRED"', '"state":"EXPIRED",' + field);
+    view.clickButton("Check status");
+    await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+    assert.doesNotMatch(view.textContent, /new invoice/);
+  });
+}
+
+test("progress saved before the clock moved back still counts and is updated", async t => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  await mount("state=UNDERPAID");
+  t.mock.timers.setTime(start - 10_000);
+  const { view, encoded } = await mount("state=UNDERPAID");
+  assert.deepEqual(encoded, []);
+  noRequest(view);
+  await mount("state=SEEN");
+  assert.match(local.get(progressKey())!, /:SEEN:4000000$/);
+  t.mock.timers.setTime(start);
+  const reload = await mount("state=UNDERPAID");
+  assert.deepEqual(reload.encoded, []);
+  noRequest(reload.view);
+});
+
+test("payment returns once the clock passes a future record", async t => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  await mount("state=UNDERPAID");
+  t.mock.timers.setTime(start - 10_000);
+  const { view } = await mount("state=UNDERPAID");
+  noRequest(view);
+  t.mock.timers.setTime(start);
+  poll();
+  await setImmediate();
+  assert.ok(view.querySelector(".qr"));
+});
+
+test("storage that reads but cannot write blocks the first request", async t => {
+  t.mock.method(globals.window.localStorage, "setItem", () => { throw Error("quota"); });
+  for (let load = 0; load < 2; load++) {
+    const { view, encoded } = await mount();
+    assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+    assert.deepEqual(encoded, []);
+    noRequest(view);
+  }
+});
+
+test("full storage does not hide known progress", async t => {
+  await mount("state=UNDERPAID");
+  t.mock.method(globals.window.localStorage, "setItem", () => { throw Error("quota"); });
+  const { view, encoded } = await mount();
+  assert.deepEqual(encoded, []);
+  noRequest(view);
+  assert.doesNotMatch(view.textContent, /another browser/);
+});
+
+test("the storage check leaves nothing behind", async () => {
+  await mount();
+  assert.equal(local.size, 0);
+});
+
+test("progress is read and written inside one browser lock", async t => {
+  let held = false;
+  let lock = 0;
+  const locks = { async request(_name: string, action: () => unknown) {
+    held = true;
+    lock++;
+    try { return action(); } finally { held = false; }
+  } };
+  Object.assign(window, { navigator: { locks } });
+  t.after(() => { Reflect.deleteProperty(window, "navigator"); });
+  const store = globals.window.localStorage;
+  const seen: string[] = [];
+  for (const name of ["getItem", "setItem"] as const) {
+    const real = store[name] as (...args: string[]) => unknown;
+    t.mock.method(store, name, (...args: string[]) => {
+      if (args[0] === progressKey()) { assert.ok(held, name + " outside the lock"); seen.push(name + lock); }
+      return real(...args);
+    });
+  }
+  await mount("state=UNDERPAID");
+  await setImmediate();
+  const write = seen.findIndex(entry => entry.startsWith("setItem"));
+  assert.ok(write > 0);
+  assert.equal(seen[write - 1], seen[write].replace("setItem", "getItem"));
+});
+
+test("expired records leave before the storage check", async t => {
+  const old = "zenvoy:progress:" + "0".repeat(64);
+  local.set(old, Date.now() - 86_400_001 + ":SEEN:0");
+  const store = globals.window.localStorage;
+  const real = store.setItem as (...args: string[]) => unknown;
+  t.mock.method(store, "setItem", (...args: string[]) => {
+    if (local.has(old)) throw Error("quota");
+    return real(...args);
+  });
+  const { view } = await mount();
+  assert.equal(local.has(old), false);
+  assert.ok(view.querySelector(".qr"));
 });

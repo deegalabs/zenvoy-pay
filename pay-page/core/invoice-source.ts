@@ -15,6 +15,9 @@ export function rejectedProgress(state: unknown) {
 
 export class InvalidAnswer extends InvalidInvoice {
   progress?: State;
+  reportedCreated = false;
+  // The answer shows money or a later step that its state denies.
+  credited = false;
   mismatch = false;
 }
 
@@ -37,27 +40,40 @@ function object(value: unknown, keys?: string[]): asserts value is Record<string
 function readObject(text: string, error: InvalidAnswer) {
   const result: unknown = JSON.parse(text);
   object(result);
-  error.progress = rejectedProgress(result.state);
+  let duplicateState = false;
+  let duplicateReceived = false;
+  let invalid = false;
   const stack: Set<string>[] = [];
   let inChallenge = false;
   const tokens = /"(?:[^"\\]|\\.)*"(\s*:)?|[{}\[]/g;
   for (const match of text.matchAll(tokens)) {
     const [token, colon] = match;
-    if (token === "[") throw new InvalidInvoice();
+    // No protocol field holds an array.
+    if (token === "[") invalid = true;
     if (token === "{") stack.push(new Set());
     if (token === "}") stack.pop();
     if (!colon) continue;
     const name = JSON.parse(token.slice(0, -colon.length));
     const seen = stack.at(-1)!;
     if (stack.length === 1) inChallenge = name === "challenge";
-    if (seen.has(name) && (inChallenge || (stack.length === 1 && fields.has(name)))) throw new InvalidInvoice();
+    if (seen.has(name) && (inChallenge || (stack.length === 1 && fields.has(name)))) {
+      invalid = true;
+      if (stack.length === 1 && name === "state") duplicateState = true;
+      if (stack.length === 1 && name === "received") duplicateReceived = true;
+    }
     // Do not let JSON.parse round a fractional version, time or decimal count to an integer.
     if ((inChallenge && (name === "version" || name === "maxTimeoutSeconds")) ||
         (stack.length === 1 && ["closes_at_ms", "server_time_ms", "payout_decimals"].includes(name))) {
-      if (!/^\s*[0-9]+\s*[,}]/.test(text.slice(match.index + token.length))) throw new InvalidInvoice();
+      if (!/^\s*[0-9]+\s*[,}]/.test(text.slice(match.index + token.length))) invalid = true;
     }
     seen.add(name);
   }
+  const later = duplicateReceived || (Object.hasOwn(result, "received") && result.received !== "0") ||
+    Object.hasOwn(result, "reason") || Object.hasOwn(result, "payout_tx");
+  error.reportedCreated = result.state === "CREATED";
+  error.credited = duplicateState || later;
+  error.progress = rejectedProgress(result.state) ?? (duplicateState || (error.reportedCreated && later) ? "UNDERPAID" : undefined);
+  if (invalid) throw error;
   return result;
 }
 
@@ -84,6 +100,8 @@ function decode(body: Uint8Array, requestedAt: Invoice["requestedAt"], nonce: st
     object(extra, ["memoBinding"]);
     const binding = extra.memoBinding;
     object(binding, ["nonce", "version"]);
+    // Another invoice's answer stops checkout but says nothing about this one's progress.
+    if (binding.nonce !== nonce) error.progress = undefined;
     if (binding.nonce !== nonce || binding.version !== 1 || network !== invoiceNetwork ||
         challenge.scheme !== "exact" || challenge.asset !== "ZEC" || challenge.maxTimeoutSeconds !== maxTimeoutSeconds ||
         payTo !== merchant.address) {

@@ -1,5 +1,5 @@
 import {
-  asksForPayment, canPay, clock, due, endsPayment, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong, regressed,
+  asksForPayment, canPay, clock, due, endsPayment, InvalidInvoice, invoiceMemo, isFinal, MemoTooLong,
   rejectedProgress, validateInvoice, openCutoff, remainingMs, readTimeoutMs, InvalidAnswer, type Invoice, type InvoiceSource, type State,
 } from "../core/invoice-source.ts";
 import type { Merchant } from "../core/registry.ts";
@@ -60,7 +60,7 @@ export class ZenvoyCheckout extends HTMLElement {
   #invoice: Invoice | null = null;
   #quote?: Invoice;
   #issue?: Issue;
-  #progress?: State;
+  #withdrawAdvice = false;
   #cutoff!: ReturnType<typeof openCutoff>;
   #stopReason?: "CHANGED" | "REGRESSED";
   #revision = 0;
@@ -90,8 +90,18 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   #storage = (event: StorageEvent) => {
-    if (this.#stopped || (this.#progress && endsPayment(this.#progress))) return;
-    if (this.#pending.matches(event)) this.#unknown();
+    if (this.#stopped || (this.#pending.state && endsPayment(this.#pending.state))) return;
+    if (this.#pending.matches(event)) return this.#unknown();
+    if (!this.#pending.progressChanged(event)) return;
+    if (this.#pending.unavailable) return this.#unknown();
+    if (this.#issue) return this.#updateAdvice();
+    if (this.#invoice && !this.#payable(this.#invoice)) {
+      if (this.#pending.invalid || this.#invoice.state !== this.#pending.state) {
+        this.#invoice = null;
+        void this.#refresh();
+      }
+      this.#render();
+    }
   };
 
   start(options: CheckoutOptions) {
@@ -104,7 +114,7 @@ export class ZenvoyCheckout extends HTMLElement {
     this.#invoice = null;
     this.#quote = undefined;
     this.#stopReason = undefined;
-    this.#progress = undefined;
+    this.#withdrawAdvice = false;
     this.#cutoff = openCutoff();
     this.#latest = null;
     this.#lastReportedAmount = 0n;
@@ -143,12 +153,13 @@ export class ZenvoyCheckout extends HTMLElement {
   }
 
   get #advice(): Advice {
-    if (this.#stopReason) return "none";
+    const state = this.#pending.state;
+    if (this.#stopReason || this.#pending.invalid) return "none";
     if (this.#pending.unavailable) {
-      return !this.#progress || (this.#progress === "CREATED" && !this.#windowClosed) ? "other-browser" : "none";
+      return !state || (state === "CREATED" && !this.#windowClosed) ? "other-browser" : "none";
     }
     // A malformed answer can establish expiry without establishing the invoice terms.
-    return this.#quote && (this.#progress === "CREATED" || this.#progress === "EXPIRED") ? "new-invoice" : "none";
+    return !this.#withdrawAdvice && this.#quote && (state === "CREATED" || state === "EXPIRED") ? "new-invoice" : "none";
   }
 
   #updateAdvice() {
@@ -190,7 +201,7 @@ export class ZenvoyCheckout extends HTMLElement {
 
   #schedule() {
     if (!this.#canRead()) return;
-    const state = this.#progress;
+    const state = this.#pending.state;
     const seconds = !state || asksForPayment(state) || state === "SEEN" ? 3
       : state === "CONFIRMED" || state === "SETTLING" ? 10 : 30;
     const delay = Math.min(30, seconds * 2 ** this.#failures);
@@ -231,6 +242,7 @@ export class ZenvoyCheckout extends HTMLElement {
         if (invoice && !this.#quote) validateInvoice(invoice, nonce);
         if (invoice) this.#quote ??= invoice;
         if (invoice && this.#quote && changedQuote(this.#quote, invoice)) {
+          if (invoice.nonce === nonce) rejected = rejectedProgress(invoice.state);
           invoice = null;
           issue = "CHANGED";
         } else if (invoice && invoice !== this.#quote) validateInvoice(invoice, nonce);
@@ -239,18 +251,34 @@ export class ZenvoyCheckout extends HTMLElement {
     } catch (error) {
       await this.#ready;
       if (controller !== this.#controller || !this.isConnected) return;
-      rejected = error instanceof InvalidAnswer ? error.progress :
-        invoice?.nonce === nonce ? rejectedProgress(invoice.state) : undefined;
+      const reported = error instanceof InvalidAnswer ? error.progress ?? (error.reportedCreated ? "CREATED" : undefined)
+        : invoice?.nonce === nonce ? invoice.state : undefined;
+      if (error instanceof InvalidAnswer && error.credited) this.#withdrawAdvice = true;
+      // A rejected CREATED can contradict known progress but cannot establish it.
+      rejected = reported === "CREATED" && this.#pending.state ? reported : rejectedProgress(reported);
       invoice = null;
       issue = error instanceof InvalidAnswer && error.mismatch ? "CHANGED"
         : error instanceof MemoTooLong ? "INVALID_MEMO"
         : error instanceof InvalidInvoice ? "INVALID" : "OFFLINE";
     }
     const next = invoice?.state ?? rejected;
-    if (next && this.#progress && regressed(this.#progress, next)) {
-      invoice = null;
-      issue ??= "REGRESSED";
-    } else if (next) this.#progress = next;
+    const highest = this.#pending.highest;
+    if (next) {
+      const received = invoice?.state === "UNDERPAID" || invoice?.state === "UNDER_REVIEW" ? invoice.receivedZatoshis : undefined;
+      const unavailable = this.#pending.unavailable;
+      const accepted = await this.#pending.advance(next, received);
+      if (controller !== this.#controller || !this.isConnected) return;
+      if (!accepted) {
+        if (rejected && rejected !== "EXPIRED") this.#withdrawAdvice = true;
+        invoice = null;
+        issue ??= "REGRESSED";
+      }
+      if (this.#pending.invalid && invoice && asksForPayment(invoice.state)) {
+        invoice = null;
+        issue = "INVALID";
+      }
+      if (!unavailable && this.#pending.unavailable) this.#unknown();
+    }
     if (issue === "OFFLINE") this.#failures++;
     else if (!issue || issue === "EMPTY") this.#failures = 0;
     this.#latest = invoice;
@@ -258,7 +286,7 @@ export class ZenvoyCheckout extends HTMLElement {
     // The timer can be late, for example after the computer slept, and another view can hide the cutoff.
     const wasClosed = this.#windowClosed;
     if (this.#quote) this.#remaining(invoice ?? this.#quote);
-    if (invoice && this.#invoice && snapshot(invoice) === snapshot(this.#invoice) &&
+    if (highest === this.#pending.highest && invoice && this.#invoice && snapshot(invoice) === snapshot(this.#invoice) &&
         (wasClosed === this.#windowClosed || !asksForPayment(invoice.state))) {
       // Keep the reviewed object and its handlers, but use the latest clock sample.
       if ((!this.#issue || this.#issue === "PENDING") && this.#payable(this.#invoice)) {
@@ -298,7 +326,7 @@ export class ZenvoyCheckout extends HTMLElement {
     const previous = this.#lastReportedAmount;
     this.#lastReportedAmount = this.#latest?.state === "UNDERPAID" ? this.#latest.receivedZatoshis : 0n;
     if (this.#latest && this.#lastReportedAmount > 0n && this.#lastReportedAmount !== previous) {
-      if (due(this.#latest) === 0n) return this.#feedback("The shop is checking your payment.");
+      if (this.#checking(this.#latest)) return this.#feedback("The shop is checking your payment.");
       return this.#feedback("The shop reports a partial payment.");
     }
     const time = new Date().toISOString().slice(11, 19);
@@ -337,9 +365,14 @@ export class ZenvoyCheckout extends HTMLElement {
     return left;
   }
 
+  #checking(invoice: Invoice) {
+    return invoice.state === "UNDERPAID" && (due(invoice) === 0n || invoice.receivedZatoshis === 0n || invoice.receivedZatoshis < this.#pending.highest);
+  }
+
   #payable(invoice: Invoice, now = clock()) {
     this.#remaining(invoice, now);
-    return !this.#windowClosed && canPay(invoice, now);
+    return !this.#windowClosed && !this.#pending.invalid && this.#pending.state === invoice.state &&
+      !this.#checking(invoice) && canPay(invoice, now);
   }
 
   #render(explanation = "") {
@@ -374,7 +407,7 @@ export class ZenvoyCheckout extends HTMLElement {
         canRequest: () => this.#canRequest(invoice),
         review: route => this.#review(invoice, route),
       };
-      view = statusView(invoice, actions, payable);
+      view = statusView(invoice, actions, payable, this.#checking(invoice));
     }
     if (this.#stopReason && this.#issue === "UNKNOWN") {
       explanation = this.#stopReason === "REGRESSED"
