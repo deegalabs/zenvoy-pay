@@ -107,7 +107,7 @@ pub enum SettleError {
     OtherSender,
     #[error("the next account nonce is held by an earlier payout's transaction that the node does not have: it was not handed back yet, or it is sent again at most once in 30 s")]
     NumberHeld,
-    #[error("the node's count is at an account nonce this process saw used, and it does not have that transaction; nothing is signed there, and if the node does not catch up the process must be started again")]
+    #[error("the node's count is at an account nonce this process saw used, and it does not have that transaction; nothing is signed there. Handing in the stored attempt of that transaction may end this; if that does not help and the node does not catch up, a restart does")]
     NumberLost,
     #[error("the transaction's account nonce is above the node's count; it cannot be included before the nonces below it are used")]
     AbovePending,
@@ -242,9 +242,7 @@ impl Settlement for BscSettlement {
         let answer = self.rpc.read(self.contract, &abi::payment_of(&key)).await?;
         let paid = abi::word(&answer).ok_or(SettleError::Answer)?;
         let state = payout_state(&paid, payout);
-        if state != PayoutState::NotPaid {
-            sent::paid(self, &self.sent, &key).await;
-        }
+        sent::answered(self, &self.sent, &key, state).await;
         Ok(state)
     }
 

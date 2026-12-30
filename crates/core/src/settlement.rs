@@ -45,8 +45,8 @@ pub enum PayoutState {
     NotPaid,
     /// This payee was paid this amount.
     PaidAsAsked,
-    /// The invoice was used to pay another payee or another amount. The contract never pays it
-    /// again: do not retry, and report it to a person.
+    /// The invoice was used to pay another payee or another amount. While that payment stands the
+    /// contract refuses another one: do not retry, and report it to a person.
     PaidOtherwise,
 }
 
@@ -140,7 +140,7 @@ pub enum Reason<E> {
     AskContract,
     /// Something outside this payout is in the way. It ends by itself or by another payout's next
     /// call, except where the error says what it needs: an attempt that was signed and not handed
-    /// in holds every other payout until it is.
+    /// in can hold every other payout until it is.
     Wait(E),
     /// The contract or the adapter refuses this payout as it is.
     Refused(E),
@@ -181,12 +181,14 @@ pub type Settled<S> = Result<Sent<<S as Settlement>::Error>, NotSent<<S as Settl
 ///   that signs a transaction sends nothing; the bytes go out once a call has handed the attempt
 ///   in, so call again when it is stored. Handing an attempt in lets it be sent and included.
 ///   Every signed attempt must be handed in, also that of an invoice the caller has stopped, and
-///   that invoice is then paid: until then no other payout is signed. The other way out is to
-///   start the adapter again, for an attempt that no call ever handed in.
+///   that invoice may then be paid: until then it can hold every other payout. Another way
+///   out is to start the adapter again, for an attempt that no call ever handed in.
 /// - After a start, hand in the attempts of all open invoices before asking for a payout that has
-///   none: until then the adapter does not know which account nonces they hold. When `is_settled`
-///   says an invoice is not paid and its newest attempt had landed, hand that attempt in once
-///   more: the adapter answers [`Earlier::Landed`] again while it is still in a block.
+///   none: until then the adapter does not know which account nonces they hold.
+/// - Take every answer of `is_settled` as one for the block it was read from, and ask again later
+///   when more than that counts: a replaced block can take a payment with it. Keep every attempt
+///   until then. When an invoice is not paid and its newest attempt had an outcome, hand that
+///   attempt in once more.
 /// - Keep the payee and the amount of an invoice as they were when its first attempt was signed.
 /// - Count the attempts of an invoice and stop for a person after a few: the adapter does not.
 /// - Call `settle` for one invoice from one task at a time.

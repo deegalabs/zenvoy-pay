@@ -3,8 +3,10 @@
 //! moments a real node does.
 //!
 //! It leaves out what the types already exclude, a zero amount and another chain, and does not check
-//! whom the owner registers. It decides what may be sent with the adapter's own rules (`sent.rs`), over
-//! a chain that counts the settler's transactions as a node does.
+//! whom the owner registers. Its transactions do not hold the chain and the contract, as signed ones
+//! do, so it takes a record that a fake of another deployment made. It decides what may be sent with
+//! the adapter's own rules (`sent.rs`), over a chain that counts the settler's transactions as a node
+//! does.
 //!
 //! Two fakes from [`FakeSettlement::new`] do not share their payouts. A test of a restart takes
 //! [`FakeSettlement::restarted`]: the same chain, and an adapter that remembers nothing.
@@ -424,9 +426,7 @@ impl Settlement for FakeSettlement {
             chain.payment_of.get(&key).copied().unwrap_or_default()
         };
         let state = payout_state(&paid, payout);
-        if state != PayoutState::NotPaid {
-            sent::paid(self, &self.sent, &key).await;
-        }
+        sent::answered(self, &self.sent, &key, state).await;
         Ok(state)
     }
 

@@ -1,64 +1,62 @@
 //! The one place that decides whether a transaction may go out for a payout. The real adapter and the
 //! fake both pay through [`settle`], each with its own [`Node`].
 //!
-//! The rules:
+//! The rules, while the node's answers hold together (the next part says when they do not):
 //!
 //! - The call that signs a transaction sends nothing. Its bytes go to the node only after a call has
 //!   handed their [`Attempt`] in, so the caller has stored the attempt before it can be included.
 //!   From then on any call may send them: one for their payout, or one for another payout that
 //!   needs their account nonce used.
-//! - A payout with a transaction that may still be included gets those same bytes again, at most once
-//!   in [`RESEND_AFTER`], and never a second signature.
+//! - A payout with a transaction that may still be included, as far as the node shows, gets those
+//!   same bytes again and no second signature. They go out at most once in [`RESEND_AFTER`],
+//!   except that a stored attempt handed in while nothing here waits for its invoice, as after a
+//!   restart, is due at once.
 //! - A new transaction is signed for it only in a later call, after the contract was tried again,
 //!   and only when the node showed its account nonce used by another transaction, or showed the
 //!   transaction in a block that is still there.
 //! - A new payout takes the pending account nonce only when every transaction between the two counts
 //!   is one this process recorded and was handed back.
-//! - A transaction of ours that was seen in a block is kept by its account nonce, with its invoice.
-//!   When the node's count comes back to that nonce, the same bytes go out again and nothing is
-//!   signed on it, and a call for its invoice gets that transaction as its own again.
+//! - The newest [`LANDED_KEPT`] transactions of ours that were seen in a block are kept, by account
+//!   nonce and with their invoice. When the node's count comes back to that nonce, the same bytes
+//!   go out again and nothing is signed on it, and a call for its invoice gets that transaction as
+//!   its own again, unless the invoice has a newer one that waits.
 //!
-//! What these rules do not cover. The contract refuses a second payout of an invoice in every one of
-//! these cases, so the cost is the fee of a reverted transaction, or payouts that wait:
+//! What the rules rest on. The node's answers are taken as one true picture of the chain and of its
+//! pool, within a call and from one call to the next. A few contradictions are caught and end
+//! without a signature; the rest is not seen. A block can be replaced, the pool can drop a
+//! transaction, another holder of the key can send, and a node can be late or wrong. Then the rules
+//! on what is signed, and when bytes go out again, can fail.
 //!
-//! - A node that says more than once that an account nonce was used gets a new signature each time.
-//!   Nothing here counts them: the caller stores every attempt and is the one to stop.
-//! - Servers behind one URL that are out of step can give a used count and no receipt for a
-//!   transaction that has just been included. They can also show a transaction that succeeded in
-//!   a block while the contract's answer is still the older one: its payout is signed again.
-//! - Counts that are wrong in both readings get a signature on a wrong account nonce. Too high, and
-//!   the transaction waits until the account gets there; too low, and it can never be included.
-//! - After a restart this module knows only the attempts handed in so far. A payout stepped before
-//!   another one's attempt is handed in may sign on the account nonce of a transaction the node lost.
-//! - A transaction that reverted in a block lets its payout be signed again. When that block is
-//!   replaced, the first one is sent again to use its account nonce, and both can be included.
-//! - A transaction that was signed and never handed back holds its account nonce: every other payout
-//!   waits ([`SettleError::NumberHeld`]) until it is handed in, its invoice is found paid, or the
-//!   process is started again.
-//! - When the count falls to an account nonce that was seen used and whose bytes are not kept here,
-//!   nothing is signed on it ([`SettleError::NumberLost`]). It ends when the node shows the nonce
-//!   used again; after a replaced block whose transactions the node lost, only by a restart.
-//! - An account nonce stops being known as used when its transaction waits again after its block
-//!   was left, or when the node once had no receipt for it. Counts that are then too low in both
-//!   readings get a signature on that nonce or one below it, which can never be included.
-//! - One lock is held for a whole call of [`settle`], which makes up to seven requests. A node that
-//!   answers slowly holds every payout for that long.
+//! What that costs. The contract refuses to pay an invoice that has a payment, so the chain never
+//! holds two. Each signature can cost up to [`GAS_LIMIT`] at [`MAX_GAS_PRICE`], as the fee of a
+//! transaction that reverts or as a higher fee for the one that pays: a later one is signed at the
+//! node's price of that moment, raised to [`MIN_GAS_PRICE`] when it is lower. Nothing here counts
+//! signatures. And payouts can wait, all of them together: they share the account nonces and one
+//! lock, which is held for a whole call of [`settle`].
 //!
-//! The memory is lost with the process. The caller stores each [`Attempt`] and hands it back, and
-//! [`proven`] takes nothing from it on trust.
+//! What the caller must do is in the docs of [`pay_core::settlement::Settlement`]. From this side:
+//!
+//! - The memory is lost with the process. After a restart this module knows only the attempts that
+//!   are handed in, and [`proven`] takes nothing from them on trust.
+//! - An attempt that was signed and not handed in can keep its account nonce from every other payout
+//!   ([`SettleError::NumberHeld`]). A restart lets go of it.
+//! - The node's count can come back to an account nonce that was seen used and whose bytes are not
+//!   kept here ([`SettleError::NumberLost`]). The node showing the nonce used again ends that, and
+//!   so does a restart. Handing in that transaction's stored attempt can help, but not while a newer
+//!   attempt of its invoice waits.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
-use pay_core::settlement::{Attempt, Earlier, NotSent, Payout, Reason, Receipt, Sent};
+use pay_core::settlement::{Attempt, Earlier, NotSent, Payout, PayoutState, Reason, Receipt, Sent};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::tx::SignedTx;
 use crate::{Address, SettleError, TokenAmount};
 
-/// The same bytes are not sent to the node more often than this.
+/// The same bytes are not sent to the node more often than this, but for an attempt handed in anew.
 pub(crate) const RESEND_AFTER: Duration = Duration::from_secs(30);
 /// Above the cost of a merchant's first payout of a day, the dearest one: `tests/anvil.rs` measures it.
 pub(crate) const GAS_LIMIT: u64 = 200_000;
@@ -366,8 +364,8 @@ async fn again<N: Node>(
         let (attempt, note) = (attempt.clone(), Some(note));
         Ok(Sent { attempt, note })
     };
-    // The count before the receipt: a block between the two then shows as a receipt, never as a
-    // used account nonce without one.
+    // The count before the receipt: when a block with this transaction arrives between the two, it
+    // shows as a receipt, not as a used account nonce without one.
     let mut counts = match self::counts(node).await {
         Ok(counts) => counts,
         Err(error) => return live(error),
@@ -443,7 +441,8 @@ async fn first<N: Node>(node: &N, memory: &mut Memory, key: [u8; 32], payout: &O
         return again(node, memory, key, payout, None).await;
     }
     match resend(node, memory, before.pending).await {
-        // The node has lost a transaction of ours, or has not been given it yet. Nothing passes it.
+        // The node has lost a transaction of ours, or has not been given it yet. Nothing
+        // is signed past it.
         Some(Holder::Waiting) => return not(Reason::Wait(SettleError::NumberHeld)),
         // The node is behind, or the block of one of our transactions was replaced. In the second
         // case the same bytes put it back; in the first the node refuses them.
@@ -509,12 +508,22 @@ async fn first<N: Node>(node: &N, memory: &mut Memory, key: [u8; 32], payout: &O
     })
 }
 
-/// The contract answered that the invoice of `key` is paid. Its transaction is kept by its account
-/// nonce when the node shows it in a block, and dropped when the node has no receipt for it: then
-/// another transaction paid. An answer that cannot be read, or a receipt the count does not show,
-/// changes nothing: the transaction goes on holding its account nonce. The node is asked without
-/// the lock, so a slow node does not hold the payouts for an answer that is already known.
-pub(crate) async fn paid<N: Node>(node: &N, memory: &Mutex<Memory>, key: &[u8; 32]) {
+/// The contract's answer for the invoice of `key` is `state`. "Not paid" changes nothing here: the
+/// transaction may still be included. When the invoice is paid, to whomever, its transaction is
+/// kept by its account nonce when the node shows it in a block, and dropped when the node has no
+/// receipt for it: then another transaction paid. An answer that cannot be read, or a receipt the
+/// count does not show, changes nothing: the transaction goes on holding its account nonce. The
+/// node is asked without the lock, so a slow node does not hold the payouts for an answer that is
+/// already known.
+pub(crate) async fn answered<N: Node>(
+    node: &N,
+    memory: &Mutex<Memory>,
+    key: &[u8; 32],
+    state: PayoutState,
+) {
+    if state == PayoutState::NotPaid {
+        return;
+    }
     let known = memory.lock().await.entries.get(key).map(|e| e.signed.hash);
     let Some(hash) = known else {
         return;
