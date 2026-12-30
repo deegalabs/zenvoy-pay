@@ -22,7 +22,7 @@ Everything in the repository is English: code, comments, docs, commit messages, 
 
 ## Releases
 
-There is no release and no tag yet. A release tag is `vX.Y.Z`, signed, on a commit of the release branch. A maintainer creates it.
+There is no release and no release tag yet. A release tag is `vX.Y.Z`, signed, on a commit of `main`. A maintainer creates it.
 
 ## Decisions and follow-ups
 
