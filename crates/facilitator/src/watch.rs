@@ -475,8 +475,8 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         Ok(())
     }
 
-    /// Writes the block below the lowest transaction that this step left, or the scanned one when it left
-    /// none. The others were applied for the accounts that the wallet has.
+    /// Writes the scanned height, or the block below the lowest transaction that this step left when that is
+    /// lower. The others were applied for the accounts that the wallet has.
     fn decide(&mut self) -> Result<(), StepError> {
         let left = self.outcome.left.iter().filter_map(|left| left.listed);
         // Every block below the lowest transaction that is left was applied.
