@@ -259,6 +259,8 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     let contract = anvil.deploy("Settlement", &[&token, SETTLER, OWNER, &cap]);
     params.contract = Some(address_bytes(&contract));
     let adapter = BscSettlement::connect(&params, &url, &key).await.unwrap();
+    // The contract is read in the final block, so it has to be there.
+    anvil.finalize();
     let anvil = &anvil;
     scenario::run(&OnAnvil {
         anvil,
