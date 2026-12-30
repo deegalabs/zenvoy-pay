@@ -759,6 +759,38 @@ fn a_block_is_not_decided_before_its_payment_is_read_for_the_account_that_is_bac
     }
 }
 
+/// The wallet of the step is another one than the call asked, and does not have the account.
+#[test]
+fn a_call_closes_no_invoice_by_a_scan_that_ended_after_it_began() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let paid = pay(&invoice, AMOUNT);
+    wait(shop.world.step_at(L - 1));
+    let other = pay(&invoice, AMOUNT);
+    *shop.chain.silent.lock().unwrap() = Some(other.txid);
+    shop.chain.take_asked();
+    let call = proof(1, &invoice.nonce, Some(&other));
+    let (server, chain) = (shop.running.as_ref().unwrap(), &shop.chain);
+    let world = &mut shop.world;
+    let (answer, account) = std::thread::scope(|scope| {
+        let call = scope.spawn(|| answer_of(server, &call));
+        while !chain.asked.lock().unwrap().contains(&other.txid) {
+            std::thread::yield_now();
+        }
+        let account = world.said.accounts.remove(&0).unwrap();
+        wait(world.step_at(L));
+        *chain.silent.lock().unwrap() = None;
+        (call.join().unwrap(), account)
+    });
+    assert_eq!(result(&answer), "not-yet");
+    assert_eq!(shop.world.state(&invoice), State::Created);
+
+    shop.world.said.accounts.insert(0, account);
+    shop.world.mine(&paid, E);
+    wait(shop.world.step()).unwrap();
+    assert_eq!(shop.world.state(&invoice), State::Confirmed);
+}
+
 #[test]
 fn a_proof_for_another_request_is_refused() {
     let mut shop = shop();
@@ -1527,8 +1559,9 @@ fn a_database_that_is_busy_marks_nothing_and_asks_to_come_again() {
     assert_eq!(shop.verify(&invoice, None), serves(&payment));
 }
 
+/// A step does, and only when the account is scanned since the issue.
 #[test]
-fn a_call_closes_an_invoice_only_when_the_account_is_scanned_since_the_issue() {
+fn a_call_closes_no_invoice_and_the_next_step_does() {
     for (birthday, state) in [(HEIGHT, State::Expired), (HEIGHT + 1, State::Created)] {
         let mut shop = shop();
         shop.world.said.accounts.get_mut(&0).unwrap().1 = birthday;
@@ -1536,8 +1569,27 @@ fn a_call_closes_an_invoice_only_when_the_account_is_scanned_since_the_issue() {
         let invoice = shop.issue(1);
         shop.read_to(L);
         assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
+        assert_eq!(shop.world.state(&invoice), State::Created);
+        wait(shop.world.step_at(L));
         assert_eq!(shop.world.state(&invoice), state);
     }
+}
+
+/// The heights are those of a wallet without the account, and the call asks one that has it.
+#[test]
+fn a_call_closes_no_invoice_by_the_scan_of_another_wallet() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let paid = pay(&invoice, AMOUNT);
+    let account = shop.world.said.accounts.remove(&0).unwrap();
+    wait(shop.world.step_at(L));
+    assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
+    assert_eq!(shop.world.state(&invoice), State::Created);
+
+    shop.world.said.accounts.insert(0, account);
+    shop.world.mine(&paid, E);
+    wait(shop.world.step()).unwrap();
+    assert_eq!(shop.world.state(&invoice), State::Confirmed);
 }
 
 #[test]

@@ -620,6 +620,20 @@ pub fn apply(
     judge(tx, params, nonce, covered, since, readings, Moves::All)
 }
 
+/// [`apply`] for a caller that asked the wallet for the account at another time than the scan was
+/// stored. That scan can be of another wallet, so nothing is closed by it: from CREATED to EXPIRED only
+/// the watcher moves an invoice.
+pub(crate) fn apply_open(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    nonce: &str,
+    covered: bool,
+    since: ReadingNumber,
+    readings: &[Reading],
+) -> Result<Applied, ApplyError> {
+    judge(tx, params, nonce, covered, since, readings, Moves::Open)
+}
+
 /// [`apply`] for a caller that could not read every payment of the invoice. The readings there are get
 /// stored, and the one move is from CONFIRMED to SEEN: when the payments read since `since` are not
 /// deep and enough without the others.
@@ -655,6 +669,8 @@ pub(crate) fn step_back_all(tx: &Transaction<'_>, params: &ChainParams) -> Resul
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Moves {
     All,
+    /// All but from CREATED to EXPIRED.
+    Open,
     /// From CONFIRMED to SEEN only.
     Back,
 }
@@ -815,6 +831,10 @@ fn transition(
     let confirmed = invoice.state == State::Confirmed;
     let view = match moves {
         Moves::All => Some(decision.view),
+        Moves::Open => {
+            let closes = invoice.state == State::Created && decision.view == View::Expired;
+            (!closes).then_some(decision.view)
+        }
         Moves::Back => (confirmed && current != View::Confirmed).then_some(View::Seen),
     };
     // From CONFIRMED to SEEN is a step back.
