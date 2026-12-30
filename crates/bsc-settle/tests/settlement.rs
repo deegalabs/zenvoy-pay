@@ -435,6 +435,91 @@ async fn a_used_account_nonce_gets_a_new_signature_only_while_the_contract_is_no
     assert_eq!((&sent[0][6..8], &sent[1][6..8]), ("80", "01"));
 }
 
+/// Both counts are read again after the price. A node that does not answer one of them has not said
+/// that they stayed where they were, so the call gives no attempt and keeps none. A signature that
+/// was made and thrown away would not show here.
+#[tokio::test]
+async fn a_count_that_cannot_be_read_again_gets_no_attempt() {
+    for failing in ["latest", "pending"] {
+        let node = Node::start();
+        let chain = connect(&node).await.unwrap();
+        node.set(|s| s.fail_count_after_price = Some(failing));
+        let refused = chain.settle(&payout(&chain), None).await.unwrap_err();
+        assert_eq!(refused.earlier, Earlier::None);
+        let Reason::NoAnswer(error) = refused.reason else {
+            panic!("{refused:?}");
+        };
+        assert!(matches!(error, SettleError::Rpc(RpcError::Node { .. })));
+        // The call ended at that reading.
+        let last = node.state().requests.pop().unwrap();
+        assert_eq!(last["method"], "eth_getTransactionCount");
+        assert_eq!(last["params"][1], failing);
+
+        // Nothing holds the account nonce: another payout takes it.
+        node.set(|s| s.fail_count_after_price = None);
+        let other = pay(&chain, &named(&chain, "nonce-2")).await;
+        assert_eq!(other.note, None);
+        let sent = node.state().sent();
+        assert_eq!((sent.len(), &sent[0][6..8]), (1, "80"));
+    }
+}
+
+/// The node has no transaction of the first payout, which was only signed, or was sent and lost.
+/// While the contract has no payment for its invoice, or gives no answer, it holds its account
+/// nonce. Once the contract has one, to whomever it went, and the node answers for the count and
+/// the receipt, the next payout takes that account nonce. This node never has a receipt:
+/// `tests/guards.rs` has one that the count does not show.
+#[tokio::test]
+async fn only_a_payment_in_the_contract_frees_the_account_nonce_of_a_payout_the_node_lacks() {
+    // `cast keccak` of the payee and the amount of `payout`, and another word.
+    let as_asked = "6203dd68657862fa26bd7c4a12a3a2b3bbf2220be739d51860c5d12e036c38ec";
+    let otherwise = "11".repeat(32);
+    let held = Err(not_sent(Reason::Wait(SettleError::NumberHeld)));
+    for (payment, state) in [
+        (as_asked, PayoutState::PaidAsAsked),
+        (otherwise.as_str(), PayoutState::PaidOtherwise),
+    ] {
+        for handed_in in [false, true] {
+            let node = Node::start();
+            let chain = connect(&node).await.unwrap();
+            let (first, second) = (payout(&chain), named(&chain, "nonce-2"));
+            let signed = chain.settle(&first, None).await.unwrap();
+            if handed_in {
+                let sent = chain.settle(&first, Some(&signed.attempt)).await;
+                assert_eq!(sent.unwrap().note, None);
+            }
+            let before = node.state().sent().len();
+            assert_eq!(before, usize::from(handed_in));
+            // The node's pool is empty.
+            node.set(|s| s.pending = Some(0));
+
+            assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::NotPaid));
+            assert_eq!(chain.settle(&second, None).await, held, "{state:?}");
+            node.set(|s| s.refuse_read = Some(("0xf25a0a89", "limit exceeded")));
+            assert!(chain.is_settled(&first).await.is_err());
+            assert_eq!(chain.settle(&second, None).await, held, "{state:?}");
+            node.set(|s| (s.refuse_read, s.no_code) = (None, true));
+            assert_eq!(chain.is_settled(&first).await, Err(SettleError::Answer));
+            node.set(|s| s.no_code = false);
+            assert_eq!(chain.settle(&second, None).await, held, "{state:?}");
+
+            node.set(|s| s.payment = payment.to_owned());
+            for method in ["eth_getTransactionCount", "eth_getTransactionReceipt"] {
+                node.set(|s| s.refuse = Some(method));
+                assert_eq!(chain.is_settled(&first).await, Ok(state));
+                node.set(|s| s.refuse = None);
+                let refused = chain.settle(&second, None).await;
+                assert_eq!(refused, held, "{state:?} {method}");
+            }
+            assert_eq!(chain.is_settled(&first).await, Ok(state));
+            assert_eq!(pay(&chain, &second).await.note, None, "{state:?}");
+            let sent = node.state().sent();
+            assert_eq!((sent.len(), &sent[before][6..8]), (before + 1, "80"));
+            assert!(sent[before].contains(&hex::encode(second.nonce_hash)));
+        }
+    }
+}
+
 /// Rule F8: what leaves this crate in an answer prints no nonce hash, transaction id or signed byte.
 #[tokio::test]
 async fn an_answer_prints_nothing_of_the_transaction() {

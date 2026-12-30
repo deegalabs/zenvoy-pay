@@ -39,6 +39,10 @@ pub struct State {
     pub latest: Option<u64>,
     /// The settler's count with the pool.
     pub pending: Option<u64>,
+    /// Refuses the count of this block, `latest` or `pending`, once the gas price was asked.
+    pub fail_count_after_price: Option<&'static str>,
+    /// Refuses every request of this method.
+    pub refuse: Option<&'static str>,
     /// Answers every read of the contract with no data, as an account without code does.
     pub no_code: bool,
     /// Refuses the reads with this selector, with this text.
@@ -79,6 +83,8 @@ impl Node {
             already_known: false,
             latest: None,
             pending: None,
+            fail_count_after_price: None,
+            refuse: None,
             no_code: false,
             refuse_read: None,
             requests: Vec::new(),
@@ -142,8 +148,19 @@ fn reply(request: Value, state: &Mutex<State>) -> Result<Value, Value> {
     let mut state = state.lock().unwrap();
     state.requests.push(request.clone());
     match request["method"].as_str().unwrap() {
+        method if state.refuse == Some(method) => {
+            Err(json!({ "code": -32000, "message": "limit exceeded" }))
+        }
         "eth_chainId" => Ok(json!(format!("{:#x}", state.chain_id))),
         "eth_gasPrice" => Ok(json!(format!("{:#x}", state.gas_price))),
+        "eth_getTransactionCount"
+            if state
+                .fail_count_after_price
+                .is_some_and(|block| request["params"][1] == block)
+                && state.requests.iter().any(|r| r["method"] == "eth_gasPrice") =>
+        {
+            Err(json!({ "code": -32000, "message": "limit exceeded" }))
+        }
         "eth_getTransactionCount" => {
             // Nothing is ever in a block here; the pool keeps each transaction once.
             let mut pool = state.sent();

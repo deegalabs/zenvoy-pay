@@ -127,7 +127,7 @@ async fn a_waiting_payout_is_never_signed_twice() {
 
     chain.mine();
     assert!(succeeded(&chain, first.attempt.tx).await);
-    // The adapter that still holds the transaction tells its receipt, once.
+    // The adapter that still holds the transaction tells its receipt.
     let landed = restarted.settle(&asked, None).await.unwrap_err();
     assert!(matches!(landed.earlier, Earlier::Landed(r) if r.succeeded));
     assert!(paid(&chain, &asked).await);
@@ -795,6 +795,60 @@ async fn a_signed_and_unsent_transaction_does_not_make_a_strangers_one_ours() {
     let refused = chain.settle(&two, None).await;
     assert_eq!(refused, waits(SettleError::OtherSender));
     assert_eq!(sends(&chain, &two), 0);
+}
+
+/// Every transaction that waits has to be one of ours, not only some of them. The adapter knows as
+/// many transactions here as wait, so counting them is not enough to see the stranger's.
+#[tokio::test(start_paused = true)]
+async fn a_strangers_transaction_behind_one_of_ours_stops_new_signatures() {
+    let chain = chain();
+    let [one, two, three] = ["a", "b", "c"].map(|nonce| payout(&chain, nonce, SHOP));
+    stored_and_sent(&chain, &one).await;
+    assert!(paid(&chain, &one).await);
+    chain.hold();
+    stored_and_sent(&chain, &two).await;
+    chain.send_outside(&payout(&chain, "outside", SHOP));
+    assert_eq!(chain.waiting(), 2);
+    let refused = chain.settle(&three, None).await;
+    assert_eq!(refused, waits(SettleError::OtherSender));
+
+    // In a block, the stranger's transaction no longer matters.
+    chain.mine();
+    assert!(paid(&chain, &two).await);
+    stored_and_sent(&chain, &three).await;
+    assert!(paid(&chain, &three).await);
+}
+
+/// The same for each place among those that wait: a new process was handed the attempts of the
+/// others and not that one, so it cannot tell whose it is.
+#[tokio::test(start_paused = true)]
+async fn an_unknown_transaction_at_any_place_among_ours_stops_new_signatures() {
+    for missing in 0..3 {
+        let chain = chain();
+        let [one, new] = ["one", "new"].map(|nonce| payout(&chain, nonce, SHOP));
+        let waiting = ["a", "b", "c"].map(|nonce| payout(&chain, nonce, SHOP));
+        let landed = stored_and_sent(&chain, &one).await.attempt;
+        chain.hold();
+        let mut attempts = Vec::new();
+        for payout in &waiting {
+            attempts.push(stored_and_sent(&chain, payout).await.attempt);
+        }
+
+        // With the one in a block, the new process knows as many as wait.
+        let restarted = chain.restarted();
+        let known = restarted.settle(&one, Some(&landed)).await.unwrap_err();
+        assert!(matches!(known.earlier, Earlier::Landed(_)));
+        for at in (0..3).filter(|at| *at != missing) {
+            sent(&restarted, &waiting[at], Some(&attempts[at])).await;
+        }
+        let refused = restarted.settle(&new, None).await;
+        assert_eq!(refused, waits(SettleError::OtherSender), "{missing}");
+
+        // Its attempt handed in, it is one of ours.
+        sent(&restarted, &waiting[missing], Some(&attempts[missing])).await;
+        stored_and_sent(&restarted, &new).await;
+        assert_eq!(chain.waiting(), 4);
+    }
 }
 
 /// The contract answers that the invoice was paid to someone else while our transaction waits.

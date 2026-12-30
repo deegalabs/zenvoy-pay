@@ -33,7 +33,8 @@ pub trait Contract {
     /// Puts the waiting payouts in one block and stops holding.
     fn mine(&self);
     /// Sends the payout with the settler's key and not through the adapter, as a second process
-    /// with the key would. The adapter itself never sends a second transaction for a payout.
+    /// with the key would. The adapter itself sends no second transaction for a payout while the
+    /// first one waits.
     fn send_outside(&self, payout: &PayoutOf<Self::Adapter>) -> PayoutTxId;
 }
 
@@ -85,8 +86,8 @@ impl<C: Contract> Run<'_, C> {
         assert_eq!(self.state(payout).await, before, "{why}");
     }
 
-    /// The payout's transaction is in a block and reverted there. The adapter tells that once, and
-    /// knows no transaction of the payout after it.
+    /// The payout's transaction is in a block and reverted there. The adapter tells that, and
+    /// after it no transaction of the payout waits.
     async fn reverted(&self, payout: &PayoutOf<C::Adapter>, tx: PayoutTxId) {
         let answer = self.0.adapter().settle(payout, None).await.unwrap_err();
         let Earlier::Landed(receipt) = answer.earlier else {
