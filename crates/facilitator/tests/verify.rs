@@ -1932,6 +1932,40 @@ fn a_running_service_takes_no_call_under_a_key_that_it_would_not_start_with() {
     }
 }
 
+/// All merchants share the questions to the chain, and a call that is refused for its key takes none of them.
+#[test]
+fn a_call_under_a_key_that_may_not_be_used_takes_no_question_from_the_others() {
+    for is_named in [false, true] {
+        let mut shop = shop_with(Timing {
+            deadline: TIMING.deadline,
+            per_merchant: MANY,
+            named_per_merchant: MANY,
+            named_per_invoice: MANY,
+            ..Timing::default()
+        });
+        let invoices = [1, 2].map(|n| shop.issue(n));
+        for invoice in &invoices {
+            shop.stored(invoice, 1);
+        }
+        let key = mac::Key::from_hex(key(1).as_bytes()).unwrap();
+        let fingerprint = mac::fingerprint(&key).unwrap();
+        let sql = "INSERT INTO used_key (fingerprint, merchant_id, resets) VALUES (?1, 3, 0)";
+        shop.raw().execute(sql, [fingerprint.bytes()]).unwrap();
+
+        let named = is_named.then(|| pay(&invoices[0], 1));
+        for _ in 0..62 {
+            let call = proof(1, &invoices[0].nonce, named.as_ref());
+            assert_eq!(shop.send(&call).status, 500);
+        }
+        assert!(shop.chain.take_asked().is_empty());
+        for _ in 0..62 {
+            shop.answer(&proof(2, &invoices[1].nonce, None));
+        }
+        // The half that one merchant may have, as when no other asked.
+        assert_eq!(shop.chain.take_asked().len(), 60, "named: {is_named}");
+    }
+}
+
 /// The call of merchant `n` for an invoice.
 fn ask_invoice(n: u32) -> Ask {
     let body = json!({ "request_digest": DIGEST, "amount": AMOUNT.to_string() });

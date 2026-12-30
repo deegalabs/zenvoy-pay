@@ -1375,6 +1375,24 @@ async fn the_server_listens_on_a_loopback_address_only() {
     }
 }
 
+/// The keys were good when they were read, and a call was accepted under them for others since.
+#[tokio::test]
+async fn the_server_does_not_start_with_keys_that_went_bad_since_they_were_read() {
+    let mut shop = shop();
+    shop.running = None;
+    let (db, config) = shop.config();
+    for (n, other) in [(1, 2), (2, 1)] {
+        let fingerprint = mac::fingerprint(&mac::Key::from_hex(key(n).as_bytes()).unwrap());
+        let sql = "INSERT INTO used_key (fingerprint, merchant_id, resets) VALUES (?1, ?2, 0)";
+        let row = (fingerprint.unwrap().bytes().to_vec(), other);
+        shop.raw().execute(sql, row).unwrap();
+    }
+    let bound = Server::bind("127.0.0.1:0".parse().unwrap(), db, config).await;
+    let said = "these keys may not be used: shop-1 (used by another merchant), \
+        shop-2 (used by another merchant)";
+    assert_eq!(bound.map(drop).unwrap_err().to_string(), said);
+}
+
 #[tokio::test]
 async fn a_budget_too_small_for_the_payments_of_one_invoice_is_refused_at_the_start() {
     let mut shop = shop();

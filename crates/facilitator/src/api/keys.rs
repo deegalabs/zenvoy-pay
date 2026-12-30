@@ -67,7 +67,6 @@ impl Keys {
     pub fn load(db: &Db, dir: &Path) -> Result<Self, KeysError> {
         let nobodys = Key::from_hex(&NOBODYS).map_err(|_| KeysError::Text("nobody".to_owned()))?;
         let mut keys = HashMap::<String, Known>::new();
-        let mut unusable = Vec::new();
         let folder = Folder::open(dir).map_err(KeysError::Folder)?;
         for (merchant, key_id) in merchant::key_ids(db)? {
             let text = folder
@@ -82,9 +81,6 @@ impl Keys {
             }
             let fingerprint =
                 mac::fingerprint(&key).map_err(|_| KeysError::Text(key_id.clone()))?;
-            if let Some(why) = accepted::unusable(db.conn(), merchant, &fingerprint)? {
-                unusable.push((key_id.clone(), why));
-            }
             let known = Known {
                 merchant,
                 key,
@@ -92,10 +88,24 @@ impl Keys {
             };
             keys.insert(key_id, known);
         }
-        if !unusable.is_empty() {
-            return Err(KeysError::Unusable(unusable));
+        let keys = Self { of: keys, nobodys };
+        keys.check(db)?;
+        Ok(keys)
+    }
+
+    /// Fails with every key that [`accepted::unusable`] names, as the database is now.
+    pub(super) fn check(&self, db: &Db) -> Result<(), KeysError> {
+        let mut unusable = Vec::new();
+        for (key_id, known) in self.in_order() {
+            if let Some(why) = accepted::unusable(db.conn(), known.merchant, &known.fingerprint)? {
+                unusable.push((key_id.to_owned(), why));
+            }
         }
-        Ok(Self { of: keys, nobodys })
+        if unusable.is_empty() {
+            Ok(())
+        } else {
+            Err(KeysError::Unusable(unusable))
+        }
     }
 
     /// The text of a new key, which [`Keys::load`] takes. `None` when `rng` gives none: a key that is
@@ -114,11 +124,18 @@ impl Keys {
 
     /// The fingerprint of every key, by its key id and in the order of the merchants.
     pub(crate) fn fingerprints(&self) -> Vec<(&str, Fingerprint)> {
-        let mut all: Vec<_> = self.of.iter().collect();
-        all.sort_by_key(|(_, known)| known.merchant.row_id());
-        all.into_iter()
-            .map(|(key_id, known)| (key_id.as_str(), known.fingerprint))
+        let all = self.in_order().into_iter();
+        all.map(|(key_id, known)| (key_id, known.fingerprint))
             .collect()
+    }
+
+    fn in_order(&self) -> Vec<(&str, &Known)> {
+        let all = self.of.iter();
+        let mut all: Vec<_> = all
+            .map(|(key_id, known)| (key_id.as_str(), known))
+            .collect();
+        all.sort_by_key(|(_, known)| known.merchant.row_id());
+        all
     }
 
     /// A key to do the work of a check with when a key id is nobody's.

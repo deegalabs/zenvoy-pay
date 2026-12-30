@@ -46,8 +46,21 @@ pub(crate) fn latest(conn: &Connection) -> Result<u64, DbError> {
     Ok(conn.query_row("SELECT latest_ms FROM accepted", [], |row| row.get(0))?)
 }
 
-/// Writes the time and the key of a call that is accepted. The time is not before [`latest`]. Fails for a
-/// key that is [`Unusable`], and the caller then writes nothing of the call.
+/// Fails for a key that is [`Unusable`]. The caller then accepts nothing and writes nothing.
+pub(crate) fn may_use(
+    tx: &Transaction<'_>,
+    merchant: MerchantId,
+    fingerprint: &Fingerprint,
+) -> Result<(), DbError> {
+    match unusable(tx, merchant, fingerprint)? {
+        None => Ok(()),
+        Some(Unusable::Replaced) => Err(DbError::Corrupt("clock reset")),
+        Some(Unusable::OfAnother) => Err(DbError::Corrupt("used key")),
+    }
+}
+
+/// Writes the time and the key of a call that is accepted, under a key that [`may_use`] let through in
+/// this transaction. The time is not before [`latest`].
 pub(crate) fn note(
     tx: &Transaction<'_>,
     latest_ms: i64,
@@ -56,12 +69,8 @@ pub(crate) fn note(
 ) -> Result<(), DbError> {
     tx.execute("UPDATE accepted SET latest_ms = ?1", [latest_ms])?;
     // Read first: every call but the first one of a key finds its row.
-    if let Some(first) = first_use(tx, fingerprint)? {
-        return match first.unusable(tx, merchant)? {
-            None => Ok(()),
-            Some(Unusable::Replaced) => Err(DbError::Corrupt("clock reset")),
-            Some(Unusable::OfAnother) => Err(DbError::Corrupt("used key")),
-        };
+    if first_use(tx, fingerprint)?.is_some() {
+        return Ok(());
     }
     let sql = "INSERT INTO used_key (fingerprint, merchant_id, resets) \
         SELECT ?1, ?2, resets FROM accepted";

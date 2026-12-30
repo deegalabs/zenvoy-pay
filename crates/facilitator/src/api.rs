@@ -275,6 +275,8 @@ pub enum ServerError {
         most = crate::verify::MOST_TRANSACTIONS
     )]
     Budget(u32),
+    #[error(transparent)]
+    Keys(#[from] KeysError),
 }
 
 /// The server, listening.
@@ -305,6 +307,8 @@ impl Server {
             head, connections, ..
         } = config.timing;
         let questions = Questions::new(&config.timing).map_err(ServerError::Budget)?;
+        // A call may have been accepted since the keys were read.
+        config.keys.check(&db)?;
         let held = Held {
             db,
             merchants: Buckets::new(config.timing.per_merchant),
@@ -663,6 +667,9 @@ fn once<S, C, W, T>(
         if !calls.take(signed.merchant, now_ms) {
             return Err(Refusal::TooMany.into());
         }
+        // Before the work, which takes from the questions of all merchants, and those are not given back.
+        // After the limit of the merchant's own calls, which holds for the calls refused here too.
+        accepted::may_use(tx, signed.merchant, &signed.fingerprint)?;
         let done = work(tx, now_ms)?;
         remember(tx, signed, latest_ms)?;
         Ok(done)
