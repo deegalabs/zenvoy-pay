@@ -75,9 +75,8 @@ To see the pay page demo: [`pay-page/README.md`](pay-page/README.md#run-locally)
 
 ## Checks
 
-GitHub Actions is set up to run these commands on pull requests (the pay page ones only when `pay-page/` or `spec/`
-changes), but it is not starting jobs on this repository at the moment. Until it does, a maintainer runs the ones a
-change calls for before the merge, and the pull request should say which ones ran:
+GitHub Actions runs these commands on pull requests (the pay page ones only when `pay-page/` or `spec/` changes).
+Run the ones your change calls for before you open one:
 
 ```sh
 .github/ci/check-repo.sh
@@ -101,8 +100,7 @@ directory on your `PATH`.
 A release is built with `cargo build --release -p facilitator --locked`. Tests do not build with `--release`: they
 use an in-memory contract that a release must not contain.
 
-A weekly workflow is written but does not run yet, because GitHub Actions is not starting jobs here. It checks the
-dependencies for new advisories, and compares the versions of four Zcash crates and of the Rust toolchain with those
+A weekly workflow checks the dependencies for new advisories, and compares the versions of four Zcash crates and of the Rust toolchain with those
 of [Zenvoy402](https://github.com/deegalabs/zenvoy402).
 
 ## Secrets
