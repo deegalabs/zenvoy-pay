@@ -1198,6 +1198,32 @@ fn a_new_key_for_every_merchant_and_a_clock_reset_let_the_service_accept_calls()
     shop.refuses(&accepted, NOT_SIGNED);
 }
 
+/// The mark of the upgrade stays when the service accepts calls after it, under keys it then writes down.
+#[test]
+fn a_call_after_the_upgrade_does_not_stand_for_the_ones_before_it() {
+    let mut shop = shop();
+    shop.accepts(&ask(1, NOW));
+    shop.running = None;
+    // What version 9 added is taken away, so the start brings the file to it again.
+    let to_version_8 = "DROP TABLE used_key; \
+        DROP TRIGGER accepted_time_goes_forward; \
+        DROP TRIGGER accepted_is_kept; \
+        DROP TRIGGER accepted_is_one_row; \
+        ALTER TABLE accepted DROP COLUMN resets; \
+        ALTER TABLE accepted DROP COLUMN keys_unknown; \
+        PRAGMA user_version = 8";
+    shop.raw().execute_batch(to_version_8).unwrap();
+    shop.start();
+    shop.at(AHEAD);
+    shop.set_tip(Some((TIP, AHEAD)));
+    shop.accepts(&ask(2, AHEAD));
+    shop.at(NOW);
+    for n in [1, 2] {
+        shop.write_key(n, &key(n + 10));
+    }
+    shop.refuses_a_reset("does not hold which keys");
+}
+
 /// The answer to a second run is not given for a first one that has nothing to do.
 #[test]
 fn a_clock_reset_is_refused_when_no_call_was_ever_accepted() {

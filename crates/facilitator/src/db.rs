@@ -888,6 +888,11 @@ mod tests {
             let used = "INSERT INTO used_key (fingerprint, merchant_id, resets) \
                 VALUES (randomblob(32), 1, 0)";
             after.conn().execute(used, []).unwrap();
+            if refused {
+                let clear = "UPDATE accepted SET keys_unknown = 0";
+                let error = after.conn().execute(clear, []).unwrap_err().to_string();
+                assert!(error.contains("goes back only to 0"), "{error}");
+            }
             drop((after, dir));
             let key = keys.path().join("shop-1");
             std::fs::write(&key, "ab".repeat(32)).unwrap();
