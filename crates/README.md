@@ -68,13 +68,15 @@ keys checked: 3
 merchant 1: 2 invoices issued after now, the latest at 1800863990000
 ```
 
-When the list was lost or could not be printed, run the command again before the service starts: it changes nothing more
-and prints the list, with 0 as the time before. An invoice whose time has come since is not in it any more.
+When the list was lost or could not be printed, run the command again before the service starts, with the new keys
+still in place: it changes nothing more and prints the list, with 0 as the time before. An invoice whose time has come
+since is not in it any more.
 
 Either way, an invoice issued while the clock ran ahead keeps the time it was issued at. It counts for the daily limit
 of its merchant until a day after that time, so a merchant that issued many of them is refused new invoices until
-then. The list names every merchant with such invoices, also one that is still below its limit. The one way out is a
-higher `daily_count_cap` for that merchant, and no command sets it yet.
+then. The list holds the merchants with invoices issued later than the clock of that run, also one that is below its
+limit. An invoice that is not in it any more can still count for the limit. The one way out is a higher
+`daily_count_cap` for that merchant, and no command sets it yet.
 
 `bsc-settle` is EVM-generic: its encoding, signing and calls hold nothing that only BSC has. Another EVM test
 network that takes legacy transactions and supports the `cancun` EVM version needs a new decision record and:

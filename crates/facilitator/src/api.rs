@@ -307,7 +307,9 @@ impl Server {
             head, connections, ..
         } = config.timing;
         let questions = Questions::new(&config.timing).map_err(ServerError::Budget)?;
-        // A call may have been accepted since the keys were read.
+        // A call may have been accepted since the keys were read. Another server of this process on the
+        // same data directory could still accept one before the listener is there: it is to be one server
+        // per directory. No other process has the directory, and every call checks its key again.
         config.keys.check(&db)?;
         let held = Held {
             db,

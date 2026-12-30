@@ -78,8 +78,8 @@ enum Command {
     /// Prints the time from before, how many keys were checked and, for each merchant with invoices
     /// that were issued later than now, its row, their number and the time of the last one. Those
     /// invoices are not changed, and each counts for the daily limit of its merchant until a day after
-    /// its time. Run again before the service starts, it changes nothing and prints the list again, by the
-    /// clock of that run.
+    /// its time. Run again before the service starts, with the new keys still in place, it changes nothing and
+    /// prints the list again, by the clock of that run.
     ClockReset {
         /// The data directory of the service, mode 0700. The service must be stopped.
         #[arg(long, value_name = "PATH")]
