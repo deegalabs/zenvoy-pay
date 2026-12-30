@@ -725,24 +725,31 @@ fn a_block_is_no_place_of_a_payment_while_the_wallet_scanned_none() {
 
 /// One transaction pays two merchants, and the account of one of them was missing when it was applied.
 #[test]
-fn an_invoice_is_not_closed_before_its_payment_is_read_for_the_account_that_is_back() {
-    let mut shop = shop();
-    let (mine, theirs) = (shop.issue(1), shop.issue(3));
-    let paid = [to(&mine, 0, 0, AMOUNT), to(&theirs, 1, 0, AMOUNT)];
-    let paid = transaction(Pool::Paid, &paid);
-    shop.chain.place(&paid, Place::Mined(HEIGHT + 5));
-    let account = shop.world.said.accounts.remove(&0).unwrap();
-    shop.world.mine(&paid, HEIGHT + 5);
-    wait(shop.world.step_at(L));
-    let states = |shop: &Shop| [&mine, &theirs].map(|invoice| shop.world.state(invoice));
-    assert_eq!(states(&shop), [State::Created, State::Confirmed]);
+fn a_block_is_not_decided_before_its_payment_is_read_for_the_account_that_is_back() {
+    for the_other_is_gone in [false, true] {
+        let mut shop = shop();
+        let (mine, theirs) = (shop.issue(1), shop.issue(3));
+        let paid = [to(&mine, 0, 0, AMOUNT), to(&theirs, 1, 0, AMOUNT)];
+        let paid = transaction(Pool::Paid, &paid);
+        shop.chain.place(&paid, Place::Mined(HEIGHT + 5));
+        let account = shop.world.said.accounts.remove(&0).unwrap();
+        shop.world.mine(&paid, HEIGHT + 5);
+        wait(shop.world.step_at(L));
+        assert_eq!(shop.world.state(&mine), State::Created);
+        assert_eq!(shop.world.state(&theirs), State::Confirmed);
 
-    shop.world.said.accounts.insert(0, account);
-    wait(shop.world.cut_step(paid.txid));
-    assert_eq!(result(&shop.verify(&mine, None)), "not-yet");
-    assert_eq!(states(&shop), [State::Created, State::Confirmed]);
-    wait(shop.world.step()).unwrap();
-    assert_eq!(states(&shop), [State::Confirmed; 2]);
+        shop.world.said.accounts.insert(0, account);
+        if the_other_is_gone {
+            shop.world.said.accounts.remove(&1);
+        }
+        wait(shop.world.cut_step(paid.txid));
+        let decided = format!("{L} {} {L}", HEIGHT + 4);
+        assert_eq!(shop.world.stored(), decided, "{the_other_is_gone}");
+        assert_eq!(result(&shop.verify(&mine, None)), "not-yet");
+        assert_eq!(shop.world.state(&mine), State::Created);
+        wait(shop.world.step()).unwrap();
+        assert_eq!(shop.world.state(&mine), State::Confirmed);
+    }
 }
 
 #[test]

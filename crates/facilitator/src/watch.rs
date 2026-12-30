@@ -218,8 +218,7 @@ pub async fn step<S: ChainSource + Sync>(
     // Both heights are empty, or lower, after the wallet was taken back or made again.
     let (decided, since) = db.write(|tx| {
         store_list(tx, &seen.listed)?;
-        let below =
-            lowest_not_applied(tx, seen.every_account)?.map(|height| height.saturating_sub(1));
+        let below = lowest_not_applied(tx)?.map(|height| height.saturating_sub(1));
         let decided = lower(before.min(seen.scanned), below);
         store_heights(tx, params, seen.scanned, decided, tip, now_ms)?;
         // A call before this one compared its places with the list from before. Its reading is an old one.
@@ -306,8 +305,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     async fn detections(&mut self, before: Option<u32>) -> Result<(), StepError> {
         let seen = self.seen;
         for item in &seen.listed {
-            // It is read again once the wallet has an account that was missing.
-            if handled(self.db.conn(), &item.txid)? == Some((item.height, true)) {
+            if is_applied(self.db.conn(), &item.txid)? {
                 continue;
             }
             match self.detection(item).await {
@@ -707,11 +705,15 @@ pub(crate) fn heights(conn: &Connection) -> Result<(Option<u32>, Option<u32>), D
     Ok(conn.query_row(sql, [], row)?)
 }
 
-/// The height at which the transaction was applied last.
-fn handled(conn: &Connection, txid: &[u8; TXID_BYTES]) -> Result<Option<(u32, bool)>, DbError> {
-    let sql = "SELECT height, every_account FROM detection WHERE txid = ?1";
-    let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
-    Ok(conn.query_row(sql, [txid], read).optional()?)
+/// Whether the transaction of a row of `listed` was applied: in the block where the list has it, and
+/// with the account of every merchant. One that was applied without an account is read again in every
+/// step, since the wallet can have that account now.
+const APPLIED: &str = "EXISTS (SELECT 1 FROM detection WHERE detection.txid = listed.txid \
+    AND detection.height = listed.height AND detection.every_account = 1)";
+
+fn is_applied(conn: &Connection, txid: &[u8; TXID_BYTES]) -> Result<bool, DbError> {
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM listed WHERE txid = ?1 AND {APPLIED})");
+    Ok(conn.query_row(&sql, [txid], |row| row.get(0))?)
 }
 
 /// Puts the wallet's list in the place of the one before, and removes the mark of each transaction
@@ -727,13 +729,10 @@ fn store_list(tx: &Transaction<'_>, listed: &[Detected]) -> Result<(), DbError> 
     Ok(())
 }
 
-/// The height of the lowest transaction on the stored list that was not applied in its block. When the
-/// wallet has every account, one that was applied without one of them does not count as applied.
-fn lowest_not_applied(tx: &Transaction<'_>, every_account: bool) -> Result<Option<u32>, DbError> {
-    let sql = "SELECT min(height) FROM listed WHERE NOT EXISTS (SELECT 1 FROM detection \
-        WHERE detection.txid = listed.txid AND detection.height = listed.height \
-        AND detection.every_account >= ?1)";
-    Ok(tx.query_row(sql, [every_account], |row| row.get(0))?)
+/// The height of the lowest transaction on the stored list that was not applied.
+fn lowest_not_applied(tx: &Transaction<'_>) -> Result<Option<u32>, DbError> {
+    let sql = format!("SELECT min(height) FROM listed WHERE NOT {APPLIED}");
+    Ok(tx.query_row(&sql, [], |row| row.get(0))?)
 }
 
 /// `scanned`, or `below` when it is lower. `None` for `below` is no bound.
