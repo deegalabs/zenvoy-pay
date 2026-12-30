@@ -44,7 +44,7 @@ async fn a_payment_the_wallet_found_is_read_and_confirmed() {
     world.source.place(&paid, Place::Mined(HEIGHT + 1));
 
     for applied in [1, 0] {
-        let seen = look(&world.db, &TESTNET, &wallet).unwrap();
+        let seen = look(&world.db, &wallet).unwrap();
         let round = Round {
             now_ms: NOW_MS,
             at_tip: true,
@@ -833,6 +833,32 @@ async fn an_invoice_is_paid_only_by_payments_that_were_read_in_the_step() {
     }
 }
 
+/// The call compared the place with the list from the step before, which still had the payment.
+#[tokio::test]
+async fn a_payment_read_by_a_call_before_the_list_is_stored_is_not_read_in_the_step() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+    world.mine(&first, HEIGHT + 2);
+    world.step_at(HEIGHT + 9).await;
+    assert_eq!(world.state(&invoice), State::Underpaid);
+
+    // The first one left the chain. What a call writes comes right before the new list is there.
+    world.said.listed.clear();
+    let answer = Err(SourceError::Unavailable);
+    world.source.answer(first.txid, answer);
+    world.mine(&second, HEIGHT + 8);
+    world.change(
+        "CREATE TRIGGER a_call AFTER INSERT ON listed BEGIN \
+            UPDATE scan SET last_reading = last_reading + 1; \
+            UPDATE payment SET reading = (SELECT last_reading FROM scan); \
+        END",
+    );
+    let done = world.step_at(HEIGHT + 20).await;
+    assert_eq!((done.applied, done.left.len()), (1, 1));
+    assert_eq!(world.state(&invoice), State::Underpaid);
+}
+
 #[tokio::test]
 async fn a_step_that_stops_before_it_read_every_payment_pays_nothing() {
     let mut world = world();
@@ -852,7 +878,7 @@ async fn a_step_that_stops_before_it_read_every_payment_pays_nothing() {
 
 #[tokio::test]
 async fn a_payment_found_after_the_last_reading_brings_the_others_with_it() {
-    // The wallet is not asked for its transactions from so far below as the first height.
+    // However old the block of the first one is.
     for at in [HEIGHT + 1, HEIGHT + 100] {
         let mut world = world();
         let invoice = world.issue(0, HEIGHT);
@@ -874,7 +900,7 @@ async fn a_payment_found_after_the_last_reading_brings_the_others_with_it() {
 }
 
 #[tokio::test]
-async fn a_payment_below_the_list_is_in_the_block_where_it_was_applied() {
+async fn an_old_payment_is_in_the_block_where_the_wallet_found_it() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);
     let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
@@ -891,7 +917,7 @@ async fn a_payment_below_the_list_is_in_the_block_where_it_was_applied() {
 }
 
 #[tokio::test]
-async fn a_payment_below_the_list_counts_also_when_another_account_was_missing() {
+async fn an_old_payment_counts_also_when_another_account_was_missing() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);
     let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
@@ -931,7 +957,7 @@ async fn a_payment_that_left_its_block_is_not_in_it_again_without_the_wallet() {
 }
 
 #[tokio::test]
-async fn a_payment_below_the_list_that_the_source_does_not_have_is_reported() {
+async fn an_old_payment_that_the_source_does_not_have_is_reported() {
     for answer in [Some(Place::Mempool), Some(Place::NotOnChain), None] {
         let mut world = world();
         let invoice = world.issue(0, HEIGHT);
@@ -951,6 +977,109 @@ async fn a_payment_below_the_list_that_the_source_does_not_have_is_reported() {
     }
 }
 
+/// However old the block is, and also while the account of another merchant is missing.
+#[tokio::test]
+async fn a_payment_the_wallet_does_not_list_any_more_is_in_no_block_it_scanned() {
+    for (mined, another_is_missing) in [(1, false), (1, true), (56, false), (57, false)] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+        world.mine(&first, HEIGHT + mined);
+        let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+        for _ in 0..2 {
+            world.step_at(last).await;
+        }
+        assert_eq!(world.state(&invoice), State::UnderReview);
+
+        // Another wallet file, on a chain without the payment, and a source that repeats its old block.
+        world.said.listed.clear();
+        if another_is_missing {
+            world.said.accounts.remove(&1);
+        }
+        world.mine(&second, invoice.heights.deadline);
+        for _ in 0..2 {
+            world.step().await.unwrap();
+            let state = world.state(&invoice);
+            assert_eq!(state, State::UnderReview, "{mined} {another_is_missing}");
+        }
+        assert_eq!(world.reported(), ["other_place transaction -1 - 1"]);
+    }
+}
+
+/// The wallet lists nothing for an account it does not have, and all of it when the account is back.
+#[tokio::test]
+async fn a_payment_counts_again_when_its_account_is_back() {
+    for mined in [1, 56, 57] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+        world.mine(&first, HEIGHT + mined);
+        let (deadline, last) = (invoice.heights.deadline, invoice.heights.lifetime + 3);
+        world.step_at(deadline + 1).await;
+        let account = world.said.accounts.remove(&0).unwrap();
+        let listed = std::mem::take(&mut world.said.listed);
+        for tip in [deadline + 2, last, last + 1] {
+            world.step_at(tip).await;
+        }
+
+        world.said.accounts.insert(0, account);
+        world.said.listed = listed;
+        world.mine(&second, invoice.heights.deadline);
+        world.step().await.unwrap();
+        assert_eq!(world.state(&invoice), State::Confirmed, "{mined}");
+    }
+}
+
+/// Its invoice is not read again by itself any more, so the list has to bring it.
+#[tokio::test]
+async fn an_old_payment_that_left_its_block_and_is_in_it_again_is_applied_again() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+
+    // It leaves the list when its block is far below that of the last transaction that was applied.
+    let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+    let other = transaction(Pool::Paid, &[transfer("no invoice", 0, 0, 1)]);
+    world.mine(&other, last);
+    assert_eq!(world.step_at(last).await.applied, 1);
+    world.said.listed.retain(|item| item.txid != paid.txid);
+    world.source.answer(paid.txid, Ok(None));
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::UnderReview);
+
+    world.mine(&paid, HEIGHT + 1);
+    assert_eq!(world.step().await.unwrap().applied, 1);
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+/// So the blocks are decided again when the step after a stop does not come before other ones.
+#[tokio::test]
+async fn a_step_that_stops_has_not_decided_a_block_the_wallet_lists_anew() {
+    let stored = |decided: u32| {
+        let at = HEIGHT + 9;
+        format!("{at} {} {at}", HEIGHT + decided)
+    };
+    for moved in [false, true] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (known, new) = (pay(&invoice, 1), pay(&invoice, 1));
+        world.mine(&known, HEIGHT + 2);
+        world.step_at(HEIGHT + 9).await;
+        assert_eq!(world.stored(), stored(9));
+        // Another wallet file, with one more of them or with the known one in another block. One that
+        // was applied in its block holds nothing back.
+        let listed = if moved { &known } else { &new };
+        world.mine(listed, HEIGHT + 4);
+        world.cut_step(listed.txid).await;
+        assert_eq!(world.stored(), stored(3), "{moved}");
+        world.step().await.unwrap();
+        assert_eq!(world.stored(), stored(9));
+    }
+}
+
 #[tokio::test]
 async fn a_step_that_stops_at_a_new_transaction_has_written_the_heights() {
     let mut world = world();
@@ -965,7 +1094,8 @@ async fn a_step_that_stops_at_a_new_transaction_has_written_the_heights() {
     world.scan(HEIGHT + 4);
     world.cut_step(new.txid).await;
     let at = HEIGHT + 4;
-    assert_eq!(world.stored(), format!("{at} {at} {at}"));
+    // The new transaction was not applied, so its block is not decided.
+    assert_eq!(world.stored(), format!("{at} {} {at}", at - 1));
     assert_eq!(world.state(&invoice), State::Seen);
 }
 
@@ -1201,7 +1331,7 @@ async fn a_transaction_is_read_again_when_the_wallet_gets_a_missing_account() {
 fn a_step_can_run_in_a_task() {
     fn moves<T: Send>(_: &T) {}
     let mut world: World = world();
-    let seen = look(&world.db, &TESTNET, &world.said).unwrap();
+    let seen = look(&world.db, &world.said).unwrap();
     let round = Round {
         now_ms: NOW_MS,
         at_tip: true,

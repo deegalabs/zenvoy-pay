@@ -27,6 +27,10 @@ Known limits of the watcher in `facilitator`:
 - When a step stops before it read the payments again, a payment that moved to a higher block, or left the chain,
   still counts from where it was, and its invoice can stay `CONFIRMED`, until a step runs to its end. The same
   condition for a payout covers it.
+- Every step reads the wallet's whole list and stores it, so a step takes longer the more transactions the wallet ever
+  found.
+- After the wallet file was replaced, calls are answered by the heights and the list of the old one until a step has
+  written those of the new one. The command that starts the service has to wait for such a step before the API answers.
 - One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
   Before a loop runs the steps, the operator needs a way to set such a transaction aside.
 

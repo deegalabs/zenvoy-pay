@@ -7,8 +7,11 @@
 //! transactions belongs beside [`Step::detection`], with a [`Reading`] for [`Step::store`].
 //!
 //! Two heights are kept. `scanned_height` is what the wallet says. `decided_height` stays below the
-//! lowest transaction of the wallet's list that was not applied, and it alone closes invoices. The
-//! list is asked for from below it, so such a transaction stays on the list until it is applied.
+//! lowest transaction of the wallet's list that was not applied, and it alone closes invoices.
+//!
+//! The wallet is asked for its whole list in every step. So what is kept of the transactions that were
+//! applied is always true of the wallet that is there now, also when its file is another one than in the
+//! step before: what is not on the list is let go, and what is new on it is applied, however old it is.
 //!
 //! A step writes the heights before it reads a payment, so that every payment is as deep as the wallet
 //! is now, and `decided_height` rises after that. An invoice whose payments, in the blocks they are
@@ -29,7 +32,7 @@ use rusqlite::{
 use tokio::time::{timeout_at, Instant};
 use zcash_watch::{
     AccountKeys, ChainSource, Detected, SourceError, ViewingKey, Wallet, WalletError, WalletScan,
-    MAX_REWIND, TXID_BYTES,
+    TXID_BYTES,
 };
 
 use crate::db::{Db, DbError};
@@ -83,8 +86,7 @@ impl AccountKeys for Accounts {
 #[derive(Debug, Clone)]
 pub struct Seen {
     scanned: Option<u32>,
-    /// The wallet was asked for the transactions above this height.
-    cursor: u32,
+    /// Every transaction that the wallet found and has in a block.
     listed: Vec<Detected>,
     accounts: Accounts,
     /// Whether the wallet has the account of every merchant row.
@@ -169,13 +171,8 @@ impl From<rusqlite::Error> for StepError {
 /// Reads what a step needs of the wallet.
 pub fn look<W: WalletScan + AccountKeys + Birthdays>(
     db: &Db,
-    params: &ChainParams,
     wallet: &W,
 ) -> Result<Seen, StepError> {
-    let scanned = wallet.fully_scanned()?;
-    let (_, decided) = heights(db.conn())?;
-    let watched = watched(db, params, decided, None)?;
-    let issued = watched.iter().map(|invoice| invoice.issued_height).min();
     let mut accounts = Accounts::default();
     let mut every_account = true;
     for account in merchant_accounts(db)? {
@@ -186,25 +183,12 @@ pub fn look<W: WalletScan + AccountKeys + Birthdays>(
             every_account = false;
         }
     }
-    let cursor = cursor(issued, decided, scanned);
     Ok(Seen {
-        scanned,
-        cursor,
-        listed: wallet.detected_since(cursor)?,
+        scanned: wallet.fully_scanned()?,
+        listed: wallet.detected_since(0)?,
         accounts,
         every_account,
     })
-}
-
-/// The height above which the wallet is asked for its transactions: below every one that a
-/// reorganisation can still move, below every one that can pay an invoice that is still watched, and
-/// below every one that was not applied yet: `decided`, as it is stored, is below those.
-fn cursor(lowest_issue: Option<u32>, decided: Option<u32>, scanned: Option<u32>) -> u32 {
-    // Without one of the last two there is no height to start from.
-    let (decided, scanned) = (decided.unwrap_or(0), scanned.unwrap_or(0));
-    let lowest = [lowest_issue, Some(decided), Some(scanned)];
-    let lowest = lowest.into_iter().flatten().min().unwrap_or(0);
-    lowest.saturating_sub(MAX_REWIND)
 }
 
 /// Writes how far the chain was read, applies what the wallet found, and reads the payments of every
@@ -230,7 +214,17 @@ pub async fn step<S: ChainSource + Sync>(
             return Err(StepError::TipAbove { tip, scanned });
         }
     }
-    let since = invoice::begin_reading(db)?;
+    let (scanned, before) = heights(db.conn())?;
+    let now_ms = round.now_ms;
+    // Both heights are empty, or lower, after the wallet was taken back or made again.
+    let (decided, since) = db.write(|tx| {
+        store_list(tx, &seen.listed)?;
+        let below = lowest_not_applied(tx)?.map(|height| height.saturating_sub(1));
+        let decided = lower(before.min(seen.scanned), below);
+        store_heights(tx, params, seen.scanned, decided, tip, now_ms)?;
+        // A call before this one compared its places with the list from before. Its reading is an old one.
+        Ok::<_, StepError>((decided, invoice::next_reading(tx)?))
+    })?;
     let mut step = Step {
         since,
         db,
@@ -241,16 +235,14 @@ pub async fn step<S: ChainSource + Sync>(
         fresh: HashSet::new(),
         outcome: Outcome {
             scanned: seen.scanned,
+            decided,
             tip,
             ..Outcome::default()
         },
     };
-    let (scanned, decided) = heights(step.db.conn())?;
-    // Both are empty, or lower, after the wallet was taken back or made again.
-    step.write_scan(decided.min(seen.scanned))?;
     step.detections(scanned).await?;
-    step.write_scan(step.decided())?;
-    step.refresh_all(decided).await?;
+    step.decide()?;
+    step.refresh_all(before).await?;
     Ok(step.outcome)
 }
 
@@ -450,29 +442,16 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         Ok(())
     }
 
-    /// The block up to which every transaction of the list was applied.
-    fn decided(&self) -> Option<u32> {
+    /// Writes the block up to which every transaction of the list was applied.
+    fn decide(&mut self) -> Result<(), StepError> {
         let left = self.outcome.left.iter().filter_map(|left| left.listed);
         // Every block below the lowest transaction that is left was applied.
         let below = left.min().map(|height| height.saturating_sub(1));
-        let scanned = self.outcome.scanned;
-        scanned.map(|scanned| below.map_or(scanned, |below| below.min(scanned)))
-    }
-
-    fn write_scan(&mut self, decided: Option<u32>) -> Result<(), StepError> {
         let (scanned, tip) = (self.outcome.scanned, self.outcome.tip);
+        let decided = lower(scanned, below);
         let (params, now_ms) = (self.params, self.round.now_ms);
-        let seen = self.seen;
-        self.db.write(|tx| {
-            tx.execute(
-                "UPDATE scan SET scanned_height = ?1, decided_height = ?2, tip = ?3, \
-                tip_read_at_ms = ?4",
-                params![scanned, decided, tip, now_ms],
-            )?;
-            store_list(tx, seen)?;
-            invoice::step_back_all(tx, params)?;
-            Ok::<_, StepError>(())
-        })?;
+        self.db
+            .write(|tx| store_heights(tx, params, scanned, decided, tip, now_ms))?;
         self.outcome.decided = decided;
         Ok(())
     }
@@ -578,9 +557,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
 }
 
 /// Whether the wallet can be right when the transaction is in this place. One that it lists is in the
-/// block it was found in and nowhere else. One that it does not list is in no block it scanned, or in
-/// one below the list, where no reorganisation moves it: then it has a mark ([`store_list`]) and
-/// is in that block and nowhere else.
+/// block it was found in and nowhere else. One that it does not list is in no block it scanned.
 ///
 /// The list and the scanned height are those of the last step, stored together. So this says the same
 /// to a step and to a call, whatever the watcher could read of the transaction.
@@ -592,11 +569,7 @@ pub(crate) fn agrees(
     let (scanned, _) = heights(conn)?;
     let sql = "SELECT height FROM listed WHERE txid = ?1";
     let listed: Option<u32> = conn.query_row(sql, [txid], |row| row.get(0)).optional()?;
-    let known = match listed {
-        Some(height) => Some(height),
-        None => handled(conn, txid)?.map(|(height, _)| height),
-    };
-    Ok(match (known, place) {
+    Ok(match (listed, place) {
         (Some(height), place) => place == Place::Mined(height),
         (None, Place::Mined(height)) => scanned.is_none_or(|scanned| height > scanned),
         (None, _) => true,
@@ -741,16 +714,44 @@ fn handled(conn: &Connection, txid: &[u8; TXID_BYTES]) -> Result<Option<(u32, bo
 }
 
 /// Puts the wallet's list in the place of the one before, and removes the mark of each transaction
-/// that would be on it if it were still in a block. A mark that stays then says in which block below
-/// the list its transaction is.
-fn store_list(tx: &Transaction<'_>, seen: &Seen) -> Result<(), DbError> {
+/// that is not on it.
+fn store_list(tx: &Transaction<'_>, listed: &[Detected]) -> Result<(), DbError> {
     tx.execute("DELETE FROM listed", [])?;
     let mut insert = tx.prepare("INSERT OR REPLACE INTO listed (txid, height) VALUES (?1, ?2)")?;
-    for item in &seen.listed {
+    for item in listed {
         insert.execute(params![item.txid, item.height])?;
     }
-    let sql = "DELETE FROM detection WHERE height > ?1 AND txid NOT IN (SELECT txid FROM listed)";
-    tx.execute(sql, [seen.cursor])?;
+    let sql = "DELETE FROM detection WHERE txid NOT IN (SELECT txid FROM listed)";
+    tx.execute(sql, [])?;
+    Ok(())
+}
+
+/// The height of the lowest transaction on the stored list that was not applied in its block.
+fn lowest_not_applied(tx: &Transaction<'_>) -> Result<Option<u32>, DbError> {
+    let sql = "SELECT min(height) FROM listed WHERE NOT EXISTS (SELECT 1 FROM detection \
+        WHERE detection.txid = listed.txid AND detection.height = listed.height)";
+    Ok(tx.query_row(sql, [], |row| row.get(0))?)
+}
+
+/// `scanned`, or `below` when it is lower. `None` for `below` is no bound.
+fn lower(scanned: Option<u32>, below: Option<u32>) -> Option<u32> {
+    scanned.map(|scanned| below.map_or(scanned, |below| below.min(scanned)))
+}
+
+/// Writes how far the chain was read, and takes back what is not deep at these heights.
+fn store_heights(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    scanned: Option<u32>,
+    decided: Option<u32>,
+    tip: u32,
+    now_ms: i64,
+) -> Result<(), StepError> {
+    tx.execute(
+        "UPDATE scan SET scanned_height = ?1, decided_height = ?2, tip = ?3, tip_read_at_ms = ?4",
+        params![scanned, decided, tip, now_ms],
+    )?;
+    invoice::step_back_all(tx, params)?;
     Ok(())
 }
 
@@ -863,22 +864,5 @@ mod tests {
         let stored = statement.query_map([], |row| row.get(0)).unwrap();
         let stored: Vec<Option<u64>> = stored.map(Result::unwrap).collect();
         assert_eq!(stored, [Some(most), None, None]);
-    }
-
-    #[test]
-    fn the_wallet_is_asked_from_below_what_can_still_change() {
-        for (issue, decided, scanned, expected) in [
-            (None, None, None, 0),
-            (Some(1_000), Some(1_000), None, 0),
-            (None, None, Some(1_000), 0),
-            (None, Some(1_000), Some(1_000), 901),
-            (None, Some(300), Some(1_000), 201),
-            (Some(500), Some(900), Some(1_000), 401),
-            (Some(900), Some(500), Some(1_000), 401),
-            (Some(900), Some(1_000), Some(500), 401),
-            (Some(50), None, Some(1_000), 0),
-        ] {
-            assert_eq!(cursor(issue, decided, scanned), expected);
-        }
     }
 }
