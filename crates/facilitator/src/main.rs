@@ -70,15 +70,16 @@ enum Command {
     /// While the clock is more than 60 seconds behind the latest time at which a call was accepted, calls
     /// that carry the right time are refused. This sets that time back to 0. The calls that were accepted
     /// before would then be good again, so first give every merchant a new key, one that nobody ever used.
-    /// When a call was accepted under one of the keys, the time stays and those keys are named, first the
-    /// ones that the service would not start with. It knows only the calls that the database holds a key
-    /// of: a key that was used elsewhere, or for no accepted call, is taken for a new one. The service does
-    /// not start again with a key that a call was accepted under before this.
+    /// When a call was accepted under one of the keys, the time stays. The error tells the first thing that
+    /// is wrong, so another one may follow once it is put right. It knows only the calls that the database
+    /// holds a key of: a key that was used elsewhere, or for no accepted call, is taken for a new one. The
+    /// service does not start again with a key that a call was accepted under before this.
     ///
     /// Prints the time from before, how many keys were checked and, for each merchant with invoices
     /// that were issued later than now, its row, their number and the time of the last one. Those
     /// invoices are not changed, and each counts for the daily limit of its merchant until a day after
-    /// its time. Run again, it changes nothing and prints the list again, by the clock of that run.
+    /// its time. Run again before the service starts, it changes nothing and prints the list again, by the
+    /// clock of that run.
     ClockReset {
         /// The data directory of the service, mode 0700. The service must be stopped.
         #[arg(long, value_name = "PATH")]

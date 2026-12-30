@@ -30,9 +30,10 @@ Known limits of the watcher in `facilitator`:
 - One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
   Before a loop runs the steps, the operator needs a way to set such a transaction aside.
 
-When the clock of the `facilitator` ran ahead and was put right, its API refuses calls that carry the right time, and
-its log holds an error with `accepted_ms`, the time the clock had reached, and `clock_ms`, the time now. The operator
-does one of these, with a clock that is right:
+When the clock of the `facilitator` ran ahead and was put right, its API refuses calls that carry the right time for
+as long as the clock is more than 60 seconds behind the time it had reached, and its log holds an error with
+`accepted_ms`, the time the clock had reached, and `clock_ms`, the time now. The operator does one of these, with a
+clock that is right:
 
 - Wait. Calls with the right time are accepted again once the clock is at most 60 seconds behind `accepted_ms`.
 - When that is too far away, stop the service. Give every merchant a new key with `facilitator merchant new-key`, and
@@ -47,10 +48,10 @@ does one of these, with a clock that is right:
   merchant who asked.
 
 The command leaves the time as it is and says why when the database holds a call that was accepted under one of the
-keys, whichever merchant had it then. It names the files of the keys that the service would not start with, all at once
-when every file holds a valid key and no two hold the same. When there are none, it names the files of all other keys
-that were used. It cannot see that a key is old when no call was accepted under it. It also leaves the time when the
-clock is not behind, or when no call was ever accepted.
+keys, whichever merchant had it then. It names the files of the keys that the service would not start with, all at
+once when every file holds a valid key and no two hold the same. When there are none and nothing else stops it, it
+names the files of all other keys that were used. It cannot see that a key is old when no call was accepted under it.
+It also leaves the time when the clock is not behind, or when no call was ever accepted.
 
 Versions before 9 of the database did not hold the keys of accepted calls. The command does not upgrade such a
 database, and refuses it. When a call was accepted before the upgrade, it refuses the database after it too, for good:
@@ -72,8 +73,8 @@ and prints the list, with 0 as the time before. An invoice whose time has come s
 
 Either way, an invoice issued while the clock ran ahead keeps the time it was issued at. It counts for the daily limit
 of its merchant until a day after that time, so a merchant that issued many of them is refused new invoices until
-then. Those are the merchants in the list. The one way out is a higher `daily_count_cap` for that merchant, and no
-command sets it yet.
+then. The list names every merchant with such invoices, also one that is still below its limit. The one way out is a
+higher `daily_count_cap` for that merchant, and no command sets it yet.
 
 `bsc-settle` is EVM-generic: its encoding, signing and calls hold nothing that only BSC has. Another EVM test
 network that takes legacy transactions and supports the `cancun` EVM version needs a new decision record and:

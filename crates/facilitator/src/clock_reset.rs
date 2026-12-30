@@ -1,8 +1,9 @@
 //! What is done once after the clock of the server was ahead and was set right (`spec/v1.md` section 4).
 //!
-//! No call is accepted while the clock is behind the latest time at which one was. Setting that time
-//! back would make old calls new, since their ids were let go. So whoever runs this has changed the key
-//! of every merchant, and it is checked that none of the keys was ever used.
+//! A call that carries the right time is refused while the clock is more than 60 seconds behind the latest
+//! time at which one was accepted. Setting that time back would make old calls new, since their ids were
+//! let go. So whoever runs this has changed the key of every merchant, and it is checked that none of the
+//! keys was ever used.
 
 use std::path::Path;
 use std::sync::Arc;
