@@ -12,6 +12,7 @@ pub mod clock_reset;
 pub mod db;
 pub mod invoice;
 pub mod merchant;
+pub mod payout;
 pub mod registration;
 pub mod restore;
 pub mod sync;

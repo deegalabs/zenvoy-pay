@@ -1205,7 +1205,10 @@ fn a_call_after_the_upgrade_does_not_stand_for_the_ones_before_it() {
     shop.accepts(&ask(1, NOW));
     shop.running = None;
     // What the versions after 8 added is taken away, so the start brings the file to them again.
-    let to_version_8 = "ALTER TABLE listed DROP COLUMN tried; \
+    let to_version_8 = "DROP TABLE payout_wait; \
+        DROP TABLE payout_attempt; \
+        DROP TABLE payout; \
+        ALTER TABLE listed DROP COLUMN tried; \
         DROP TABLE used_key; \
         DROP TRIGGER accepted_time_goes_forward; \
         DROP TRIGGER accepted_is_kept; \

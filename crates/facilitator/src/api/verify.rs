@@ -18,7 +18,7 @@ use zcash_watch::{SourceError, TXID_BYTES};
 use super::*;
 use crate::invoice::{Applied, ApplyError, ReadError};
 use crate::verify::{check_digest, load_invoice, serve_once, Loaded, Reading, ReadingNumber};
-use crate::watch::{agrees, covers, store_reports};
+use crate::watch::{agrees, apply_known, covers, store_reports};
 
 /// The one answer for a caller that has no valid nonce for its request, whatever it lacks.
 const NO_VALID_NONCE: VerifyAnswer = VerifyAnswer::Refused {
@@ -259,26 +259,19 @@ impl Look {
             Some(reading) if agreed(reading)? => Some(reading),
             _ => None,
         };
-        let every = stored.len() == self.stored.len();
-        let all = |readings: &[Reading]| {
-            invoice::apply_open(tx, params, nonce, read.covered, self.since, readings)
-        };
-        let back =
-            |readings: &[Reading]| invoice::step_back(tx, params, nonce, self.since, readings);
-        let known = match named {
-            // Without all of the others nothing moves up, and what the proof names waits as well.
-            _ if !every => back(&stored),
-            None => all(&stored),
-            Some(named) => match all(&[&stored[..], std::slice::from_ref(named)].concat()) {
+        let (covered, since, asked) = (read.covered, self.since, self.stored.len());
+        // Without all of the others nothing moves up, and what the proof names waits as well.
+        if let Some(named) = named.filter(|_| stored.len() == asked) {
+            let all = [&stored[..], std::slice::from_ref(named)].concat();
+            match invoice::apply_open(tx, params, nonce, covered, since, &all) {
                 // As if it had not been named.
-                Err(ApplyError::Check(_)) => all(&stored),
-                applied => applied,
-            },
-        };
-        match known {
-            Err(ApplyError::Check(_)) => Ok(back(&[])?),
-            applied => Ok(applied?),
+                Err(ApplyError::Check(_)) => {}
+                applied => return Ok(applied?),
+            }
         }
+        Ok(apply_known(
+            tx, params, nonce, covered, since, asked, &stored,
+        )?)
     }
 
     fn not_yet<S, C, W>(&self, config: &Config<S, C, W>) -> Result<Vec<u8>, Stop> {

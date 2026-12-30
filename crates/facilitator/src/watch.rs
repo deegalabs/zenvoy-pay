@@ -613,6 +613,30 @@ pub(crate) fn agrees(
     })
 }
 
+/// Applies what was read again of the stored payments of an invoice, `asked` of them in all. `agreed` holds
+/// the readings that the wallet [`agrees`] with: any other is no answer. Without an answer for each of
+/// them, or with one that cannot be true, the one move is from CONFIRMED back to SEEN. It closes no invoice:
+/// only a step does.
+pub(crate) fn apply_known(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    nonce: &str,
+    covered: bool,
+    since: ReadingNumber,
+    asked: usize,
+    agreed: &[Reading],
+) -> Result<Applied, ApplyError> {
+    let applied = if agreed.len() == asked {
+        invoice::apply_open(tx, params, nonce, covered, since, agreed)
+    } else {
+        invoice::step_back(tx, params, nonce, since, agreed)
+    };
+    match applied {
+        Err(ApplyError::Check(_)) => invoice::step_back(tx, params, nonce, since, &[]),
+        applied => applied,
+    }
+}
+
 impl Accounts {
     /// Whether the wallet scans `account` from the height of issue `issued` on.
     fn cover(&self, account: u32, issued: u32) -> bool {

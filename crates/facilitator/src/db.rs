@@ -45,6 +45,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0008.sql"),
     include_str!("../migrations/0009.sql"),
     include_str!("../migrations/0010.sql"),
+    include_str!("../migrations/0011.sql"),
 ];
 
 /// How long a statement waits for another connection of this process before it fails.
@@ -534,13 +535,16 @@ mod tests {
     }
 
     /// The tables of the version of this program.
-    const TABLES: [&str; 12] = [
+    const TABLES: [&str; 15] = [
         "accepted",
         "detection",
         "invoice",
         "listed",
         "merchant",
         "payment",
+        "payout",
+        "payout_attempt",
+        "payout_wait",
         "reported",
         "review",
         "review_tx",
@@ -1651,6 +1655,53 @@ mod tests {
             .conn()
             .execute("INSERT INTO scan (id) VALUES (2)", [])
             .is_err());
+    }
+
+    #[test]
+    fn a_signed_transaction_and_its_payout_stay_as_they_were_stored() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        for id in [1, 2] {
+            db.conn().execute(INVOICE, [id]).unwrap();
+        }
+        let run = |sql: &str| db.conn().execute(sql, []);
+        let attempt = "INSERT INTO payout_attempt (invoice_id, txid, record, signed_at_ms) VALUES";
+        assert!(run(&format!("{attempt} (1, zeroblob(32), x'01', 5)")).is_err());
+        let payout = "INSERT INTO payout (invoice_id, queued_at_ms, agreed_at_ms) VALUES (1, 5, 5)";
+        run(payout).unwrap();
+        run(&format!("{attempt} (1, zeroblob(32), x'01', 5)")).unwrap();
+        for (sql, why) in [
+            (payout, "UNIQUE"),
+            ("DELETE FROM payout", "never deleted"),
+            ("DELETE FROM payout_attempt", "never deleted"),
+            (
+                "UPDATE payout_attempt SET txid = randomblob(32)",
+                "never changes",
+            ),
+            ("UPDATE payout_attempt SET record = x'02'", "never changes"),
+            ("UPDATE payout_attempt SET invoice_id = 2", "never changes"),
+            (
+                "UPDATE payout_attempt SET signed_at_ms = 6",
+                "never changes",
+            ),
+            ("UPDATE payout_attempt SET outcome = 'lost'", "CHECK"),
+            // The node never had it, so nothing became of it there.
+            ("UPDATE payout_attempt SET outcome = 'reverted'", "CHECK"),
+        ] {
+            let error = run(sql).unwrap_err().to_string();
+            assert!(error.contains(why), "{sql}: {error}");
+        }
+        run("UPDATE payout_attempt SET handed_in_at_ms = 7").unwrap();
+        for changed in ["8", "NULL"] {
+            let sql = format!("UPDATE payout_attempt SET handed_in_at_ms = {changed}");
+            let error = run(&sql).unwrap_err().to_string();
+            assert!(error.contains("never changes"), "{error}");
+        }
+        // The end of it can change: the block that held it can be left.
+        for outcome in ["'reverted'", "NULL", "'cannot_land'", "'paid'"] {
+            run(&format!("UPDATE payout_attempt SET outcome = {outcome}")).unwrap();
+        }
     }
 
     fn foreign(sql: &str) -> (tempfile::TempDir, Db) {

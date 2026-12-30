@@ -24,6 +24,7 @@ use pay_core::datadir::DataDir;
 use pay_core::invoice::State;
 use pay_core::memo;
 use pay_core::params::TESTNET;
+use pay_core::settlement::Settlement;
 use rand::rngs::SysRng;
 use rusqlite::Connection;
 use support::{blocks, data_dir, key, transaction, Feed, Pool, TestTransaction, Transfer, HEIGHT};
@@ -295,13 +296,17 @@ impl World {
         let id = ChainId::new(TESTNET.settlement.chain_id).unwrap();
         let contract = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
         let chain = FakeSettlement::new(id, contract.parse().unwrap(), 100);
-        let at = IssuedAt { height, now_ms };
+        self.issue_on(&chain, index, IssuedAt { height, now_ms })
+    }
+
+    /// An invoice that is paid out by this adapter.
+    pub fn issue_on<S: Settlement>(&mut self, chain: &S, index: usize, at: IssuedAt) -> Invoice {
         let new = NewInvoice {
             merchant: self.merchants[index],
             request_digest: [7; 32],
             amount_zat: AMOUNT,
         };
-        invoice::issue(&mut self.db, &TESTNET, &chain, &mut SysRng, at, &new).unwrap()
+        invoice::issue(&mut self.db, &TESTNET, chain, &mut SysRng, at, &new).unwrap()
     }
 
     /// The wallet lists the transaction in the block `height`, and the source says the same.

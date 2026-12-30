@@ -1613,7 +1613,9 @@ async fn many_small_payments_do_not_keep_out_one_that_reaches_the_amount() {
     assert_eq!(world.state(&invoice), State::Confirmed);
     assert_eq!(world.payments().len(), MAX_TRANSACTIONS + 1);
     let over = format!("over_bound transaction -1 {} 1", most + 1);
-    assert_eq!(world.reported()[1..], [over]);
+    // The small ones count too, so all of them together are above the amount.
+    let surplus = format!("surplus transaction -1 {} 1", most * (most + 1) / 2);
+    assert_eq!(world.reported()[1..], [over, surplus]);
 }
 
 #[tokio::test]

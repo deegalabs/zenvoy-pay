@@ -34,7 +34,7 @@ bsc-settle = { workspace = true, features = ["fake"] }
 orchard.workspace = true
 prost.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 zcash_client_backend.workspace = true
 zcash_keys.workspace = true
 zcash_primitives.workspace = true
