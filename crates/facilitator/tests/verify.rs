@@ -795,6 +795,68 @@ fn a_call_closes_no_invoice_by_a_scan_that_ended_after_it_began() {
     assert_eq!(shop.world.state(&invoice), State::Confirmed);
 }
 
+/// Such a payment counts only when it is mined, and up to L the wallet's list has none of it.
+#[test]
+fn a_payment_first_named_after_e_keeps_no_invoice_open_when_it_is_not_read() {
+    // At L the heights of the step are there, and its reading of the invoices is not.
+    for (named_at, elsewhere, covered) in [
+        (E, true, true),
+        (E, false, true),
+        (L, true, true),
+        (E, true, false),
+    ] {
+        let mut shop = shop();
+        let invoice = shop.issue(1);
+        shop.read_to(named_at);
+        let named = shop.paid(&invoice, AMOUNT, Place::Mempool);
+        assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+        assert_eq!(shop.world.payments().len(), 1);
+        assert_eq!(shop.world.state(&invoice), State::Created);
+
+        if elsewhere {
+            shop.world.source.place(&named, Place::Mined(HEIGHT + 5));
+        } else {
+            let silent = Err(SourceError::Unavailable);
+            shop.world.source.answer(named.txid, silent);
+        }
+        if !covered {
+            shop.world.said.accounts.get_mut(&0).unwrap().1 = HEIGHT + 1;
+        }
+        if named_at < L {
+            wait(shop.world.step_at(L - 1));
+            assert_eq!(shop.world.state(&invoice), State::Created);
+        }
+        let done = wait(shop.world.step_at(L));
+        assert_eq!(done.left.len(), 1);
+        let wanted = if covered {
+            State::Expired
+        } else {
+            State::Created
+        };
+        let case = format!("{named_at} {elsewhere} {covered}");
+        assert_eq!(shop.world.state(&invoice), wanted, "{case}");
+    }
+}
+
+#[test]
+fn a_payment_in_time_that_is_listed_and_not_read_keeps_its_invoice_open() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    shop.read_to(E);
+    let named = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+
+    // The chain went back, and the payment is in the block E of the new one.
+    shop.world.mine(&named, E);
+    let silent = Err(SourceError::Unavailable);
+    shop.world.source.answer(named.txid, silent);
+    wait(shop.world.step_at(L));
+    assert_eq!(shop.world.state(&invoice), State::Created);
+    shop.world.source.place(&named, Place::Mined(E));
+    wait(shop.world.step()).unwrap();
+    assert_eq!(shop.world.state(&invoice), State::Confirmed);
+}
+
 #[test]
 fn a_proof_for_another_request_is_refused() {
     let mut shop = shop();

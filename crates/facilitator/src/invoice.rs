@@ -644,8 +644,23 @@ pub fn step_back(
     since: ReadingNumber,
     readings: &[Reading],
 ) -> Result<Applied, ApplyError> {
-    // Whether the invoice may be closed is no question here.
+    // Without an account that is covered nothing is closed.
     judge(tx, params, nonce, false, since, readings, Moves::Back)
+}
+
+/// [`step_back`] for a step, which knows whether the account is `covered`. It also closes an invoice in
+/// which no payment was found, as [`apply`] does. A payment that could not be read keeps none open:
+/// when it was not found before, only a block can make it count, and up to `decided_height` every
+/// payment on the wallet's list was applied.
+pub(crate) fn step_back_or_close(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    nonce: &str,
+    covered: bool,
+    since: ReadingNumber,
+    readings: &[Reading],
+) -> Result<Applied, ApplyError> {
+    judge(tx, params, nonce, covered, since, readings, Moves::Back)
 }
 
 /// Takes every CONFIRMED invoice back whose payments, as they are stored, are not deep at the heights
@@ -671,7 +686,7 @@ enum Moves {
     All,
     /// All but from CREATED to EXPIRED.
     Open,
-    /// From CONFIRMED to SEEN only.
+    /// From CONFIRMED to SEEN, and from CREATED to EXPIRED.
     Back,
 }
 
@@ -829,12 +844,11 @@ fn transition(
         payments.iter().filter(|p| p.paid.is_found(heights))
     };
     let confirmed = invoice.state == State::Confirmed;
+    let closes = invoice.state == State::Created && decision.view == View::Expired;
     let view = match moves {
         Moves::All => Some(decision.view),
-        Moves::Open => {
-            let closes = invoice.state == State::Created && decision.view == View::Expired;
-            (!closes).then_some(decision.view)
-        }
+        Moves::Open => (!closes).then_some(decision.view),
+        Moves::Back if closes => Some(View::Expired),
         Moves::Back => (confirmed && current != View::Confirmed).then_some(View::Seen),
     };
     // From CONFIRMED to SEEN is a step back.

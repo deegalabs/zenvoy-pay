@@ -471,7 +471,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
 
     /// Reads the payments of one invoice again and applies them together. When one of them cannot be
     /// read the others only take a CONFIRMED invoice back: the depth of a payment is not counted on
-    /// from an old answer.
+    /// from an old answer. An invoice in which no payment was found is closed all the same.
     async fn refresh(&mut self, invoice: &Watched) -> Result<(), StepError> {
         let covered = self
             .seen
@@ -503,7 +503,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
             let applied = if every {
                 invoice::apply(tx, params, nonce, covered, since, &readings)?
             } else {
-                invoice::step_back(tx, params, nonce, since, &readings)?
+                invoice::step_back_or_close(tx, params, nonce, covered, since, &readings)?
             };
             Ok::<_, Failure>(store_reports(tx, &applied, id, now_ms)?)
         });
@@ -513,7 +513,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
             Err(Failure::Left(why)) => {
                 // None of the readings is stored, so they do not count.
                 let back = |tx: &Transaction<'_>| {
-                    invoice::step_back(tx, params, nonce, since, &[])?;
+                    invoice::step_back_or_close(tx, params, nonce, covered, since, &[])?;
                     Ok::<_, Failure>(())
                 };
                 if let Err(Failure::Step(error)) = self.db.write(back) {
