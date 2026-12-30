@@ -9,6 +9,7 @@ use anyhow::Context;
 use bsc_settle::BscSettlement;
 use clap::{Args, Parser, Subcommand};
 use facilitator::accounts::{self, Accounts, Checks};
+use facilitator::clock_reset::{self, ClockReset};
 use facilitator::db::Restored;
 use facilitator::registration::{self, NewShop, Place, Registered};
 use facilitator::restore;
@@ -60,6 +61,32 @@ enum Command {
         /// The data directory of the service, mode 0700. The service must be stopped.
         #[arg(long, value_name = "PATH")]
         data_dir: PathBuf,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
+    },
+    /// Run it only after the clock was ahead and was set right: it lets the service accept calls again.
+    ///
+    /// While the clock is more than 60 seconds behind the latest time at which a call was accepted, calls
+    /// that carry the right time are refused. This sets that time back to 0. The calls that were accepted
+    /// before would then be good again, so first give every merchant a new key, one that nobody ever used.
+    /// When a call was accepted under one of the keys, the time stays. The error tells the first thing that
+    /// is wrong, so another one may follow once it is put right. It knows only the calls that the database
+    /// holds a key of: a key that was used elsewhere, or for no accepted call, is taken for a new one. The
+    /// service does not start again with a key that a call was accepted under before this.
+    ///
+    /// Prints the time from before, how many keys were checked and, for each merchant with invoices
+    /// that were issued later than now, its row, their number and the time of the last one. Those
+    /// invoices are not changed, and each counts for the daily limit of its merchant until a day after
+    /// its time. Run again before the service starts, with the new keys still in place, it changes nothing and
+    /// prints the list again, by the clock of that run.
+    ClockReset {
+        /// The data directory of the service, mode 0700. The service must be stopped.
+        #[arg(long, value_name = "PATH")]
+        data_dir: PathBuf,
+        /// The directory with the new key of every merchant, mode 0700.
+        #[arg(long, value_name = "PATH")]
+        merchant_keys_dir: PathBuf,
         /// Anything else, refused without being printed: it may be a pasted key.
         #[arg(hide = true, allow_hyphen_values = true)]
         rest: Vec<OsString>,
@@ -212,14 +239,28 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             if !rest.is_empty() {
                 anyhow::bail!("restored takes no other argument; no invoice was refused");
             }
-            let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let now_ms = i64::try_from(now.context("clock")?.as_millis()).context("clock")?;
             // The text of this error ends with that of its cause, so the cause is not added again.
-            let restored = restore::run(&data_dir, now_ms)
+            let restored = restore::run(&data_dir, now_ms()?)
                 .map_err(|e| anyhow::anyhow!("no invoice was refused: {e}"))?;
             print_list(&restored, &mut io::stdout().lock()).context(
                 "the invoices are refused, but the list was not printed to its end: run the \
                 command again before the service starts, and it prints the whole list",
+            )?;
+        }
+        Command::ClockReset {
+            data_dir,
+            merchant_keys_dir,
+            rest,
+        } => {
+            if !rest.is_empty() {
+                anyhow::bail!("clock-reset takes no other argument; nothing was reset");
+            }
+            // As above.
+            let reset = clock_reset::run(&data_dir, &merchant_keys_dir, now_ms()?)
+                .map_err(|e| anyhow::anyhow!("nothing was reset: {e}"))?;
+            print_reset(&reset, &mut io::stdout().lock()).context(
+                "the time of the last accepted call is 0 now, but the list was not printed to its \
+                end: run the command again before the service starts, and it prints the whole list",
             )?;
         }
         Command::ImportAccounts {
@@ -264,10 +305,30 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Other(words) => {
             // Dropped unread: it may be a pasted key.
             drop(words);
-            anyhow::bail!("the command must be check, restored, import-accounts or merchant");
+            anyhow::bail!(
+                "the command must be check, restored, clock-reset, import-accounts or merchant"
+            );
         }
     }
     Ok(())
+}
+
+fn now_ms() -> anyhow::Result<i64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    i64::try_from(now.context("clock")?.as_millis()).context("clock")
+}
+
+fn print_reset(reset: &ClockReset, out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "accepted time before: {}", reset.accepted_ms)?;
+    writeln!(out, "keys checked: {}", reset.keys)?;
+    for later in &reset.later {
+        writeln!(
+            out,
+            "merchant {}: {} invoices issued after now, the latest at {}",
+            later.merchant_row, later.invoices, later.latest_ms
+        )?;
+    }
+    out.flush()
 }
 
 fn merchant(command: MerchantCommand) -> anyhow::Result<()> {
@@ -413,6 +474,9 @@ mod tests {
             "check rest",
             "restored data_dir",
             "restored rest",
+            "clock-reset data_dir",
+            "clock-reset merchant_keys_dir",
+            "clock-reset rest",
             "import-accounts data_dir",
             "import-accounts keys_from",
             "import-accounts lightwalletd_url_file",

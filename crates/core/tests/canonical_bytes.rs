@@ -12,16 +12,17 @@ const OWNER: &str = "crates/merchant-client/";
 const HASH_CRATES: [&str; 2] = ["sha2", "hmac"];
 
 /// What a source has to name to hash with SHA-256 or to make an HMAC, in any case of letters:
-/// through the two crates, or through the TLS provider that is linked already. The last two are
-/// the first lines of the two canonical forms. The scan finds a second implementation written
+/// through the two crates, or through the TLS provider that is linked already. The last three
+/// are the first lines of the two canonical forms, and what the fingerprint of a key is made of. The scan finds a second implementation written
 /// in the usual way; it does not stop one that is written to pass it, and review does.
-const NAMES: [&str; 6] = [
+const NAMES: [&str; 7] = [
     "sha256",
     "sha2::",
     "hmac",
     "aws_lc_rs::digest",
     "zenvoy-pay-request-",
     "zenvoy-pay-mac-",
+    "zenvoy-pay-key-fingerprint-",
 ];
 
 /// The lines that name one of them. A line that is a comment does not count; the text after
@@ -83,8 +84,9 @@ fn the_scan_sees_each_way_to_build_the_bytes() {
         let e = sha3::Keccak256::digest(bytes);\n\
         let f = hashes::sha256::Hash::hash(bytes);\n\
         let g = \"https://\".len() + digest::SHA256.output_len;\n\
-        let h = key(HMAC_SHA256, bytes);\n";
-    assert_eq!(named(source), [1, 3, 4, 5, 6, 7, 10, 11, 12]);
+        let h = key(HMAC_SHA256, bytes);\n\
+        const THIRD: &str = \"zenvoy-pay-key-fingerprint-v2\";\n";
+    assert_eq!(named(source), [1, 3, 4, 5, 6, 7, 10, 11, 12, 13]);
     // Each name is seen by itself.
     for name in NAMES {
         assert_eq!(named(&format!("let a = 1;\nlet b = \"{name}\";\n")), [2]);

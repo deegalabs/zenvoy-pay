@@ -32,7 +32,7 @@ use merchant_client::api::{
     self, Challenge, Extra, InvoiceAnswer, InvoiceRequest, MemoBinding, ReadAnswer, ReadInvoice,
     ReadRequest,
 };
-use merchant_client::mac::{self, Call};
+use merchant_client::mac::{self, Call, Fingerprint};
 use pay_core::params::ChainParams;
 use pay_core::settlement::Settlement;
 use rand::rngs::SysRng;
@@ -42,6 +42,7 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{timeout_at, Instant};
 use zcash_watch::{AccountKeys, ChainSource};
 
+use crate::accepted;
 use crate::db::{Db, DbError};
 use crate::invoice::{self, Invoice, InvoiceError, IssuedAt, NewInvoice, Unread};
 use crate::merchant::MerchantId;
@@ -52,6 +53,7 @@ mod limits;
 mod txid;
 mod verify;
 
+pub use crate::accepted::Unusable;
 pub use keys::{Keys, KeysError};
 pub use limits::Limit;
 use limits::{Buckets, Questions};
@@ -273,6 +275,8 @@ pub enum ServerError {
         most = crate::verify::MOST_TRANSACTIONS
     )]
     Budget(u32),
+    #[error(transparent)]
+    Keys(#[from] KeysError),
 }
 
 /// The server, listening.
@@ -303,6 +307,10 @@ impl Server {
             head, connections, ..
         } = config.timing;
         let questions = Questions::new(&config.timing).map_err(ServerError::Budget)?;
+        // A call may have been accepted since the keys were read. Another server of this process on the
+        // same data directory could still accept one before the listener is there: it is to be one server
+        // per directory. No other process has the directory, and every call checks its key again.
+        config.keys.check(&db)?;
         let held = Held {
             db,
             merchants: Buckets::new(config.timing.per_merchant),
@@ -411,6 +419,8 @@ struct Signed {
     merchant: MerchantId,
     stamp_ms: u64,
     request_id: String,
+    /// That of the key.
+    fingerprint: Fingerprint,
 }
 
 /// The one way in, for every method and path.
@@ -556,15 +566,16 @@ fn signed(keys: &Keys, head: &Parts, body: &Bytes) -> Option<Signed> {
         request_id,
         body,
     };
-    let Some((merchant, key)) = keys.get(key_id) else {
+    let Some(known) = keys.get(key_id) else {
         // As much work as for a key id that is known, so the time taken does not name them.
         let _ = mac::verify(keys.nobodys(), &call, &tag);
         return None;
     };
-    mac::verify(key, &call, &tag).then(|| Signed {
-        merchant,
+    mac::verify(&known.key, &call, &tag).then(|| Signed {
+        merchant: known.merchant,
         stamp_ms: timestamp_ms,
         request_id: request_id.to_owned(),
+        fingerprint: known.fingerprint,
     })
 }
 
@@ -637,7 +648,7 @@ fn once<S, C, W, T>(
         if !in_time(signed.stamp_ms, now_ms) {
             return Err(Refusal::Time.into());
         }
-        let latest_ms = latest(tx)?.max(now_ms);
+        let latest_ms = accepted::latest(tx)?.max(now_ms);
         if signed.stamp_ms < oldest_kept(latest_ms) {
             if behind.take((), now_ms) {
                 tracing::error!(
@@ -658,15 +669,13 @@ fn once<S, C, W, T>(
         if !calls.take(signed.merchant, now_ms) {
             return Err(Refusal::TooMany.into());
         }
+        // Before the work, which takes from the questions of all merchants, and those are not given back.
+        // After the limit of the merchant's own calls, which holds for the calls refused here too.
+        accepted::may_use(tx, signed.merchant, &signed.fingerprint)?;
         let done = work(tx, now_ms)?;
         remember(tx, signed, latest_ms)?;
         Ok(done)
     })
-}
-
-/// The latest time of the clock at which a call was accepted.
-fn latest(tx: &Transaction<'_>) -> Result<u64, DbError> {
-    Ok(tx.query_row("SELECT latest_ms FROM accepted", [], |row| row.get(0))?)
 }
 
 /// The id of a call that is signed for an earlier time than this may have been let go, so the call is
@@ -682,12 +691,12 @@ fn is_remembered(tx: &Transaction<'_>, signed: &Signed) -> Result<bool, DbError>
     Ok(tx.query_row(sql, of_call, |row| row.get(0))?)
 }
 
-/// Keeps the id of this call, and lets go of those whose time is no longer accepted. `latest_ms` is
+/// Keeps the id and the key of this call, and lets go of those whose time is no longer accepted. `latest_ms` is
 /// the latest time at which a call was accepted, this one included.
 fn remember(tx: &Transaction<'_>, signed: &Signed, latest_ms: u64) -> Result<(), Stop> {
     let ms = |time: u64| i64::try_from(time).map_err(|_| Stop::Failed("clock"));
     let oldest = ms(oldest_kept(latest_ms))?;
-    tx.execute("UPDATE accepted SET latest_ms = ?1", [ms(latest_ms)?])?;
+    accepted::note(tx, ms(latest_ms)?, signed.merchant, &signed.fingerprint)?;
     tx.execute("DELETE FROM seen_request WHERE stamp_ms < ?1", [oldest])?;
     tx.execute(
         "INSERT INTO seen_request (merchant_id, request_id, stamp_ms) VALUES (?1, ?2, ?3)",

@@ -282,6 +282,32 @@ fn issued_since(tx: &Transaction<'_>, merchant: MerchantId, after_ms: i64) -> Re
     Ok(tx.query_row(sql, params![merchant.0, after_ms], |row| row.get(0))?)
 }
 
+/// The invoices of one merchant from a time that is still to come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IssuedLater {
+    /// The number of the row of the merchant.
+    pub merchant_row: i64,
+    pub invoices: i64,
+    /// When the last of them was issued.
+    pub latest_ms: i64,
+}
+
+/// The merchants with invoices that were issued after `now_ms`, in whatever state those are. Until a day
+/// after the time of each, it counts in [`issued_since`].
+pub(crate) fn issued_after(tx: &Transaction<'_>, now_ms: i64) -> Result<Vec<IssuedLater>, DbError> {
+    let sql = "SELECT merchant_id, count(*), max(issued_at_ms) FROM invoice \
+        WHERE issued_at_ms > ?1 GROUP BY merchant_id ORDER BY merchant_id";
+    let mut statement = tx.prepare(sql)?;
+    let rows = statement.query_map([now_ms], |row| {
+        Ok(IssuedLater {
+            merchant_row: row.get(0)?,
+            invoices: row.get(1)?,
+            latest_ms: row.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// The invoice of a nonce (rule S2), in whatever state it is.
 pub fn by_nonce(db: &Db, nonce: &str) -> Result<Option<Invoice>, DbError> {
     find(db.conn(), nonce)

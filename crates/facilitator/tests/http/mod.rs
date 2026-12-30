@@ -210,6 +210,11 @@ impl Ask {
     }
 
     pub fn sign(&mut self, n: u32) {
+        self.sign_with(&key(n));
+    }
+
+    /// The same with a key as its file holds it.
+    pub fn sign_with(&mut self, key: &str) {
         let mut of = |name| self.header(name).clone();
         let (stamp, request_id) = (of("Zenvoy-Timestamp"), of("Zenvoy-Request-Id"));
         let call = Call {
@@ -219,7 +224,7 @@ impl Ask {
             request_id: &request_id,
             body: &self.body,
         };
-        let key = mac::Key::from_hex(key(n).as_bytes()).unwrap();
+        let key = mac::Key::from_hex(key.as_bytes()).unwrap();
         let mut text = String::new();
         for byte in mac::tag(&key, &call).unwrap() {
             write!(text, "{byte:02x}").unwrap();

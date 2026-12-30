@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0006.sql"),
     include_str!("../migrations/0007.sql"),
     include_str!("../migrations/0008.sql"),
+    include_str!("../migrations/0009.sql"),
 ];
 
 /// How long a statement waits for another connection of this process before it fails.
@@ -85,6 +86,8 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("the database has schema version {found}; this program knows up to {known}")]
     NewerSchema { found: i64, known: usize },
+    #[error("the database has schema version {found}; this needs {oldest} or later")]
+    OlderSchema { found: usize, oldest: usize },
     #[error("the file is not an invoice database of this service")]
     NotOurs,
     #[error("there is a log of a database and no database: restore the file it belongs to")]
@@ -141,20 +144,24 @@ pub struct Db {
 impl Db {
     /// Opens the database of `dir`, creating or migrating it to the version of this program.
     pub fn open(dir: &Arc<DataDir>) -> Result<Self, DbError> {
-        Self::open_with(dir, MIGRATIONS, false)
+        Self::open_with(dir, MIGRATIONS, 0)
     }
 
     /// As [`Db::open`], and never creates the database. A file that is missing, or in which this service
     /// never made a table, is refused, and the directory stays as it was.
     pub fn open_existing(dir: &Arc<DataDir>) -> Result<Self, DbError> {
-        Self::open_with(dir, MIGRATIONS, true)
+        Self::open_since(dir, 1)
     }
 
-    fn open_with(
-        dir: &Arc<DataDir>,
-        migrations: &[&str],
-        must_exist: bool,
-    ) -> Result<Self, DbError> {
+    /// As [`Db::open_existing`], and also refuses a database from before version `oldest`, which stays at
+    /// the version it has.
+    pub(crate) fn open_since(dir: &Arc<DataDir>, oldest: usize) -> Result<Self, DbError> {
+        Self::open_with(dir, MIGRATIONS, oldest)
+    }
+
+    /// With 0 as `oldest` a database that is missing is created.
+    fn open_with(dir: &Arc<DataDir>, migrations: &[&str], oldest: usize) -> Result<Self, DbError> {
+        let must_exist = oldest > 0;
         let mut live = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
         dir.check_files()?;
         refuse_lone_log(dir)?;
@@ -176,8 +183,12 @@ impl Db {
             conn.pragma_update(None, "application_id", APPLICATION_ID)?;
         }
         // Before the first setting: the journal mode is written into the file.
-        if recognise(&conn, migrations.len())? == 0 && must_exist {
+        let found = recognise(&conn, migrations.len())?;
+        if found == 0 && must_exist {
             return Err(DbError::NoDatabase);
+        }
+        if found < oldest {
+            return Err(DbError::OlderSchema { found, oldest });
         }
         configure(&conn)?;
         migrate(&mut conn, migrations)?;
@@ -497,6 +508,7 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<(), DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock_reset::{self, ResetError};
 
     fn dir() -> (tempfile::TempDir, Arc<DataDir>) {
         use std::os::unix::fs::PermissionsExt;
@@ -521,7 +533,7 @@ mod tests {
     }
 
     /// The tables of the version of this program.
-    const TABLES: [&str; 11] = [
+    const TABLES: [&str; 12] = [
         "accepted",
         "detection",
         "invoice",
@@ -533,6 +545,7 @@ mod tests {
         "review_tx",
         "scan",
         "seen_request",
+        "used_key",
     ];
 
     /// The version after the one of this program.
@@ -557,7 +570,7 @@ mod tests {
             let mut kept = Vec::new();
             // Before the first migration there is no file.
             if target > 1 {
-                let before = Db::open_with(&dir, &MIGRATIONS[..target - 1], false).unwrap();
+                let before = Db::open_with(&dir, &MIGRATIONS[..target - 1], 0).unwrap();
                 assert_eq!(before.schema_version().unwrap(), target as i64 - 1);
                 before.conn().execute(MERCHANT, [1]).unwrap();
                 before.conn().execute(INVOICE, [1]).unwrap();
@@ -569,8 +582,12 @@ mod tests {
                 }
                 kept = rows(&before);
                 assert_eq!(kept.len(), if target > 4 { 3 } else { 2 });
+                if target > 6 {
+                    let accept = "UPDATE accepted SET latest_ms = 7";
+                    before.conn().execute(accept, []).unwrap();
+                }
             }
-            let after = Db::open_with(&dir, &MIGRATIONS[..target], false).unwrap();
+            let after = Db::open_with(&dir, &MIGRATIONS[..target], 0).unwrap();
             assert_eq!(after.schema_version().unwrap(), target as i64);
             assert_eq!(rows(&after), kept);
             if target == 8 {
@@ -579,6 +596,10 @@ mod tests {
                     || ifnull(refused_at_ms, '-')) FROM invoice";
                 let marks: String = after.conn().query_row(sql, [], |row| row.get(0)).unwrap();
                 assert_eq!(marks, "- -,5 -");
+            }
+            if target == 9 {
+                // The time stays, and it was never set back.
+                assert_eq!(accepted(&after), (7, 0));
             }
         }
         let (_tmp, dir) = dir();
@@ -599,7 +620,7 @@ mod tests {
         drop(db);
 
         for _ in 0..2 {
-            let db = Db::open_with(&dir, &later(), false).unwrap();
+            let db = Db::open_with(&dir, &later(), 0).unwrap();
             assert_eq!(db.schema_version().unwrap(), later().len() as i64);
             assert_eq!(tables(&db), tables_later());
             let kept: i64 = db
@@ -613,14 +634,14 @@ mod tests {
     #[test]
     fn a_database_of_a_later_version_is_refused_and_left_as_it_is() {
         let (_tmp, dir) = dir();
-        drop(Db::open_with(&dir, &later(), false).unwrap());
+        drop(Db::open_with(&dir, &later(), 0).unwrap());
         match Db::open(&dir) {
             Err(DbError::NewerSchema { found, known }) => {
                 assert_eq!((found, known), (later().len() as i64, MIGRATIONS.len()));
             }
             other => panic!("{other:?}"),
         }
-        let db = Db::open_with(&dir, &later(), false).unwrap();
+        let db = Db::open_with(&dir, &later(), 0).unwrap();
         assert_eq!(db.schema_version().unwrap(), later().len() as i64);
         assert_eq!(tables(&db), tables_later());
     }
@@ -630,11 +651,163 @@ mod tests {
         let (_tmp, dir) = dir();
         drop(Db::open(&dir).unwrap());
         let broken = "CREATE TABLE extra (id INTEGER); INSERT INTO missing VALUES (1);";
-        let failed = Db::open_with(&dir, &[MIGRATIONS, &[broken]].concat(), false);
+        let failed = Db::open_with(&dir, &[MIGRATIONS, &[broken]].concat(), 0);
         assert!(matches!(failed, Err(DbError::Sqlite(_))));
         let db = Db::open(&dir).unwrap();
         assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
         assert_eq!(tables(&db), TABLES);
+    }
+
+    /// The time of the last accepted call, and how often it was set back.
+    fn accepted(db: &Db) -> (i64, i64) {
+        let sql = "SELECT latest_ms, resets FROM accepted";
+        let mut statement = db.conn().prepare(sql).unwrap();
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+        let rows: Vec<_> = rows.unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows.len(), 1);
+        rows[0]
+    }
+
+    #[test]
+    fn the_time_of_the_last_accepted_call_goes_back_only_to_0_and_that_is_counted() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        let run = |sql: &str| db.conn().execute(sql, []);
+        for forward in ["latest_ms = 5", "latest_ms = 5", "latest_ms = 9"] {
+            run(&format!("UPDATE accepted SET {forward}")).unwrap();
+        }
+        let refused = [
+            ("UPDATE accepted SET latest_ms = 8", "goes back only to 0"),
+            ("UPDATE accepted SET latest_ms = 0", "goes back only to 0"),
+            // What is to be done in its place.
+            (
+                "UPDATE accepted SET latest_ms = 0",
+                "facilitator clock-reset",
+            ),
+            (
+                "UPDATE accepted SET latest_ms = NULL",
+                "goes back only to 0",
+            ),
+            ("UPDATE accepted SET resets = NULL", "goes back only to 0"),
+            ("UPDATE accepted SET resets = 1", "goes back only to 0"),
+            (
+                "UPDATE accepted SET latest_ms = 1, resets = resets + 1",
+                "goes back only to 0",
+            ),
+            (
+                "UPDATE accepted SET latest_ms = 10, resets = resets + 1",
+                "goes back only to 0",
+            ),
+            (
+                "UPDATE accepted SET latest_ms = 0, resets = resets + 2",
+                "goes back only to 0",
+            ),
+            (
+                "UPDATE accepted SET keys_unknown = 1",
+                "goes back only to 0",
+            ),
+            (
+                "UPDATE accepted SET latest_ms = 0, resets = NULL",
+                "goes back only to 0",
+            ),
+            (
+                "UPDATE accepted SET latest_ms = 0, resets = resets - 1",
+                "goes back only to 0",
+            ),
+            (
+                "UPDATE OR REPLACE accepted SET latest_ms = 8",
+                "goes back only to 0",
+            ),
+            ("DELETE FROM accepted", "never deleted"),
+            (
+                "INSERT INTO accepted (id, latest_ms) VALUES (1, 0)",
+                "has one row",
+            ),
+            (
+                "INSERT OR REPLACE INTO accepted (id, latest_ms) VALUES (1, 0)",
+                "has one row",
+            ),
+            (
+                "REPLACE INTO accepted (latest_ms, resets) VALUES (0, 1)",
+                "has one row",
+            ),
+        ];
+        // A tool that is not the service may leave this setting off.
+        for recursive in [true, false] {
+            let set = db
+                .conn()
+                .pragma_update(None, "recursive_triggers", recursive);
+            set.unwrap();
+            for (sql, why) in refused {
+                let error = run(sql).unwrap_err().to_string();
+                assert!(error.contains(why), "{sql}: {error}");
+                assert_eq!(accepted(&db), (9, 0), "{sql}");
+            }
+        }
+        let back = "UPDATE accepted SET latest_ms = 0, resets = resets + 1";
+        for resets in [1, 2] {
+            run(back).unwrap();
+            assert_eq!(accepted(&db), (0, resets));
+            // What is 0 is not set back, so it is not counted.
+            let error = run(back).unwrap_err().to_string();
+            assert!(error.contains("goes back only to 0"), "{error}");
+            run("UPDATE accepted SET latest_ms = 3").unwrap();
+        }
+        assert_eq!(accepted(&db), (3, 2));
+        // The count is not below 0 without the trigger either.
+        run("DROP TRIGGER accepted_time_goes_forward").unwrap();
+        let error = run("UPDATE accepted SET resets = -1").unwrap_err();
+        assert!(error.to_string().contains("CHECK"), "{error}");
+        assert_eq!(accepted(&db), (3, 2));
+    }
+
+    #[test]
+    fn a_used_key_is_written_once_and_kept() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        for id in [1, 2] {
+            db.conn().execute(MERCHANT, [id]).unwrap();
+        }
+        let run = |sql: &str| db.conn().execute(sql, []);
+        let insert = "INSERT INTO used_key (fingerprint, merchant_id, resets) VALUES";
+        run(&format!("{insert} (zeroblob(32), 1, 0)")).unwrap();
+        let used = || -> String {
+            let sql =
+                "SELECT group_concat(hex(fingerprint) || merchant_id || resets) FROM used_key";
+            db.conn().query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        let before = used();
+        let replace = insert.replace("INSERT", "INSERT OR REPLACE");
+        let by_row = "INSERT OR REPLACE INTO used_key (rowid, fingerprint, merchant_id, resets) \
+            VALUES (1, randomblob(32), 1, 7)";
+        for recursive in [true, false] {
+            let set = db
+                .conn()
+                .pragma_update(None, "recursive_triggers", recursive);
+            set.unwrap();
+            for (sql, why) in [
+                (format!("{insert} (zeroblob(32), 1, 0)"), "written once"),
+                (format!("{replace} (zeroblob(32), 2, 1)"), "written once"),
+                // The key is all that a row can be found or replaced by.
+                (by_row.to_owned(), "no column named rowid"),
+                ("UPDATE used_key SET resets = 1".to_owned(), "never changes"),
+                (
+                    "UPDATE used_key SET fingerprint = randomblob(32)".to_owned(),
+                    "never changes",
+                ),
+                ("DELETE FROM used_key".to_owned(), "never deleted"),
+                (format!("{insert} (zeroblob(31), 1, 0)"), "CHECK"),
+                (format!("{insert} (NULL, 1, 0)"), "NOT NULL"),
+                (format!("{insert} (randomblob(32), 3, 0)"), "FOREIGN KEY"),
+                (format!("{insert} (randomblob(32), 1, -1)"), "CHECK"),
+            ] {
+                let error = run(&sql).unwrap_err().to_string();
+                assert!(error.contains(why), "{sql}: {error}");
+                assert_eq!(used(), before, "{sql}");
+            }
+        }
+        run(&format!("{insert} (randomblob(32), 1, 0)")).unwrap();
+        assert_ne!(used(), before);
     }
 
     #[test]
@@ -675,6 +848,66 @@ mod tests {
             .collect();
         files.sort();
         files
+    }
+
+    /// Which keys were used is written down from version 9 on.
+    #[test]
+    fn a_clock_reset_leaves_a_database_without_used_keys_as_it_is() {
+        for latest_ms in [0, 7] {
+            let (tmp, dir) = dir();
+            let before = Db::open_with(&dir, &MIGRATIONS[..8], 0).unwrap();
+            let accept = "UPDATE accepted SET latest_ms = ?1";
+            before.conn().execute(accept, [latest_ms]).unwrap();
+            drop((before, dir));
+            let kept = files(tmp.path());
+            let refused = clock_reset::run(tmp.path(), &tmp.path().join("keys"), 5);
+            assert!(
+                matches!(refused, Err(ResetError::KeysUnknown)),
+                "{refused:?}"
+            );
+            assert_eq!(files(tmp.path()), kept);
+        }
+    }
+
+    /// The keys of the calls from before the upgrade stay unknown, whichever keys are used after it.
+    #[test]
+    fn a_clock_reset_is_refused_for_good_when_calls_were_accepted_before_version_9() {
+        for (latest_ms, ids, refused) in [(7, 0, true), (0, 1, true), (0, 0, false)] {
+            let (tmp, dir) = dir();
+            let keys = tempfile::tempdir().unwrap();
+            let before = Db::open_with(&dir, &MIGRATIONS[..8], 0).unwrap();
+            before.conn().execute(MERCHANT, [1]).unwrap();
+            let accept = "UPDATE accepted SET latest_ms = ?1";
+            before.conn().execute(accept, [latest_ms]).unwrap();
+            let seen = "INSERT INTO seen_request (merchant_id, request_id, stamp_ms) \
+                SELECT 1, 'aaaaaaaaaaaaaaaaaaaaaa', 5 WHERE ?1 > 0";
+            before.conn().execute(seen, [ids]).unwrap();
+            drop(before);
+            let after = Db::open(&dir).unwrap();
+            after.conn().execute(accept, [8]).unwrap();
+            let used = "INSERT INTO used_key (fingerprint, merchant_id, resets) \
+                VALUES (randomblob(32), 1, 0)";
+            after.conn().execute(used, []).unwrap();
+            if refused {
+                let clear = "UPDATE accepted SET keys_unknown = 0";
+                let error = after.conn().execute(clear, []).unwrap_err().to_string();
+                assert!(error.contains("goes back only to 0"), "{error}");
+            }
+            drop((after, dir));
+            let key = keys.path().join("shop-1");
+            std::fs::write(&key, "ab".repeat(32)).unwrap();
+            for (path, mode) in [(keys.path(), 0o700), (&key, 0o600)] {
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                std::fs::set_permissions(path, mode).unwrap();
+            }
+            let done = clock_reset::run(tmp.path(), keys.path(), 5);
+            assert_eq!(
+                matches!(done, Err(ResetError::KeysUnknown)),
+                refused,
+                "{done:?}"
+            );
+            assert_eq!(done.is_ok(), !refused, "{done:?}");
+        }
     }
 
     /// A database made by anything other than this module.
@@ -869,7 +1102,7 @@ mod tests {
         assert!(locks(&dir) >= held);
         // A failed open leaves it too.
         assert!(matches!(
-            Db::open_with(&dir, &[], false),
+            Db::open_with(&dir, &[], 0),
             Err(DbError::NewerSchema { .. })
         ));
         assert!(locks(&dir) >= held);
@@ -964,7 +1197,7 @@ mod tests {
     #[test]
     fn a_database_of_a_later_version_is_not_written() {
         let (tmp, dir) = dir();
-        drop(Db::open_with(&dir, &later(), false).unwrap());
+        drop(Db::open_with(&dir, &later(), 0).unwrap());
         let before = files(tmp.path());
         assert!(matches!(Db::open(&dir), Err(DbError::NewerSchema { .. })));
         assert!(files(tmp.path()) == before);

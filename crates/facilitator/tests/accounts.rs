@@ -645,6 +645,14 @@ fn the_command_prints_no_key_and_no_url_wherever_they_are_given() {
         vec![some("check")],
         vec![some("restored")],
         vec![some("restored"), some("--data-dir"), data.clone().into()],
+        vec![some("clock-reset")],
+        vec![
+            some("clock-reset"),
+            some("--data-dir"),
+            data.clone().into(),
+            some("--merchant-keys-dir"),
+            some("x"),
+        ],
         vec![
             some("check"),
             some("--settler-key-file"),

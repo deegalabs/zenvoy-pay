@@ -196,6 +196,8 @@ Restore in this order, as the user of the service:
    two cases: when the directory of the API keys was rolled back or restored too, because a key that was replaced since
    is then accepted again; and when the clock had run ahead before the restore, as the clock recovery in
    [`crates/README.md`](../README.md) says.
+   The command `clock-reset` cannot check the second case here: the restored file does not know the keys that were
+   used after the backup.
 7. Start the service.
 
 ### What a restore also loses
@@ -214,6 +216,8 @@ The command cannot bring this back:
   a virtual machine that is rolled back. The service then accepts the old key and refuses the new one: step 6.
 - The ids of the calls accepted after the backup, and the latest time at which a call was accepted. A call that was
   recorded can be accepted once more while its time is within 60 seconds of the clock.
+- Which keys were used after the backup, and that the clock was reset since. The service may then start with a key that
+  a clock reset had replaced. Check that every key file holds the present key of its merchant.
 
 A new merchant can get the row number of a lost one, so a merchant number in an older log may name another merchant.
 

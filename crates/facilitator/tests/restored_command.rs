@@ -7,33 +7,18 @@
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::process::{Command, Stdio};
 
 use facilitator::db::FILE;
 use pay_core::datadir::DataDir;
 use rusqlite::Connection;
 
+mod command;
 mod world;
 
+use command::{no_start_meanwhile, output};
 use world::support::{data_dir, put, HEIGHT};
 use world::{world, World};
-
-/// Held while a test starts a command, and while a test holds a directory that must be free after it.
-///
-/// The tests run as threads of one process. A child has a copy of every open file of the process until
-/// its own program starts, and with a copy of the directory that another test holds, it keeps the lock
-/// on it for that moment after the test let it go.
-static STARTS: Mutex<()> = Mutex::new(());
-
-fn no_start_meanwhile() -> MutexGuard<'static, ()> {
-    STARTS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn output(command: &mut Command) -> Output {
-    let _alone = no_start_meanwhile();
-    command.output().unwrap()
-}
 
 /// Runs the command, and gives whether it succeeded and all that it printed.
 fn restored(data_dir: &Path) -> (bool, String) {

@@ -3,7 +3,7 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used)]
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use merchant_client::digest::{self, Body, Request};
 use merchant_client::mac::{self, Call, Key};
 use merchant_client::Error;
@@ -381,6 +381,23 @@ fn a_call_that_cannot_be_signed_has_no_mac_and_verifies_nothing() {
         // The MAC that a signer without these rules would make for the call is not accepted:
         // `verify` refuses the call itself and does not only fail to match.
         assert!(!mac::verify(&key, &call, &unchecked_mac(entry)), "{entry}");
+    }
+}
+
+/// So no call can be made whose MAC is the fingerprint of the key.
+#[test]
+fn the_label_of_a_fingerprint_is_no_canonical_string() {
+    let label = mac::FINGERPRINT_LABEL;
+    assert!(!label.contains('\n') && !label.is_empty());
+    for entry in vectors("mac")["accepted"].as_array().unwrap() {
+        let body = bytes(entry, "body_hex");
+        let (key, call) = call_of(entry, &body).unwrap();
+        let signed = mac::canonical(&call).unwrap();
+        assert!(signed.ends_with(b"\n"));
+        assert_ne!(
+            mac::fingerprint(&key).unwrap().bytes(),
+            mac::tag(&key, &call).unwrap()
+        );
     }
 }
 

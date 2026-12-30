@@ -18,6 +18,7 @@ use facilitator::api::{Config, Keys, Limit, Timing};
 use facilitator::db::{Db, Refused, Restored, FILE};
 use facilitator::invoice::Invoice;
 use merchant_client::api::{INVOICES, READ, VERIFY};
+use merchant_client::mac;
 use pay_core::invoice::State;
 use pay_core::params::TESTNET;
 use rusqlite::Connection;
@@ -1844,8 +1845,8 @@ fn a_read_changes_no_row() {
         .iter()
         .map(|state| shop.paid_in_part(*state).0)
         .collect();
-    // What the call itself leaves: its id, and the time of the last accepted call.
-    let of_the_call = ["seen_request", "accepted"];
+    // What the call itself leaves: its id, its key, and the time of the last accepted call.
+    let of_the_call = ["seen_request", "accepted", "used_key"];
     let before = shop.everything(&of_the_call);
     assert!(before.iter().any(|row| row.starts_with("payment ")));
     for invoice in &invoices {
@@ -1855,6 +1856,131 @@ fn a_read_changes_no_row() {
     }
     assert_eq!(shop.everything(&of_the_call), before);
     assert_eq!(shop.chain.take_questions(), [""; 0]);
+}
+
+/// Whichever of the three routes a key is first used on, a later start knows it.
+#[test]
+fn an_accepted_call_of_each_route_writes_down_its_key_and_a_refused_one_does_not() {
+    let shop = shop();
+    let used = || {
+        let sql = "SELECT merchant_id || ' ' || resets || ' ' || lower(hex(fingerprint)) \
+            FROM used_key ORDER BY merchant_id";
+        shop.world.texts(sql)
+    };
+    let fingerprint = |n| {
+        let key = mac::Key::from_hex(key(n).as_bytes()).unwrap();
+        hex::encode(mac::fingerprint(&key).unwrap().bytes())
+    };
+    let mut written = Vec::new();
+    for (n, path) in [(1, INVOICES), (2, READ), (3, VERIFY)] {
+        let mut wrong_key = ask_with(n, NOW, "POST", path, Vec::new());
+        wrong_key.sign(n + 10);
+        assert_eq!(shop.send(&wrong_key).status, 401, "{path}");
+        let old = ask_with(n, NOW - 60_001, "POST", path, Vec::new());
+        assert_eq!(shop.send(&old).status, 401, "{path}");
+        let no_body = ask_with(n, NOW, "POST", path, Vec::new());
+        assert_eq!(shop.send(&no_body).status, 400, "{path}");
+        assert_eq!(used(), written, "{path}");
+
+        let calls = [(); 2].map(|()| match n {
+            1 => ask_invoice(n),
+            2 => ask_read(n, NOBODYS),
+            _ => proof(n, NOBODYS, None),
+        });
+        written.push(format!("{n} 0 {}", fingerprint(n)));
+        for call in &calls {
+            assert_eq!(call.target, path);
+            assert_eq!(shop.send(call).status, 200, "{path}");
+            assert_eq!(used(), written, "{path}");
+        }
+    }
+}
+
+/// The rules of the start hold for every call too: a key from before a clock reset is refused, and so is
+/// one that a call of another merchant was accepted under.
+#[test]
+fn a_running_service_takes_no_call_under_a_key_that_it_would_not_start_with() {
+    let calls = || {
+        [
+            ask_invoice(1),
+            ask_read(2, NOBODYS),
+            proof(3, NOBODYS, None),
+        ]
+    };
+    let replaced = shop();
+    for call in &calls() {
+        assert_eq!(replaced.send(call).status, 200, "{}", call.target);
+    }
+    let by_hand = "UPDATE accepted SET latest_ms = 0, resets = resets + 1";
+    replaced.world.change(by_hand);
+
+    let of_another = shop();
+    for (n, other) in [(1, 2), (2, 3), (3, 1)] {
+        let key = mac::Key::from_hex(key(n).as_bytes()).unwrap();
+        let fingerprint = mac::fingerprint(&key).unwrap();
+        let sql = "INSERT INTO used_key (fingerprint, merchant_id, resets) VALUES (?1, ?2, 0)";
+        let raw = of_another.raw();
+        raw.execute(sql, (fingerprint.bytes(), other)).unwrap();
+    }
+
+    for shop in [&replaced, &of_another] {
+        let before = shop.everything(&[]);
+        for call in &calls() {
+            shop.send(call).is((500, r#"{"error":"internal"}"#));
+            assert_eq!(shop.everything(&[]), before, "{}", call.target);
+        }
+    }
+}
+
+/// All merchants share the questions to the chain, and a call that is refused for its key takes none of them.
+#[test]
+fn a_call_under_a_key_that_may_not_be_used_takes_no_question_from_the_others() {
+    for is_named in [false, true] {
+        let mut shop = shop_with(Timing {
+            deadline: TIMING.deadline,
+            per_merchant: MANY,
+            named_per_merchant: MANY,
+            named_per_invoice: MANY,
+            ..Timing::default()
+        });
+        let invoices = [1, 2].map(|n| shop.issue(n));
+        for invoice in &invoices {
+            shop.stored(invoice, 1);
+        }
+        let key = mac::Key::from_hex(key(1).as_bytes()).unwrap();
+        let fingerprint = mac::fingerprint(&key).unwrap();
+        let sql = "INSERT INTO used_key (fingerprint, merchant_id, resets) VALUES (?1, 3, 0)";
+        shop.raw().execute(sql, [fingerprint.bytes()]).unwrap();
+
+        let named = is_named.then(|| pay(&invoices[0], 1));
+        for _ in 0..62 {
+            let call = proof(1, &invoices[0].nonce, named.as_ref());
+            assert_eq!(shop.send(&call).status, 500);
+        }
+        assert!(shop.chain.take_asked().is_empty());
+        for _ in 0..62 {
+            shop.answer(&proof(2, &invoices[1].nonce, None));
+        }
+        // The half that one merchant may have, as when no other asked.
+        assert_eq!(shop.chain.take_asked().len(), 60, "named: {is_named}");
+    }
+}
+
+/// So the limit of a merchant's own calls holds for the calls that are refused for the key too.
+#[test]
+fn a_call_under_a_key_that_may_not_be_used_counts_for_its_merchant() {
+    let shop = shop_with(Timing {
+        per_merchant: Limit {
+            burst: 2,
+            every_ms: 60_000,
+        },
+        ..TIMING
+    });
+    let fingerprint = mac::fingerprint(&mac::Key::from_hex(key(1).as_bytes()).unwrap()).unwrap();
+    let sql = "INSERT INTO used_key (fingerprint, merchant_id, resets) VALUES (?1, 3, 0)";
+    shop.raw().execute(sql, [fingerprint.bytes()]).unwrap();
+    let status = [(); 3].map(|()| shop.send(&proof(1, NOBODYS, None)).status);
+    assert_eq!(status, [500, 500, 429]);
 }
 
 /// The call of merchant `n` for an invoice.
