@@ -31,14 +31,17 @@ Known limits of the watcher in `facilitator`:
 - A stored `CONFIRMED` is not enough for a payout. A step that gets no usable chain tip changes nothing, and one that
   wrote new heights may not have read the payments again yet. The payout has to read them itself, in the step that
   queues it (rule F4), a short time after a step wrote its heights and not while the wallet is stopped.
-- The first write of a step takes an invoice back from `CONFIRMED` when the wallet does not list its payment where it
-  was read, or not deep enough. The step may stop there. The invoice is `CONFIRMED` again when a later step or a call
-  has read its payments, and enough of them are in time and deep.
+- The first write of a step takes an invoice back from `CONFIRMED` when the payments that the wallet still lists where
+  they were read, and deep enough, do not reach the amount any more. The step may stop there. The invoice is
+  `CONFIRMED` again when a later step or a call has read its payments, and enough of them are in time and deep.
 - Every step reads the wallet's whole list and stores it, so a step takes longer the more transactions the wallet ever
   found.
 - After the wallet file was replaced, calls are answered by the heights and the list of the old one until a step has
   written those of the new one. The command that starts the service has to wait for such a step before the API answers
   or a payout starts.
+- The wallet file must hold the keys that the addresses of the shops come from. `import-accounts` and
+  `merchant register` compare them. The watcher does not: with another key under the same account number it sees no
+  payment of that shop, and closes its invoices as unpaid.
 - One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
   Before a loop runs the steps, the operator needs a way to set such a transaction aside.
 

@@ -6,8 +6,11 @@
 //! ask for the mempool: a payment is found when the wallet finds it in a block. A finder of other
 //! transactions belongs beside [`Step::detection`], with a [`Reading`] for [`Step::store`].
 //!
-//! Two heights are kept. `scanned_height` is what the wallet says. `decided_height` stays below the
-//! lowest transaction of the wallet's list that was not applied, and it alone closes invoices.
+//! Two heights are kept. `scanned_height` is what the wallet says. `decided_height` alone closes
+//! invoices. The first write of a step puts it below the lowest transaction of the wallet's list that was
+//! not applied with the account of every merchant, and the second below the lowest that this step could
+//! not apply. So when an account is missing, a step that ends decides the block of such a transaction.
+//! No invoice of that account is closed by it, since an invoice closes only while its account is covered.
 //!
 //! The wallet is asked for its whole list in every step. So what is kept of the transactions that were
 //! applied is always true of the wallet that is there now, also when its file is another one than in the
@@ -443,7 +446,8 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         Ok(())
     }
 
-    /// Writes the block up to which every transaction of the list was applied.
+    /// Writes the block up to which every transaction of the list was applied for the accounts that the
+    /// wallet has.
     fn decide(&mut self) -> Result<(), StepError> {
         let left = self.outcome.left.iter().filter_map(|left| left.listed);
         // Every block below the lowest transaction that is left was applied.
@@ -471,7 +475,8 @@ impl<S: ChainSource + Sync> Step<'_, S> {
 
     /// Reads the payments of one invoice again and applies them together. When one of them cannot be
     /// read the others only take a CONFIRMED invoice back: the depth of a payment is not counted on
-    /// from an old answer. An invoice in which no payment was found is closed all the same.
+    /// from an old answer. An invoice in which no payment was found is closed all the same, while its
+    /// merchant's account is covered.
     async fn refresh(&mut self, invoice: &Watched) -> Result<(), StepError> {
         let covered = self
             .seen
