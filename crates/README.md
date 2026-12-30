@@ -19,14 +19,15 @@ Known limits of the watcher in `facilitator`:
 - While the source does not answer, the transactions the wallet lists can use the whole time of every step, and the
   known payments are not read again. Before a loop runs the steps, a step has to ask first for what was asked for
   longest ago, and to keep a part of its time for the known payments.
-- A review is read a last time in the step that ends its watch. When that step stops after it wrote the heights and
-  before this reading, no later step makes it and nothing is reported. The invoice stays `UNDER_REVIEW`. The loop
-  has to let a step end before it stops, and a crash there needs the operator. The same holds for a payment that the
-  wallet finds after the watch of its review ended: when the step stops after it applied that payment and before it
-  read the others again, the review keeps its state.
+- A review is read a last time in the step that ends its watch. A step writes the heights twice: before it applies the
+  wallet's list and after. When it stops after the second time and before this reading, the next step does not make it
+  and nothing is reported. The invoice stays `UNDER_REVIEW` until a new payment, or a scan that went back, has it read
+  again. The loop has to let a step end before it stops, and a crash there needs the operator. The same holds for a
+  payment that the wallet finds after the watch of its review ended: when the step stops at that point, the review
+  keeps its state although the payments may be enough.
 - An invoice that is `EXPIRED` stays so. When a reorganisation, or another wallet file, brings a payment in time into the
-  chain after the scan passed the lifetime of the invoice, the step reports it as `after_expired`, and a person has to
-  settle it.
+  chain after the scan passed the lifetime of the invoice, the step reports it, and a person has to settle it. The
+  report says `after_expired`, or `over_bound` when the invoice has as many payments as are kept for one.
 - A stored `CONFIRMED` is not enough for a payout. A step that gets no usable chain tip changes nothing, and one that
   wrote new heights may not have read the payments again yet. The payout has to read them itself, in the step that
   queues it (rule F4), a short time after a step wrote its heights and not while the wallet is stopped.
