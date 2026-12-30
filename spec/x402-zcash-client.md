@@ -3,7 +3,7 @@
 This is the text that [`v1.md`](v1.md) takes its rules from. Everything below the line is section 3 of
 `docs/spec/x402-zcash-client.md` of Zenvoy402 at commit `2ac392797609031090a56335c385b3e3009a5d57`, up to and
 including 3.3. One sentence that depends on section 4 is left out of the last list of 3.3; nothing else is
-changed. That repository is not public yet, so a reader cannot compare the two.
+changed. The original is [in Zenvoy402, at that commit](https://github.com/deegalabs/zenvoy402/blob/2ac392797609031090a56335c385b3e3009a5d57/docs/spec/x402-zcash-client.md).
 
 The text refers to sections 3.4 (test cases of its demo merchant) and 4 (how the client retries), to crates and
 to a demo merchant. Those are parts of Zenvoy402 and are not copied here. Terms such as the base scheme, `accepted`
