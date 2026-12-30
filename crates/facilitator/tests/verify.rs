@@ -1896,6 +1896,42 @@ fn an_accepted_call_of_each_route_writes_down_its_key_and_a_refused_one_does_not
     }
 }
 
+/// The rules of the start hold for every call too: a key from before a clock reset is refused, and so is
+/// one that a call of another merchant was accepted under.
+#[test]
+fn a_running_service_takes_no_call_under_a_key_that_it_would_not_start_with() {
+    let calls = || {
+        [
+            ask_invoice(1),
+            ask_read(2, NOBODYS),
+            proof(3, NOBODYS, None),
+        ]
+    };
+    let replaced = shop();
+    for call in &calls() {
+        assert_eq!(replaced.send(call).status, 200, "{}", call.target);
+    }
+    let by_hand = "UPDATE accepted SET latest_ms = 0, resets = resets + 1";
+    replaced.world.change(by_hand);
+
+    let of_another = shop();
+    for (n, other) in [(1, 2), (2, 3), (3, 1)] {
+        let key = mac::Key::from_hex(key(n).as_bytes()).unwrap();
+        let fingerprint = mac::fingerprint(&key).unwrap();
+        let sql = "INSERT INTO used_key (fingerprint, merchant_id, resets) VALUES (?1, ?2, 0)";
+        let raw = of_another.raw();
+        raw.execute(sql, (fingerprint.bytes(), other)).unwrap();
+    }
+
+    for shop in [&replaced, &of_another] {
+        let before = shop.everything(&[]);
+        for call in &calls() {
+            shop.send(call).is((500, r#"{"error":"internal"}"#));
+            assert_eq!(shop.everything(&[]), before, "{}", call.target);
+        }
+    }
+}
+
 /// The call of merchant `n` for an invoice.
 fn ask_invoice(n: u32) -> Ask {
     let body = json!({ "request_digest": DIGEST, "amount": AMOUNT.to_string() });

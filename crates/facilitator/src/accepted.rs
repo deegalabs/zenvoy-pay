@@ -44,7 +44,7 @@ pub(crate) fn latest(conn: &Connection) -> Result<u64, DbError> {
 }
 
 /// Writes the time and the key of a call that is accepted. The time is not before [`latest`]. Fails for a
-/// key that is [`Unusable::Replaced`], and the caller then writes nothing of the call.
+/// key that is [`Unusable`], and the caller then writes nothing of the call.
 pub(crate) fn note(
     tx: &Transaction<'_>,
     latest_ms: i64,
@@ -54,10 +54,11 @@ pub(crate) fn note(
     tx.execute("UPDATE accepted SET latest_ms = ?1", [latest_ms])?;
     // Read first: every call but the first one of a key finds its row.
     if let Some(first) = first_use(tx, fingerprint)? {
-        if first.is_before_a_reset(tx)? {
-            return Err(DbError::Corrupt("clock reset"));
-        }
-        return Ok(());
+        return match first.unusable(tx, merchant)? {
+            None => Ok(()),
+            Some(Unusable::Replaced) => Err(DbError::Corrupt("clock reset")),
+            Some(Unusable::OfAnother) => Err(DbError::Corrupt("used key")),
+        };
     }
     let sql = "INSERT INTO used_key (fingerprint, merchant_id, resets) \
         SELECT ?1, ?2, resets FROM accepted";
@@ -65,7 +66,7 @@ pub(crate) fn note(
     Ok(())
 }
 
-/// Why the service does not start with a key.
+/// Why the service does not start with a key, and accepts no call under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Unusable {
     /// A call was accepted under it before the time was last set back, whoever had the key then. The
@@ -83,13 +84,10 @@ pub(crate) fn unusable(
     merchant: MerchantId,
     fingerprint: &Fingerprint,
 ) -> Result<Option<Unusable>, DbError> {
-    let Some(first) = first_use(conn, fingerprint)? else {
-        return Ok(None);
-    };
-    if first.is_before_a_reset(conn)? {
-        return Ok(Some(Unusable::Replaced));
+    match first_use(conn, fingerprint)? {
+        Some(first) => first.unusable(conn, merchant),
+        None => Ok(None),
     }
-    Ok((first.merchant_row != merchant.row_id()).then_some(Unusable::OfAnother))
 }
 
 /// Sets the time back to 0 and gives the one from before, 0 when there was nothing to set back. `keys`
@@ -136,9 +134,16 @@ struct FirstUse {
 }
 
 impl FirstUse {
-    fn is_before_a_reset(&self, conn: &Connection) -> Result<bool, DbError> {
+    fn unusable(
+        &self,
+        conn: &Connection,
+        merchant: MerchantId,
+    ) -> Result<Option<Unusable>, DbError> {
         let resets: i64 = conn.query_row("SELECT resets FROM accepted", [], |row| row.get(0))?;
-        Ok(self.resets < resets)
+        if self.resets < resets {
+            return Ok(Some(Unusable::Replaced));
+        }
+        Ok((self.merchant_row != merchant.row_id()).then_some(Unusable::OfAnother))
     }
 }
 
