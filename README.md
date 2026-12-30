@@ -94,12 +94,16 @@ cargo test -p bsc-settle --test anvil --locked -- --ignored
 (cd pay-page && npm ci && npm test && npm run check && npm run build && npm run test:qr)
 ```
 
+The checks also need git, Python 3.11 or later, cargo-deny and cargo-audit. On Linux x86_64,
+`.github/ci/install-cargo-tools.sh <directory>` installs the last two; put that
+directory on your `PATH`.
+
 A release is built with `cargo build --release -p facilitator --locked`. Tests do not build with `--release`: they
 use an in-memory contract that a release must not contain.
 
-A weekly workflow is written but does not work yet: GitHub Actions is not starting jobs here, and the token it
-needs to read Zenvoy402, which is not public yet, is not set. It checks the dependencies for new advisories, and
-compares the Zcash pins and the Rust toolchain with those of Zenvoy402.
+A weekly workflow is written but does not run yet, because GitHub Actions is not starting jobs here. It checks the
+dependencies for new advisories, and compares the versions of four Zcash crates and of the Rust toolchain with those
+of [Zenvoy402](https://github.com/deegalabs/zenvoy402).
 
 ## Secrets
 

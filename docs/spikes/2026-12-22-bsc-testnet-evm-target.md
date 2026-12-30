@@ -62,7 +62,7 @@ transaction below is legacy (type 0) and was mined, so chain 97 accepts that typ
 - `eth_estimateGas` for the repeated settle returns `AlreadySettled`. It was then sent with a fixed gas limit, to have
   the refusal mined.
 - Registering a merchant with the settler key fails in simulation with `OwnableUnauthorizedAccount`; nothing was sent.
-- All keys are throwaway testnet keys. The source is not verified on BscScan yet.
+- All keys are throwaway testnet keys. The source was not verified on BscScan then (verified on 2026-12-25, see `evidence/PROOF.md`).
 
 ## Decision
 
