@@ -421,7 +421,10 @@ impl<S: ChainSource + Sync> Step<'_, S> {
             Why::Read(ReadError::Bytes(_)) => Some(ReportReason::OtherBytes),
             Why::Check(CheckError::OtherAmount { .. }) => Some(ReportReason::OtherAmount),
             Why::Check(CheckError::Sum(_)) => Some(ReportReason::Sum),
-            Why::OtherPlace => again.then_some(ReportReason::OtherPlace),
+            // Without a scanned height no place is another one.
+            Why::OtherPlace => {
+                (again && self.outcome.scanned.is_some()).then_some(ReportReason::OtherPlace)
+            }
             Why::Read(_) | Why::OutOfTime => again.then_some(ReportReason::NotRead),
         };
         if let Some(reason) = reason {
@@ -555,8 +558,8 @@ impl<S: ChainSource + Sync> Step<'_, S> {
 }
 
 /// Whether the wallet can be right when the transaction is in this place. One that it lists is in the
-/// block it was found in and nowhere else. One that it does not list is in no block it scanned, and
-/// before it scanned any, in none.
+/// block it was found in and nowhere else. One that it does not list is in no block it scanned. While
+/// it has no scanned height it agrees with no block, also not for one that it lists.
 ///
 /// The list and the scanned height are those of the last step, stored together. So this says the same
 /// to a step and to a call, whatever the watcher could read of the transaction.
@@ -568,10 +571,11 @@ pub(crate) fn agrees(
     let (scanned, _) = heights(conn)?;
     let sql = "SELECT height FROM listed WHERE txid = ?1";
     let listed: Option<u32> = conn.query_row(sql, [txid], |row| row.get(0)).optional()?;
-    Ok(match (listed, place) {
-        (Some(height), place) => place == Place::Mined(height),
-        (None, Place::Mined(height)) => scanned.is_some_and(|scanned| height > scanned),
-        (None, _) => true,
+    Ok(match (scanned, listed, place) {
+        (None, _, Place::Mined(_)) => false,
+        (_, Some(height), place) => place == Place::Mined(height),
+        (Some(scanned), None, Place::Mined(height)) => height > scanned,
+        (_, None, _) => true,
     })
 }
 

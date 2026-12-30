@@ -1055,6 +1055,29 @@ async fn an_old_payment_that_left_its_block_and_is_in_it_again_is_applied_again(
     assert_eq!(world.state(&invoice), State::Confirmed);
 }
 
+/// The place of a payment is not known then, so the source does not contradict the wallet.
+#[tokio::test]
+async fn nothing_is_reported_of_a_payment_while_the_wallet_scanned_no_block() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 2);
+    world.step_at(HEIGHT + 9).await;
+    let listed = std::mem::take(&mut world.said.listed);
+    world.said.scanned = None;
+    world.at_tip = false;
+    for _ in 0..2 {
+        world.step().await.unwrap();
+        assert_eq!(world.state(&invoice), State::Seen);
+    }
+    assert!(world.reported().is_empty(), "{:?}", world.reported());
+
+    world.said.listed = listed;
+    world.at_tip = true;
+    world.step_at(HEIGHT + 9).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
 #[tokio::test]
 async fn a_step_that_stops_has_taken_back_an_invoice_whose_payment_left_the_list() {
     let mut world = world();
