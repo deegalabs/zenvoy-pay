@@ -738,7 +738,7 @@ fn check(
     };
     let mut stored = stored_payments(tx, id)?;
     for payment in &mut stored {
-        // What was read counts only while the wallet agrees with it, whoever read it and when.
+        // It serves and confirms only while the wallet agrees with its place, whoever read it and when.
         if !agrees(tx, &payment.txid, payment.paid.place)? {
             payment.reading = ReadingNumber::NONE;
         }

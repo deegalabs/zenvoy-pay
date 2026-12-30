@@ -21,12 +21,18 @@ Known limits of the watcher in `facilitator`:
   longest ago, and to keep a part of its time for the known payments.
 - A review is read a last time in the step that ends its watch. When that step stops after it wrote the heights and
   before this reading, no later step makes it and nothing is reported. The invoice stays `UNDER_REVIEW`. The loop
-  has to let a step end before it stops, and a crash there needs the operator.
-- A step that gets no usable chain tip changes nothing, so a stored `CONFIRMED` can be old. A payout may take an
-  invoice only a short time after a step wrote its heights, and not while the wallet is stopped.
+  has to let a step end before it stops, and a crash there needs the operator. The same holds for a payment that the
+  wallet finds after the watch of its review ended: when the step stops after it applied that payment and before it
+  read the others again, the review keeps its state.
+- An invoice that is `EXPIRED` stays so. When a reorganisation, or another wallet file, brings a payment in time into the
+  chain after the scan passed the lifetime of the invoice, the step reports it as `after_expired`, and a person has to
+  settle it.
+- A stored `CONFIRMED` is not enough for a payout. A step that gets no usable chain tip changes nothing, and one that
+  wrote new heights may not have read the payments again yet. The payout has to read them itself, in the step that
+  queues it (rule F4), a short time after a step wrote its heights and not while the wallet is stopped.
 - The first write of a step takes an invoice back from `CONFIRMED` when the wallet does not list its payment where it
-  was read, or not deep enough. The step may stop there: the invoice is `CONFIRMED` again when a later step or a call
-  read its payments.
+  was read, or not deep enough. The step may stop there. The invoice is `CONFIRMED` again when a later step or a call
+  has read its payments, and enough of them are in time and deep.
 - Every step reads the wallet's whole list and stores it, so a step takes longer the more transactions the wallet ever
   found.
 - After the wallet file was replaced, calls are answered by the heights and the list of the old one until a step has
