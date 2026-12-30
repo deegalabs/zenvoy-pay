@@ -20,21 +20,21 @@ pub use crate::invoice::IssuedLater;
 /// What was found and done.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockReset {
-    /// The latest time at which a call was accepted, from before this run. 0 when there was nothing to
-    /// set back.
+    /// The latest time at which a call was accepted, from before this run. 0 when it was set back already.
     pub accepted_ms: u64,
     /// How many keys were read.
     pub keys: usize,
-    /// The merchants with invoices from a time that is still to come, in the order of their rows. No
+    /// The merchants with invoices from a time that is still to come at this run, in the order of their rows. No
     /// invoice is changed, and each still counts for its day.
     pub later: Vec<IssuedLater>,
 }
 
 /// Sets the latest time at which a call was accepted in the database of `data_dir` back to 0. The keys
 /// are read from `keys_dir` as the service reads them. The data directory is held for as long as this
-/// runs, so no service uses it. The time is not changed when this fails, or when it is 0 already. A database
-/// from before the keys were written down is refused and stays at its version. Any other is brought to the version
-/// of this program first, also when this fails after that.
+/// runs, so no service uses it. The time is not changed when this fails, or when it was set back already. A
+/// database from before the keys were written down is refused and stays at its version, though a log beside it
+/// may be folded into it. Any other is brought to the version of this program first, also when this fails
+/// after that.
 pub fn run(data_dir: &Path, keys_dir: &Path, now_ms: i64) -> Result<ClockReset, ResetError> {
     let dir = Arc::new(DataDir::open(data_dir).map_err(DbError::from)?);
     let mut db = Db::open_since(&dir, accepted::KEYS_SINCE).map_err(|error| match error {

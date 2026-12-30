@@ -1161,7 +1161,15 @@ fn a_second_clock_reset_changes_nothing_and_gives_the_same_list() {
 /// The steps of `crates/README.md`, with the keys that the command for a new key writes.
 #[test]
 fn a_new_key_for_every_merchant_and_a_clock_reset_let_the_service_accept_calls() {
-    let mut shop = shop_that_was_ahead();
+    let mut shop = shop();
+    let accepted = ask(1, NOW);
+    shop.accepts(&accepted);
+    // Its id is let go when a later call is accepted.
+    shop.at(AHEAD);
+    shop.set_tip(Some((TIP, AHEAD)));
+    shop.accepts(&ask(2, AHEAD));
+    shop.at(NOW);
+    shop.set_tip(Some((TIP, NOW)));
     shop.running = None;
     let (data_dir, keys_dir) = (shop.tmp.path().join("data"), shop.keys());
     let place = Place {
@@ -1179,6 +1187,7 @@ fn a_new_key_for_every_merchant_and_a_clock_reset_let_the_service_accept_calls()
 
     assert_eq!(shop.reset().unwrap().accepted_ms, AHEAD);
     shop.start();
+    shop.refuses(&accepted, NOT_SIGNED);
     shop.refuses(&ask(1, NOW), NOT_SIGNED);
     for n in [1, 2] {
         let made = std::fs::read_to_string(shop.keys().join(format!("shop-{n}"))).unwrap();
@@ -1186,6 +1195,14 @@ fn a_new_key_for_every_merchant_and_a_clock_reset_let_the_service_accept_calls()
         call.sign_with(made.trim_end());
         shop.accepts(&call);
     }
+    shop.refuses(&accepted, NOT_SIGNED);
+}
+
+/// The answer to a second run is not given for a first one that has nothing to do.
+#[test]
+fn a_clock_reset_is_refused_when_no_call_was_ever_accepted() {
+    let mut shop = shop();
+    shop.refuses_a_reset("is 0 and was never set back; nothing to reset");
 }
 
 /// Each reset uses up the keys of the time before it.

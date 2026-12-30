@@ -20,6 +20,9 @@ pub enum ResetError {
         it is at {now_ms}, and the last call was accepted at {accepted_ms}"
     )]
     NotBehind { accepted_ms: u64, now_ms: i64 },
+    /// No call was accepted yet, as far as the time says.
+    #[error("the time of the last accepted call is 0 and was never set back; nothing to reset")]
+    NothingAccepted,
     /// A file from before [`KEYS_SINCE`], or one that was brought to it with calls accepted before.
     #[error("the database does not hold which keys its accepted calls were signed with")]
     KeysUnknown,
@@ -90,7 +93,7 @@ pub(crate) fn unusable(
     }
 }
 
-/// Sets the time back to 0 and gives the one from before, 0 when there was nothing to set back. `keys`
+/// Sets the time back to 0 and gives the one from before, 0 when it is set back already. `keys`
 /// are all that the service would start with, by key id. None of them may have been used, by whichever
 /// merchant.
 pub(crate) fn set_back(
@@ -98,9 +101,14 @@ pub(crate) fn set_back(
     keys: &[(&str, Fingerprint)],
     now_ms: i64,
 ) -> Result<u64, ResetError> {
-    let accepted_ms = latest(tx)?;
-    if accepted_ms == 0 {
-        return Ok(0);
+    let sql = "SELECT latest_ms, resets, \
+        keys_unknown OR NOT EXISTS (SELECT 1 FROM used_key) FROM accepted";
+    let (accepted_ms, resets, keys_unknown): (u64, i64, bool) =
+        tx.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    match (accepted_ms, resets) {
+        (0, 0) => return Err(ResetError::NothingAccepted),
+        (0, _) => return Ok(0),
+        _ => {}
     }
     if u64::try_from(now_ms).is_ok_and(|now| now >= accepted_ms) {
         return Err(ResetError::NotBehind {
@@ -108,9 +116,7 @@ pub(crate) fn set_back(
             now_ms,
         });
     }
-    if !tx.query_row("SELECT EXISTS (SELECT 1 FROM used_key)", [], |row| {
-        row.get(0)
-    })? {
+    if keys_unknown {
         return Err(ResetError::KeysUnknown);
     }
     let mut used = Vec::new();

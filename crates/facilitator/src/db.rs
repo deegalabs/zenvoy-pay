@@ -703,6 +703,10 @@ mod tests {
                 "goes back only to 0",
             ),
             (
+                "UPDATE accepted SET keys_unknown = 1",
+                "goes back only to 0",
+            ),
+            (
                 "UPDATE accepted SET latest_ms = 0, resets = NULL",
                 "goes back only to 0",
             ),
@@ -740,11 +744,15 @@ mod tests {
                 assert_eq!(accepted(&db), (9, 0), "{sql}");
             }
         }
+        let back = "UPDATE accepted SET latest_ms = 0, resets = resets + 1";
         for resets in [1, 2] {
-            run("UPDATE accepted SET latest_ms = 0, resets = resets + 1").unwrap();
+            run(back).unwrap();
             assert_eq!(accepted(&db), (0, resets));
+            // What is 0 is not set back, so it is not counted.
+            let error = run(back).unwrap_err().to_string();
+            assert!(error.contains("goes back only to 0"), "{error}");
+            run("UPDATE accepted SET latest_ms = 3").unwrap();
         }
-        run("UPDATE accepted SET latest_ms = 3").unwrap();
         assert_eq!(accepted(&db), (3, 2));
         // The count is not below 0 without the trigger either.
         run("DROP TRIGGER accepted_time_goes_forward").unwrap();
@@ -858,6 +866,42 @@ mod tests {
                 "{refused:?}"
             );
             assert_eq!(files(tmp.path()), kept);
+        }
+    }
+
+    /// The keys of the calls from before the upgrade stay unknown, whichever keys are used after it.
+    #[test]
+    fn a_clock_reset_is_refused_for_good_when_calls_were_accepted_before_version_9() {
+        for (latest_ms, ids, refused) in [(7, 0, true), (0, 1, true), (0, 0, false)] {
+            let (tmp, dir) = dir();
+            let keys = tempfile::tempdir().unwrap();
+            let before = Db::open_with(&dir, &MIGRATIONS[..8], 0).unwrap();
+            before.conn().execute(MERCHANT, [1]).unwrap();
+            let accept = "UPDATE accepted SET latest_ms = ?1";
+            before.conn().execute(accept, [latest_ms]).unwrap();
+            let seen = "INSERT INTO seen_request (merchant_id, request_id, stamp_ms) \
+                SELECT 1, 'aaaaaaaaaaaaaaaaaaaaaa', 5 WHERE ?1 > 0";
+            before.conn().execute(seen, [ids]).unwrap();
+            drop(before);
+            let after = Db::open(&dir).unwrap();
+            after.conn().execute(accept, [8]).unwrap();
+            let used = "INSERT INTO used_key (fingerprint, merchant_id, resets) \
+                VALUES (randomblob(32), 1, 0)";
+            after.conn().execute(used, []).unwrap();
+            drop((after, dir));
+            let key = keys.path().join("shop-1");
+            std::fs::write(&key, "ab".repeat(32)).unwrap();
+            for (path, mode) in [(keys.path(), 0o700), (&key, 0o600)] {
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                std::fs::set_permissions(path, mode).unwrap();
+            }
+            let done = clock_reset::run(tmp.path(), keys.path(), 5);
+            assert_eq!(
+                matches!(done, Err(ResetError::KeysUnknown)),
+                refused,
+                "{done:?}"
+            );
+            assert_eq!(done.is_ok(), !refused, "{done:?}");
         }
     }
 

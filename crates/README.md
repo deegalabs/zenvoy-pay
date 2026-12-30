@@ -30,11 +30,11 @@ Known limits of the watcher in `facilitator`:
 - One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
   Before a loop runs the steps, the operator needs a way to set such a transaction aside.
 
-When the clock of the `facilitator` ran ahead and was put right, its API refuses every call, and its log holds an error
-with `accepted_ms`, the time the clock had reached, and `clock_ms`, the time now. The operator
+When the clock of the `facilitator` ran ahead and was put right, its API refuses calls that carry the right time, and
+its log holds an error with `accepted_ms`, the time the clock had reached, and `clock_ms`, the time now. The operator
 does one of these, with a clock that is right:
 
-- Wait. Calls are accepted again once the clock is at most 60 seconds behind `accepted_ms`.
+- Wait. Calls with the right time are accepted again once the clock is at most 60 seconds behind `accepted_ms`.
 - When that is too far away, stop the service. Give every merchant a new key with `facilitator merchant new-key`, and
   take each file to its merchant. Then run this as the user of the service, and start the service:
 
@@ -47,15 +47,19 @@ does one of these, with a clock that is right:
   merchant who asked.
 
 The command leaves the time as it is and says why when the database holds a call that was accepted under one of the
-keys, whichever merchant had it then. It names the files of the keys that the service would not start with, all at once.
-When there are none, it names the files of all other keys that were used. It cannot see that a key is old when no call
-was accepted under it, or only by a version that did not write the keys down. It does not upgrade the database of such a
-version, and refuses it. Every other command that opens the database upgrades it, `merchant new-key` too. After that
-`clock-reset` still refuses while no key is written down, and the operator has to wait as above. It also leaves the
-time when the clock is not behind. After it, the service does not start with
-a key that a call was accepted under before, so do not put an old file back. It never starts with a key that a call of
-another merchant was accepted under, so give no key to a second merchant. The command prints this, with times in Unix
-milliseconds and merchants by the numbers of their rows:
+keys, whichever merchant had it then. It names the files of the keys that the service would not start with, all at once
+when every file holds a valid key and no two hold the same. When there are none, it names the files of all other keys
+that were used. It cannot see that a key is old when no call was accepted under it. It also leaves the time when the
+clock is not behind, or when no call was ever accepted.
+
+Versions before 9 of the database did not hold the keys of accepted calls. The command does not upgrade such a
+database, and refuses it. When a call was accepted before the upgrade, it refuses the database after it too, for good:
+it cannot tell which keys are old, and with an old key a call could be accepted twice. Then the operator has to wait as
+above, and must not move a key from one merchant to another.
+
+After the command, the service does not start with a key that a call was accepted under before, so do not put an old
+file back. It never starts with a key that a call of another merchant was accepted under, so give no key to a second
+merchant. The command prints this, with times in Unix milliseconds and merchants by the numbers of their rows:
 
 ```
 accepted time before: 1800864000000
@@ -64,7 +68,7 @@ merchant 1: 2 invoices issued after now, the latest at 1800863990000
 ```
 
 When the list was lost or could not be printed, run the command again before the service starts: it changes nothing more
-and prints the list, with 0 as the time before.
+and prints the list, with 0 as the time before. An invoice whose time has come since is not in it any more.
 
 Either way, an invoice issued while the clock ran ahead keeps the time it was issued at. It counts for the daily limit
 of its merchant until a day after that time, so a merchant that issued many of them is refused new invoices until

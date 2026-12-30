@@ -8,10 +8,17 @@
 -- How many times `latest_ms` was set back to 0.
 ALTER TABLE accepted ADD COLUMN resets INTEGER NOT NULL DEFAULT 0 CHECK (resets >= 0);
 
+-- 1 when a call was accepted before this version. Its key is not known then, whichever are written down
+-- later, so the time is never set back. The ids that are still kept tell of a call when the time is 0.
+ALTER TABLE accepted ADD COLUMN keys_unknown INTEGER NOT NULL DEFAULT 0 CHECK (keys_unknown IN (0, 1));
+UPDATE accepted SET keys_unknown = 1
+WHERE latest_ms > 0 OR EXISTS (SELECT 1 FROM seen_request);
+
 CREATE TRIGGER accepted_time_goes_forward
 BEFORE UPDATE ON accepted
-WHEN ((NEW.resets = OLD.resets AND NEW.latest_ms >= OLD.latest_ms)
-    OR (NEW.resets = OLD.resets + 1 AND NEW.latest_ms = 0)) IS NOT TRUE
+WHEN (NEW.keys_unknown = OLD.keys_unknown
+    AND ((NEW.resets = OLD.resets AND NEW.latest_ms >= OLD.latest_ms)
+        OR (NEW.resets = OLD.resets + 1 AND NEW.latest_ms = 0 AND OLD.latest_ms > 0))) IS NOT TRUE
 BEGIN
     SELECT RAISE(ABORT, 'the time of the last accepted call goes back only to 0, and only by the command facilitator clock-reset');
 END;
@@ -33,7 +40,7 @@ END;
 CREATE TABLE used_key (
     -- Made from the key by `merchant-client`. The key itself is never in this database.
     fingerprint BLOB PRIMARY KEY CHECK (length(fingerprint) = 32),
-    -- Whose key it was at that call. The service starts with the key for this merchant only.
+    -- Whose key it was at that call. The service takes the key for this merchant only.
     merchant_id INTEGER NOT NULL REFERENCES merchant (id),
     -- `accepted.resets` at the first call that was accepted under the key.
     resets INTEGER NOT NULL CHECK (resets >= 0)
