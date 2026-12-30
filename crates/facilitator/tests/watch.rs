@@ -491,6 +491,7 @@ async fn a_tip_below_the_scan_writes_nothing() {
     let refused = world.step().await;
     assert!(matches!(refused, Err(StepError::TipBelow { .. })));
     assert_eq!(world.stored(), before);
+    assert!(world.texts("SELECT hex(txid) FROM listed").is_empty());
     assert_eq!(world.state(&invoice), State::Created);
 }
 
@@ -833,7 +834,7 @@ async fn an_invoice_is_paid_only_by_payments_that_were_read_in_the_step() {
     }
 }
 
-/// The call compared the place with the list from the step before, which still had the payment.
+/// The step itself gets no answer for the payment.
 #[tokio::test]
 async fn a_payment_read_by_a_call_before_the_list_is_stored_is_not_read_in_the_step() {
     let mut world = world();
@@ -843,8 +844,7 @@ async fn a_payment_read_by_a_call_before_the_list_is_stored_is_not_read_in_the_s
     world.step_at(HEIGHT + 9).await;
     assert_eq!(world.state(&invoice), State::Underpaid);
 
-    // The first one left the chain. What a call writes comes right before the new list is there.
-    world.said.listed.clear();
+    // What a call writes comes right before the new list is there.
     let answer = Err(SourceError::Unavailable);
     world.source.answer(first.txid, answer);
     world.mine(&second, HEIGHT + 8);
@@ -1033,26 +1033,31 @@ async fn a_payment_counts_again_when_its_account_is_back() {
 /// Its invoice is not read again by itself any more, so the list has to bring it.
 #[tokio::test]
 async fn an_old_payment_that_left_its_block_and_is_in_it_again_is_applied_again() {
-    let mut world = world();
-    let invoice = world.issue(0, HEIGHT);
-    let paid = pay(&invoice, AMOUNT);
-    world.mine(&paid, HEIGHT + 1);
-    world.step_at(HEIGHT + 5).await;
-    assert_eq!(world.state(&invoice), State::Confirmed);
+    for another_is_listed in [true, false] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let paid = pay(&invoice, AMOUNT);
+        world.mine(&paid, HEIGHT + 1);
+        world.step_at(HEIGHT + 5).await;
+        assert_eq!(world.state(&invoice), State::Confirmed);
 
-    // It leaves the list when its block is far below that of the last transaction that was applied.
-    let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
-    let other = transaction(Pool::Paid, &[transfer("no invoice", 0, 0, 1)]);
-    world.mine(&other, last);
-    assert_eq!(world.step_at(last).await.applied, 1);
-    world.said.listed.retain(|item| item.txid != paid.txid);
-    world.source.answer(paid.txid, Ok(None));
-    world.step().await.unwrap();
-    assert_eq!(world.state(&invoice), State::UnderReview);
+        // It leaves the list when its block is far below that of the last one that was applied.
+        let last = invoice.heights.lifetime + TESTNET.zcash.confirmations;
+        let other = transaction(Pool::Paid, &[transfer("no invoice", 0, 0, 1)]);
+        if another_is_listed {
+            world.mine(&other, last);
+        }
+        world.step_at(last).await;
+        world.said.listed.retain(|item| item.txid != paid.txid);
+        world.source.answer(paid.txid, Ok(None));
+        world.step().await.unwrap();
+        assert_eq!(world.state(&invoice), State::UnderReview);
 
-    world.mine(&paid, HEIGHT + 1);
-    assert_eq!(world.step().await.unwrap().applied, 1);
-    assert_eq!(world.state(&invoice), State::Confirmed);
+        world.mine(&paid, HEIGHT + 1);
+        assert_eq!(world.step().await.unwrap().applied, 1);
+        let state = world.state(&invoice);
+        assert_eq!(state, State::Confirmed, "{another_is_listed}");
+    }
 }
 
 /// The place of a payment is not known then, so the source does not contradict the wallet.
@@ -1104,7 +1109,7 @@ async fn a_step_that_stops_has_not_decided_a_block_the_wallet_lists_anew() {
     for moved in [false, true] {
         let mut world = world();
         let invoice = world.issue(0, HEIGHT);
-        let (known, new) = (pay(&invoice, 1), pay(&invoice, 1));
+        let [known, new, later] = [1; 3].map(|value_zat| pay(&invoice, value_zat));
         world.mine(&known, HEIGHT + 2);
         world.step_at(HEIGHT + 9).await;
         assert_eq!(world.stored(), stored(9));
@@ -1112,6 +1117,7 @@ async fn a_step_that_stops_has_not_decided_a_block_the_wallet_lists_anew() {
         // was applied in its block holds nothing back.
         let listed = if moved { &known } else { &new };
         world.mine(listed, HEIGHT + 4);
+        world.mine(&later, HEIGHT + 6);
         world.cut_step(listed.txid).await;
         assert_eq!(world.stored(), stored(3), "{moved}");
         world.step().await.unwrap();

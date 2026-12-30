@@ -577,11 +577,15 @@ fn a_place_that_the_wallet_does_not_agree_with_changes_nothing() {
     shop.read_to(HEIGHT + 20);
     let invoice = shop.issue(1);
     let payment = pay(&invoice, AMOUNT);
-    shop.chain.place(&payment, Place::Mined(HEIGHT + 1));
     let before = shop.rows();
-    assert_eq!(result(&shop.verify(&invoice, Some(&payment))), "not-yet");
-    assert_eq!(shop.world.state(&invoice), State::Created);
-    assert_eq!(shop.rows(), before);
+    for scanned in [1, 20] {
+        let place = Place::Mined(HEIGHT + scanned);
+        shop.chain.place(&payment, place);
+        let answer = shop.verify(&invoice, Some(&payment));
+        assert_eq!(result(&answer), "not-yet", "{scanned}");
+        assert_eq!(shop.world.state(&invoice), State::Created);
+        assert_eq!(shop.rows(), before);
+    }
 
     // One that is stored is as one that could not be read: what else is known does not serve.
     shop.chain.place(&payment, Place::Mempool);
