@@ -798,12 +798,17 @@ fn a_call_closes_no_invoice_by_a_scan_that_ended_after_it_began() {
 /// Such a payment counts only when it is mined, and up to L the wallet's list has none of it.
 #[test]
 fn a_payment_first_named_after_e_keeps_no_invoice_open_when_it_is_not_read() {
-    // At L the heights of the step are there, and its reading of the invoices is not.
-    for (named_at, elsewhere, covered) in [
-        (E, true, true),
-        (E, false, true),
-        (L, true, true),
-        (E, true, false),
+    // The source says a block without it, nothing, or the mempool. In the last case the reading is
+    // refused, since the row has another amount. At L the heights of the step are there, and its reading
+    // of the invoices is not.
+    let block = Some(Place::Mined(HEIGHT + 5));
+    for (named_at, place, covered) in [
+        (E, block, true),
+        (E, None, true),
+        (E, Some(Place::Mempool), true),
+        (L, block, true),
+        (E, block, false),
+        (E, Some(Place::Mempool), false),
     ] {
         let mut shop = shop();
         let invoice = shop.issue(1);
@@ -813,11 +818,15 @@ fn a_payment_first_named_after_e_keeps_no_invoice_open_when_it_is_not_read() {
         assert_eq!(shop.world.payments().len(), 1);
         assert_eq!(shop.world.state(&invoice), State::Created);
 
-        if elsewhere {
-            shop.world.source.place(&named, Place::Mined(HEIGHT + 5));
+        if let Some(place) = place {
+            shop.world.source.place(&named, place);
         } else {
             let silent = Err(SourceError::Unavailable);
             shop.world.source.answer(named.txid, silent);
+        }
+        if place == Some(Place::Mempool) {
+            let other = "UPDATE payment SET value_zat = value_zat - 1";
+            shop.world.change(other);
         }
         if !covered {
             shop.world.said.accounts.get_mut(&0).unwrap().1 = HEIGHT + 1;
@@ -833,7 +842,7 @@ fn a_payment_first_named_after_e_keeps_no_invoice_open_when_it_is_not_read() {
         } else {
             State::Created
         };
-        let case = format!("{named_at} {elsewhere} {covered}");
+        let case = format!("{named_at} {place:?} {covered}");
         assert_eq!(shop.world.state(&invoice), wanted, "{case}");
     }
 }
