@@ -120,8 +120,8 @@ network that takes legacy transactions and supports the `cancun` EVM version nee
 - a check of the gas limits and of the gas price floor and ceiling;
 - the same contract, deployed there.
 
-The adapter trusts the latest block, which is acceptable only on a test network. A main network also needs a rule
-for how many blocks to wait.
+The adapter ends a payout only by a block that the node calls final. That rests on the payout chain's own rule for
+final blocks and on one node's word for which block that is. A main network needs a second look at both.
 
 ## `merchant serve`
 

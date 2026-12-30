@@ -98,6 +98,10 @@ impl scenario::Contract for OnAnvil<'_> {
         self.rpc(&["evm_setAutomine", "true"]);
     }
 
+    fn finalize(&self) {
+        self.anvil.finalize();
+    }
+
     /// The key is the published one of anvil's account 1, which holds nothing outside this node.
     fn send_outside(&self, payout: &PayoutOf<BscSettlement>) -> PayoutTxId {
         let settler = format!("0x{SETTLER}");
@@ -187,6 +191,11 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     let sent = chain.settle(&first, Some(&signed.attempt)).await.unwrap();
     assert_eq!((sent.attempt.tx, sent.note), (tx, None));
     assert!(mined(&chain, tx).await.succeeded);
+    // In a block, and not yet in a final one: the node's own word for that block, read at its hash.
+    assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::NotPaid));
+    let waiting = chain.settle(&first, Some(&signed.attempt)).await.unwrap();
+    assert_eq!(waiting.note, Some(SettleError::NotFinal));
+    anvil.finalize();
     assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::PaidAsAsked));
 
     let hash = format!("0x{}", hex::encode(tx));
@@ -243,6 +252,7 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     for payout in [&second, &third] {
         let sent = scenario::pay(&chain, payout).await;
         assert!(mined(&chain, sent.attempt.tx).await.succeeded);
+        anvil.finalize();
     }
 
     let cap = scenario::DAILY_CAP.to_string();

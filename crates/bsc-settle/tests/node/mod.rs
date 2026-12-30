@@ -20,6 +20,9 @@ pub const SETTLER_KEY: &str = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a841
 pub const CONTRACT: [u8; 20] = [0x5e; 20];
 pub const TOKEN: [u8; 20] = [0x70; 20];
 
+/// The hash of the block the node calls final.
+const FINAL: &str = "0x4444444444444444444444444444444444444444444444444444444444444444";
+
 /// What the node answers. Change it through [`Node::set`].
 #[derive(Clone)]
 pub struct State {
@@ -37,6 +40,8 @@ pub struct State {
     pub already_known: bool,
     /// The settler's count in blocks, when it is not the number of transactions sent.
     pub latest: Option<u64>,
+    /// The settler's count in the final block, when it is not `latest`.
+    pub used: Option<u64>,
     /// The settler's count with the pool.
     pub pending: Option<u64>,
     /// Refuses the count of this block, `latest` or `pending`, once the gas price was asked.
@@ -82,6 +87,7 @@ impl Node {
             fail_send: false,
             already_known: false,
             latest: None,
+            used: None,
             pending: None,
             fail_count_after_price: None,
             refuse: None,
@@ -152,6 +158,10 @@ fn reply(request: Value, state: &Mutex<State>) -> Result<Value, Value> {
             Err(json!({ "code": -32000, "message": "limit exceeded" }))
         }
         "eth_chainId" => Ok(json!(format!("{:#x}", state.chain_id))),
+        "eth_getBlockByNumber" => {
+            assert_eq!(request["params"], json!(["finalized", false]));
+            Ok(json!({ "number": "0x10", "hash": FINAL }))
+        }
         "eth_gasPrice" => Ok(json!(format!("{:#x}", state.gas_price))),
         "eth_getTransactionCount"
             if state
@@ -166,10 +176,14 @@ fn reply(request: Value, state: &Mutex<State>) -> Result<Value, Value> {
             let mut pool = state.sent();
             pool.sort();
             pool.dedup();
-            let count = if request["params"][1] == "latest" {
-                state.latest.unwrap_or(0)
-            } else {
-                state.pending.unwrap_or(pool.len() as u64)
+            let latest = state.latest.unwrap_or(0);
+            let count = match request["params"][1].as_str() {
+                Some("latest") => latest,
+                Some("pending") => state.pending.unwrap_or(pool.len() as u64),
+                _ => {
+                    assert_eq!(request["params"][1], json!({ "blockHash": FINAL }));
+                    state.used.unwrap_or(latest)
+                }
             };
             Ok(json!(format!("{count:#x}")))
         }
@@ -200,7 +214,11 @@ fn reply(request: Value, state: &Mutex<State>) -> Result<Value, Value> {
                 }
                 None => Ok(json!("0x")),
             },
-            _ => Ok(word(&state.payment)),
+            _ => {
+                // The contract's word for an invoice is read in the final block only.
+                assert_eq!(request["params"][1], json!({ "blockHash": FINAL }));
+                Ok(word(&state.payment))
+            }
         },
         other => panic!("{other}"),
     }

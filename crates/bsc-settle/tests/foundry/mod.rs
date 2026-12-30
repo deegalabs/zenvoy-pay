@@ -25,7 +25,8 @@ impl Drop for Anvil {
 impl Anvil {
     pub fn start() -> Self {
         let mut process = Command::new("anvil")
-            .args(["--port", "0"])
+            // The final block is two behind the newest one.
+            .args(["--port", "0", "--slots-in-an-epoch", "1"])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap_or_else(|e| panic!("anvil: {e}"));
@@ -38,6 +39,11 @@ impl Anvil {
         std::thread::spawn(move || lines.for_each(drop));
         let url = format!("http://{}", address.unwrap());
         Self { process, url }
+    }
+
+    /// Every block up to the present one is final after this.
+    pub fn finalize(&self) {
+        self.run("cast", &["rpc", "anvil_mine", "0x2"]);
     }
 
     /// Runs a Foundry tool against this node and returns what it prints.

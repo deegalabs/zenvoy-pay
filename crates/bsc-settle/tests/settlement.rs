@@ -403,7 +403,7 @@ async fn chain_refuses(
     chain.settle(payout, Some(record)).await == Err(unknown)
 }
 
-/// The count in blocks passed the transaction's account nonce and the node has no receipt for it:
+/// The count in the final block passed the transaction's account nonce and the node has no receipt for it:
 /// it can never be included. That call signs nothing; the next one asks the contract first, and
 /// signs only when the contract does not know the invoice.
 #[tokio::test]
@@ -466,9 +466,10 @@ async fn a_count_that_cannot_be_read_again_gets_no_attempt() {
 
 /// The node has no transaction of the first payout, which was only signed, or was sent and lost.
 /// While the contract has no payment for its invoice, or gives no answer, it holds its account
-/// nonce. Once the contract has one, to whomever it went, and the node answers for the count and
-/// the receipt, the next payout takes that account nonce. This node never has a receipt:
-/// `tests/guards.rs` has one that the count does not show.
+/// nonce. Once the contract has one, to whomever it went, one that was only signed lets go: nobody has
+/// its bytes. One that was sent may still be included, so it holds its account nonce until a final
+/// block shows that used. This node never has a receipt: `tests/guards.rs` has one that the count does
+/// not show.
 #[tokio::test]
 async fn only_a_payment_in_the_contract_frees_the_account_nonce_of_a_payout_the_node_lacks() {
     // `cast keccak` of the payee and the amount of `payout`, and another word.
@@ -504,17 +505,25 @@ async fn only_a_payment_in_the_contract_frees_the_account_nonce_of_a_payout_the_
             assert_eq!(chain.settle(&second, None).await, held, "{state:?}");
 
             node.set(|s| s.payment = payment.to_owned());
-            for method in ["eth_getTransactionCount", "eth_getTransactionReceipt"] {
-                node.set(|s| s.refuse = Some(method));
-                assert_eq!(chain.is_settled(&first).await, Ok(state));
-                node.set(|s| s.refuse = None);
-                let refused = chain.settle(&second, None).await;
-                assert_eq!(refused, held, "{state:?} {method}");
-            }
             assert_eq!(chain.is_settled(&first).await, Ok(state));
+            if handed_in {
+                assert_eq!(chain.settle(&second, None).await, held, "{state:?}");
+                node.set(|s| (s.latest, s.pending) = (Some(1), Some(1)));
+                for method in ["eth_getTransactionCount", "eth_getTransactionReceipt"] {
+                    node.set(|s| s.refuse = Some(method));
+                    assert_eq!(chain.is_settled(&first).await, Ok(state));
+                    node.set(|s| (s.refuse, s.pending) = (None, Some(0)));
+                    node.set(|s| (s.latest, s.used) = (Some(0), Some(1)));
+                    let refused = chain.settle(&second, None).await;
+                    assert_eq!(refused, held, "{state:?} {method}");
+                }
+                assert_eq!(chain.is_settled(&first).await, Ok(state));
+                node.set(|s| (s.latest, s.pending) = (Some(1), Some(1)));
+            }
             assert_eq!(pay(&chain, &second).await.note, None, "{state:?}");
             let sent = node.state().sent();
-            assert_eq!((sent.len(), &sent[before][6..8]), (before + 1, "80"));
+            let number = ["80", "01"][usize::from(handed_in)];
+            assert_eq!((sent.len(), &sent[before][6..8]), (before + 1, number));
             assert!(sent[before].contains(&hex::encode(second.nonce_hash)));
         }
     }

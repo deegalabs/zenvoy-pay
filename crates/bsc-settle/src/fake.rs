@@ -19,11 +19,12 @@ use pay_core::settlement::{
 };
 
 use crate::hash::keccak256;
-use crate::sent::{self, Counts, Memory, Terms};
+use crate::rpc::FinalBlock;
+use crate::sent::{self, Counts, Memory, Node, Terms};
 use crate::tx::SignedTx;
 use crate::{
-    already_known, deployment, invoice_key, nonce_hash, own, payment_hash, payout_state, refused,
-    Address, ChainId, RpcError, SettleError, TokenAmount,
+    already_known, deployment, invoice_key, nonce_hash, own, payment_hash, refused, Address,
+    ChainId, RpcError, SettleError, TokenAmount,
 };
 
 /// How the next [`Settlement::settle`] fails.
@@ -92,8 +93,16 @@ struct Chain {
     fault: Option<Fault>,
     read_fault: bool,
     false_receipt: bool,
+    /// The next receipts the node has and does not show.
+    hidden_receipts: usize,
     /// What the newest block changed, to take it back.
     before_block: Option<Box<Block>>,
+    /// The state of the final block while it is held. Without it the newest block is final.
+    held_final: Option<View>,
+    /// The state of each block that was named final, by its hash.
+    named_final: HashMap<[u8; 32], View>,
+    no_final_block: bool,
+    false_final_counts: VecDeque<u64>,
     calls: Vec<Call>,
 }
 
@@ -106,6 +115,14 @@ struct Block {
     latest: u64,
     /// The transactions the block took from the pool, by account nonce.
     taken: Vec<(u64, (PayoutTxId, Order))>,
+}
+
+/// What a block holds, as far as the adapter reads it there.
+#[derive(Clone, Default)]
+struct View {
+    height: u64,
+    payment_of: HashMap<[u8; 32], [u8; 32]>,
+    latest: u64,
 }
 
 /// What a call of the contract's `settle` asks for.
@@ -154,6 +171,34 @@ impl FakeSettlement {
         self.chain().wrong_counts.extend([wrong].repeat(times));
     }
 
+    /// The present block stays the final one until [`Self::finalize`], whatever comes after it.
+    pub fn hold_finality(&self) {
+        let mut chain = self.chain();
+        chain.held_final = Some(chain.view());
+    }
+
+    /// Every block is final from now on.
+    pub fn finalize(&self) {
+        self.chain().held_final = None;
+    }
+
+    /// From now on the node names no final block, or names one again.
+    pub fn name_no_final_block(&self, none: bool) {
+        self.chain().no_final_block = none;
+    }
+
+    /// The node answers the next `times` reads of the settler's count in a final block with this one.
+    pub fn answer_final_counts(&self, count: u64, times: usize) {
+        self.chain()
+            .false_final_counts
+            .extend([count].repeat(times));
+    }
+
+    /// The node does not show the next `count` receipts it is asked for and has, as one that is late.
+    pub fn hide_receipts(&self, count: usize) {
+        self.chain().hidden_receipts = count;
+    }
+
     /// A block arrives right after the node's next answer for the settler's counts.
     pub fn mine_after_next_count(&self) {
         self.chain().mine_after_count = true;
@@ -197,9 +242,12 @@ impl FakeSettlement {
     pub fn use_number(&self) {
         let mut chain = self.chain();
         let number = chain.latest;
-        chain.pool.remove(&number);
+        let mut before = Box::new(chain.block());
+        let waited = chain.pool.remove(&number);
+        before.taken.extend(waited.map(|waited| (number, waited)));
         chain.latest += 1;
         chain.height += 1;
+        chain.before_block = Some(before);
         if !chain.holding {
             chain.mine(self.contract);
         }
@@ -343,6 +391,26 @@ impl Chain {
         Ok(())
     }
 
+    /// The present state, to come back to.
+    fn block(&self) -> Block {
+        Block {
+            paid_today: self.paid_today,
+            float: self.float,
+            payment_of: self.payment_of.clone(),
+            receipts: self.receipts.clone(),
+            latest: self.latest,
+            taken: Vec::new(),
+        }
+    }
+
+    fn view(&self) -> View {
+        View {
+            height: self.height,
+            payment_of: self.payment_of.clone(),
+            latest: self.latest,
+        }
+    }
+
     /// Undoes the newest block. The transactions it took from the pool, by account nonce.
     fn take_block_back(&mut self) -> Vec<(u64, (PayoutTxId, Order))> {
         let Some(before) = self.before_block.take() else {
@@ -358,14 +426,7 @@ impl Chain {
 
     /// One block with every waiting transaction whose account nonce is the next one, in that order.
     fn mine(&mut self, contract: Address) {
-        let mut before = Box::new(Block {
-            paid_today: self.paid_today,
-            float: self.float,
-            payment_of: self.payment_of.clone(),
-            receipts: self.receipts.clone(),
-            latest: self.latest,
-            taken: Vec::new(),
-        });
+        let mut before = Box::new(self.block());
         self.height += 1;
         while let Some((tx, order)) = self.pool.remove(&self.latest) {
             before.taken.push((self.latest, (tx, order)));
@@ -420,14 +481,8 @@ impl Settlement for FakeSettlement {
     async fn is_settled(&self, payout: &PayoutOf<Self>) -> Result<PayoutState, SettleError> {
         own(&self.deployment, payout)?;
         let key = self.invoice_key(&payout.nonce_hash);
-        let paid = {
-            let mut chain = self.chain();
-            chain.read(Call::IsSettled(key))?;
-            chain.payment_of.get(&key).copied().unwrap_or_default()
-        };
-        let state = payout_state(&paid, payout);
-        sent::answered(self, &self.sent, &key, state).await;
-        Ok(state)
+        self.chain().read(Call::IsSettled(key))?;
+        sent::is_settled(self, &self.sent, &key, payout).await
     }
 
     async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, SettleError> {
@@ -435,12 +490,16 @@ impl Settlement for FakeSettlement {
         chain.read(Call::Receipt(tx))?;
         let receipt = chain.receipts.get(&tx).copied();
         if receipt.is_none() && std::mem::take(&mut chain.false_receipt) {
-            let (height, succeeded) = (chain.height + 1, true);
+            let (height, succeeded) = (chain.height, true);
             return Ok(Some(Receipt {
                 tx,
                 height,
                 succeeded,
             }));
+        }
+        if receipt.is_some() && chain.hidden_receipts > 0 {
+            chain.hidden_receipts -= 1;
+            return Ok(None);
         }
         Ok(receipt)
     }
@@ -466,7 +525,45 @@ impl FakeSettlement {
     }
 }
 
-impl sent::Node for FakeSettlement {
+impl FakeSettlement {
+    /// The state of a block that this node named.
+    fn at<T>(&self, block: &FinalBlock, read: impl FnOnce(&View) -> T) -> Result<T, SettleError> {
+        let chain = self.chain();
+        let view = chain.named_final.get(&block.hash);
+        Ok(read(view.ok_or(RpcError::Malformed("fake"))?))
+    }
+}
+
+impl Node for FakeSettlement {
+    async fn final_block(&self) -> Result<FinalBlock, SettleError> {
+        let mut chain = self.chain();
+        if chain.no_final_block {
+            return Err(RpcError::Malformed("fake").into());
+        }
+        let view = chain.held_final.clone().unwrap_or_else(|| chain.view());
+        let named = u64::try_from(chain.named_final.len()).unwrap_or(u64::MAX);
+        let hash = keccak256(&[b"final".as_slice(), &named.to_be_bytes()].concat());
+        let height = view.height;
+        chain.named_final.insert(hash, view);
+        Ok(FinalBlock { height, hash })
+    }
+
+    async fn used_at(&self, block: &FinalBlock) -> Result<u64, SettleError> {
+        let wrong = self.chain().false_final_counts.pop_front();
+        let used = self.at(block, |view| view.latest)?;
+        Ok(wrong.unwrap_or(used))
+    }
+
+    async fn payment_at(
+        &self,
+        block: &FinalBlock,
+        key: &[u8; 32],
+    ) -> Result<[u8; 32], SettleError> {
+        self.at(block, |view| {
+            view.payment_of.get(key).copied().unwrap_or_default()
+        })
+    }
+
     async fn counts(&self) -> Result<Counts, SettleError> {
         let mut chain = self.chain();
         if chain.fault == Some(Fault::BeforeSending) {
