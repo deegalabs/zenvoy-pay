@@ -1055,6 +1055,22 @@ async fn an_old_payment_that_left_its_block_and_is_in_it_again_is_applied_again(
     assert_eq!(world.state(&invoice), State::Confirmed);
 }
 
+#[tokio::test]
+async fn a_step_that_stops_has_taken_back_an_invoice_whose_payment_left_the_list() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (paid, new) = (pay(&invoice, AMOUNT), pay(&invoice, 1));
+    world.mine(&paid, HEIGHT + 2);
+    world.step_at(HEIGHT + 9).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+
+    world.said.listed.clear();
+    world.mine(&new, HEIGHT + 10);
+    world.scan(HEIGHT + 20);
+    world.cut_step(new.txid).await;
+    assert_eq!(world.state(&invoice), State::Seen);
+}
+
 /// So the blocks are decided again when the step after a stop does not come before other ones.
 #[tokio::test]
 async fn a_step_that_stops_has_not_decided_a_block_the_wallet_lists_anew() {

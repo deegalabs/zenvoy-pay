@@ -629,7 +629,7 @@ fn a_payment_the_wallet_lists_is_served_before_the_watcher_has_read_it() {
 }
 
 #[test]
-fn a_payment_the_wallet_lists_in_another_block_now_keeps_its_invoice_where_it_is() {
+fn a_payment_the_wallet_lists_in_another_block_now_takes_its_invoice_back() {
     let mut shop = shop();
     let deep = |mined| mined + TESTNET.zcash.confirmations - 1;
     let [moved, other] = [1; 2].map(|n| shop.issue(n));
@@ -638,22 +638,69 @@ fn a_payment_the_wallet_lists_in_another_block_now_keeps_its_invoice_where_it_is
         shop.world.mine(payment, HEIGHT + 1);
     }
     wait(shop.world.step_at(deep(HEIGHT + 1)));
-    for payment in &payments {
-        shop.world.mine(payment, HEIGHT + 2);
-    }
-    shop.world.scan(deep(HEIGHT + 2));
+    // In two blocks, so that the step asks for the first one first.
+    shop.world.mine(&payments[0], HEIGHT + 2);
+    shop.world.mine(&payments[1], HEIGHT + 3);
+    shop.world.scan(deep(HEIGHT + 3));
     // The step has written what the wallet lists, and waits for the first transaction.
     wait(shop.world.cut_step(payments[0].txid));
     let states = |shop: &Shop| [&moved, &other].map(|invoice| shop.world.state(invoice));
-    assert_eq!(states(&shop), [State::Confirmed; 2]);
+    assert_eq!(states(&shop), [State::Seen; 2]);
 
     shop.chain.place(&payments[0], Place::Mined(HEIGHT + 2));
     assert_eq!(shop.verify(&moved, None), serves(&payments[0]));
-    assert_eq!(states(&shop), [State::Confirmed; 2]);
+    assert_eq!(states(&shop), [State::Confirmed, State::Seen]);
     // The block it was in before is not its place any more.
     shop.chain.place(&payments[1], Place::Mined(HEIGHT + 1));
     assert_eq!(result(&shop.verify(&other, None)), "not-yet");
     assert!(!shop.is_served(&other));
+}
+
+/// The payment was stored when its block was not scanned yet, by another call. The first call had no
+/// payment to read, and waits for its answer while a whole step runs.
+#[test]
+fn a_payment_the_wallet_did_not_find_is_not_counted_by_a_call_from_before_the_scan() {
+    // Whether the payment is the whole amount, and whether the source still answers for it.
+    for (whole, answers) in [(true, true), (false, true), (true, false)] {
+        let mut shop = shop();
+        let invoice = shop.issue(1);
+        let [claimed, half] = [if whole { AMOUNT } else { AMOUNT / 2 }, AMOUNT / 2]
+            .map(|value_zat| pay(&invoice, value_zat));
+        let other = pay(&invoice, AMOUNT);
+        for source in [&*shop.chain, &shop.world.source] {
+            source.place(&claimed, Place::Mined(HEIGHT + 2));
+        }
+        // The tip is old, so that the second call serves nothing.
+        shop.world.change("UPDATE scan SET tip_read_at_ms = 0");
+        *shop.chain.silent.lock().unwrap() = Some(other.txid);
+        shop.chain.take_asked();
+        let calls = [&other, &claimed].map(|named| proof(1, &invoice.nonce, Some(named)));
+        let (server, chain) = (shop.running.as_ref().unwrap(), &shop.chain);
+        let world = &mut shop.world;
+        let answer = std::thread::scope(|scope| {
+            let first = scope.spawn(|| answer_of(server, &calls[0]));
+            while !chain.asked.lock().unwrap().contains(&other.txid) {
+                std::thread::yield_now();
+            }
+            assert_eq!(result(&answer_of(server, &calls[1])), "not-yet");
+            assert_eq!(world.payments().len(), 1);
+            // The wallet scans the block, and the payment is not in it.
+            if !whole {
+                world.mine(&half, HEIGHT + 3);
+            }
+            if !answers {
+                let answer = Err(SourceError::Unavailable);
+                world.source.answer(claimed.txid, answer);
+            }
+            let done = wait(world.step_at(HEIGHT + 6));
+            assert!(done.left.iter().any(|left| left.txid == claimed.txid));
+            *chain.silent.lock().unwrap() = None;
+            first.join().unwrap()
+        });
+        assert_eq!(result(&answer), "not-yet", "{whole} {answers}");
+        assert!(!shop.is_served(&invoice));
+        assert_ne!(shop.world.state(&invoice), State::Confirmed);
+    }
 }
 
 #[test]

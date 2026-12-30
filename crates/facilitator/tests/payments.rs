@@ -109,7 +109,15 @@ impl Shop {
         invoice::begin_reading(&self.db).unwrap()
     }
 
+    /// The wallet has the transaction where the source has it.
     fn reading(&self, tx: u8, place: Place, outputs: Vec<Output>) -> Reading {
+        let raw = self.raw();
+        let sql = "DELETE FROM listed WHERE txid = ?1";
+        raw.execute(sql, [[tx; 32]]).unwrap();
+        if let Place::Mined(height) = place {
+            let sql = "INSERT INTO listed (txid, height) VALUES (?1, ?2)";
+            raw.execute(sql, params![[tx; 32], height]).unwrap();
+        }
         Reading {
             number: self.number(),
             txid: [tx; 32],

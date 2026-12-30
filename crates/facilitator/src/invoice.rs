@@ -25,6 +25,7 @@ use crate::verify::{
     check_payment, mined_height, CheckError, Checked, Output, Payment, Reading, ReadingNumber,
     Report, ReportReason, Scan, Terms,
 };
+use crate::watch::agrees;
 
 /// Random bytes in a nonce: 128 bits (rule S1).
 const NONCE_BYTES: usize = 16;
@@ -420,7 +421,7 @@ fn view(
 /// passed E, so the check is one that closes nothing. The scan can be past E while the state does not
 /// say so, for as long as the payments of the invoice cannot be read.
 fn received(tx: &Transaction<'_>, params: &ChainParams, invoice: &Invoice) -> Result<u64, DbError> {
-    match check(tx, params, invoice, false, ReadingNumber(0), &[]) {
+    match check(tx, params, invoice, false, ReadingNumber::FIRST, &[]) {
         Ok((_, _, checked)) => Ok(checked.decision.received_zat),
         Err(ApplyError::Db(error)) => Err(error),
         Err(ApplyError::Check(_) | ApplyError::NoInvoice) => Err(DbError::Corrupt("payment")),
@@ -634,13 +635,13 @@ pub fn step_back(
 }
 
 /// Takes every CONFIRMED invoice back whose payments, as they are stored, are not deep at the heights
-/// in `scan`. The one who writes these heights calls it in the same `tx`.
+/// in `scan` or not where the wallet's list has them. The one who writes these calls it in the same `tx`.
 pub(crate) fn step_back_all(tx: &Transaction<'_>, params: &ChainParams) -> Result<(), DbError> {
     let mut statement = tx.prepare("SELECT nonce FROM invoice WHERE state = ?1")?;
     let nonces = statement.query_map([State::Confirmed.name()], |row| row.get(0))?;
     let nonces: Vec<String> = nonces.collect::<Result<_, _>>()?;
     for nonce in nonces {
-        match step_back(tx, params, &nonce, ReadingNumber(0), &[]) {
+        match step_back(tx, params, &nonce, ReadingNumber::FIRST, &[]) {
             // What a check refuses is told when the payments are read.
             Ok(_) | Err(ApplyError::Check(_)) => {}
             Err(ApplyError::Db(error)) => return Err(error),
@@ -719,7 +720,13 @@ fn check(
         heights: invoice.heights,
         last_reason,
     };
-    let stored = stored_payments(tx, id)?;
+    let mut stored = stored_payments(tx, id)?;
+    for payment in &mut stored {
+        // What was read counts only while the wallet agrees with it, whoever read it and when.
+        if !agrees(tx, &payment.txid, payment.paid.place)? {
+            payment.reading = ReadingNumber::NONE;
+        }
+    }
     let checked = check_payment(params, &terms, &scan, stored, since, readings)?;
     Ok((id, scan, checked))
 }

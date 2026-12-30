@@ -15,9 +15,8 @@
 //!
 //! A step writes the heights before it reads a payment, so that every payment is as deep as the wallet
 //! is now, and `decided_height` rises after that. An invoice whose payments, in the blocks they are
-//! stored with, are not deep at the new heights is not `CONFIRMED` any more once they are written, also
-//! when the step stops there. That a payment is in another block now, or in none, is seen only when it
-//! is read.
+//! stored with, are not deep at the new heights, or not where the new list has them, is not `CONFIRMED`
+//! any more once these are written, also when the step stops there.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;

@@ -23,14 +23,15 @@ Known limits of the watcher in `facilitator`:
   before this reading, no later step makes it and nothing is reported. The invoice stays `UNDER_REVIEW`. The loop
   has to let a step end before it stops, and a crash there needs the operator.
 - A step that gets no usable chain tip changes nothing, so a stored `CONFIRMED` can be old. A payout may take an
-  invoice only from a step that ran to its end a short time ago.
-- When a step stops before it read the payments again, a payment that moved to a higher block, or left the chain,
-  still counts from where it was, and its invoice can stay `CONFIRMED`, until a step runs to its end. The same
-  condition for a payout covers it.
+  invoice only a short time after a step wrote its heights, and not while the wallet is stopped.
+- The first write of a step takes an invoice back from `CONFIRMED` when the wallet does not list its payment where it
+  was read, or not deep enough. The step may stop there: the invoice is `CONFIRMED` again when a later step or a call
+  read its payments.
 - Every step reads the wallet's whole list and stores it, so a step takes longer the more transactions the wallet ever
   found.
 - After the wallet file was replaced, calls are answered by the heights and the list of the old one until a step has
-  written those of the new one. The command that starts the service has to wait for such a step before the API answers.
+  written those of the new one. The command that starts the service has to wait for such a step before the API answers
+  or a payout starts.
 - One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
   Before a loop runs the steps, the operator needs a way to set such a transaction aside.
 

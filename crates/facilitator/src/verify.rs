@@ -54,6 +54,13 @@ impl std::fmt::Debug for Output {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReadingNumber(pub(crate) i64);
 
+impl ReadingNumber {
+    /// Of a payment that does not count as read, whatever the caller asks for.
+    pub(crate) const NONE: Self = Self(0);
+    /// Every reading that was given out has this number or a higher one.
+    pub(crate) const FIRST: Self = Self(1);
+}
+
 /// What a source answered about one transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reading {
