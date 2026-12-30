@@ -1541,8 +1541,10 @@ async fn a_payment_that_was_stored_since_is_asked_for_first() {
 /// The invoice is queued, and the wallet has the payment elsewhere before anything is signed.
 #[tokio::test(start_paused = true)]
 async fn nothing_is_signed_for_a_payment_that_the_wallet_does_not_have() {
+    http::collect_the_log();
     let mut desk = desk();
     let (invoice, _) = desk.confirmed().await;
+    let mark = marked(&desk, &invoice, 444_000_001);
     desk.round().await;
     assert_eq!(desk.state(&invoice), State::Settling);
     desk.world.change("UPDATE listed SET height = height + 1");
@@ -1552,6 +1554,11 @@ async fn nothing_is_signed_for_a_payment_that_the_wallet_does_not_have() {
     assert!(desk.attempts().is_empty());
     let gone = "the wallet does not have the payment deep in its block any more";
     assert_eq!(desk.waits(), [gone]);
+    let last = http::logged(&mark).pop().unwrap();
+    let check = "check the payment of the invoice on the Zcash chain";
+    for part in ["ERROR", "signed=0", check, "do not pay by hand"] {
+        assert!(last.contains(part), "{last}");
+    }
     // That is known without a question.
     assert!(desk.first().take_questions().is_empty());
     assert!(desk.second().take_questions().is_empty());
