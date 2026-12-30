@@ -18,10 +18,12 @@ use facilitator::api::{Config, Keys, KeysError, Limit, Server, ServerError, Timi
 use facilitator::clock_reset::{self, ClockReset, IssuedLater, ResetError};
 use facilitator::db::{Db, FILE};
 use facilitator::merchant::{self, NewMerchant};
+use facilitator::registration::{self, Place};
 use merchant_client::api::{read, InvoiceAnswer, INVOICES, READ};
 use merchant_client::mac::{self, Call};
 use pay_core::datadir::DataDir;
 use pay_core::params::TESTNET;
+use rand::rngs::SysRng;
 use rusqlite::Connection;
 
 mod http;
@@ -1154,6 +1156,36 @@ fn a_second_clock_reset_changes_nothing_and_gives_the_same_list() {
     };
     assert_eq!(shop.reset().unwrap(), again);
     assert_eq!(shop.kept(), after);
+}
+
+/// The steps of `crates/README.md`, with the keys that the command for a new key writes.
+#[test]
+fn a_new_key_for_every_merchant_and_a_clock_reset_let_the_service_accept_calls() {
+    let mut shop = shop_that_was_ahead();
+    shop.running = None;
+    let (data_dir, keys_dir) = (shop.tmp.path().join("data"), shop.keys());
+    let place = Place {
+        data_dir: &data_dir,
+        keys_dir: &keys_dir,
+    };
+    registration::new_key(place, &mut SysRng, "shop-1").unwrap();
+    shop.refuses_a_reset("before: shop-2");
+    registration::new_key(place, &mut SysRng, "shop-2").unwrap();
+    // From a version that did not write the keys down: the new keys do not tell which were used.
+    let mut older = shop.copy();
+    let sql = "DROP TRIGGER used_key_is_kept; DELETE FROM used_key";
+    older.raw().execute_batch(sql).unwrap();
+    older.refuses_a_reset("does not hold which keys");
+
+    assert_eq!(shop.reset().unwrap().accepted_ms, AHEAD);
+    shop.start();
+    shop.refuses(&ask(1, NOW), NOT_SIGNED);
+    for n in [1, 2] {
+        let made = std::fs::read_to_string(shop.keys().join(format!("shop-{n}"))).unwrap();
+        let mut call = ask(n, NOW);
+        call.sign_with(made.trim_end());
+        shop.accepts(&call);
+    }
 }
 
 /// Each reset uses up the keys of the time before it.
