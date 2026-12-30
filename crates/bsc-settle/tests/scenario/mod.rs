@@ -3,7 +3,9 @@
 //! Reads that fail are not part of the steps; a test of the caller makes them with `fail_next_read`.
 
 use bsc_settle::{Address, SettleError, TokenAmount};
-use pay_core::settlement::{Payout, PayoutOf, PayoutState, PayoutTxId, Settlement};
+use pay_core::settlement::{
+    Earlier, NotSent, Payout, PayoutOf, PayoutState, PayoutTxId, Reason, Sent, Settlement,
+};
 
 /// Two accounts that hold nothing.
 pub const MERCHANT: &str = "0x00000000000000000000000000000000000A11cE";
@@ -30,6 +32,38 @@ pub trait Contract {
     fn hold(&self);
     /// Puts the waiting payouts in one block and stops holding.
     fn mine(&self);
+    /// Sends the payout with the settler's key and not through the adapter, as a second process
+    /// with the key would. The adapter itself sends no second transaction for a payout while the
+    /// first one waits.
+    fn send_outside(&self, payout: &PayoutOf<Self::Adapter>) -> PayoutTxId;
+}
+
+/// What `settle` answers when the contract refuses the payout in the trial.
+fn refusal(error: SettleError) -> NotSent<SettleError> {
+    let reason = match error {
+        // The contract knows the invoice: only its record says who was paid.
+        SettleError::Refused("AlreadySettled") => Reason::AskContract,
+        error => Reason::Refused(error),
+    };
+    NotSent {
+        earlier: Earlier::None,
+        reason,
+    }
+}
+
+/// The two calls of a payout: the first signs and sends nothing unless the payout already has a
+/// transaction, the caller stores the attempt, and the call that hands it in sends. The answer of
+/// that call.
+pub async fn pay<S>(adapter: &S, payout: &PayoutOf<S>) -> Sent<SettleError>
+where
+    S: Settlement<Error = SettleError>,
+{
+    let signed = adapter.settle(payout, None).await.unwrap();
+    assert_eq!(signed.note, None);
+    let sent = adapter.settle(payout, Some(&signed.attempt)).await;
+    let sent = sent.unwrap();
+    assert_eq!(sent.attempt, signed.attempt);
+    sent
 }
 
 struct Run<'a, C>(&'a C);
@@ -47,9 +81,26 @@ impl<C: Contract> Run<'_, C> {
 
     async fn refused(&self, payout: &PayoutOf<C::Adapter>, why: &'static str) {
         let before = self.state(payout).await;
-        let answer = self.0.adapter().settle(payout).await;
-        assert_eq!(answer, Err(SettleError::Refused(why)));
+        let answer = self.0.adapter().settle(payout, None).await;
+        assert_eq!(answer, Err(refusal(SettleError::Refused(why))));
         assert_eq!(self.state(payout).await, before, "{why}");
+    }
+
+    /// The payout's transaction is in a block and reverted there. The adapter tells that, and
+    /// after it no transaction of the payout waits.
+    async fn reverted(&self, payout: &PayoutOf<C::Adapter>, tx: PayoutTxId) {
+        let answer = self.0.adapter().settle(payout, None).await.unwrap_err();
+        let Earlier::Landed(receipt) = answer.earlier else {
+            panic!("{answer:?}");
+        };
+        assert_eq!((receipt.tx, receipt.succeeded), (tx, false));
+        assert_eq!(answer.reason, Reason::AskContract);
+    }
+
+    async fn sent(&self, payout: &PayoutOf<C::Adapter>) -> PayoutTxId {
+        let sent = pay(self.0.adapter(), payout).await;
+        assert_eq!(sent.note, None);
+        sent.attempt.tx
     }
 
     async fn state(&self, payout: &PayoutOf<C::Adapter>) -> PayoutState {
@@ -68,7 +119,7 @@ impl<C: Contract> Run<'_, C> {
     }
 
     async fn paid(&self, payout: &PayoutOf<C::Adapter>) {
-        let tx = self.0.adapter().settle(payout).await.unwrap();
+        let tx = self.sent(payout).await;
         assert!(self.succeeded(tx).await);
         assert_eq!(self.state(payout).await, PayoutState::PaidAsAsked);
     }
@@ -76,14 +127,30 @@ impl<C: Contract> Run<'_, C> {
     /// Sends both before a block: the first is paid and the second reverts in the block.
     async fn only_the_first(&self, first: &PayoutOf<C::Adapter>, second: &PayoutOf<C::Adapter>) {
         self.0.hold();
-        let one = self.0.adapter().settle(first).await.unwrap();
-        let two = self.0.adapter().settle(second).await.unwrap();
+        let one = self.sent(first).await;
+        let two = self.sent(second).await;
         assert_eq!(self.0.adapter().receipt(one).await, Ok(None));
         assert_eq!(self.state(first).await, PayoutState::NotPaid);
         self.0.mine();
         assert!(self.succeeded(one).await);
         assert!(!self.succeeded(two).await);
         assert_eq!(self.state(first).await, PayoutState::PaidAsAsked);
+        self.reverted(second, two).await;
+    }
+
+    /// The same payout twice before a block, once by the adapter and once from outside it: the
+    /// contract pays the first and reverts the second in the block. Asked again while its
+    /// transaction waits, the adapter answers with that transaction and sends nothing new.
+    async fn only_one_of_two(&self, payout: &PayoutOf<C::Adapter>) {
+        self.0.hold();
+        let one = self.sent(payout).await;
+        assert_eq!(self.sent(payout).await, one);
+        let two = self.0.send_outside(payout);
+        assert_ne!(one, two);
+        self.0.mine();
+        assert!(self.succeeded(one).await);
+        assert!(!self.succeeded(two).await);
+        assert_eq!(self.state(payout).await, PayoutState::PaidAsAsked);
     }
 }
 
@@ -99,8 +166,9 @@ pub async fn run<C: Contract>(contract: &C) {
     run.refused(&over, "UnknownMerchant").await;
     contract.register(merchant);
     run.refused(&over, "DailyCapExceeded").await;
-    let empty = contract.adapter().settle(&first).await;
-    assert_eq!(empty, Err(SettleError::FloatTooLow(contract.address())));
+    let empty = contract.adapter().settle(&first, None).await;
+    let too_low = || refusal(SettleError::FloatTooLow(contract.address()));
+    assert_eq!(empty, Err(too_low()));
     assert_eq!(run.state(&first).await, PayoutState::NotPaid);
 
     contract.add_float(20);
@@ -135,7 +203,7 @@ pub async fn run<C: Contract>(contract: &C) {
     contract.add_float(5);
     // Four units of the cap and nine of the float are left.
     let third = run.payout("third", MERCHANT, 2);
-    run.only_the_first(&third, &third).await;
+    run.only_one_of_two(&third).await;
     let fourth = run.payout("fourth", MERCHANT, 2);
     let over_cap = run.payout("over the cap", MERCHANT, 1);
     run.only_the_first(&fourth, &over_cap).await;
@@ -146,8 +214,8 @@ pub async fn run<C: Contract>(contract: &C) {
     let too = run.payout("over the float", MERCHANT, 1);
     run.only_the_first(&fifth, &too).await;
     assert_eq!(run.state(&too).await, PayoutState::NotPaid);
-    let left = contract.adapter().settle(&too).await;
-    assert_eq!(left, Err(SettleError::FloatTooLow(contract.address())));
+    let left = contract.adapter().settle(&too, None).await;
+    assert_eq!(left, Err(too_low()));
 
     contract.add_float(1);
     contract.remove(merchant);

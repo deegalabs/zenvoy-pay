@@ -33,6 +33,16 @@ pub struct State {
     /// Selector of the error that `settle` reverts with.
     pub revert: Option<&'static str>,
     pub fail_send: bool,
+    /// Answers every transaction as one the node already holds.
+    pub already_known: bool,
+    /// The settler's count in blocks, when it is not the number of transactions sent.
+    pub latest: Option<u64>,
+    /// The settler's count with the pool.
+    pub pending: Option<u64>,
+    /// Refuses the count of this block, `latest` or `pending`, once the gas price was asked.
+    pub fail_count_after_price: Option<&'static str>,
+    /// Refuses every request of this method.
+    pub refuse: Option<&'static str>,
     /// Answers every read of the contract with no data, as an account without code does.
     pub no_code: bool,
     /// Refuses the reads with this selector, with this text.
@@ -70,6 +80,11 @@ impl Node {
             gas_price: 1_000_000_000,
             revert: None,
             fail_send: false,
+            already_known: false,
+            latest: None,
+            pending: None,
+            fail_count_after_price: None,
+            refuse: None,
             no_code: false,
             refuse_read: None,
             requests: Vec::new(),
@@ -133,11 +148,38 @@ fn reply(request: Value, state: &Mutex<State>) -> Result<Value, Value> {
     let mut state = state.lock().unwrap();
     state.requests.push(request.clone());
     match request["method"].as_str().unwrap() {
+        method if state.refuse == Some(method) => {
+            Err(json!({ "code": -32000, "message": "limit exceeded" }))
+        }
         "eth_chainId" => Ok(json!(format!("{:#x}", state.chain_id))),
         "eth_gasPrice" => Ok(json!(format!("{:#x}", state.gas_price))),
-        "eth_getTransactionCount" => Ok(json!(format!("{:#x}", state.sent().len()))),
+        "eth_getTransactionCount"
+            if state
+                .fail_count_after_price
+                .is_some_and(|block| request["params"][1] == block)
+                && state.requests.iter().any(|r| r["method"] == "eth_gasPrice") =>
+        {
+            Err(json!({ "code": -32000, "message": "limit exceeded" }))
+        }
+        "eth_getTransactionCount" => {
+            // Nothing is ever in a block here; the pool keeps each transaction once.
+            let mut pool = state.sent();
+            pool.sort();
+            pool.dedup();
+            let count = if request["params"][1] == "latest" {
+                state.latest.unwrap_or(0)
+            } else {
+                state.pending.unwrap_or(pool.len() as u64)
+            };
+            Ok(json!(format!("{count:#x}")))
+        }
+        // No transaction of this node is ever in a block.
+        "eth_getTransactionReceipt" => Ok(Value::Null),
         "eth_sendRawTransaction" if state.fail_send => {
             Err(json!({ "code": -32000, "message": "lost" }))
+        }
+        "eth_sendRawTransaction" if state.already_known => {
+            Err(json!({ "code": -32000, "message": "already known" }))
         }
         "eth_sendRawTransaction" => Ok(word("77")),
         "eth_call" if state.no_code => Ok(json!("0x")),

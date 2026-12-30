@@ -3,26 +3,52 @@
 //! moments a real node does.
 //!
 //! It leaves out what the types already exclude, a zero amount and another chain, and does not check
-//! whom the owner registers. Unlike two adapters of one deployment, two fakes do not share their payouts:
-//! a test of a restart keeps the same one.
+//! whom the owner registers. Its transactions do not hold the chain and the contract, as signed ones
+//! do, so it takes a record that a fake of another deployment made. It decides what may be sent with
+//! the adapter's own rules (`sent.rs`), over a chain that counts the settler's transactions as a node
+//! does.
+//!
+//! Two fakes from [`FakeSettlement::new`] do not share their payouts. A test of a restart takes
+//! [`FakeSettlement::restarted`]: the same chain, and an adapter that remembers nothing.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use pay_core::settlement::{Payout, PayoutOf, PayoutState, PayoutTxId, Receipt, Settlement};
+use pay_core::settlement::{
+    Attempt, Payout, PayoutOf, PayoutState, PayoutTxId, Receipt, Settled, Settlement,
+};
 
+use crate::hash::keccak256;
+use crate::sent::{self, Counts, Memory, Terms};
+use crate::tx::SignedTx;
 use crate::{
-    deployment, invoice_key, nonce_hash, own, payment_hash, payout_state, Address, ChainId,
-    RpcError, SettleError, TokenAmount,
+    already_known, deployment, invoice_key, nonce_hash, own, payment_hash, payout_state, refused,
+    Address, ChainId, RpcError, SettleError, TokenAmount,
 };
 
 /// How the next [`Settlement::settle`] fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
-    /// Nothing was sent.
+    /// The node is not reached, and nothing is sent.
     BeforeSending,
-    /// The payout was sent and the answer was lost, as in a crash between the two.
+    /// The transaction reaches the node and the answer is lost.
     AfterSending,
+    /// The node refuses the transaction and does not keep it.
+    Refused,
+    /// The node answers and then loses the transaction.
+    Dropped,
+    /// The node never answers the send, and the transaction does not reach it.
+    Stalled,
+}
+
+/// What the node says when it refuses a transaction.
+const fn refuses(reason: &'static str) -> RpcError {
+    RpcError::Node {
+        method: "eth_sendRawTransaction",
+        code: -32000,
+        reason,
+        selector: None,
+    }
 }
 
 /// A request that reached the chain.
@@ -38,7 +64,8 @@ pub struct FakeSettlement {
     chain_id: ChainId,
     contract: Address,
     deployment: String,
-    chain: Mutex<Chain>,
+    chain: Arc<Mutex<Chain>>,
+    sent: tokio::sync::Mutex<Memory>,
 }
 
 #[derive(Default)]
@@ -52,12 +79,33 @@ struct Chain {
     payment_of: HashMap<[u8; 32], [u8; 32]>,
     height: u64,
     receipts: HashMap<PayoutTxId, Receipt>,
-    waiting: Vec<(PayoutTxId, Order)>,
-    sent: u64,
+    /// The settler's transactions in blocks: its next account nonce there.
+    latest: u64,
+    /// The node's pool, by account nonce.
+    pool: BTreeMap<u64, (PayoutTxId, Order)>,
+    outside: u64,
+    gas_price: u64,
+    wrong_counts: VecDeque<Counts>,
+    mine_after_count: bool,
     holding: bool,
+    refusing: bool,
     fault: Option<Fault>,
     read_fault: bool,
+    false_receipt: bool,
+    /// What the newest block changed, to take it back.
+    before_block: Option<Box<Block>>,
     calls: Vec<Call>,
+}
+
+/// The chain's state before a block.
+struct Block {
+    paid_today: u128,
+    float: u128,
+    payment_of: HashMap<[u8; 32], [u8; 32]>,
+    receipts: HashMap<PayoutTxId, Receipt>,
+    latest: u64,
+    /// The transactions the block took from the pool, by account nonce.
+    taken: Vec<(u64, (PayoutTxId, Order))>,
 }
 
 /// What a call of the contract's `settle` asks for.
@@ -75,11 +123,110 @@ impl FakeSettlement {
             chain_id: chain,
             contract,
             deployment: deployment(chain, contract),
-            chain: Mutex::new(Chain {
+            chain: Arc::new(Mutex::new(Chain {
                 daily_cap,
+                gas_price: sent::MIN_GAS_PRICE,
                 ..Chain::default()
-            }),
+            })),
+            sent: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// The adapter of a new process on the same chain: it knows no transaction of this one.
+    pub fn restarted(&self) -> Self {
+        Self {
+            chain_id: self.chain_id,
+            contract: self.contract,
+            deployment: self.deployment.clone(),
+            chain: Arc::clone(&self.chain),
+            sent: tokio::sync::Mutex::default(),
+        }
+    }
+
+    /// What the node answers for its gas price, in wei.
+    pub fn set_gas_price(&self, wei: u64) {
+        self.chain().gas_price = wei;
+    }
+
+    /// The node answers the next `times` reads of the settler's two counts with these.
+    pub fn answer_counts(&self, latest: u64, pending: u64, times: usize) {
+        let wrong = Counts { latest, pending };
+        self.chain().wrong_counts.extend([wrong].repeat(times));
+    }
+
+    /// A block arrives right after the node's next answer for the settler's counts.
+    pub fn mine_after_next_count(&self) {
+        self.chain().mine_after_count = true;
+    }
+
+    /// From now on the node refuses every transaction, or takes them again.
+    pub fn refuse_sends(&self, refuse: bool) {
+        self.chain().refusing = refuse;
+    }
+
+    /// The node answers the next question for a receipt it does not have with one that says the
+    /// transaction succeeded.
+    pub fn answer_a_false_receipt(&self) {
+        self.chain().false_receipt = true;
+    }
+
+    /// The newest block is replaced by an empty one, and its transactions do not come back to the
+    /// node's pool.
+    pub fn replace_block(&self) {
+        self.chain().take_block_back();
+    }
+
+    /// The newest block is replaced by an empty one, and its transactions wait in the node's pool
+    /// again, as a node does with the transactions of a block it leaves. The node holds what waits
+    /// until [`Self::mine`].
+    pub fn reorg_block(&self) {
+        let mut chain = self.chain();
+        chain.holding = true;
+        let taken = chain.take_block_back();
+        chain.pool.extend(taken);
+    }
+
+    /// The node loses every transaction that waits.
+    pub fn drop_pool(&self) {
+        self.chain().pool.clear();
+    }
+
+    /// A transaction of the settler's key that no adapter made, as a second process or a hand with
+    /// the key sends it. It takes the next account nonce in a block of its own, and what waited on
+    /// that nonce can never be included.
+    pub fn use_number(&self) {
+        let mut chain = self.chain();
+        let number = chain.latest;
+        chain.pool.remove(&number);
+        chain.latest += 1;
+        chain.height += 1;
+        if !chain.holding {
+            chain.mine(self.contract);
+        }
+    }
+
+    /// The payout sent from outside this adapter with the settler's key, on the next free account
+    /// nonce. The adapter does not know its transaction.
+    pub fn send_outside(&self, payout: &Payout<Address, TokenAmount>) -> PayoutTxId {
+        let mut chain = self.chain();
+        chain.outside += 1;
+        let tx = keccak256(&[b"outside".as_slice(), &chain.outside.to_be_bytes()].concat());
+        let order = Order {
+            key: invoice_key(&payout.nonce_hash, self.chain_id),
+            payee: payout.payee,
+            amount: payout.amount,
+        };
+        let number = chain.counts().pending;
+        chain.pool.insert(number, (tx, order));
+        if !chain.holding {
+            chain.mine(self.contract);
+        }
+        tx
+    }
+
+    /// How many transactions wait in the node's pool.
+    pub fn waiting(&self) -> usize {
+        self.chain().pool.len()
     }
 
     pub fn register(&self, merchant: Address) {
@@ -196,15 +343,51 @@ impl Chain {
         Ok(())
     }
 
+    /// Undoes the newest block. The transactions it took from the pool, by account nonce.
+    fn take_block_back(&mut self) -> Vec<(u64, (PayoutTxId, Order))> {
+        let Some(before) = self.before_block.take() else {
+            return Vec::new();
+        };
+        self.paid_today = before.paid_today;
+        self.float = before.float;
+        self.payment_of = before.payment_of;
+        self.receipts = before.receipts;
+        self.latest = before.latest;
+        before.taken
+    }
+
+    /// One block with every waiting transaction whose account nonce is the next one, in that order.
     fn mine(&mut self, contract: Address) {
+        let mut before = Box::new(Block {
+            paid_today: self.paid_today,
+            float: self.float,
+            payment_of: self.payment_of.clone(),
+            receipts: self.receipts.clone(),
+            latest: self.latest,
+            taken: Vec::new(),
+        });
         self.height += 1;
-        for (tx, order) in std::mem::take(&mut self.waiting) {
+        while let Some((tx, order)) = self.pool.remove(&self.latest) {
+            before.taken.push((self.latest, (tx, order)));
             let receipt = Receipt {
                 tx,
                 height: self.height,
                 succeeded: self.pay(&order, contract).is_ok(),
             };
             self.receipts.insert(tx, receipt);
+            self.latest += 1;
+        }
+        self.before_block = Some(before);
+    }
+
+    fn counts(&self) -> Counts {
+        let mut pending = self.latest;
+        while self.pool.contains_key(&pending) {
+            pending += 1;
+        }
+        Counts {
+            latest: self.latest,
+            pending,
         }
     }
 }
@@ -226,46 +409,165 @@ impl Settlement for FakeSettlement {
         invoice_key(nonce_hash, self.chain_id)
     }
 
-    async fn settle(&self, payout: &PayoutOf<Self>) -> Result<PayoutTxId, SettleError> {
-        own(&self.deployment, payout)?;
-        let mut chain = self.chain();
-        let fault = chain.fault.take();
-        if fault == Some(Fault::BeforeSending) {
-            return Err(RpcError::Connect.into());
+    async fn settle(&self, payout: &PayoutOf<Self>, earlier: Option<&Attempt>) -> Settled<Self> {
+        if let Err(error) = own(&self.deployment, payout) {
+            return Err(refused(error, earlier));
         }
-        chain.calls.push(Call::Settle(payout.clone()));
-        let order = Order {
-            key: self.invoice_key(&payout.nonce_hash),
-            payee: payout.payee,
-            amount: payout.amount,
-        };
-        // The adapter tries a payout out before it sends it.
-        chain.check(&order, self.contract)?;
-        chain.sent += 1;
-        let mut tx = [0; 32];
-        tx[24..].copy_from_slice(&chain.sent.to_be_bytes());
-        chain.waiting.push((tx, order));
-        if !chain.holding {
-            chain.mine(self.contract);
-        }
-        match fault {
-            Some(_) => Err(RpcError::Timeout.into()),
-            None => Ok(tx),
-        }
+        let key = self.invoice_key(&payout.nonce_hash);
+        sent::settle(self, &self.sent, key, payout, earlier).await
     }
 
     async fn is_settled(&self, payout: &PayoutOf<Self>) -> Result<PayoutState, SettleError> {
         own(&self.deployment, payout)?;
         let key = self.invoice_key(&payout.nonce_hash);
-        let mut chain = self.chain();
-        chain.read(Call::IsSettled(key))?;
-        let paid = chain.payment_of.get(&key).copied().unwrap_or_default();
-        Ok(payout_state(&paid, payout))
+        let paid = {
+            let mut chain = self.chain();
+            chain.read(Call::IsSettled(key))?;
+            chain.payment_of.get(&key).copied().unwrap_or_default()
+        };
+        let state = payout_state(&paid, payout);
+        sent::answered(self, &self.sent, &key, state).await;
+        Ok(state)
     }
 
     async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, SettleError> {
         let mut chain = self.chain();
         chain.read(Call::Receipt(tx))?;
-        Ok(chain.receipts.get(&tx).copied())
+        let receipt = chain.receipts.get(&tx).copied();
+        if receipt.is_none() && std::mem::take(&mut chain.false_receipt) {
+            let (height, succeeded) = (chain.height + 1, true);
+            return Ok(Some(Receipt {
+                tx,
+                height,
+                succeeded,
+            }));
+        }
+        Ok(receipt)
+    }
+}
+
+/// The bytes of a fake transaction: the terms, then the payout. The real ones are signed; these only
+/// have to differ whenever a term or the payout differs.
+const RAW_LEN: usize = 24 + 32 + 20 + 16;
+
+impl FakeSettlement {
+    fn order(&self, raw: &[u8]) -> Option<(u64, Payout<Address, TokenAmount>)> {
+        if raw.len() != RAW_LEN {
+            return None;
+        }
+        let number = u64::from_be_bytes(raw[..8].try_into().ok()?);
+        let payout = Payout {
+            deployment: self.deployment.clone(),
+            nonce_hash: raw[24..56].try_into().ok()?,
+            payee: Address::from_bytes(raw[56..76].try_into().ok()?)?,
+            amount: TokenAmount::new(u128::from_be_bytes(raw[76..].try_into().ok()?))?,
+        };
+        Some((number, payout))
+    }
+}
+
+impl sent::Node for FakeSettlement {
+    async fn counts(&self) -> Result<Counts, SettleError> {
+        let mut chain = self.chain();
+        if chain.fault == Some(Fault::BeforeSending) {
+            chain.fault = None;
+            return Err(RpcError::Connect.into());
+        }
+        let wrong = chain.wrong_counts.pop_front();
+        let counts = wrong.unwrap_or_else(|| chain.counts());
+        if std::mem::take(&mut chain.mine_after_count) {
+            chain.mine(self.contract);
+        }
+        Ok(counts)
+    }
+
+    async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, SettleError> {
+        Settlement::receipt(self, tx).await
+    }
+
+    async fn try_out(&self, payout: &PayoutOf<Self>) -> Result<(), SettleError> {
+        let order = Order {
+            key: self.invoice_key(&payout.nonce_hash),
+            payee: payout.payee,
+            amount: payout.amount,
+        };
+        self.chain().check(&order, self.contract)
+    }
+
+    async fn gas_price(&self) -> Result<u64, SettleError> {
+        Ok(self.chain().gas_price)
+    }
+
+    fn sign(&self, payout: &PayoutOf<Self>, terms: Terms) -> Result<SignedTx, SettleError> {
+        let mut raw = Vec::with_capacity(RAW_LEN);
+        raw.extend(terms.number.to_be_bytes());
+        raw.extend(terms.gas_price.to_be_bytes());
+        raw.extend(terms.gas_limit.to_be_bytes());
+        raw.extend(payout.nonce_hash);
+        raw.extend(payout.payee.as_bytes());
+        raw.extend(payout.amount.units().to_be_bytes());
+        let hash = keccak256(&raw);
+        Ok(SignedTx { raw, hash })
+    }
+
+    async fn send(&self, raw: &[u8]) -> Result<(), SettleError> {
+        let stalled = {
+            let mut chain = self.chain();
+            let stalled = chain.fault == Some(Fault::Stalled);
+            if stalled {
+                chain.fault = None;
+            }
+            stalled
+        };
+        if stalled {
+            std::future::pending::<()>().await;
+        }
+        // As the real adapter: the node already holding the bytes is what a resend is for.
+        match self.take(raw) {
+            Err(SettleError::Rpc(error)) if already_known(&error) => Ok(()),
+            other => other,
+        }
+    }
+}
+
+impl FakeSettlement {
+    /// What the node does with a transaction it is given.
+    fn take(&self, raw: &[u8]) -> Result<(), SettleError> {
+        let mut chain = self.chain();
+        let fault = chain.fault.take();
+        if chain.refusing || fault == Some(Fault::Refused) {
+            return Err(refuses("underpriced").into());
+        }
+        let (number, payout) = self.order(raw).ok_or(RpcError::Malformed("fake"))?;
+        let order = Order {
+            key: self.invoice_key(&payout.nonce_hash),
+            payee: payout.payee,
+            amount: payout.amount,
+        };
+        chain.calls.push(Call::Settle(payout));
+        if fault == Some(Fault::Dropped) {
+            return Ok(());
+        }
+        let tx = keccak256(raw);
+        let known = chain.pool.get(&number).map(|(known, _)| *known);
+        if number < chain.latest {
+            return Err(refuses("nonce too low").into());
+        }
+        // Another transaction waits on the account nonce. A real node takes a replacement that pays
+        // enough more; the adapter never sends one, so this node refuses them all.
+        if known.is_some_and(|known| known != tx) {
+            return Err(refuses("underpriced").into());
+        }
+        if known.is_some() && fault.is_none() {
+            return Err(refuses("already known").into());
+        }
+        chain.pool.insert(number, (tx, order));
+        if !chain.holding {
+            chain.mine(self.contract);
+        }
+        match fault {
+            Some(_) => Err(RpcError::Timeout.into()),
+            None => Ok(()),
+        }
     }
 }

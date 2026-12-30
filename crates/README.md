@@ -52,7 +52,7 @@ network that takes legacy transactions and supports the `cancun` EVM version nee
 - its values in `pay_core::params`, which holds one network today;
 - its chain id in the two lists of allowed chains, in the adapter and in `contracts/script/TestnetOnly.sol`. They
   are in the code on purpose, and hold only BSC testnet and a local development node;
-- a check of the gas limits and of the gas price ceiling;
+- a check of the gas limits and of the gas price floor and ceiling;
 - the same contract, deployed there.
 
 The adapter trusts the latest block, which is acceptable only on a test network. A main network also needs a rule
