@@ -389,6 +389,28 @@ fn an_invoice_that_is_not_confirmed_does_not_move_by_a_part_of_its_payments() {
     }
 }
 
+/// The wallet does not list the payment any more, so what is stored does not count. It is still the
+/// newer answer of the two.
+#[test]
+fn an_older_answer_does_not_replace_a_newer_one_that_does_not_count() {
+    let mut shop = shop();
+    let invoice = shop.issue();
+    shop.scan(AT.height + 5);
+    let older = shop.reading(1, Place::Gone, Vec::new());
+    let mined = Place::Mined(AT.height + 2);
+    let applied = shop.pay(&invoice, 1, mined, AMOUNT / 2);
+    assert_eq!(applied.state, State::Underpaid);
+    shop.raw().execute("DELETE FROM listed", []).unwrap();
+
+    let before = shop.rows();
+    let applied = shop.apply(&invoice, &[older]).unwrap();
+    assert_eq!(applied.state, State::Underpaid);
+    assert_eq!(shop.rows(), before);
+    // A newer one does.
+    let applied = shop.pay(&invoice, 1, Place::Gone, 0);
+    assert_eq!(applied.state, State::UnderReview);
+}
+
 #[test]
 fn a_payment_in_the_mempool_is_not_confirmed() {
     let mut shop = shop();

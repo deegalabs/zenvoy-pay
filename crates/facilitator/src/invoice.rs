@@ -754,9 +754,7 @@ fn check(
     let mut stored = stored_payments(tx, id)?;
     for payment in &mut stored {
         // It serves and confirms only while the wallet agrees with its place, whoever read it and when.
-        if !agrees(tx, &payment.txid, payment.paid.place)? {
-            payment.reading = ReadingNumber::NONE;
-        }
+        payment.agreed = agrees(tx, &payment.txid, payment.paid.place)?;
     }
     let checked = check_payment(params, &terms, &scan, stored, since, readings)?;
     Ok((id, scan, checked))
@@ -962,6 +960,8 @@ pub(crate) fn stored_payments(tx: &Transaction<'_>, id: i64) -> Result<Vec<Payme
                 first_seen: row.get("first_seen_decided")?,
             },
             reading: ReadingNumber(row.get("reading")?),
+            // Whoever decides by the rows asks the wallet's list first, as `check` does.
+            agreed: false,
         });
     }
     Ok(payments)
