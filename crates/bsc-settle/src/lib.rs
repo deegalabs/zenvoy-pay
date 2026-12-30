@@ -13,6 +13,7 @@ pub mod fake;
 mod hash;
 mod key;
 mod rpc;
+mod sent;
 mod tx;
 mod types;
 
@@ -20,7 +21,10 @@ use std::time::Duration;
 
 use pay_core::params::SettlementParams;
 use pay_core::secrets::Secret;
-use pay_core::settlement::{Payout, PayoutOf, PayoutState, PayoutTxId, Receipt, Settlement};
+use pay_core::settlement::{
+    Attempt, Earlier, NotSent, Payout, PayoutOf, PayoutState, PayoutTxId, Reason, Receipt, Settled,
+    Settlement,
+};
 use tokio::sync::Mutex;
 
 pub use abi::{invoice_key, nonce_hash, payment_hash};
@@ -30,18 +34,15 @@ pub use types::{Address, AddressError, AmountError, ChainId, ChainNotAllowed, To
 
 use key::SettlerKey;
 use rpc::RpcClient;
-use tx::LegacyTx;
+use sent::{Counts, Memory, Terms, GAS_LIMIT, MAX_GAS_PRICE};
+use tx::{LegacyTx, SignedTx};
 
 /// For one whole request to the node.
 const DEADLINE: Duration = Duration::from_secs(20);
-/// Above the cost of a merchant's first payout of a day, the dearest one: `tests/anvil.rs` measures it.
-const GAS_LIMIT: u64 = 200_000;
-/// 20 gwei. A node that asks for more is refused, so it cannot spend the settler's coins on fees.
-const MAX_GAS_PRICE: u64 = 20_000_000_000;
-
 /// Pays through one `Settlement` contract with one settler key. One adapter per key: the account nonce
-/// is the node's count. A transaction that stays pending is not replaced with a higher gas price, and
-/// those sent after it wait for it.
+/// is the node's count, and a payout is refused while the counts show a transaction that this adapter
+/// did not record. A transaction that stays pending is not replaced with a higher gas price, and
+/// those sent after it wait for it. `sent.rs` holds the rules.
 #[derive(Debug)]
 pub struct BscSettlement {
     rpc: RpcClient,
@@ -49,8 +50,8 @@ pub struct BscSettlement {
     chain: ChainId,
     contract: Address,
     deployment: String,
-    /// Held from the trial until the transaction is sent, so each payout reads its own account nonce.
-    sending: Mutex<()>,
+    /// Held for a whole payout, so each one reads its own account nonce.
+    sent: Mutex<Memory>,
 }
 
 /// Why the adapter did not start.
@@ -81,8 +82,8 @@ pub enum ConnectError {
     },
 }
 
-/// Why a call failed. None of these means that nothing was sent: ask
-/// [`Settlement::is_settled`].
+/// Why a call failed, or why a transaction waits. None of these says that an earlier call sent
+/// nothing: ask [`Settlement::is_settled`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SettleError {
     #[error("the payout belongs to {payout}, and this adapter pays through {adapter}")]
@@ -100,6 +101,18 @@ pub enum SettleError {
     Rpc(#[from] RpcError),
     #[error("the contract's answer is not one 32-byte word")]
     Answer,
+    #[error("the node's transaction counts for the settler do not fit each other or what was read before")]
+    Counts,
+    #[error("the settler has a transaction that this process did not send: another process uses the key, or the node is wrong")]
+    OtherSender,
+    #[error("the next account nonce is held by an earlier payout's transaction that the node does not have: it was not handed back yet, or it is sent again at most once in 30 s")]
+    NumberHeld,
+    #[error("the node's count is at an account nonce this process saw used, and it does not have that transaction; nothing is signed there, and if the node does not catch up the process must be started again")]
+    NumberLost,
+    #[error("the transaction's account nonce is above the node's count; it cannot be included before the nonces below it are used")]
+    AbovePending,
+    #[error("the stored record of the earlier transaction is not of this payout and this key")]
+    Record,
 }
 
 impl BscSettlement {
@@ -149,7 +162,7 @@ impl BscSettlement {
             chain,
             contract,
             deployment: deployment(chain, contract),
-            sending: Mutex::new(()),
+            sent: Mutex::new(Memory::default()),
         })
     }
 }
@@ -215,31 +228,12 @@ impl Settlement for BscSettlement {
         invoice_key(nonce_hash, self.chain)
     }
 
-    async fn settle(&self, payout: &PayoutOf<Self>) -> Result<PayoutTxId, SettleError> {
-        own(&self.deployment, payout)?;
-        let data = abi::settle(&payout.nonce_hash, self.chain, &payout.payee, payout.amount);
-        let _sending = self.sending.lock().await;
-        // A payout the contract would refuse is found here, before it costs gas.
-        let settler = self.key.address();
-        let tried = self.rpc.try_out(settler, self.contract, GAS_LIMIT, &data);
-        tried.await.map_err(|e| refusal(e, self.contract))?;
-        let gas_price = self.rpc.gas_price().await?;
-        // At price 0 the transaction could wait forever, and hold those after it.
-        if gas_price == 0 || gas_price > MAX_GAS_PRICE {
-            return Err(SettleError::GasPrice(gas_price));
+    async fn settle(&self, payout: &PayoutOf<Self>, earlier: Option<&Attempt>) -> Settled<Self> {
+        if let Err(error) = own(&self.deployment, payout) {
+            return Err(refused(error, earlier));
         }
-        let tx = LegacyTx {
-            nonce: self.rpc.next_nonce(settler).await?,
-            gas_price: gas_price.into(),
-            gas_limit: GAS_LIMIT,
-            to: self.contract,
-            value: 0,
-            data,
-        };
-        let signed = tx.sign(self.chain, &self.key)?;
-        // The id follows from the signed bytes; the node's answer is not needed for it.
-        self.rpc.send_raw(&signed.raw).await?;
-        Ok(signed.hash)
+        let key = self.invoice_key(&payout.nonce_hash);
+        sent::settle(self, &self.sent, key, payout, earlier).await
     }
 
     async fn is_settled(&self, payout: &PayoutOf<Self>) -> Result<PayoutState, SettleError> {
@@ -247,11 +241,76 @@ impl Settlement for BscSettlement {
         let key = self.invoice_key(&payout.nonce_hash);
         let answer = self.rpc.read(self.contract, &abi::payment_of(&key)).await?;
         let paid = abi::word(&answer).ok_or(SettleError::Answer)?;
-        Ok(payout_state(&paid, payout))
+        let state = payout_state(&paid, payout);
+        if state != PayoutState::NotPaid {
+            sent::paid(self, &self.sent, &key).await;
+        }
+        Ok(state)
     }
 
     async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, SettleError> {
         Ok(self.rpc.receipt(tx).await?)
+    }
+}
+
+/// Nothing was asked of the node. An attempt that was handed in was not looked at, so nothing is
+/// known of it: it may still be included where it was sent.
+fn refused(error: SettleError, earlier: Option<&Attempt>) -> NotSent<SettleError> {
+    NotSent {
+        earlier: earlier.map_or(Earlier::None, |_| Earlier::Unknown),
+        reason: Reason::Refused(error),
+    }
+}
+
+/// The node's answer to bytes it already holds, which is what a resend is for.
+fn already_known(error: &RpcError) -> bool {
+    matches!(error, RpcError::Node { reason, .. } if *reason == "already known")
+}
+
+impl sent::Node for BscSettlement {
+    async fn counts(&self) -> Result<Counts, SettleError> {
+        let settler = self.key.address();
+        Ok(Counts {
+            latest: self.rpc.latest_nonce(settler).await?,
+            pending: self.rpc.next_nonce(settler).await?,
+        })
+    }
+
+    async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, SettleError> {
+        Ok(self.rpc.receipt(tx).await?)
+    }
+
+    /// The trial runs as the settler, or the contract would refuse it.
+    async fn try_out(&self, payout: &PayoutOf<Self>) -> Result<(), SettleError> {
+        let data = abi::settle(&payout.nonce_hash, self.chain, &payout.payee, payout.amount);
+        let tried = self
+            .rpc
+            .try_out(self.key.address(), self.contract, GAS_LIMIT, &data);
+        tried.await.map_err(|e| refusal(e, self.contract))
+    }
+
+    async fn gas_price(&self) -> Result<u64, SettleError> {
+        Ok(self.rpc.gas_price().await?)
+    }
+
+    fn sign(&self, payout: &PayoutOf<Self>, terms: Terms) -> Result<SignedTx, SettleError> {
+        let tx = LegacyTx {
+            nonce: terms.number,
+            gas_price: terms.gas_price.into(),
+            gas_limit: terms.gas_limit,
+            to: self.contract,
+            value: 0,
+            data: abi::settle(&payout.nonce_hash, self.chain, &payout.payee, payout.amount),
+        };
+        Ok(tx.sign(self.chain, &self.key)?)
+    }
+
+    /// The id follows from the signed bytes; the node's answer is not needed for it.
+    async fn send(&self, raw: &[u8]) -> Result<(), SettleError> {
+        match self.rpc.send_raw(raw).await {
+            Err(error) if !already_known(&error) => Err(error.into()),
+            _ => Ok(()),
+        }
     }
 }
 

@@ -128,6 +128,12 @@ impl RpcClient {
         self.quantity("eth_getTransactionCount", params).await
     }
 
+    /// `eth_getTransactionCount` in the latest block: every account nonce below it is used.
+    pub async fn latest_nonce(&self, account: Address) -> Result<u64, RpcError> {
+        let params = json!([account.to_string(), "latest"]);
+        self.quantity("eth_getTransactionCount", params).await
+    }
+
     /// `eth_gasPrice`, in wei.
     pub async fn gas_price(&self) -> Result<u64, RpcError> {
         self.quantity("eth_gasPrice", json!([])).await

@@ -16,7 +16,9 @@ use std::time::Duration;
 use bsc_settle::{Address, BscSettlement, ConnectError, SettleError};
 use node::{secret, OWNER, SETTLER, SETTLER_KEY};
 use pay_core::params::{LOCAL_CHAIN_ID, TESTNET};
-use pay_core::settlement::{Payout, PayoutOf, PayoutState, PayoutTxId, Receipt, Settlement};
+use pay_core::settlement::{
+    Earlier, NotSent, Payout, PayoutOf, PayoutState, PayoutTxId, Reason, Receipt, Settlement,
+};
 use scenario::MERCHANT;
 
 const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts");
@@ -157,6 +159,24 @@ impl scenario::Contract for OnAnvil<'_> {
         self.rpc(&["evm_mine"]);
         self.rpc(&["evm_setAutomine", "true"]);
     }
+
+    /// The key is the published one of anvil's account 1, which holds nothing outside this node.
+    fn send_outside(&self, payout: &PayoutOf<BscSettlement>) -> PayoutTxId {
+        let settler = format!("0x{SETTLER}");
+        let count = ["nonce", "--block", "pending", &settler];
+        let count = self.anvil.run("cast", &count);
+        let nonce_hash = format!("0x{}", hex::encode(payout.nonce_hash));
+        let (payee, amount) = (payout.payee.to_string(), payout.amount.to_string());
+        let id = LOCAL_CHAIN_ID.to_string();
+        let mut call = vec!["send", "--async", "--private-key", SETTLER_KEY];
+        call.extend(["--nonce", &count, "--gas-limit", "200000", &self.contract]);
+        call.push("settle(bytes32,uint256,address,uint256)");
+        call.extend([nonce_hash.as_str(), &id, &payee, &amount]);
+        let hash = self.anvil.run("cast", &call);
+        let mut tx = [0; 32];
+        hex::decode_to_slice(hash.trim_start_matches("0x"), &mut tx).unwrap();
+        tx
+    }
 }
 
 fn address_bytes(address: &str) -> [u8; 20] {
@@ -215,12 +235,19 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     assert!(matches!(refused, Err(ConnectError::NotTheContract(_))));
 
     let first = payout(&chain, "nonce-1");
-    let refused = chain.settle(&first).await;
+    let refused = chain.settle(&first, None).await.unwrap_err();
     let empty = SettleError::FloatTooLow(contract.parse().unwrap());
-    assert_eq!(refused, Err(empty));
+    assert_eq!(refused.reason, Reason::Refused(empty));
     anvil.send(&token, &["transfer(address,uint256)", &contract, cap]);
     assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::NotPaid));
-    let tx = chain.settle(&first).await.unwrap();
+    // The call that signs gives the node nothing: the transaction is unknown there.
+    let signed = chain.settle(&first, None).await.unwrap();
+    let tx = signed.attempt.tx;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(chain.receipt(tx).await, Ok(None));
+    assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::NotPaid));
+    let sent = chain.settle(&first, Some(&signed.attempt)).await.unwrap();
+    assert_eq!((sent.attempt.tx, sent.note), (tx, None));
     assert!(mined(&chain, tx).await.succeeded);
     assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::PaidAsAsked));
 
@@ -265,12 +292,19 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     println!("gas used {gas} of {limit}");
     assert!(gas <= limit / 3 * 2);
 
-    let refused = chain.settle(&first).await;
-    assert_eq!(refused, Err(SettleError::Refused("AlreadySettled")));
+    let refused = chain.settle(&first, None).await;
+    let ask = NotSent {
+        earlier: Earlier::None,
+        reason: Reason::AskContract,
+    };
+    assert_eq!(refused, Err(ask));
     let (second, third) = (payout(&chain, "nonce-2"), payout(&chain, "nonce-3"));
-    let (two, three) = tokio::join!(chain.settle(&second), chain.settle(&third));
-    for tx in [two.unwrap(), three.unwrap()] {
-        assert!(mined(&chain, tx).await.succeeded);
+    // At once, one of the two signs and the other waits for that one's bytes to be with the node.
+    let (two, three) = tokio::join!(chain.settle(&second, None), chain.settle(&third, None));
+    assert!(two.is_ok() != three.is_ok(), "{two:?} {three:?}");
+    for payout in [&second, &third] {
+        let sent = scenario::pay(&chain, payout).await;
+        assert!(mined(&chain, sent.attempt.tx).await.succeeded);
     }
 
     let cap = scenario::DAILY_CAP.to_string();

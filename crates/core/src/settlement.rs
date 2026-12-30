@@ -51,7 +51,7 @@ pub enum PayoutState {
 }
 
 /// What the payout chain recorded for a payout transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Receipt {
     pub tx: PayoutTxId,
     /// Height of the block that holds the transaction.
@@ -61,23 +61,138 @@ pub struct Receipt {
     pub succeeded: bool,
 }
 
+/// Rule F8 of `spec/v1.md`: the transaction id leads to the nonce hash, so it is not printed.
+impl Debug for Receipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Receipt")
+            .field("height", &self.height)
+            .field("succeeded", &self.succeeded)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One transaction that was signed for a payout, and may have been sent.
+///
+/// The caller stores both fields with the invoice before it does anything else, and hands the
+/// newest one without an outcome back to [`Settlement::settle`]: the adapter sends the bytes only
+/// after a call has handed them in. `record` is the adapter's own: no caller reads it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Attempt {
+    pub tx: PayoutTxId,
+    /// What the adapter needs to prove later that this transaction is its own, and to send the same
+    /// bytes again.
+    pub record: Vec<u8>,
+}
+
+/// Rule F8 of `spec/v1.md`: the record holds the nonce hash, and the transaction id leads to it.
+impl Debug for Attempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attempt").finish_non_exhaustive()
+    }
+}
+
+/// [`Settlement::settle`] has a transaction for the payout. It may have been sent when the caller
+/// handed this same attempt in, in this call or an earlier one; otherwise it was only signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent<E> {
+    /// The payout's transaction, to store and to hand back. When it is not the one handed in, the
+    /// adapter holds another one for the invoice; that alone says nothing of the one handed in. It
+    /// can be an attempt whose outcome was [`Earlier::Landed`]: its block was left, so that outcome
+    /// no longer counts, and it is not a new attempt.
+    pub attempt: Attempt,
+    /// Why the transaction may not have reached the node, or why it waits. For the operator; it
+    /// changes nothing in what the caller does.
+    pub note: Option<E>,
+}
+
+/// This call of [`Settlement::settle`] sent nothing new for the payout. It may have sent again the
+/// bytes of an earlier transaction, handed in before, whose account nonce is in the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotSent<E> {
+    pub earlier: Earlier,
+    pub reason: Reason<E>,
+}
+
+/// What became of the attempt the adapter knew for this payout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Earlier {
+    /// The adapter knew of no attempt.
+    None,
+    /// It is in a block. That is not a payout: ask [`Settlement::is_settled`].
+    Landed(Receipt),
+    /// The node shows its account nonce used by another transaction. The adapter signs nothing in
+    /// the call that finds this.
+    CannotLand,
+    /// The attempt is not of this payout and this adapter, or the adapter did not look at it.
+    /// Nothing is known about its transaction, and it may still be included. After a record it
+    /// could not prove, the adapter signs nothing for the invoice until it is handed an attempt it
+    /// can prove, with the payee and the amount that attempt was signed for, or until it is started
+    /// again. A payout of another deployment, or one whose payee or amount is not the one its
+    /// waiting transaction was signed for, is answered so too, and nothing is kept of that.
+    Unknown,
+}
+
+/// Why nothing was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reason<E> {
+    /// The contract can tell more than the adapter. Ask [`Settlement::is_settled`] before anything
+    /// else.
+    AskContract,
+    /// Something outside this payout is in the way. It ends by itself or by another payout's next
+    /// call, except where the error says what it needs: an attempt that was signed and not handed
+    /// in holds every other payout until it is.
+    Wait(E),
+    /// The contract or the adapter refuses this payout as it is.
+    Refused(E),
+    /// The node gave no answer that can be used.
+    NoAnswer(E),
+}
+
+impl<E> NotSent<E> {
+    /// The error to show, when the reason has one.
+    pub fn error(&self) -> Option<&E> {
+        match &self.reason {
+            Reason::AskContract => None,
+            Reason::Wait(error) | Reason::Refused(error) | Reason::NoAnswer(error) => Some(error),
+        }
+    }
+}
+
+/// The answer of [`Settlement::settle`] of adapter `S`.
+pub type Settled<S> = Result<Sent<<S as Settlement>::Error>, NotSent<<S as Settlement>::Error>>;
+
 /// Pays merchants through one deployed contract on one chain.
 ///
 /// The contract, not the caller's database, refuses a second payout of an invoice. It knows only its
 /// own payouts, so an implementation refuses a payout whose `deployment` is not its own before it
 /// contacts the chain.
 ///
+/// The adapter, not the caller, decides whether a transaction may go out. For an invoice that has a
+/// transaction which may still be included, as far as its node shows, the only bytes it sends are
+/// those same bytes. It signs a new transaction only when its node shows that the earlier one can no
+/// longer be included, or shows it in a block while the contract does not know the invoice. A node
+/// that answers wrongly can get a second signature; the contract then refuses the second payout.
+///
 /// What the caller must do:
 ///
-/// - Ask `is_settled` before every `settle` of an invoice that may have been sent before: after a
-///   restart, after an error, after a restored database.
-/// - After `settle` returned `Ok`, do not call it again for that invoice while its transaction may
-///   still wait for a block, and never from two tasks at once. Such calls can all return `Ok`: one
-///   pays, and the others revert and cost gas.
+/// - Ask `is_settled` before every `settle` of an invoice.
+/// - Store the [`Attempt`] of every `Ok` before anything else, and hand the newest attempt without an
+///   outcome to the next `settle` of that invoice: a new process knows nothing else of it. The call
+///   that signs a transaction sends nothing; the bytes go out once a call has handed the attempt
+///   in, so call again when it is stored. Handing an attempt in lets it be sent and included.
+///   Every signed attempt must be handed in, also that of an invoice the caller has stopped, and
+///   that invoice is then paid: until then no other payout is signed. The other way out is to
+///   start the adapter again, for an attempt that no call ever handed in.
+/// - After a start, hand in the attempts of all open invoices before asking for a payout that has
+///   none: until then the adapter does not know which account nonces they hold. When `is_settled`
+///   says an invoice is not paid and its newest attempt had landed, hand that attempt in once
+///   more: the adapter answers [`Earlier::Landed`] again while it is still in a block.
+/// - Keep the payee and the amount of an invoice as they were when its first attempt was signed.
+/// - Count the attempts of an invoice and stop for a person after a few: the adapter does not.
+/// - Call `settle` for one invoice from one task at a time.
 /// - Expect a payout that was sent to be included at any later time: it has no expiry.
-/// - Treat no error, and no dropped future, as proof that nothing was sent or nothing was paid.
-/// - After an error of `settle` with `NotPaid`, wait at least one block before sending again. Each
-///   extra transaction is refused by the contract, but it costs gas.
+/// - Treat a dropped future as "may have been sent". An `Err` says that this call sent nothing new
+///   for the payout; it says nothing about an earlier call except what [`Earlier`] tells.
 pub trait Settlement: Send + Sync {
     /// An account that can be paid. `Display` and `FromStr` give back an equal value, so the text
     /// is what a database stores.
@@ -96,11 +211,14 @@ pub trait Settlement: Send + Sync {
     /// the public name of the invoice's payout; no caller derives it on its own.
     fn invoice_key(&self, nonce_hash: &[u8; 32]) -> [u8; 32];
 
-    /// Sends the payout and returns its transaction id. Returning does not mean it was included.
+    /// Sends the payout, or the transaction it already has, and returns that transaction.
+    /// Returning does not mean it was included, or that the node took it. `earlier` is the stored
+    /// attempt of this invoice that has no outcome yet, if there is one.
     fn settle(
         &self,
         payout: &PayoutOf<Self>,
-    ) -> impl Future<Output = Result<PayoutTxId, Self::Error>> + Send;
+        earlier: Option<&Attempt>,
+    ) -> impl Future<Output = Settled<Self>> + Send;
 
     /// What the contract records for this payout's invoice, in the latest block. That block can
     /// still be replaced, which is accepted for a testnet.
