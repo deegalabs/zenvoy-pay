@@ -49,9 +49,9 @@ hex = "=0.4.3"
 http-body-util = "0.1"
 
 # Request digests and MACs
-# `zeroize` is a feature of each: it clears the state of the MAC and of the hash on drop. The defaults of
-# `sha2` stay off, or they bring a crate that nothing here uses.
-hmac = { version = "0.13", features = ["zeroize"] }
+# The feature `zeroize` of `sha2` clears the state of the hash and of the MAC on drop. The defaults of `sha2`
+# stay off, or they bring a crate that nothing here uses.
+hmac = "0.13"
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 subtle = "2.6"
 zeroize = "1"

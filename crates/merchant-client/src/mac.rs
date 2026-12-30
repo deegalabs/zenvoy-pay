@@ -14,7 +14,7 @@ use crate::{line, Error};
 pub const LABEL: &str = "zenvoy-pay-mac-v1";
 
 /// What [`fingerprint`] puts through the key. It has no line feed and every canonical string has one, so
-/// no call has a fingerprint as its MAC.
+/// it is the string of no call.
 pub const FINGERPRINT_LABEL: &str = "zenvoy-pay-key-fingerprint-v1";
 
 /// How long a key is. There is no other length.
@@ -115,8 +115,8 @@ fn request_id(id: &str) -> Result<&str, Error> {
     }
 }
 
-/// The state of the hash and of the MAC is cleared on drop only with the feature `zeroize` of the hash
-/// libraries. Without it this does not compile. `Hmac` itself does not say that it is cleared, so what it
+/// The state of the hash and of the MAC is cleared on drop only with the feature `zeroize` of `sha2`.
+/// Without it this does not compile. `Hmac` itself does not say that it is cleared, so what it
 /// holds is asked: the state of two hashes, and the bytes that do not fill a block yet.
 const _: () = {
     const fn cleared_on_drop<T: ZeroizeOnDrop>() {}
