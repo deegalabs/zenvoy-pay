@@ -526,7 +526,9 @@ async fn a_payment_mined_at_e_is_paid_out_and_one_at_e_plus_1_is_not() {
         let height = invoice.heights.deadline + above;
         desk.mine(&paid, height);
         let tip = height + TESTNET.zcash.confirmations - 1;
-        *desk.second().next.lock().unwrap() = Some(Arc::new(feed_at(tip)));
+        for source in [desk.first(), desk.second()] {
+            *source.next.lock().unwrap() = Some(Arc::new(feed_at(tip)));
+        }
         desk.world.step_at(tip).await;
         desk.rounds(5).await;
         let settled = desk.in_contract(&invoice).await == PayoutState::PaidAsAsked;
@@ -1433,9 +1435,33 @@ async fn a_payment_after_the_deadline_is_no_surplus() {
     desk.mine(&late, height);
     desk.world.step_at(height + 3).await;
     desk.watched_now();
-    *desk.second().next.lock().unwrap() = Some(Arc::new(feed_at(height + 3)));
+    for source in [desk.first(), desk.second()] {
+        *source.next.lock().unwrap() = Some(Arc::new(feed_at(height + 3)));
+    }
     desk.rounds(4).await;
     assert_eq!(desk.state(&invoice), State::Settled);
     let is_surplus = |report: &String| report.starts_with("surplus");
     assert!(!desk.world.reported().iter().any(is_surplus));
+}
+
+/// What the wallet has changes while the first source is asked.
+#[tokio::test(start_paused = true)]
+async fn a_payment_that_the_wallet_has_elsewhere_now_queues_nothing() {
+    let mut desk = desk();
+    let (invoice, paid) = desk.confirmed().await;
+    *desk.first().silent.lock().unwrap() = Some(paid.txid);
+    let setup = Arc::clone(&desk.setup);
+    let world = &desk.world;
+    let others = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        world.change("UPDATE scan SET last_reading = last_reading + 1");
+        world.change("UPDATE payment SET reading = (SELECT last_reading FROM scan)");
+        world.change("UPDATE listed SET height = height + 1");
+        *setup.sources.first().silent.lock().unwrap() = None;
+    };
+    let (round, ()) = tokio::join!(desk.worker.round(), others);
+    round.unwrap();
+    assert_eq!(desk.state(&invoice), State::Confirmed);
+    let changed = "the first Zcash source did not show the same payments again";
+    assert_eq!(desk.waits(), [changed]);
 }

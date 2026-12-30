@@ -32,6 +32,15 @@
 //!   line, not a failed payout. An invoice that waits for anything else holds no other, but for a short
 //!   time after a start.
 //!
+//! What the caller of [`Worker::run`] owes it, because only the caller sees the turns of the watcher:
+//!
+//! - It starts the worker after a turn of this process whose step ended without an error, so that what is
+//!   stored is of the wallet that is there now.
+//! - It asks for no new move to `SETTLING` while the last turn reports a trouble of the wallet. The
+//!   worker has no switch for that yet; without one the caller stops the worker.
+//!
+//! The worker does not check either one. By itself it relies on what it reads of both sources at the time.
+//!
 //! What a restart finds. An attempt is stored before it is handed to the adapter, and that it is handed
 //! in is stored before that is done. The call that signs sends nothing. So a transaction that is not in
 //! the database was never sent, and one that was handed in counts as one that may be included, however
@@ -531,6 +540,10 @@ where
             let Some(first_blocks) = first_blocks.filter(|_| !is_silent) else {
                 return Ok(Look::Waits(Wait::FirstSilent));
             };
+            // Every one has to agree with what the wallet has now.
+            if agreed.len() < asked {
+                return Ok(Look::Waits(Wait::FirstChanged));
+            }
             if invoice::deep_payments(tx, params, id, &row.invoice, since)? != deep {
                 return Ok(Look::Waits(Wait::FirstChanged));
             }
