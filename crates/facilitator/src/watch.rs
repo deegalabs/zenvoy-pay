@@ -557,7 +557,8 @@ impl<S: ChainSource + Sync> Step<'_, S> {
 }
 
 /// Whether the wallet can be right when the transaction is in this place. One that it lists is in the
-/// block it was found in and nowhere else. One that it does not list is in no block it scanned.
+/// block it was found in and nowhere else. One that it does not list is in no block it scanned, and
+/// before it scanned any, in none.
 ///
 /// The list and the scanned height are those of the last step, stored together. So this says the same
 /// to a step and to a call, whatever the watcher could read of the transaction.
@@ -571,7 +572,7 @@ pub(crate) fn agrees(
     let listed: Option<u32> = conn.query_row(sql, [txid], |row| row.get(0)).optional()?;
     Ok(match (listed, place) {
         (Some(height), place) => place == Place::Mined(height),
-        (None, Place::Mined(height)) => scanned.is_none_or(|scanned| height > scanned),
+        (None, Place::Mined(height)) => scanned.is_some_and(|scanned| height > scanned),
         (None, _) => true,
     })
 }

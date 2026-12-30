@@ -703,6 +703,26 @@ fn a_payment_the_wallet_did_not_find_is_not_counted_by_a_call_from_before_the_sc
     }
 }
 
+/// Nothing says yet that the wallet did not find it.
+#[test]
+fn a_block_is_no_place_of_a_payment_while_the_wallet_scanned_none() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let payment = pay(&invoice, AMOUNT);
+    shop.world.scan(E + 3);
+    shop.world.said.scanned = None;
+    shop.world.at_tip = false;
+    wait(shop.world.step()).unwrap();
+    shop.chain.place(&payment, Place::Mined(HEIGHT + 1));
+    assert_eq!(result(&shop.verify(&invoice, Some(&payment))), "not-yet");
+    assert!(shop.world.payments().is_empty());
+
+    shop.world.mine(&payment, HEIGHT + 1);
+    shop.world.at_tip = true;
+    wait(shop.world.step_at(E + 3));
+    assert_eq!(shop.verify(&invoice, None), serves(&payment));
+}
+
 /// One transaction pays two merchants, and the account of one of them was missing when it was applied.
 #[test]
 fn an_invoice_is_not_closed_before_its_payment_is_read_for_the_account_that_is_back() {
