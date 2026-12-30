@@ -40,8 +40,13 @@ Known limits of the watcher in `facilitator`:
   written those of the new one. The command that starts the service has to wait for such a step before the API answers
   or a payout starts.
 - The wallet file must hold the keys that the addresses of the shops come from. `import-accounts` and
-  `merchant register` compare them. The watcher does not: with another key under the same account number it sees no
-  payment of that shop, and closes its invoices as unpaid.
+  `merchant register` compare them. The watcher does not. With another key under the same account
+  number it sees no payment of that shop, and closes as unpaid every invoice that was issued at the birthday of that
+  account or later.
+- While a step reads a transaction that the wallet lists in another block than before, the decided height is below that
+  block. When that is below the deadline of an invoice, although the scan had passed it, a payment that a call first
+  finds in the mempool then counts as found. It is not served. The invoice goes to `UNDER_REVIEW` and does not expire,
+  and payments in time that reach the amount still take it out of there.
 - One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
   Before a loop runs the steps, the operator needs a way to set such a transaction aside.
 

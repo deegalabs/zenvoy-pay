@@ -847,6 +847,31 @@ fn a_payment_first_named_after_e_keeps_no_invoice_open_when_it_is_not_read() {
     }
 }
 
+/// The first write of the step puts the decided height below E again, so a payment that is first named
+/// then counts as found although it is too late.
+#[test]
+fn a_late_payment_named_while_a_step_reads_is_reviewed_and_one_in_time_still_counts() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let moved = transaction(Pool::Paid, &[transfer("no invoice", 0, 0, 1)]);
+    shop.world.mine(&moved, HEIGHT + 2);
+    wait(shop.world.step_at(E));
+    shop.world.mine(&moved, E - 1);
+    wait(shop.world.cut_step(moved.txid));
+    assert_eq!(shop.world.stored(), format!("{E} {} {E}", E - 2));
+
+    let late = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    shop.world.source.place(&late, Place::Mempool);
+    assert_eq!(result(&shop.verify(&invoice, Some(&late))), "not-yet");
+    assert_eq!(shop.world.state(&invoice), State::Seen);
+    wait(shop.world.step()).unwrap();
+    assert_eq!(shop.world.state(&invoice), State::UnderReview);
+
+    shop.world.mine(&pay(&invoice, AMOUNT), E);
+    wait(shop.world.step_at(L));
+    assert_eq!(shop.world.state(&invoice), State::Confirmed);
+}
+
 #[test]
 fn a_payment_in_time_that_is_listed_and_not_read_keeps_its_invoice_open() {
     let mut shop = shop();

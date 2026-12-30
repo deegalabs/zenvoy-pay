@@ -9,8 +9,9 @@
 //! Two heights are kept. `scanned_height` is what the wallet says. `decided_height` alone closes
 //! invoices. The first write of a step puts it below the lowest transaction of the wallet's list that was
 //! not applied with the account of every merchant, and the second below the lowest that this step could
-//! not apply. So when an account is missing, a step that ends decides the block of such a transaction.
-//! No invoice of that account is closed by it, since an invoice closes only while its account is covered.
+//! not apply. So while an account is missing, the second write decides the block of such a transaction
+//! when the step could read it again. No invoice of that account is closed by it, since an invoice closes
+//! only while its account is covered.
 //!
 //! The wallet is asked for its whole list in every step. So what is kept of the transactions that were
 //! applied is always true of the wallet that is there now, also when its file is another one than in the
