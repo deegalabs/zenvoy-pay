@@ -31,6 +31,8 @@ const ONCE: &[(&str, &[&str])] = &[
     ("DELETEFROMdetection", &[WATCH]),
     ("INTOlisted", &[WATCH]),
     ("DELETEFROMlisted", &[WATCH]),
+    ("UPDATElisted", &[WATCH]),
+    ("UPDATEscanSETlast_reading", &[INVOICE]),
     ("UPDATEscanSETscanned_height", &[WATCH]),
     // The time of an accepted call, and the reset.
     ("UPDATEaccepted", &[ACCEPTED, ACCEPTED]),

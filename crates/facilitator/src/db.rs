@@ -44,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0007.sql"),
     include_str!("../migrations/0008.sql"),
     include_str!("../migrations/0009.sql"),
+    include_str!("../migrations/0010.sql"),
 ];
 
 /// How long a statement waits for another connection of this process before it fails.
@@ -582,6 +583,10 @@ mod tests {
                 }
                 kept = rows(&before);
                 assert_eq!(kept.len(), if target > 4 { 3 } else { 2 });
+                if target > 7 {
+                    let list = "INSERT INTO listed (txid, height) VALUES (zeroblob(32), 5)";
+                    before.conn().execute(list, []).unwrap();
+                }
                 if target > 6 {
                     let accept = "UPDATE accepted SET latest_ms = 7";
                     before.conn().execute(accept, []).unwrap();
@@ -600,6 +605,12 @@ mod tests {
             if target == 9 {
                 // The time stays, and it was never set back.
                 assert_eq!(accepted(&after), (7, 0));
+            }
+            if target == 10 {
+                // One that is listed already was never asked for, as far as is known.
+                let sql = "SELECT height || ' ' || tried FROM listed";
+                let listed: String = after.conn().query_row(sql, [], |row| row.get(0)).unwrap();
+                assert_eq!(listed, "5 0");
             }
         }
         let (_tmp, dir) = dir();

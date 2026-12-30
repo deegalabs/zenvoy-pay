@@ -6,6 +6,11 @@
 //! ask for the mempool: a payment is found when the wallet finds it in a block. A finder of other
 //! transactions belongs beside [`Step::detection`], with a [`Reading`] for [`Step::store`].
 //!
+//! A step has two parts, first the wallet's list and then the known payments, and a part of its time is only
+//! for the second. Each asks for as many as its time allows. The transactions of the list have their turn in
+//! the order in which they came on the list or last had it. With a very slow source a known payment can be
+//! left out again and again, and its invoice is delayed for as long.
+//!
 //! Two heights are kept. `scanned_height` is what the wallet says. `decided_height` alone closes
 //! invoices. The first write of a step puts it below the lowest transaction of the wallet's list that was
 //! not applied with the account of every merchant, and the second below the lowest that this step could
@@ -22,7 +27,7 @@
 //! stored with, are not deep at the new heights, or not where the new list has them, is not `CONFIRMED`
 //! any more once these are written, also when the step stops there.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
@@ -103,7 +108,10 @@ pub struct Round {
     /// Whether the wallet was at the tip a moment before ([`zcash_watch::Progress::at_tip`]). While
     /// it is not, the tip may be any number of blocks above it.
     pub at_tip: bool,
-    /// The source is not asked after this. What is left waits for the next step.
+    /// No answer in the first part of the step is waited for after this. What is left until `until` is
+    /// for the known payments.
+    pub listed_until: Instant,
+    /// No answer of the source is waited for after this.
     pub until: Instant,
     /// How long one answer may take. After it the question counts as one without an answer, and the
     /// step goes on with the next one.
@@ -115,7 +123,9 @@ pub struct Round {
 pub enum Why {
     #[error(transparent)]
     Read(#[from] ReadError),
-    #[error("the time of the step was over")]
+    #[error("the time for such questions was over before it was asked for")]
+    NotAsked,
+    #[error("the time for such questions ended before the answer came")]
     OutOfTime,
     #[error("the wallet and the source give it another place")]
     OtherPlace,
@@ -207,7 +217,7 @@ pub async fn step<S: ChainSource + Sync>(
     seen: &Seen,
     round: Round,
 ) -> Result<Outcome, StepError> {
-    let tip = round.ask(source.tip()).await;
+    let tip = round.ask(round.listed_until, source.tip()).await;
     let tip = tip.map_err(|_| StepError::OutOfTime)??;
     if let Some(scanned) = seen.scanned {
         if tip < scanned {
@@ -307,12 +317,28 @@ impl From<ApplyError> for Failure {
 impl<S: ChainSource + Sync> Step<'_, S> {
     /// `before` is the scanned height of the step before.
     async fn detections(&mut self, before: Option<u32>) -> Result<(), StepError> {
-        let seen = self.seen;
-        for item in &seen.listed {
-            if is_applied(self.db.conn(), &item.txid)? {
-                continue;
+        let (mut first, mut over) = (true, false);
+        for item in &in_turn(self.db.conn())? {
+            let done = if over {
+                // No number is taken for the ones that wait, however many there are.
+                Err(Why::NotAsked.into())
+            } else {
+                self.detection(item).await
+            };
+            let asked = match &done {
+                Err(Failure::Left(Why::NotAsked)) => false,
+                // It had less time than one question may take, so it is the first of the next step and has
+                // all of it. One that was the first already goes on, or it would keep out the others.
+                Err(Failure::Left(Why::OutOfTime)) => first,
+                _ => true,
+            };
+            over = matches!(&done, Err(Failure::Left(Why::NotAsked | Why::OutOfTime)));
+            first = false;
+            if asked {
+                // Also when the step ends here: the next one then begins with another transaction.
+                self.db.write(|tx| used_its_turn(tx, &item.txid))?;
             }
-            match self.detection(item).await {
+            match done {
                 Ok(()) => self.outcome.applied += 1,
                 Err(Failure::Step(error)) => return Err(error),
                 Err(Failure::Left(why)) => {
@@ -330,7 +356,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     async fn detection(&mut self, item: &Detected) -> Result<(), Failure> {
         let number = invoice::begin_reading(self.db)?;
         let asked = self.source.transaction(&item.txid);
-        let found = self.round.ask(asked).await?;
+        let found = self.round.ask(self.round.listed_until, asked).await?;
         let found = found.map_err(ReadError::from)?;
         if !agrees(
             self.db.conn(),
@@ -429,7 +455,9 @@ impl<S: ChainSource + Sync> Step<'_, S> {
             Why::OtherPlace => {
                 (again && self.outcome.scanned.is_some()).then_some(ReportReason::OtherPlace)
             }
-            Why::Read(_) | Why::OutOfTime => again.then_some(ReportReason::NotRead),
+            // Nothing was found out about it in this part of the step.
+            Why::NotAsked if listed.is_some() => None,
+            Why::Read(_) | Why::NotAsked | Why::OutOfTime => again.then_some(ReportReason::NotRead),
         };
         if let Some(reason) = reason {
             let row = Row {
@@ -491,12 +519,12 @@ impl<S: ChainSource + Sync> Step<'_, S> {
             if self.fresh.contains(&(invoice.id, *txid)) {
                 continue;
             }
-            let asked = Instant::now() < self.round.until;
             match self.read_again(invoice.account, txid).await {
                 Ok(reading) => readings.push(reading),
                 Err(Failure::Step(error)) => return Err(error),
                 Err(Failure::Left(why)) => {
-                    // Without a question it keeps its place among the invoices.
+                    // When there was no time to ask, it keeps its place among the invoices.
+                    let asked = !matches!(why, Why::NotAsked);
                     let tried = asked.then(|| invoice::begin_reading(self.db));
                     unread.push((*txid, tried.transpose()?, why));
                 }
@@ -555,7 +583,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         let number = invoice::begin_reading(self.db)?;
         let (accounts, tip) = (&self.seen.accounts, self.outcome.tip);
         let asked = invoice::read_transaction(self.source, accounts, account, txid, number, tip);
-        let reading = self.round.ask(asked).await??;
+        let reading = self.round.ask(self.round.until, asked).await??;
         if !agrees(self.db.conn(), txid, reading.place)? {
             return Err(Why::OtherPlace.into());
         }
@@ -594,16 +622,17 @@ impl Accounts {
 }
 
 impl Round {
-    /// The answer, or why there is none: the time of the step or that of one question was over.
-    async fn ask<T>(&self, asked: impl Future<Output = T>) -> Result<T, Why> {
-        let now = Instant::now();
-        if now >= self.until {
-            return Err(Why::OutOfTime);
+    /// The answer, or why there is none: the time of the part of the step that ends at `part`, or that of
+    /// one question, was over. With [`Why::NotAsked`] there was no time left to ask.
+    async fn ask<T>(&self, part: Instant, asked: impl Future<Output = T>) -> Result<T, Why> {
+        let (now, until) = (Instant::now(), part.min(self.until));
+        if now >= until {
+            return Err(Why::NotAsked);
         }
-        let end = self.until.min(now + self.question);
+        let end = until.min(now + self.question);
         let answer = timeout_at(end, asked).await;
         answer.map_err(|_| {
-            if end < self.until {
+            if end < until {
                 ReadError::Source(SourceError::Deadline).into()
             } else {
                 Why::OutOfTime
@@ -716,23 +745,51 @@ pub(crate) fn heights(conn: &Connection) -> Result<(Option<u32>, Option<u32>), D
 }
 
 /// Whether the transaction of a row of `listed` was applied: in the block where the list has it, and
-/// with the account of every merchant. One that was applied without an account is read again in every
-/// step, since the wallet can have that account now.
+/// with the account of every merchant. One that was applied without an account stays among those to
+/// ask for, since the wallet can have that account now.
 const APPLIED: &str = "EXISTS (SELECT 1 FROM detection WHERE detection.txid = listed.txid \
     AND detection.height = listed.height AND detection.every_account = 1)";
 
-fn is_applied(conn: &Connection, txid: &[u8; TXID_BYTES]) -> Result<bool, DbError> {
-    let sql = format!("SELECT EXISTS (SELECT 1 FROM listed WHERE txid = ?1 AND {APPLIED})");
-    Ok(conn.query_row(&sql, [txid], |row| row.get(0))?)
+/// The transactions of the stored list that are not applied, in the order of their turns.
+fn in_turn(conn: &Connection) -> Result<Vec<Detected>, DbError> {
+    let sql =
+        format!("SELECT txid, height FROM listed WHERE NOT {APPLIED} ORDER BY tried, height, txid");
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map([], |row| {
+        Ok(Detected {
+            txid: row.get(0)?,
+            height: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Puts a transaction behind all the others on the list.
+fn used_its_turn(tx: &Transaction<'_>, txid: &[u8; TXID_BYTES]) -> Result<(), DbError> {
+    let number = invoice::next_reading(tx)?;
+    let sql = "UPDATE listed SET tried = ?1 WHERE txid = ?2";
+    tx.execute(sql, params![number.0, txid])?;
+    Ok(())
 }
 
 /// Puts the wallet's list in the place of the one before, and removes the mark of each transaction
-/// that is not on it.
+/// that is not on it. One that stays on the list keeps its turn, and a new one comes behind all that were
+/// there before.
 fn store_list(tx: &Transaction<'_>, listed: &[Detected]) -> Result<(), DbError> {
+    let turns: HashMap<[u8; TXID_BYTES], i64> = {
+        let mut statement = tx.prepare("SELECT txid, tried FROM listed")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    // Above every turn of the list, also when the last number was one.
+    let sql = "SELECT last_reading + 1 FROM scan";
+    let behind: i64 = tx.query_row(sql, [], |row| row.get(0))?;
     tx.execute("DELETE FROM listed", [])?;
-    let mut insert = tx.prepare("INSERT OR REPLACE INTO listed (txid, height) VALUES (?1, ?2)")?;
+    let sql = "INSERT OR REPLACE INTO listed (txid, height, tried) VALUES (?1, ?2, ?3)";
+    let mut insert = tx.prepare(sql)?;
     for item in listed {
-        insert.execute(params![item.txid, item.height])?;
+        let tried = turns.get(&item.txid).unwrap_or(&behind);
+        insert.execute(params![item.txid, item.height, tried])?;
     }
     let sql = "DELETE FROM detection WHERE txid NOT IN (SELECT txid FROM listed)";
     tx.execute(sql, [])?;
@@ -786,8 +843,7 @@ struct Watched {
 }
 
 /// The invoices whose payments are still read. Those without a payment come first, then the one that
-/// was asked about longest ago, with an answer or without one: a step that ends early does not leave
-/// out the same ones again.
+/// was asked about longest ago, with an answer or without one.
 ///
 /// One with a payment that was read after `since` is there whatever its heights say, because its
 /// other payments have to be read too before it moves.
