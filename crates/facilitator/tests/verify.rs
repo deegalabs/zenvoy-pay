@@ -157,6 +157,7 @@ impl Shop {
         Refused {
             row: self.world.id(invoice),
             merchant_row: 1,
+            issued_at_ms: i64::try_from(invoice.issued_at_ms).unwrap(),
             state: self.world.state(invoice),
         }
     }

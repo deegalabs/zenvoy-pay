@@ -27,6 +27,8 @@
 
 mod records;
 
+pub(crate) use records::signed;
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;

@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -11,9 +11,11 @@ use clap::{Args, Parser, Subcommand};
 use facilitator::accounts::{self, Accounts, Checks};
 use facilitator::clock_reset::{self, ClockReset};
 use facilitator::db::Restored;
+use facilitator::lookup::{self, Found};
 use facilitator::registration::{self, NewShop, Place, Registered};
 use facilitator::restore;
 use facilitator::sync::QUESTION_LIMIT;
+use pay_core::invoice::State;
 use pay_core::params::TESTNET;
 use pay_core::secrets;
 use pay_core::settlement::Settlement;
@@ -88,6 +90,20 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         merchant_keys_dir: PathBuf,
         /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
+    },
+    /// Reads the nonce of one invoice from standard input and prints what became of the invoice.
+    ///
+    /// The nonce comes from the payer or the merchant, and is never printed. Prints the row of the invoice
+    /// and the one of its merchant, when it was issued, its state, whether it was served, whether a restore
+    /// refused it, whether its merchant was paid, and the transactions of the payout. It changes no table: a database of an older version
+    /// is refused.
+    Invoice {
+        /// The data directory of the service, mode 0700. The service must be stopped.
+        #[arg(long, value_name = "PATH")]
+        data_dir: PathBuf,
+        /// Anything else, refused without being printed: it may be the nonce.
         #[arg(hide = true, allow_hyphen_values = true)]
         rest: Vec<OsString>,
     },
@@ -263,6 +279,22 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 end: run the command again before the service starts, and it prints the whole list",
             )?;
         }
+        Command::Invoice { data_dir, rest } => {
+            if !rest.is_empty() {
+                anyhow::bail!("invoice takes no other argument: give the nonce on standard input");
+            }
+            let mut nonce = String::new();
+            io::stdin()
+                .lock()
+                .take(MOST_INPUT)
+                .read_to_string(&mut nonce)
+                .ok()
+                .context("the standard input is not text")?;
+            let found = lookup::run(&data_dir, nonce.trim())?;
+            let found =
+                found.context("no invoice in this database has the nonce that was given")?;
+            print_invoice(&found, &mut io::stdout().lock())?;
+        }
         Command::ImportAccounts {
             data_dir,
             keys_from,
@@ -306,7 +338,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             // Dropped unread: it may be a pasted key.
             drop(words);
             anyhow::bail!(
-                "the command must be check, restored, clock-reset, import-accounts or merchant"
+                "the command must be check, restored, clock-reset, invoice, import-accounts or \
+                merchant"
             );
         }
     }
@@ -327,6 +360,48 @@ fn print_reset(reset: &ClockReset, out: &mut impl Write) -> io::Result<()> {
             "merchant {}: {} invoices issued after now, the latest at {}",
             later.merchant_row, later.invoices, later.latest_ms
         )?;
+    }
+    out.flush()
+}
+
+/// The most bytes that `invoice` reads. A nonce has 32, and white space around it does no harm.
+const MOST_INPUT: u64 = 256;
+
+fn print_invoice(found: &Found, out: &mut impl Write) -> io::Result<()> {
+    let yes_or_no = |is: bool| if is { "yes" } else { "no" };
+    let payout = match found.state {
+        State::Settled => "paid",
+        State::PayoutMismatch => {
+            "the contract holds another payout for this invoice; a person has to look at it"
+        }
+        State::Confirmed | State::Settling | State::FailedPayout => {
+            "not known to be paid yet, and it will be: do not pay by hand"
+        }
+        State::Expired => "none: no payment was found",
+        _ => "none yet; one can follow: do not pay by hand",
+    };
+    let (row, merchant) = (found.row, found.merchant_row);
+    writeln!(out, "invoice {row} of merchant {merchant}")?;
+    writeln!(out, "issued at: {}", found.issued_at_ms)?;
+    writeln!(out, "state: {}", found.state)?;
+    writeln!(out, "served: {}", yes_or_no(found.is_served))?;
+    writeln!(
+        out,
+        "refused after a restore: {}",
+        yes_or_no(found.is_refused)
+    )?;
+    writeln!(out, "payout to the merchant: {payout}")?;
+    if let Some(reason) = &found.waits_for {
+        writeln!(out, "the payout waits: {reason}")?;
+    }
+    for (transaction, end) in &found.transactions {
+        let end = match end.as_deref() {
+            Some("paid") => "the contract held the payout after it",
+            Some("reverted") => "it was reverted",
+            Some(_) => "it can no longer be included",
+            None => "it may still be included",
+        };
+        writeln!(out, "transaction 0x{}: {end}", hex::encode(transaction))?;
     }
     out.flush()
 }
@@ -434,8 +509,8 @@ fn print_list(restored: &Restored, out: &mut impl Write) -> io::Result<()> {
         let (row, merchant) = (invoice.row, invoice.merchant_row);
         writeln!(
             out,
-            "invoice {row} of merchant {merchant}: {}",
-            invoice.state
+            "invoice {row} of merchant {merchant}, issued at {}: {}",
+            invoice.issued_at_ms, invoice.state
         )?;
     }
     writeln!(
@@ -477,6 +552,8 @@ mod tests {
             "clock-reset data_dir",
             "clock-reset merchant_keys_dir",
             "clock-reset rest",
+            "invoice data_dir",
+            "invoice rest",
             "import-accounts data_dir",
             "import-accounts keys_from",
             "import-accounts lightwalletd_url_file",

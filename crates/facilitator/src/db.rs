@@ -161,6 +161,11 @@ impl Db {
         Self::open_with(dir, MIGRATIONS, oldest)
     }
 
+    /// As [`Db::open_since`] with the version of this program, so no table is changed.
+    pub(crate) fn open_present(dir: &Arc<DataDir>) -> Result<Self, DbError> {
+        Self::open_since(dir, MIGRATIONS.len())
+    }
+
     /// With 0 as `oldest` a database that is missing is created.
     fn open_with(dir: &Arc<DataDir>, migrations: &[&str], oldest: usize) -> Result<Self, DbError> {
         let must_exist = oldest > 0;
@@ -300,6 +305,8 @@ pub struct Refused {
     pub row: i64,
     /// The number of the row of its merchant.
     pub merchant_row: i64,
+    /// Tells it from another invoice that had the same row before the restore.
+    pub issued_at_ms: i64,
     /// Its state now, which goes on after the refusal.
     pub state: State,
 }
@@ -328,18 +335,21 @@ pub(crate) fn refuse_unserved(tx: &Transaction<'_>, now_ms: i64) -> Result<Resto
     );
     let refused_now = tx.execute(&refuse, [now_ms])?;
     let list = format!(
-        "SELECT id, merchant_id, state FROM invoice \
+        "SELECT id, merchant_id, issued_at_ms, state FROM invoice \
         WHERE served_at_ms IS NULL AND NOT ({NOT_REFUSED}) ORDER BY id"
     );
     let mut statement = tx.prepare(&list)?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?;
     let mut refused = Vec::new();
     for found in rows {
-        let (row, merchant_row, state): (i64, i64, String) = found?;
+        let (row, merchant_row, issued_at_ms, state): (i64, i64, i64, String) = found?;
         let state = State::from_name(&state).ok_or(DbError::Corrupt("state"))?;
         refused.push(Refused {
             row,
             merchant_row,
+            issued_at_ms,
             state,
         });
     }

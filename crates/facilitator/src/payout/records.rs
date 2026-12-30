@@ -129,6 +129,17 @@ pub(super) fn attempts(conn: &Connection, id: i64) -> Result<Vec<Stored>, DbErro
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The id of each signed transaction of an invoice and the name of its [`Outcome`], oldest first.
+pub(crate) fn signed(
+    conn: &Connection,
+    id: i64,
+) -> Result<Vec<(PayoutTxId, Option<String>)>, DbError> {
+    let sql = "SELECT txid, outcome FROM payout_attempt WHERE invoice_id = ?1 ORDER BY id";
+    let mut statement = conn.prepare(sql)?;
+    let rows = statement.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 pub(super) fn store(
     tx: &Transaction<'_>,
     id: i64,
