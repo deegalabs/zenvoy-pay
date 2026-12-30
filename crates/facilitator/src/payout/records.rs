@@ -39,33 +39,25 @@ pub(super) fn open(conn: &Connection) -> Result<Vec<Open>, DbError> {
 /// The row of `payout`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Queued {
-    pub agreed_at_ms: i64,
     pub setbacks: u32,
     pub next_try_ms: i64,
 }
 
 pub(super) fn queue(tx: &Transaction<'_>, id: i64, now_ms: i64) -> Result<(), DbError> {
-    let sql = "INSERT INTO payout (invoice_id, queued_at_ms, agreed_at_ms) VALUES (?1, ?2, ?2)";
+    let sql = "INSERT INTO payout (invoice_id, queued_at_ms) VALUES (?1, ?2)";
     tx.execute(sql, params![id, now_ms])?;
     Ok(())
 }
 
 pub(super) fn queued(conn: &Connection, id: i64) -> Result<Queued, DbError> {
-    let sql = "SELECT agreed_at_ms, setbacks, next_try_ms FROM payout WHERE invoice_id = ?1";
+    let sql = "SELECT setbacks, next_try_ms FROM payout WHERE invoice_id = ?1";
     let found = conn.query_row(sql, [id], |row| {
         Ok(Queued {
-            agreed_at_ms: row.get(0)?,
-            setbacks: row.get(1)?,
-            next_try_ms: row.get(2)?,
+            setbacks: row.get(0)?,
+            next_try_ms: row.get(1)?,
         })
     });
     found.optional()?.ok_or(DbError::Corrupt("payout"))
-}
-
-pub(super) fn agreed(tx: &Transaction<'_>, id: i64, now_ms: i64) -> Result<(), DbError> {
-    let sql = "UPDATE payout SET agreed_at_ms = ?2 WHERE invoice_id = ?1";
-    tx.execute(sql, params![id, now_ms])?;
-    Ok(())
 }
 
 pub(super) fn set_back(
@@ -160,7 +152,7 @@ pub(super) fn hand_in(tx: &Transaction<'_>, attempt: i64, now_ms: i64) -> Result
     Ok(())
 }
 
-/// Writes what became of an attempt, or with `None` that it may be included again.
+/// Writes what became of an attempt, or with `None` that it may be included again after all.
 pub(super) fn end(
     tx: &Transaction<'_>,
     attempt: i64,

@@ -12,6 +12,7 @@ mod foundry;
 mod node;
 mod world;
 
+use std::convert::Infallible;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -22,7 +23,7 @@ use std::time::Duration;
 use bsc_settle::{Address, BscSettlement, SettleError, TokenAmount};
 use facilitator::db::Db;
 use facilitator::invoice::{by_nonce, IssuedAt};
-use facilitator::payout::{Config, SecondSource, Worker};
+use facilitator::payout::{Config, Sources, Worker};
 use foundry::Anvil;
 use node::{secret, OWNER, SETTLER, SETTLER_KEY};
 use pay_core::datadir::DataDir;
@@ -31,9 +32,12 @@ use pay_core::params::{SettlementParams, LOCAL_CHAIN_ID, TESTNET};
 use pay_core::settlement::{
     Attempt, PayoutOf, PayoutState, PayoutTxId, Receipt, Settled, Settlement,
 };
-use world::support::{blocks, Feed, HEIGHT};
+use world::support::{blocks, Feed, TestTransaction, HEIGHT};
 use world::{pay, seed, world, Said, Source, AMOUNT, NOW_MS};
-use zcash_watch::Place;
+use zcash_watch::{Found, Place};
+
+/// The transactions of an empty block.
+const NONE: &[&TestTransaction] = &[];
 
 /// The merchant of the invoices.
 const MERCHANT: &str = "0x00000000000000000000000000000000000A11cE";
@@ -133,16 +137,15 @@ async fn adapter(url: &str, contract: &str, token: &str) -> BscSettlement {
     BscSettlement::connect(&params, &url, &key).await.unwrap()
 }
 
-type Paying<S> = Worker<S, Source, Source, Said>;
+type Paying<S> = Worker<S, Source, Said>;
 
 /// Two sources that both have the tip `HEIGHT + 3` and know the transactions a test sets.
-fn worker<S: Settlement>(settlement: S, dir: &Arc<DataDir>, sources: [Source; 2]) -> Paying<S> {
-    let [chain, second] = sources;
+fn worker<S: Settlement>(settlement: S, dir: &Arc<DataDir>, paid: &Paid) -> Paying<S> {
+    let source = |_: &str| Ok::<_, Infallible>(source(paid));
     let config = Config {
         params: TESTNET,
         settlement,
-        chain,
-        second: SecondSource::new("https://one.example", "https://two.example", second).unwrap(),
+        sources: Sources::connect("https://one.example", "https://two.example", source).unwrap(),
         wallet: Said {
             accounts: [(0, (seed(0), HEIGHT))].into(),
             ..Said::default()
@@ -152,9 +155,14 @@ fn worker<S: Settlement>(settlement: S, dir: &Arc<DataDir>, sources: [Source; 2]
     Worker::new(Arc::new(config), Db::open(dir).unwrap())
 }
 
-fn source() -> Source {
-    let mut source = Source::of(Feed::of(&blocks(HEIGHT, &[&[]])));
+/// The customer's transaction: its id and its bytes.
+type Paid = ([u8; 32], Vec<u8>);
+
+fn source((txid, bytes): &Paid) -> Source {
+    let mut source = Source::of(Feed::of(&blocks(HEIGHT, &[NONE; 5])));
     source.feed.tip = HEIGHT + 3;
+    let (bytes, place) = (bytes.clone(), Place::Mined(HEIGHT + 1));
+    source.answer(*txid, Ok(Some(Found { bytes, place })));
     source
 }
 
@@ -171,7 +179,12 @@ async fn the_child() {
         .map(|name| var(&format!("PAYOUT_KILL_{name}")).unwrap());
     let adapter = adapter(&url, &contract, &token).await;
     let dir = Arc::new(DataDir::open(Path::new(&dir)).unwrap());
-    let mut worker = worker(StopsAt { adapter, point }, &dir, [source(), source()]);
+    let read = |name: &str| hex::decode(var(name).unwrap()).unwrap();
+    let paid = (
+        read("PAYOUT_KILL_PAID_ID").try_into().unwrap(),
+        read("PAYOUT_KILL_PAID"),
+    );
+    let mut worker = worker(StopsAt { adapter, point }, &dir, &paid);
     for _ in 0..3 {
         worker.round().await.unwrap();
     }
@@ -179,7 +192,7 @@ async fn the_child() {
 }
 
 /// Starts the child on these files and kills it with SIGKILL once it is at the point.
-fn kill_at(point: &str, dir: &Path, anvil: &Anvil, contract: &str, token: &str) {
+fn kill_at(point: &str, dir: &Path, anvil: &Anvil, contract: &str, token: &str, paid: &Paid) {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "the_child", "--ignored", "--nocapture"])
         .env("PAYOUT_KILL_POINT", point)
@@ -187,6 +200,8 @@ fn kill_at(point: &str, dir: &Path, anvil: &Anvil, contract: &str, token: &str) 
         .env("PAYOUT_KILL_URL", &anvil.url)
         .env("PAYOUT_KILL_CONTRACT", contract)
         .env("PAYOUT_KILL_TOKEN", token)
+        .env("PAYOUT_KILL_PAID_ID", hex::encode(paid.0))
+        .env("PAYOUT_KILL_PAID", hex::encode(&paid.1))
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -230,11 +245,8 @@ async fn a_worker_killed_around_a_send_is_followed_by_one_payment() {
         let paid = pay(&invoice, AMOUNT);
         world.mine(&paid, HEIGHT + 1);
         world.step_at(HEIGHT + 3).await;
-        let sources = [source(), source()];
-        for source in &sources {
-            source.place(&paid, Place::Mined(HEIGHT + 1));
-        }
-        let mut queues = worker(chain, &world.dir, sources);
+        let paid = (paid.txid, paid.bytes);
+        let mut queues = worker(chain, &world.dir, &paid);
         queues.round().await.unwrap();
         assert_eq!(world.state(&invoice), State::Settling);
         // The directory is locked while anything here holds it.
@@ -243,7 +255,7 @@ async fn a_worker_killed_around_a_send_is_followed_by_one_payment() {
         drop((dir, db));
 
         rpc(&["evm_setAutomine", "false"]);
-        kill_at(point, tmp.path(), &anvil, &contract, &token);
+        kill_at(point, tmp.path(), &anvil, &contract, &token, &paid);
         let was_sent = point == "after the send";
         assert_eq!(count("pending") - count("latest"), u32::from(was_sent));
         // The owner's own call needs a block, and that block would include what was sent. The flag is
@@ -264,7 +276,7 @@ async fn a_worker_killed_around_a_send_is_followed_by_one_payment() {
 
         let dir = Arc::new(DataDir::open(tmp.path()).unwrap());
         let chain = adapter(&anvil.url, &contract, &token).await;
-        let mut worker = worker(chain, &dir, [source(), source()]);
+        let mut worker = worker(chain, &dir, &paid);
         for _ in 0..3 {
             worker.round().await.unwrap();
         }
@@ -280,6 +292,10 @@ async fn a_worker_killed_around_a_send_is_followed_by_one_payment() {
         }
         rpc(&["evm_mine"]);
         rpc(&["evm_setAutomine", "true"]);
+        // In a block that is not final yet.
+        worker.round().await.unwrap();
+        assert_eq!(state(), State::Settling, "{point}");
+        anvil.finalize();
         worker.round().await.unwrap();
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(30)).await;

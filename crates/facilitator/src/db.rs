@@ -1678,7 +1678,7 @@ mod tests {
         let run = |sql: &str| db.conn().execute(sql, []);
         let attempt = "INSERT INTO payout_attempt (invoice_id, txid, record, signed_at_ms) VALUES";
         assert!(run(&format!("{attempt} (1, zeroblob(32), x'01', 5)")).is_err());
-        let payout = "INSERT INTO payout (invoice_id, queued_at_ms, agreed_at_ms) VALUES (1, 5, 5)";
+        let payout = "INSERT INTO payout (invoice_id, queued_at_ms) VALUES (1, 5)";
         run(payout).unwrap();
         run(&format!("{attempt} (1, zeroblob(32), x'01', 5)")).unwrap();
         for (sql, why) in [

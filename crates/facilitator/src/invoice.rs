@@ -1133,6 +1133,21 @@ mod tests {
         View::Unchanged,
     ];
 
+    /// The payout makes only the moves of a payout, also when the table of the states has another one.
+    #[test]
+    fn a_payout_moves_an_invoice_to_no_state_of_a_payment() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let table =
+            "CREATE TABLE invoice (id INTEGER, state TEXT); INSERT INTO invoice VALUES (1, ?)";
+        let sql = table.replace('?', &format!("'{}'", State::Seen.name()));
+        conn.execute_batch(&sql).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert!(State::Seen.can_become(State::Confirmed));
+        assert!(payout_move(&tx, 1, State::Seen, State::Confirmed).is_err());
+        assert!(set_state(&tx, 1, State::Seen, State::Confirmed).unwrap());
+        assert!(payout_move(&tx, 1, State::Confirmed, State::Settling).unwrap());
+    }
+
     /// The state whose name a view has. The other two views are no state.
     fn named(view: View) -> Option<State> {
         match view {

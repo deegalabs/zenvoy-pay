@@ -6,11 +6,9 @@
 CREATE TABLE payout (
     invoice_id INTEGER PRIMARY KEY REFERENCES invoice (id),
     queued_at_ms INTEGER NOT NULL CHECK (queued_at_ms >= 0),
-    -- When both Zcash sources last showed the payments that the payout rests on.
-    agreed_at_ms INTEGER NOT NULL CHECK (agreed_at_ms >= 0),
     -- How many times the payout was refused or lost its transaction. The wait grows with it.
     setbacks INTEGER NOT NULL DEFAULT 0 CHECK (setbacks >= 0),
-    -- Nothing new is signed before this time.
+    -- Nothing new is signed before this time. A running service goes by the time that passed instead.
     next_try_ms INTEGER NOT NULL DEFAULT 0 CHECK (next_try_ms >= 0)
 ) STRICT;
 
@@ -32,7 +30,7 @@ CREATE TABLE payout_attempt (
     -- Written before the first call that hands the attempt to the adapter. Without it the transaction
     -- was never sent. With it the transaction may be included at any time, whatever happened after.
     handed_in_at_ms INTEGER CHECK (handed_in_at_ms >= 0),
-    -- What the adapter last said became of it, or null while it may be included.
+    -- What became of it in a final block of the payout chain, or null while it may be included.
     outcome TEXT CHECK (outcome IN ('reverted', 'cannot_land', 'paid')),
     CHECK (outcome IS NULL OR outcome = 'paid' OR handed_in_at_ms IS NOT NULL)
 ) STRICT;

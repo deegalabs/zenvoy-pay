@@ -155,7 +155,7 @@ pub struct Outcome {
     /// merchant's account from their height of issue on. They are here in every step, for the operator:
     /// `reported` has no row for them, as there is no transaction to name.
     pub not_covered: Vec<i64>,
-    /// Rows this step added to `reported`.
+    /// Rows this step added to `reported` or changed there.
     pub reported: usize,
 }
 
@@ -700,7 +700,9 @@ impl Row {
         }
     }
 
-    /// Stores the row unless the same thing was reported before. Gives the number of rows added.
+    /// Stores the row unless the same thing was reported before. The amount above an invoice's own can
+    /// change when another payment is mined, so that one is brought up to date. Gives the number of rows
+    /// added or changed.
     fn store(
         &self,
         tx: &Transaction<'_>,
@@ -710,7 +712,11 @@ impl Row {
         Ok(tx.execute(
             "INSERT INTO reported (txid, pool, action, value_zat, mined_height, reason, \
             invoice_id, at_ms) VALUES (:txid, :pool, :action, :value_zat, :mined_height, :reason, \
-            :invoice_id, :at_ms) ON CONFLICT DO NOTHING",
+            :invoice_id, :at_ms) \
+            ON CONFLICT (txid, pool, action, reason, ifnull(invoice_id, 0)) DO UPDATE \
+            SET value_zat = excluded.value_zat, mined_height = excluded.mined_height, \
+            at_ms = excluded.at_ms \
+            WHERE reason = :surplus AND value_zat IS NOT excluded.value_zat",
             named_params! {
                 ":txid": self.txid,
                 ":pool": self.pool.0,
@@ -720,13 +726,14 @@ impl Row {
                 ":reason": self.reason.name(),
                 ":invoice_id": invoice,
                 ":at_ms": now_ms,
+                ":surplus": ReportReason::Surplus.name(),
             },
         )?)
     }
 }
 
 /// Stores what the operator is to be told of an invoice, each thing once. Gives the number of rows
-/// added.
+/// added or changed.
 pub(crate) fn store_reports(
     tx: &Transaction<'_>,
     applied: &Applied,
@@ -956,5 +963,32 @@ mod tests {
         let stored = statement.query_map([], |row| row.get(0)).unwrap();
         let stored: Vec<Option<u64>> = stored.map(Result::unwrap).collect();
         assert_eq!(stored, [Some(most), None, None]);
+    }
+
+    /// Another payment was mined, so more of this one is above the amount. The operator reads one row
+    /// with the present amount, and every other report stays as it was first.
+    #[test]
+    fn a_surplus_that_changed_is_brought_up_to_date() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut db = Db::open(&Arc::new(DataDir::open(tmp.path()).unwrap())).unwrap();
+        for (reason, second) in [(ReportReason::Surplus, 1), (ReportReason::NoInvoice, 0)] {
+            for (value_zat, expected) in [(20, 1), (50, second), (50, 0)] {
+                let row = Row::of(&Report {
+                    txid: [7; TXID_BYTES],
+                    action: None,
+                    value_zat,
+                    mined_height: Some(5),
+                    reason,
+                });
+                let changed = db.write(|tx| row.store(tx, None, 0));
+                assert_eq!(changed.map_err(|error| error.to_string()), Ok(expected));
+            }
+        }
+        let sql = "SELECT value_zat FROM reported ORDER BY id";
+        let mut statement = db.conn().prepare(sql).unwrap();
+        let stored = statement.query_map([], |row| row.get(0)).unwrap();
+        let stored: Vec<u64> = stored.map(Result::unwrap).collect();
+        assert_eq!(stored, [50, 20]);
     }
 }

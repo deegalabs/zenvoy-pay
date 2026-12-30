@@ -7,25 +7,32 @@
 mod http;
 mod world;
 
+use std::convert::Infallible;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bsc_settle::fake::{Call, FakeSettlement, Fault};
-use bsc_settle::{Address, ChainId, TokenAmount};
+use bsc_settle::{Address, ChainId, SettleError, TokenAmount};
 use facilitator::db::{Db, FILE};
 use facilitator::invoice::Invoice;
-use facilitator::payout::{Config, SecondSource, SecondSourceError, Worker};
+use facilitator::payout::{Config, Sources, SourcesError, Worker};
 use pay_core::datadir::DataDir;
 use pay_core::invoice::State;
 use pay_core::params::TESTNET;
-use pay_core::settlement::{Payout, PayoutState, Settlement};
+use pay_core::settlement::{
+    Attempt, Payout, PayoutOf, PayoutState, PayoutTxId, Receipt, Settled, Settlement,
+};
 use world::support::{blocks, data_dir, transaction, Feed, Pool, TestTransaction, HEIGHT};
 use world::{pay, seed, to, world, Said, Source, World, AMOUNT, NOW_MS};
 use zcash_watch::{Place, SourceError};
 
 const CONTRACT: &str = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 const OTHER: &str = "0x0000000000000000000000000000000000000B0b";
+/// The transactions of an empty block.
+const NONE: &[&TestTransaction] = &[];
+
 const FIRST_URL: &str = "https://one.example:443";
 const SECOND_URL: &str = "https://two.example:443";
 
@@ -33,10 +40,64 @@ const SECOND_URL: &str = "https://two.example:443";
 const MINED: u32 = HEIGHT + 1;
 const DEEP: u32 = HEIGHT + 3;
 
+const IN_FLIGHT: &str = "its transaction waits for a block, or for that block to be final";
+
 const HALF_MINUTE: Duration = Duration::from_secs(30);
 
-type Setup = Config<FakeSettlement, Source, Source, Said>;
-type Paying = Worker<FakeSettlement, Source, Source, Said>;
+type Setup = Config<Between, Source, Said>;
+type Paying = Worker<Between, Source, Said>;
+
+type Event = Box<dyn FnOnce(&FakeSettlement) + Send>;
+
+/// The fake chain, on which something can happen between two calls of the worker.
+struct Between {
+    chain: FakeSettlement,
+    /// Happens right after the next answer of the contract.
+    after_the_answer: Mutex<Option<Event>>,
+}
+
+impl Deref for Between {
+    type Target = FakeSettlement;
+
+    fn deref(&self) -> &FakeSettlement {
+        &self.chain
+    }
+}
+
+impl Settlement for Between {
+    type Payee = Address;
+    type Amount = TokenAmount;
+    type Error = SettleError;
+
+    fn deployment(&self) -> &str {
+        self.chain.deployment()
+    }
+
+    fn nonce_hash(&self, nonce: &str) -> [u8; 32] {
+        self.chain.nonce_hash(nonce)
+    }
+
+    fn invoice_key(&self, nonce_hash: &[u8; 32]) -> [u8; 32] {
+        self.chain.invoice_key(nonce_hash)
+    }
+
+    async fn settle(&self, payout: &PayoutOf<Self>, earlier: Option<&Attempt>) -> Settled<Self> {
+        self.chain.settle(payout, earlier).await
+    }
+
+    async fn is_settled(&self, payout: &PayoutOf<Self>) -> Result<PayoutState, SettleError> {
+        let answer = self.chain.is_settled(payout).await;
+        let event = self.after_the_answer.lock().unwrap().take();
+        if let Some(event) = event {
+            event(&self.chain);
+        }
+        answer
+    }
+
+    async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, SettleError> {
+        self.chain.receipt(tx).await
+    }
+}
 
 struct Desk {
     world: World,
@@ -46,9 +107,11 @@ struct Desk {
 }
 
 fn source() -> Source {
-    let mut source = Source::of(Feed::of(&blocks(HEIGHT, &[&[]])));
-    source.feed.tip = DEEP;
-    source
+    Source::of(feed_at(DEEP))
+}
+
+fn sources() -> Sources<Source> {
+    Sources::connect(FIRST_URL, SECOND_URL, |_| Ok::<_, Infallible>(source())).unwrap()
 }
 
 fn setup(settlement: FakeSettlement, now: &Arc<AtomicU64>) -> Arc<Setup> {
@@ -56,9 +119,11 @@ fn setup(settlement: FakeSettlement, now: &Arc<AtomicU64>) -> Arc<Setup> {
     let now = Arc::clone(now);
     Arc::new(Config {
         params: TESTNET,
-        settlement,
-        chain: source(),
-        second: SecondSource::new(FIRST_URL, SECOND_URL, source()).unwrap(),
+        settlement: Between {
+            chain: settlement,
+            after_the_answer: Mutex::default(),
+        },
+        sources: sources(),
         wallet: Said {
             accounts: accounts.into(),
             ..Said::default()
@@ -92,14 +157,23 @@ impl Desk {
         &self.setup.settlement
     }
 
+    /// This happens right after the contract answers the worker the next time.
+    fn after_the_answer(&self, event: impl FnOnce(&FakeSettlement) + Send + 'static) {
+        *self.setup.settlement.after_the_answer.lock().unwrap() = Some(Box::new(event));
+    }
+
+    fn first(&self) -> &Source {
+        self.setup.sources.first()
+    }
+
     fn second(&self) -> &Source {
-        self.setup.second.client()
+        self.setup.sources.second()
     }
 
     /// Both sources and the wallet have the transaction in this block.
     fn mine(&mut self, transaction: &TestTransaction, height: u32) {
         self.world.mine(transaction, height);
-        for source in [&self.setup.chain, self.second()] {
+        for source in [self.first(), self.second()] {
             source.place(transaction, Place::Mined(height));
         }
     }
@@ -145,11 +219,10 @@ impl Desk {
     fn restart(&mut self) {
         let settlement = self.chain().restarted();
         let next = setup(settlement, &self.now);
-        let old = [(&self.setup.chain, &next.chain)];
-        for (from, to) in old
-            .into_iter()
-            .chain([(self.second(), next.second.client())])
-        {
+        for (from, to) in [
+            (self.first(), next.sources.first()),
+            (self.second(), next.sources.second()),
+        ] {
             *to.answers.lock().unwrap() = from.answers.lock().unwrap().clone();
         }
         let db = Db::open(&self.world.dir).unwrap();
@@ -276,9 +349,14 @@ async fn nothing_is_queued_before_a_second_source_shows_the_same_payment() {
 }
 
 fn feed_at(tip: u32) -> Feed {
-    let mut feed = Feed::of(&blocks(HEIGHT, &[&[]]));
+    let mut feed = Feed::of(&blocks(tip, &[NONE]));
     feed.tip = tip;
     feed
+}
+
+/// Two sources that only know their addresses.
+fn connected(first: &str, second: &str) -> Result<Sources<String>, SourcesError<Infallible>> {
+    Sources::connect(first, second, |url| Ok(url.to_owned()))
 }
 
 #[test]
@@ -291,15 +369,20 @@ fn one_server_is_never_both_sources() {
         ("https://[::ffff:127.0.0.1]:9067", "https://127.0.0.1:9067"),
     ];
     for (first, second) in same {
-        let made = SecondSource::new(first, second, ());
-        assert_eq!(made.err(), Some(SecondSourceError::Same), "{second}");
+        let made = connected(first, second);
+        assert_eq!(made.err(), Some(SourcesError::Same), "{second}");
     }
     for second in ["https://two.example", "https://one.example:9067"] {
-        assert!(SecondSource::new("https://one.example", second, ()).is_ok());
+        // The clients are made from the addresses that were compared.
+        let made = connected("https://one.example", second).unwrap();
+        assert_eq!(
+            (&**made.first(), &**made.second()),
+            ("https://one.example", second)
+        );
     }
     for none in ["", "one.example", "ftp://one.example", "https://"] {
-        let made = SecondSource::new("https://one.example", none, ());
-        assert_eq!(made.err(), Some(SecondSourceError::Address), "{none}");
+        let made = connected("https://one.example", none);
+        assert_eq!(made.err(), Some(SourcesError::Address), "{none}");
     }
 }
 
@@ -319,8 +402,8 @@ async fn a_payment_that_left_its_block_before_the_payout_was_queued_is_not_paid_
         desk.world
             .change("UPDATE scan SET scanned_height = scanned_height");
         match place {
-            Some(place) => desk.setup.chain.place(&paid, place),
-            None => desk.setup.chain.answer(paid.txid, Ok(None)),
+            Some(place) => desk.setup.sources.first().place(&paid, place),
+            None => desk.setup.sources.first().answer(paid.txid, Ok(None)),
         }
         desk.round().await;
         assert_eq!(desk.state(&invoice), state);
@@ -338,7 +421,10 @@ async fn a_payment_that_changed_its_block_while_the_second_source_was_asked_is_n
     let (invoice, paid) = desk.confirmed().await;
     desk.world
         .change(&format!("UPDATE listed SET height = {HEIGHT}"));
-    desk.setup.chain.place(&paid, Place::Mined(HEIGHT));
+    desk.setup
+        .sources
+        .first()
+        .place(&paid, Place::Mined(HEIGHT));
     desk.round().await;
     assert_eq!(desk.state(&invoice), State::Confirmed);
     let changed = "the first Zcash source did not show the same payments again";
@@ -538,7 +624,7 @@ async fn two_workers_on_two_copies_pay_an_invoice_once() {
     let (invoice, paid) = desk.confirmed().await;
     let copy = copy_of(&desk.world);
     let twin = setup(desk.chain().restarted(), &desk.now);
-    for source in [&twin.chain, twin.second.client()] {
+    for source in [twin.sources.first(), twin.sources.second()] {
         source.place(&paid, Place::Mined(MINED));
     }
     let mut other = Worker::new(twin, Db::open(&copy.1).unwrap());
@@ -589,7 +675,7 @@ async fn a_refused_payout_fails_waits_longer_each_time_and_is_paid_after_all() {
     assert_eq!((desk.sent().len(), desk.attempts().len()), (1, 1));
 }
 
-/// A time that was written by a clock that ran ahead holds nothing.
+/// A time that was written by a clock that ran ahead holds a payout for one whole wait and no longer.
 #[tokio::test(start_paused = true)]
 async fn a_clock_that_is_set_back_does_not_hold_a_payout() {
     let mut desk = desk();
@@ -599,10 +685,14 @@ async fn a_clock_that_is_set_back_does_not_hold_a_payout() {
     assert_eq!(desk.state(&invoice), State::FailedPayout);
     desk.chain().unpause();
     let year = 365_i64 * 24 * 60 * 60 * 1_000;
-    let ahead = format!(
-        "UPDATE payout SET next_try_ms = next_try_ms + {year}, agreed_at_ms = agreed_at_ms + {year}"
-    );
+    let ahead = format!("UPDATE payout SET next_try_ms = next_try_ms + {year}");
     desk.world.change(&ahead);
+    desk.restart();
+    desk.round().await;
+    desk.pass(Duration::from_secs(29)).await;
+    desk.round().await;
+    assert_eq!(desk.state(&invoice), State::FailedPayout);
+    desk.pass(Duration::from_secs(1)).await;
     desk.rounds(3).await;
     assert_eq!(desk.state(&invoice), State::Settled);
 }
@@ -614,7 +704,7 @@ async fn a_waiting_transaction_is_the_only_one_and_never_a_failed_payout() {
     let (invoice, _) = desk.confirmed().await;
     desk.chain().hold();
     desk.rounds(3).await;
-    assert_eq!(desk.waits(), ["its transaction waits for a block"]);
+    assert_eq!(desk.waits(), [IN_FLIGHT]);
     desk.chain().pause();
     desk.rounds(2).await;
     desk.restart();
@@ -843,7 +933,7 @@ async fn a_payout_of_another_contract_is_asked_for_nowhere() {
     assert_eq!(desk.state(&invoice), State::Confirmed);
     assert_eq!(desk.waits(), ["it was issued for another contract"]);
     assert_eq!(next.settlement.calls(), []);
-    assert!(next.second.client().take_questions().is_empty());
+    assert!(next.sources.second().take_questions().is_empty());
 }
 
 /// #146: more was paid than asked, in one transaction. What is above the amount is reported.
@@ -952,12 +1042,15 @@ async fn no_line_of_the_log_names_the_nonce_a_hash_a_key_or_a_transaction() {
     let lines = http::logged(&format!("issued_at_ms={marked}"));
     assert!(lines.len() > 6, "{lines:#?}");
     for line in &lines {
-        let waits = line.contains("a payout waits") || line.contains("a payout failed");
-        assert_eq!(waits, line.contains("do not pay by hand"), "{line}");
+        let is_paid = line.contains("a payout ended");
+        assert_ne!(is_paid, line.contains("do not pay by hand"), "{line}");
     }
     let said = |text: &str| lines.iter().any(|line| line.contains(text));
     assert!(said("may_be_out=true") && said("may_be_out=false"));
-    assert!(said("EnforcedPause") && said("state=FAILED_PAYOUT"));
+    assert!(said("a payout is queued") && said("a payout is tried again"));
+    assert!(said("state=FAILED_PAYOUT"));
+    // The words of the adapter are in the database only.
+    assert!(!said("EnforcedPause"));
 
     let mut secrets = vec![invoice.nonce.clone(), invoice.address.clone()];
     let mut bytes = [
@@ -978,4 +1071,371 @@ async fn no_line_of_the_log_names_the_nonce_a_hash_a_key_or_a_transaction() {
     for secret in secrets {
         assert!(!log.contains(&secret.to_lowercase()));
     }
+}
+
+/// The watcher read the payment while the second source was asked, or while the first one was silent.
+/// Neither stands for an answer of the first source after the second one.
+#[tokio::test(start_paused = true)]
+async fn a_first_source_that_is_silent_after_the_second_one_queues_nothing() {
+    for read_late in [false, true] {
+        let mut desk = desk();
+        let (invoice, paid) = desk.confirmed().await;
+        *desk.second().silent.lock().unwrap() = Some(paid.txid);
+        *desk.first().silent.lock().unwrap() = Some(paid.txid);
+        let setup = Arc::clone(&desk.setup);
+        let world = &desk.world;
+        let read = || {
+            world.change("UPDATE scan SET last_reading = last_reading + 1");
+            world.change("UPDATE payment SET reading = (SELECT last_reading FROM scan)");
+        };
+        let watcher = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if !read_late {
+                read();
+            }
+            *setup.sources.second().silent.lock().unwrap() = None;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if read_late {
+                read();
+            }
+        };
+        let (round, ()) = tokio::join!(desk.worker.round(), watcher);
+        round.unwrap();
+        assert_ne!(desk.state(&invoice), State::Settling, "{read_late}");
+        assert!(desk.world.texts("SELECT 'queued' FROM payout").is_empty());
+        if read_late {
+            let silent = "the first Zcash source gave no answer after the second one";
+            assert_eq!(desk.waits(), [silent]);
+        }
+        assert_eq!(desk.sent(), []);
+    }
+}
+
+/// Another server in place of the one with this feed.
+type Answers<'a> = &'a dyn Fn(&Feed) -> Feed;
+
+/// Both sources have the payment deep at one height, in the blocks of two chains.
+#[tokio::test(start_paused = true)]
+async fn the_same_height_in_another_block_is_no_agreement() {
+    let other = "the second Zcash source has the payment in another block";
+    let mute = |_: &Feed| {
+        let mut feed = feed_at(DEEP);
+        feed.hashes = Some(Err(SourceError::Unavailable));
+        feed
+    };
+    let fork = |feed: &Feed| {
+        let mut other = Feed::of(&feed.chain.fork(1, MINED, &[NONE; 4]));
+        other.tip = DEEP;
+        other
+    };
+    let cases: [(bool, Answers<'_>, &str); 3] = [
+        (false, &fork, other),
+        (false, &mute, "the second Zcash source gave no answer"),
+        (
+            true,
+            &mute,
+            "the first Zcash source gave no answer after the second one",
+        ),
+    ];
+    for (at_first, answers, why) in cases {
+        let mut desk = desk();
+        let (invoice, _) = desk.confirmed().await;
+        let source = [desk.second(), desk.first()][usize::from(at_first)];
+        *source.next.lock().unwrap() = Some(Arc::new(answers(&source.feed)));
+        desk.round().await;
+        assert_eq!(desk.state(&invoice), State::Confirmed, "{why}");
+        assert_eq!(desk.waits(), [why]);
+        let source = [desk.second(), desk.first()][usize::from(at_first)];
+        *source.next.lock().unwrap() = None;
+        desk.round().await;
+        assert_eq!(desk.state(&invoice), State::Settling, "{why}");
+    }
+}
+
+/// The time that passed decides, not a clock that somebody set.
+#[tokio::test(start_paused = true)]
+async fn a_clock_that_is_set_makes_no_agreement_younger_and_no_wait_shorter() {
+    let mut desk = desk();
+    let (invoice, paid) = desk.confirmed().await;
+    desk.round().await;
+    desk.pass(Duration::from_secs(11 * 60)).await;
+    desk.now.fetch_sub(5 * 60 * 1_000, Ordering::SeqCst);
+    desk.watched_now();
+    desk.second().answer(paid.txid, Ok(None));
+    desk.round().await;
+    assert!(desk.attempts().is_empty());
+
+    desk.second().place(&paid, Place::Mined(MINED));
+    desk.chain().pause();
+    desk.round().await;
+    assert_eq!(desk.state(&invoice), State::FailedPayout);
+    for hours in [1, -3] {
+        let ms: i64 = hours * 60 * 60 * 1_000;
+        desk.now.fetch_add(ms.cast_unsigned(), Ordering::SeqCst);
+        desk.watched_now();
+        desk.round().await;
+        let setbacks = "SELECT setbacks || '' FROM payout";
+        assert_eq!(desk.world.texts(setbacks), ["1"], "{hours}");
+    }
+    desk.chain().unpause();
+    desk.pass(HALF_MINUTE).await;
+    desk.rounds(3).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+}
+
+/// A payment in a block that is not final ends nothing. When the block is replaced the same transaction
+/// goes out again.
+#[tokio::test(start_paused = true)]
+async fn an_invoice_is_settled_only_in_a_final_block() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    desk.chain().hold_finality();
+    desk.rounds(6).await;
+    assert_eq!(desk.state(&invoice), State::Settling);
+    assert_eq!(desk.attempts(), ["open"]);
+    assert_eq!(desk.waits(), [IN_FLIGHT]);
+    desk.chain().replace_block();
+    desk.rounds(2).await;
+    assert_eq!((desk.sent().len(), desk.attempts().len()), (2, 1));
+    assert_eq!(desk.state(&invoice), State::Settling);
+    desk.chain().finalize();
+    desk.rounds(2).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+    assert_eq!(desk.attempts(), ["paid"]);
+}
+
+/// Another transaction takes the account nonce, the contract is paused, and then the block of that other
+/// one is replaced. The payout never failed, and its first transaction pays it.
+#[tokio::test(start_paused = true)]
+async fn a_payout_that_lost_its_place_for_a_while_does_not_fail() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    desk.chain().hold();
+    desk.rounds(2).await;
+    desk.chain().hold_finality();
+    desk.chain().use_number();
+    desk.chain().pause();
+    for _ in 0..4 {
+        desk.rounds(1).await;
+        assert_eq!(desk.state(&invoice), State::Settling);
+        assert_eq!(desk.attempts(), ["open"]);
+    }
+    desk.chain().replace_block();
+    desk.chain().unpause();
+    desk.rounds(2).await;
+    desk.chain().mine();
+    desk.chain().finalize();
+    desk.rounds(2).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+    assert_eq!(desk.attempts(), ["paid"]);
+}
+
+/// The contract holds a payment that another transaction made, while the one of the worker is still out.
+/// The invoice waits for the end of that one, also in a new process, and the next invoice comes after it.
+#[tokio::test(start_paused = true)]
+async fn a_paid_invoice_waits_for_the_end_of_its_own_transaction() {
+    let mut desk = desk();
+    let (one, _) = desk.confirmed().await;
+    desk.chain().hold();
+    desk.rounds(2).await;
+    let (two, _) = desk.confirmed().await;
+    desk.round().await;
+    let payout = one.payout::<FakeSettlement>().unwrap();
+    let (hash, payee, amount) = (payout.nonce_hash, payout.payee, payout.amount);
+    assert_eq!(desk.chain().pay_directly(hash, payee, amount), Ok(()));
+    desk.chain().drop_pool();
+    desk.restart();
+    desk.rounds(2).await;
+    let paid = "the merchant is paid, and another transaction of the invoice may still be included";
+    assert_eq!(desk.waits()[0], paid);
+    assert_eq!(desk.state(&one), State::Settling);
+    assert_eq!(desk.attempts()[0], "open");
+    // The bytes are with the node again, and the contract refuses them in their block.
+    assert!(desk.chain().waiting() > 0);
+    desk.chain().mine();
+    desk.rounds(5).await;
+    assert_eq!(desk.state(&one), State::Settled);
+    assert_eq!(desk.state(&two), State::Settled);
+    assert_eq!(desk.attempts(), ["reverted", "paid"]);
+}
+
+/// The payment is in a final block, the node is late with its receipt, and the contract is paused. That
+/// is no failed payout and no lost place.
+#[tokio::test(start_paused = true)]
+async fn a_hidden_receipt_of_a_paid_invoice_fails_no_payout() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    desk.chain().hold();
+    desk.rounds(2).await;
+    desk.after_the_answer(|chain| {
+        chain.mine();
+        chain.pause();
+        chain.hide_receipts(1);
+    });
+    desk.round().await;
+    assert_eq!(desk.attempts(), ["open"]);
+    let asked = "the contract holds a payment and is asked once more";
+    assert_eq!(desk.waits(), [asked]);
+    desk.rounds(2).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+    assert_eq!(desk.attempts(), ["paid"]);
+    let setbacks = desk.world.texts("SELECT setbacks || '' FROM payout");
+    assert_eq!(setbacks, ["0"]);
+}
+
+/// The transaction got into a final block after the contract said that the invoice is not paid.
+#[tokio::test(start_paused = true)]
+async fn a_payment_that_lands_after_the_answer_is_not_a_reverted_one() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    desk.chain().hold();
+    desk.rounds(2).await;
+    desk.after_the_answer(FakeSettlement::mine);
+    desk.round().await;
+    let not_yet = "its transaction is in a block and the contract does not know it";
+    assert_eq!(desk.waits(), [not_yet]);
+    assert_eq!(desk.attempts(), ["open"]);
+    desk.rounds(2).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+    assert_eq!(desk.attempts(), ["paid"]);
+}
+
+/// The payout is refused, and the invoice was paid from outside since the contract was asked.
+#[tokio::test(start_paused = true)]
+async fn a_refused_payout_of_an_invoice_that_was_paid_since_does_not_fail() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    desk.round().await;
+    let payout = invoice.payout::<FakeSettlement>().unwrap();
+    desk.after_the_answer(move |chain| {
+        let paid = chain.pay_directly(payout.nonce_hash, payout.payee, payout.amount);
+        assert_eq!(paid, Ok(()));
+        chain.pause();
+    });
+    desk.round().await;
+    assert_eq!(desk.state(&invoice), State::Settling);
+    let asked = "the contract holds a payment and is asked once more";
+    assert_eq!(desk.waits(), [asked]);
+    desk.pass(HALF_MINUTE).await;
+    desk.round().await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+    assert!(desk.attempts().is_empty());
+}
+
+/// A node that takes back a block it called final. The end that was written is taken back too.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_the_node_takes_back_opens_the_transaction_again() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    desk.chain().hold();
+    desk.rounds(2).await;
+    desk.chain().pause();
+    desk.chain().mine();
+    desk.round().await;
+    assert_eq!(desk.attempts(), ["reverted"]);
+    desk.chain().unpause();
+    desk.chain().reorg_block();
+    desk.pass(HALF_MINUTE).await;
+    desk.round().await;
+    assert_eq!(desk.attempts(), ["open"]);
+    desk.chain().mine();
+    desk.rounds(2).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+    assert_eq!(desk.attempts(), ["paid"]);
+}
+
+/// The node takes no transaction. The one that is first holds the next invoice, with a line and without a
+/// failed payout, and both are paid when the node takes it.
+#[tokio::test(start_paused = true)]
+async fn a_transaction_that_the_node_declines_holds_the_later_ones_until_it_is_taken() {
+    let mut desk = desk();
+    let (one, _) = desk.confirmed().await;
+    let (two, _) = desk.confirmed().await;
+    desk.chain().refuse_sends(true);
+    desk.rounds(5).await;
+    let held = "another transaction of the settler account is in the way";
+    assert_eq!(desk.waits(), [IN_FLIGHT, held]);
+    assert_eq!(desk.attempts(), ["open"]);
+    desk.chain().refuse_sends(false);
+    desk.rounds(6).await;
+    for invoice in [&one, &two] {
+        assert_eq!(desk.state(invoice), State::Settled);
+    }
+    assert_eq!(desk.attempts(), ["paid", "paid"]);
+}
+
+/// Marks the invoice, so that its lines are found among those of the other tests.
+fn marked(desk: &Desk, invoice: &Invoice, ms: i64) -> String {
+    let (row, at) = (desk.world.id(invoice), NOW_MS + ms);
+    desk.world.change("DROP TRIGGER invoice_terms_are_fixed");
+    let sql = format!("UPDATE invoice SET issued_at_ms = {at} WHERE id = {row}");
+    desk.world.change(&sql);
+    format!("issued_at_ms={at}")
+}
+
+/// One line when an invoice starts to wait, none while nothing changes, and an error after an hour.
+#[tokio::test(start_paused = true)]
+async fn a_long_wait_is_told_once_and_again_after_an_hour() {
+    http::collect_the_log();
+    let mut desk = desk();
+    let (invoice, paid) = desk.confirmed().await;
+    let mark = marked(&desk, &invoice, 123_456_789);
+    desk.second().answer(paid.txid, Ok(None));
+    for (minutes, lines) in [(0, 1), (1, 1), (58, 1), (1, 2), (1, 2), (59, 3)] {
+        desk.pass(Duration::from_secs(minutes * 60)).await;
+        desk.round().await;
+        assert_eq!(http::logged(&mark).len(), lines, "{minutes}");
+    }
+    let levels = http::logged(&mark);
+    let is_error = |line: &String| line.contains("ERROR");
+    assert_eq!(
+        levels.iter().map(is_error).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+}
+
+/// The payment of a queued invoice left the chain. No state leads back, so the operator is told at once.
+#[tokio::test(start_paused = true)]
+async fn a_queued_invoice_whose_payment_left_the_chain_is_an_error_at_once() {
+    http::collect_the_log();
+    for (place, ms) in [
+        (None, 1),
+        (Some(Place::Mempool), 2),
+        (Some(Place::NotOnChain), 3),
+    ] {
+        let mut desk = desk();
+        let (invoice, paid) = desk.confirmed().await;
+        let mark = marked(&desk, &invoice, 555_000_000 + ms);
+        desk.round().await;
+        desk.pass(Duration::from_secs(11 * 60)).await;
+        match place {
+            Some(place) => desk.second().place(&paid, place),
+            None => desk.second().answer(paid.txid, Ok(None)),
+        }
+        desk.round().await;
+        assert_eq!(desk.state(&invoice), State::Settling);
+        assert_eq!(desk.sent(), []);
+        let last = http::logged(&mark).pop().unwrap();
+        assert!(
+            last.contains("ERROR") && last.contains("do not pay by hand"),
+            "{last}"
+        );
+    }
+}
+
+/// Only what is mined in time counts for the invoice, so a later payment is not reported as above it.
+#[tokio::test(start_paused = true)]
+async fn a_payment_after_the_deadline_is_no_surplus() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    let late = pay(&invoice, AMOUNT);
+    let height = invoice.heights.deadline + 1;
+    desk.mine(&late, height);
+    desk.world.step_at(height + 3).await;
+    desk.watched_now();
+    *desk.second().next.lock().unwrap() = Some(Arc::new(feed_at(height + 3)));
+    desk.rounds(4).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+    let is_surplus = |report: &String| report.starts_with("surplus");
+    assert!(!desk.world.reported().iter().any(is_surplus));
 }

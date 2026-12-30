@@ -90,7 +90,7 @@ fn a_refused_invoice_whose_payout_waits_is_told_with_the_reason() {
 fn the_transactions_of_the_payout_are_told_with_their_ends() {
     let mut changes = vec![
         "UPDATE invoice SET state = 'SETTLED' WHERE id = 2".to_owned(),
-        "INSERT INTO payout (invoice_id, queued_at_ms, agreed_at_ms) VALUES (2, 5, 5)".to_owned(),
+        "INSERT INTO payout (invoice_id, queued_at_ms) VALUES (2, 5)".to_owned(),
     ];
     let ends = ["'reverted'", "'cannot_land'", "NULL", "'paid'"];
     for (n, end) in (1..).zip(ends) {

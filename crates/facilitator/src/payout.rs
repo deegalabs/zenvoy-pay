@@ -13,14 +13,31 @@
 //!   never pays in another way.
 //!
 //! An invoice is queued, that is moved to `SETTLING`, only when a second Zcash source shows the same deep
-//! payments as the first one, and the first one shows them again after that. The transaction that moves
-//! it compares both. Nothing new is signed on such an agreement once it is older than [`AGREED_FOR`].
+//! payments in the same blocks as the first one, and the first one shows them again after that. The
+//! transaction that moves it compares both. Nothing new is signed on such an agreement once it is older
+//! than [`AGREED_FOR`], and none outlives the process.
+//!
+//! Every end is one that the payout chain cannot take back: the adapter reads the contract, and what
+//! became of a transaction, in a block that the chain calls final. That such a block stays is the chain's
+//! word. While the chain names no new final block, payouts wait.
+//!
+//! What this does not cover:
+//!
+//! - A payment of a customer can leave the Zcash chain after its payout was signed. The depth `k` is the
+//!   protection against that, and the merchant keeps the payout.
+//! - A queued invoice whose payment left the chain waits for a person, also when another payment covers
+//!   it: no state leads back from `SETTLING`. The operator gets an error line.
+//! - All payouts share one settler account and its order of numbers. A transaction that the node does not
+//!   take, or does not put in a block, holds every later one until it is through. That is a wait with a
+//!   line, not a failed payout. An invoice that waits for anything else holds no other, but for a short
+//!   time after a start.
 //!
 //! What a restart finds. An attempt is stored before it is handed to the adapter, and that it is handed
 //! in is stored before that is done. The call that signs sends nothing. So a transaction that is not in
 //! the database was never sent, and one that was handed in counts as one that may be included, however
 //! the process ended. After a start every attempt without an end is handed in again before anything is
-//! signed.
+//! signed, also for an invoice that turns out to be paid. Both Zcash sources are asked again before a
+//! signature. The wait after a setback goes on, or starts again when the clock was set back.
 //!
 //! Every line for the operator names the row of the invoice and never its nonce, a hash, a key or a
 //! transaction (rule F8).
@@ -29,7 +46,7 @@ mod records;
 
 pub(crate) use records::signed;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -39,18 +56,18 @@ use hyper::Uri;
 use pay_core::invoice::{Place, State};
 use pay_core::params::ChainParams;
 use pay_core::settlement::{
-    Earlier, NotSent, PayoutOf, PayoutState, PayoutTxId, Reason, Sent, Settlement,
+    Earlier, NotSent, PayoutOf, PayoutState, PayoutTxId, Reason, Sent, Settled, Settlement,
 };
 use tokio::sync::watch::Receiver;
 use tokio::time::{timeout, Instant};
-use zcash_watch::{AccountKeys, ChainSource, WalletError};
+use zcash_watch::{AccountKeys, BlockFeed, WalletError, HASH_BYTES};
 
 use crate::db::{Db, DbError};
 use crate::invoice::{self, ApplyError, Deep, Invoice};
 use crate::sync::QUESTION_LIMIT;
 use crate::verify::ReadingNumber;
 use crate::watch::{agrees, apply_known, covers, store_reports, Birthdays};
-use records::{Open, Outcome, Queued, Stored};
+use records::{Open, Outcome, Stored};
 
 /// The time between two rounds.
 const PAUSE: Duration = Duration::from_secs(10);
@@ -76,33 +93,49 @@ const LONG_WAIT: Duration = Duration::from_secs(60 * 60);
 /// Zcash sources before them.
 const PASSES: usize = 4;
 
-/// The second Zcash source. Without one there is no worker, so without one nothing is paid.
+/// The two Zcash sources. Without a second one there is no worker, so without one nothing is paid.
 #[derive(Debug)]
-pub struct SecondSource<D>(D);
+pub struct Sources<C> {
+    first: C,
+    second: C,
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum SecondSourceError {
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SourcesError<E> {
     #[error("the second Zcash source is the same server as the first one: one server cannot confirm itself")]
     Same,
     #[error("the address of a Zcash source is not one of a server")]
     Address,
+    #[error(transparent)]
+    Client(E),
 }
 
-impl<D> SecondSource<D> {
-    /// `client` asks the server at `url`, and `first` is the address of the source the watcher reads.
-    /// Two names for one server pass, and so do two servers of one operator.
-    pub fn new(first: &str, url: &str, client: D) -> Result<Self, SecondSourceError> {
-        let (first, second) = (server(first), server(url));
-        let first = first.ok_or(SecondSourceError::Address)?;
-        let second = second.ok_or(SecondSourceError::Address)?;
-        if first == second {
-            return Err(SecondSourceError::Same);
+impl<C> Sources<C> {
+    /// `first` is the address of the server that the watcher reads. Both clients are made here, so the
+    /// addresses that are compared are the ones that are asked. Two names for one server pass, and so do
+    /// two servers of one operator.
+    pub fn connect<E: std::error::Error>(
+        first: &str,
+        second: &str,
+        client: impl Fn(&str) -> Result<C, E>,
+    ) -> Result<Self, SourcesError<E>> {
+        let one = server(first).ok_or(SourcesError::Address)?;
+        let two = server(second).ok_or(SourcesError::Address)?;
+        if one == two {
+            return Err(SourcesError::Same);
         }
-        Ok(Self(client))
+        Ok(Self {
+            first: client(first).map_err(SourcesError::Client)?,
+            second: client(second).map_err(SourcesError::Client)?,
+        })
     }
 
-    pub fn client(&self) -> &D {
-        &self.0
+    pub fn first(&self) -> &C {
+        &self.first
+    }
+
+    pub fn second(&self) -> &C {
+        &self.second
     }
 }
 
@@ -124,12 +157,10 @@ fn server(url: &str) -> Option<(String, u16)> {
 }
 
 /// What the worker pays with and reads.
-pub struct Config<S, C, D, W> {
+pub struct Config<S, C, W> {
     pub params: ChainParams,
     pub settlement: S,
-    /// The Zcash source the watcher reads.
-    pub chain: C,
-    pub second: SecondSource<D>,
+    pub sources: Sources<C>,
     pub wallet: W,
     /// In milliseconds since the Unix epoch.
     pub clock: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -144,10 +175,13 @@ enum Wait {
     SecondSilent,
     SecondUnknown,
     SecondMempool,
-    SecondHeight,
+    SecondBlock,
     SecondNotDeep,
+    FirstSilent,
     FirstChanged,
     AskedAgain,
+    PaidAndOpen,
+    OtherAndOpen,
     EarlierFirst,
     InFlight,
     NotInContract,
@@ -170,19 +204,26 @@ impl Wait {
             Self::SecondSilent => "the second Zcash source gave no answer",
             Self::SecondUnknown => "the second Zcash source does not have the payment",
             Self::SecondMempool => "the second Zcash source has the payment in no block",
-            Self::SecondHeight => "the second Zcash source has the payment in another block",
+            Self::SecondBlock => "the second Zcash source has the payment in another block",
             Self::SecondNotDeep => "the payment is not deep enough at the second Zcash source",
+            Self::FirstSilent => "the first Zcash source gave no answer after the second one",
             Self::FirstChanged => "the first Zcash source did not show the same payments again",
             Self::AskedAgain => "the contract holds a payment and is asked once more",
+            Self::PaidAndOpen => {
+                "the merchant is paid, and another transaction of the invoice may still be included"
+            }
+            Self::OtherAndOpen => {
+                "the contract holds another payout, and a transaction of the invoice may still be included"
+            }
             Self::EarlierFirst => "the transactions of other invoices go first after a start",
-            Self::InFlight => "its transaction waits for a block",
+            Self::InFlight => "its transaction waits for a block, or for that block to be final",
             Self::NotInContract => {
                 "its transaction is in a block and the contract does not know it"
             }
             Self::Reverted => "its transaction was reverted",
             Self::CannotLand => "another transaction of the settler took the place of its own",
             Self::Refused => "the payout is refused",
-            Self::Adapter => "something outside this payout is in the way",
+            Self::Adapter => "another transaction of the settler account is in the way",
             Self::NoAnswer => "the node gave no answer that can be used",
             Self::Record => "the stored transaction cannot be proven",
             Self::TooMany => "as many transactions were signed as may be",
@@ -194,7 +235,7 @@ impl Wait {
     const fn needs_a_person(self, state: State) -> bool {
         match self {
             Self::OtherDeployment | Self::Record | Self::TooMany => true,
-            Self::SecondUnknown | Self::SecondHeight | Self::FirstChanged => {
+            Self::SecondUnknown | Self::SecondMempool | Self::SecondBlock | Self::FirstChanged => {
                 matches!(state, State::Settling)
             }
             _ => false,
@@ -223,14 +264,15 @@ enum Look {
 struct Memory {
     /// The transactions that the adapter of this process was given.
     handed_in: HashSet<PayoutTxId>,
-    /// Those of which it said that they cannot be included.
-    ended: HashSet<PayoutTxId>,
+    /// When both Zcash sources were last asked and agreed, by the row of the invoice. Not from a clock
+    /// that can be set, so an agreement is never younger than it is.
+    agreed: HashMap<i64, Instant>,
+    /// When the wait after the last setback is over.
+    next_try: HashMap<i64, Instant>,
     /// The first of two answers that end a payout, by the row of the invoice.
     answered: HashMap<i64, (PayoutState, Instant)>,
     /// When the operator was last told of a long wait.
     told: HashMap<i64, Instant>,
-    /// Whether every invoice was looked at once.
-    started: bool,
 }
 
 /// One failed step. The others go on.
@@ -258,8 +300,8 @@ impl From<ApplyError> for Failure {
 
 /// Pays, with a connection to the database of its own. Only one may run on a database, and only one
 /// with a settler key.
-pub struct Worker<S, C, D, W> {
-    config: Arc<Config<S, C, D, W>>,
+pub struct Worker<S, C, W> {
+    config: Arc<Config<S, C, W>>,
     db: Db,
     memory: Memory,
 }
@@ -270,14 +312,13 @@ struct Row {
     invoice: Invoice,
 }
 
-impl<S, C, D, W> Worker<S, C, D, W>
+impl<S, C, W> Worker<S, C, W>
 where
     S: Settlement,
-    C: ChainSource + Sync,
-    D: ChainSource + Sync,
+    C: BlockFeed + Sync,
     W: AccountKeys + Birthdays + Sync,
 {
-    pub fn new(config: Arc<Config<S, C, D, W>>, db: Db) -> Self {
+    pub fn new(config: Arc<Config<S, C, W>>, db: Db) -> Self {
         let memory = Memory::default();
         Self { config, db, memory }
     }
@@ -311,7 +352,6 @@ where
                 tracing::error!(invoice = id, %error, "a payout made no step; do not pay by hand");
             }
         }
-        self.memory.started = true;
         Ok(())
     }
 
@@ -333,11 +373,11 @@ where
         match state {
             State::Confirmed => self.queue(&row).await,
             State::FailedPayout => {
-                let queued = records::queued(self.db.conn(), row.open.id)?;
-                if self.memory.started && !is_due(&queued, self.now()?) {
+                // None of its transactions is open, so nothing is to be handed in before that.
+                if !self.is_due(row.open.id)? {
                     return Ok(());
                 }
-                self.step(&row, State::Settling)?;
+                self.try_again(&row)?;
                 row.invoice.state = State::Settling;
                 self.settle(&row).await
             }
@@ -349,15 +389,38 @@ where
         i64::try_from((self.config.clock)()).map_err(|_| Failure::Clock)
     }
 
-    /// Moves the invoice and says so.
-    fn step(&mut self, row: &Row, to: State) -> Result<(), Failure> {
+    fn try_again(&mut self, row: &Row) -> Result<(), Failure> {
         let (id, from) = (row.open.id, row.invoice.state);
-        self.db.write(|tx| moved(tx, id, from, to))?;
-        tracing::info!(invoice = id, issued_at_ms = row.invoice.issued_at_ms, %from, %to, "payout");
+        self.db.write(|tx| moved(tx, id, from, State::Settling))?;
+        let issued_at_ms = row.invoice.issued_at_ms;
+        tracing::info!(
+            invoice = id,
+            issued_at_ms,
+            "a payout is tried again; do not pay by hand"
+        );
         Ok(())
     }
 
-    /// Stores why the invoice waits, and tells the operator when that is news or lasts long.
+    /// Whether the wait after the last setback is over. A new process goes on with what is left of it by
+    /// the clock. When that is more than the whole wait, the clock was set back, and the wait starts again.
+    fn is_due(&mut self, id: i64) -> Result<bool, Failure> {
+        let now = Instant::now();
+        if let Some(until) = self.memory.next_try.get(&id) {
+            return Ok(now >= *until);
+        }
+        let queued = records::queued(self.db.conn(), id)?;
+        let whole = queued
+            .setbacks
+            .checked_sub(1)
+            .map_or(Duration::ZERO, wait_after);
+        let left = queued.next_try_ms.saturating_sub(self.now()?);
+        let left = Duration::from_millis(u64::try_from(left).unwrap_or(0)).min(whole);
+        self.memory.next_try.insert(id, now + left);
+        Ok(left.is_zero())
+    }
+
+    /// Stores why the invoice waits, and tells the operator when that is news or lasts long. `detail` is
+    /// text of the adapter, which this worker does not vouch for: it is stored and never logged.
     fn wait(&mut self, row: &Row, why: Wait, detail: Option<&str>) -> Result<(), Failure> {
         let (id, now_ms) = (row.open.id, self.now()?);
         let write = |tx: &rusqlite::Transaction<'_>| {
@@ -375,12 +438,11 @@ where
         let state = row.invoice.state;
         let may_be_out = attempts.iter().any(|a| a.handed_in && a.is_open);
         let (issued_at_ms, reason) = (row.invoice.issued_at_ms, why.name());
-        let detail = detail.unwrap_or_default();
         if why.needs_a_person(state) || (is_long && !is_news) {
-            tracing::error!(invoice = id, issued_at_ms, %state, reason, detail, may_be_out,
+            tracing::error!(invoice = id, issued_at_ms, %state, reason, may_be_out,
                 "a payout waits; do not pay by hand");
         } else {
-            tracing::info!(invoice = id, issued_at_ms, %state, reason, detail, may_be_out,
+            tracing::info!(invoice = id, issued_at_ms, %state, reason, may_be_out,
                 "a payout waits; do not pay by hand");
         }
         Ok(())
@@ -397,7 +459,11 @@ where
         match self.look(row, Purpose::Queue).await? {
             Look::Agreed => {
                 let (invoice, issued_at_ms) = (row.open.id, row.invoice.issued_at_ms);
-                tracing::info!(invoice, issued_at_ms, "a payout is queued");
+                tracing::info!(
+                    invoice,
+                    issued_at_ms,
+                    "a payout is queued; do not pay by hand"
+                );
                 Ok(())
             }
             Look::Moved => Ok(()),
@@ -418,8 +484,7 @@ where
         if !params.tip_is_recent(read_ms, (config.clock)()) {
             return Ok(Look::Waits(Wait::NoRecentScan));
         }
-        // Before the first question, so that no payment that was read earlier counts.
-        let since = invoice::begin_reading(&self.db)?;
+        let asked_at = Instant::now();
         let (stored, deep) = self.db.write(|tx| {
             let stored = invoice::stored_payments(tx, id)?;
             let all = ReadingNumber::FIRST;
@@ -429,22 +494,27 @@ where
         if deep.is_empty() {
             return Ok(Look::Waits(Wait::FirstChanged));
         }
-        if let Err(why) = self.second(&config, row, since, &deep).await? {
-            return Ok(Look::Waits(why));
-        }
+        let blocks = match self.second(&config, row, &deep).await? {
+            Ok(blocks) => blocks,
+            Err(why) => return Ok(Look::Waits(why)),
+        };
 
+        // After the last answer of the second source, so that nothing that was read before it counts.
+        let since = invoice::begin_reading(&self.db)?;
+        let chain = config.sources.first();
         let mut readings = Vec::new();
         for payment in &stored {
             let number = invoice::begin_reading(&self.db)?;
-            let (chain, wallet) = (&config.chain, &config.wallet);
-            let answer =
-                invoice::read_transaction(chain, wallet, account, &payment.txid, number, tip);
+            let (wallet, txid) = (&config.wallet, &payment.txid);
+            let answer = invoice::read_transaction(chain, wallet, account, txid, number, tip);
             if let Some(Ok(reading)) = question(answer).await {
                 readings.push(reading);
             }
         }
+        let is_silent = readings.len() < stored.len();
+        let first_blocks = hashes(chain, &deep).await;
         let now_ms = self.now()?;
-        self.db.write(|tx| {
+        let look = self.db.write(|tx| {
             let nonce = &row.invoice.nonce;
             let mut agreed = Vec::new();
             for reading in readings {
@@ -458,31 +528,38 @@ where
             if applied.state != row.invoice.state {
                 return Ok(Look::Moved);
             }
+            let Some(first_blocks) = first_blocks.filter(|_| !is_silent) else {
+                return Ok(Look::Waits(Wait::FirstSilent));
+            };
             if invoice::deep_payments(tx, params, id, &row.invoice, since)? != deep {
                 return Ok(Look::Waits(Wait::FirstChanged));
             }
-            match purpose {
-                Purpose::Queue => {
-                    records::queue(tx, id, now_ms)?;
-                    moved(tx, id, State::Confirmed, State::Settling)?;
-                    records::waits_no_more(tx, id)?;
-                }
-                Purpose::Renew => records::agreed(tx, id, now_ms)?,
+            if first_blocks != blocks {
+                return Ok(Look::Waits(Wait::SecondBlock));
             }
-            Ok(Look::Agreed)
-        })
+            if purpose == Purpose::Queue {
+                records::queue(tx, id, now_ms)?;
+                moved(tx, id, State::Confirmed, State::Settling)?;
+                records::waits_no_more(tx, id)?;
+            }
+            Ok::<_, Failure>(Look::Agreed)
+        })?;
+        if matches!(look, Look::Agreed) {
+            self.memory.agreed.insert(id, asked_at);
+        }
+        Ok(look)
     }
 
-    /// Whether the second source has each of `deep` in the same block, and they confirm the invoice at
-    /// its own tip.
+    /// The blocks in which the second source has `deep`, when it has each one at the same height and they
+    /// confirm the invoice at its own tip.
     async fn second(
         &mut self,
-        config: &Config<S, C, D, W>,
+        config: &Config<S, C, W>,
         row: &Row,
-        number: ReadingNumber,
         deep: &[Deep],
-    ) -> Result<Result<(), Wait>, Failure> {
-        let source = config.second.client();
+    ) -> Result<Result<Hashes, Wait>, Failure> {
+        let number = invoice::begin_reading(&self.db)?;
+        let source = config.sources.second();
         let Some(Ok(tip)) = question(source.tip()).await else {
             return Ok(Err(Wait::SecondSilent));
         };
@@ -495,7 +572,7 @@ where
             };
             match reading.place {
                 Place::Mined(height) if height == payment.height => readings.push(reading),
-                Place::Mined(_) => return Ok(Err(Wait::SecondHeight)),
+                Place::Mined(_) => return Ok(Err(Wait::SecondBlock)),
                 Place::Mempool => return Ok(Err(Wait::SecondMempool)),
                 Place::NotOnChain | Place::Gone => return Ok(Err(Wait::SecondUnknown)),
             }
@@ -507,20 +584,20 @@ where
         if opinion.as_deref() != Some(deep) {
             return Ok(Err(Wait::SecondNotDeep));
         }
-        Ok(Ok(()))
+        Ok(hashes(source, deep).await.ok_or(Wait::SecondSilent))
     }
 
     /// One step of a queued payout.
     async fn settle(&mut self, row: &Row) -> Result<(), Failure> {
-        let config = Arc::clone(&self.config);
-        let (settlement, id) = (&config.settlement, row.open.id);
+        let id = row.open.id;
         let payout = row.invoice.payout::<S>()?;
         for _ in 0..PASSES {
             if !self.is_unpaid(row, &payout).await? {
                 return Ok(());
             }
             let stored = records::attempts(self.db.conn(), id)?;
-            let attempt = self.to_hand_in(&stored);
+            // An end is final, so only one without an end can still be included.
+            let attempt = stored.iter().rev().find(|a| a.is_open);
             match attempt {
                 // Written first: whatever happens in the call, the transaction may be out after it.
                 Some(attempt) => {
@@ -534,12 +611,7 @@ where
                     Next::Leave => return Ok(()),
                 },
             }
-            let answer = settlement.settle(&payout, attempt.map(|a| &a.attempt));
-            let answer = answer.await;
-            if let Some(attempt) = attempt {
-                self.memory.handed_in.insert(attempt.attempt.tx);
-            }
-            match answer {
+            match self.ask_to_settle(&payout, attempt).await {
                 Ok(sent) => {
                     if !self.is_stored(row, &stored, attempt, sent)? {
                         return Ok(());
@@ -549,6 +621,20 @@ where
             }
         }
         Ok(())
+    }
+
+    /// The one call that pays. The adapter knows the transaction it was given from then on.
+    async fn ask_to_settle(
+        &mut self,
+        payout: &PayoutOf<S>,
+        attempt: Option<&Stored>,
+    ) -> Settled<S> {
+        let config = Arc::clone(&self.config);
+        let settlement = &config.settlement;
+        let attempt = attempt.map(|a| &a.attempt);
+        let answer = settlement.settle(payout, attempt).await;
+        self.memory.handed_in.extend(attempt.map(|a| a.tx));
+        answer
     }
 
     /// Asks the contract. An answer that ends the payout ends it when it is given twice, with
@@ -579,6 +665,14 @@ where
             self.wait(row, Wait::AskedAgain, None)?;
             return Ok(false);
         }
+        if self.is_one_open(row, payout).await? {
+            let why = match end {
+                State::PayoutMismatch => Wait::OtherAndOpen,
+                _ => Wait::PaidAndOpen,
+            };
+            self.wait(row, why, None)?;
+            return Ok(false);
+        }
         self.db.write(|tx| {
             records::end_all(tx, id)?;
             records::waits_no_more(tx, id)?;
@@ -586,6 +680,8 @@ where
         })?;
         self.memory.answered.remove(&id);
         self.memory.told.remove(&id);
+        self.memory.agreed.remove(&id);
+        self.memory.next_try.remove(&id);
         let issued_at_ms = row.invoice.issued_at_ms;
         if end == State::PayoutMismatch {
             tracing::error!(
@@ -599,24 +695,44 @@ where
         Ok(false)
     }
 
-    /// The transaction the adapter is to be given: the newest one without an end, or else the newest one,
-    /// unless this process was told of its end. What an earlier process was told may not hold any more.
-    fn to_hand_in<'a>(&self, stored: &'a [Stored]) -> Option<&'a Stored> {
-        let open = stored.iter().rev().find(|a| a.is_open);
-        let newest = open.or(stored.last());
-        newest.filter(|a| !self.memory.ended.contains(&a.attempt.tx))
+    /// Whether a transaction of a paid invoice may still be included. Each one that was handed in is
+    /// handed in again, so that the adapter knows its account nonce and sends its bytes when the node lost
+    /// them: the contract refuses them, and that is their end.
+    async fn is_one_open(&mut self, row: &Row, payout: &PayoutOf<S>) -> Result<bool, Failure> {
+        let stored = records::attempts(self.db.conn(), row.open.id)?;
+        for attempt in stored.iter().filter(|a| a.is_open && a.handed_in) {
+            let outcome = match self.ask_to_settle(payout, Some(attempt)).await {
+                Ok(_) => return Ok(true),
+                Err(not_sent) => match (not_sent.earlier, not_sent.reason) {
+                    (Earlier::Landed(receipt), _) if !receipt.succeeded => Outcome::Reverted,
+                    (Earlier::CannotLand, _) => Outcome::CannotLand,
+                    (Earlier::Landed(_), _) | (_, Reason::AskContract) => Outcome::Paid,
+                    // The contract has the last word on the invoice, so this does not hold it.
+                    (Earlier::None | Earlier::Unknown, _) => {
+                        tracing::error!(
+                            invoice = row.open.id,
+                            issued_at_ms = row.invoice.issued_at_ms,
+                            "a transaction of a paid invoice cannot be proven; do not pay by hand"
+                        );
+                        Outcome::Paid
+                    }
+                },
+            };
+            self.db
+                .write(|tx| records::end(tx, attempt.id, Some(outcome)))?;
+        }
+        Ok(false)
     }
 
     /// Whether a transaction may be signed now, as far as the worker decides it.
     async fn may_sign(&mut self, row: &Row, stored: &[Stored]) -> Result<Next, Failure> {
-        let (id, now_ms) = (row.open.id, self.now()?);
-        let queued = records::queued(self.db.conn(), id)?;
+        let id = row.open.id;
         if stored.len() >= MOST_ATTEMPTS {
             self.wait(row, Wait::TooMany, None)?;
             return Ok(Next::Leave);
         }
         // The reason for the setback stays the one the operator sees.
-        if !is_due(&queued, now_ms) {
+        if !self.is_due(id)? {
             return Ok(Next::Leave);
         }
         let unended = records::unended(self.db.conn(), self.config.settlement.deployment())?;
@@ -624,8 +740,8 @@ where
             self.wait(row, Wait::EarlierFirst, None)?;
             return Ok(Next::Leave);
         }
-        let age = now_ms.checked_sub(queued.agreed_at_ms);
-        if age.is_some_and(|age| (0..millis(AGREED_FOR)).contains(&age)) {
+        let agreed = self.memory.agreed.get(&id);
+        if agreed.is_some_and(|agreed| agreed.elapsed() < AGREED_FOR) {
             return Ok(Next::Sign);
         }
         match self.look(row, Purpose::Renew).await? {
@@ -653,8 +769,7 @@ where
                 .write(|tx| records::store(tx, id, &attempt, now_ms))?;
             return Ok(true);
         };
-        // It may be included again, whatever was said of it before.
-        self.memory.ended.remove(&attempt.tx);
+        // The adapter says that it may be included, so the node took back an end. The later word counts.
         if !known.is_open {
             self.db.write(|tx| records::end(tx, known.id, None))?;
         }
@@ -684,6 +799,10 @@ where
             }
             Earlier::Landed(_) => Some((Outcome::Reverted, Wait::Reverted)),
             Earlier::CannotLand => Some((Outcome::CannotLand, Wait::CannotLand)),
+            // The contract was paid since it was asked, maybe by this transaction. The next step asks.
+            Earlier::Unknown if matches!(not_sent.reason, Reason::AskContract) => {
+                return self.wait(row, Wait::AskedAgain, None);
+            }
             // An adapter that was given a transaction and knows of none proves nothing about it.
             Earlier::None | Earlier::Unknown => {
                 return self.wait(row, Wait::Record, detail.as_deref());
@@ -693,7 +812,6 @@ where
             if let Some(attempt) = attempt {
                 self.db
                     .write(|tx| records::end(tx, attempt.id, Some(outcome)))?;
-                self.memory.ended.insert(attempt.attempt.tx);
             }
             self.set_back(row, None)?;
             return self.wait(row, why, detail.as_deref());
@@ -719,13 +837,14 @@ where
     fn set_back(&mut self, row: &Row, to: Option<State>) -> Result<(), Failure> {
         let (id, now_ms) = (row.open.id, self.now()?);
         let setbacks = records::queued(self.db.conn(), id)?.setbacks;
-        let wait = millis(wait_after(setbacks));
+        let wait = wait_after(setbacks);
         let from = row.invoice.state;
         self.db.write(|tx| {
-            let next_try_ms = now_ms.saturating_add(wait);
+            let next_try_ms = now_ms.saturating_add(millis(wait));
             records::set_back(tx, id, setbacks.saturating_add(1), next_try_ms)?;
             to.map_or(Ok(()), |to| moved(tx, id, from, to))
         })?;
+        self.memory.next_try.insert(id, Instant::now() + wait);
         if let Some(to) = to {
             let issued_at_ms = row.invoice.issued_at_ms;
             tracing::warn!(invoice = id, issued_at_ms, state = %to, "a payout failed; do not pay by hand");
@@ -748,15 +867,22 @@ fn wait_after(setbacks: u32) -> Duration {
     FIRST_WAIT.saturating_mul(factor).min(MAX_WAIT)
 }
 
-/// Whether the wait of a payout is over. A time further away than the longest wait was written by a clock
-/// that was wrong then or is now.
-fn is_due(queued: &Queued, now_ms: i64) -> bool {
-    let left = queued.next_try_ms.saturating_sub(now_ms);
-    !(1..=millis(MAX_WAIT)).contains(&left)
-}
-
 fn millis(time: Duration) -> i64 {
     i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// The hash of each block that holds a payment, by its height.
+type Hashes = BTreeMap<u32, [u8; HASH_BYTES]>;
+
+/// The blocks that `source` has at the heights of `deep`, or `None` when it does not give each of them.
+async fn hashes<C: BlockFeed>(source: &C, deep: &[Deep]) -> Option<Hashes> {
+    let mut found = Hashes::new();
+    for height in deep.iter().map(|p| p.height).collect::<BTreeSet<_>>() {
+        let answer = question(source.hashes(height..=height)).await?.ok()?;
+        let (_, hash) = answer.into_iter().find(|(at, _)| *at == height)?;
+        found.insert(height, hash);
+    }
+    Some(found)
 }
 
 /// The answer to one question of a Zcash source, or `None` when it did not come in time.
