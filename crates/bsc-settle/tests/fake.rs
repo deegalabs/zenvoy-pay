@@ -8,7 +8,7 @@ mod scenario;
 use bsc_settle::fake::FakeSettlement;
 use bsc_settle::{Address, ChainId, SettleError, TokenAmount};
 use pay_core::params::LOCAL_CHAIN_ID;
-use pay_core::settlement::{Payout, PayoutOf, PayoutState, Settlement};
+use pay_core::settlement::{Payout, PayoutOf, PayoutState, PayoutTxId, Settlement};
 
 const CONTRACT: &str = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 
@@ -58,6 +58,10 @@ impl scenario::Contract for FakeSettlement {
     fn mine(&self) {
         self.mine();
     }
+
+    fn send_outside(&self, payout: &PayoutOf<Self>) -> PayoutTxId {
+        self.send_outside(payout)
+    }
 }
 
 fn fake() -> FakeSettlement {
@@ -92,7 +96,7 @@ async fn a_pause_or_a_removal_stops_a_payout_that_waits() {
     for stop in stops {
         let (fake, payout) = ready();
         fake.hold();
-        let tx = fake.settle(&payout).await.unwrap();
+        let tx = scenario::pay(&fake, &payout).await.attempt.tx;
         stop(&fake, payout.payee);
         fake.mine();
         assert!(!fake.receipt(tx).await.unwrap().unwrap().succeeded);

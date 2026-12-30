@@ -8,7 +8,9 @@ mod node;
 use bsc_settle::{BscSettlement, ConnectError, RpcError, SettleError};
 use node::{params, secret, Node, OWNER, SETTLER, SETTLER_KEY};
 use pay_core::params::LOCAL_CHAIN_ID;
-use pay_core::settlement::{Payout, PayoutOf, PayoutState, Settlement};
+use pay_core::settlement::{
+    Attempt, Earlier, NotSent, Payout, PayoutOf, PayoutState, Reason, Sent, Settlement,
+};
 
 const DEPLOYMENT: &str = "eip155:97:0x5e5E5e5e5E5e5E5E5e5E5E5e5e5E5E5E5e5E5E5e";
 
@@ -26,6 +28,30 @@ fn payout(chain: &BscSettlement) -> PayoutOf<BscSettlement> {
             .parse()
             .unwrap(),
         amount: "1".parse().unwrap(),
+    }
+}
+
+fn named(chain: &BscSettlement, nonce: &str) -> PayoutOf<BscSettlement> {
+    let mut payout = payout(chain);
+    payout.nonce_hash = chain.nonce_hash(nonce);
+    payout
+}
+
+/// The two calls of a payout without a transaction: the first signs and sends nothing, and the
+/// call that hands the attempt in sends. The answer of that call.
+async fn pay(chain: &BscSettlement, payout: &PayoutOf<BscSettlement>) -> Sent<SettleError> {
+    let signed = chain.settle(payout, None).await.unwrap();
+    assert_eq!(signed.note, None);
+    let sent = chain.settle(payout, Some(&signed.attempt)).await.unwrap();
+    assert_eq!(sent.attempt, signed.attempt);
+    sent
+}
+
+/// What `settle` answers when nothing was signed and the payout had no transaction before.
+fn not_sent(reason: Reason<SettleError>) -> NotSent<SettleError> {
+    NotSent {
+        earlier: Earlier::None,
+        reason,
     }
 }
 
@@ -185,8 +211,20 @@ async fn a_payout_of_another_deployment_is_refused_before_any_request() {
         assert_ne!(deployment, chain.deployment());
         let mut old = payout(&chain);
         old.deployment = deployment;
-        let refused = chain.settle(&old).await;
-        assert!(matches!(refused, Err(SettleError::OtherDeployment { .. })));
+        // With a record handed in, a transaction may exist: the answer does not say there is none.
+        let record = Attempt {
+            tx: [7; 32],
+            record: vec![1; 40],
+        };
+        for (earlier, known) in [(None, Earlier::None), (Some(&record), Earlier::Unknown)] {
+            let refused = chain.settle(&old, earlier).await.unwrap_err();
+            assert_eq!(refused.earlier, known);
+            let reason = refused.reason;
+            assert!(matches!(
+                reason,
+                Reason::Refused(SettleError::OtherDeployment { .. })
+            ));
+        }
         let refused = chain.is_settled(&old).await;
         assert!(matches!(refused, Err(SettleError::OtherDeployment { .. })));
     }
@@ -199,24 +237,24 @@ async fn a_payout_that_would_revert_or_cost_too_much_is_not_sent() {
     let chain = connect(&node).await.unwrap();
 
     node.set(|s| s.revert = Some("0xb196a44a"));
-    let refused = chain.settle(&payout(&chain)).await;
-    assert_eq!(refused, Err(SettleError::Refused("AlreadySettled")));
+    // The contract has a payment for the invoice: only its record says to whom.
+    let refused = chain.settle(&payout(&chain), None).await;
+    assert_eq!(refused, Err(not_sent(Reason::AskContract)));
     node.set(|s| s.revert = Some("0x00000000"));
-    let refused = chain.settle(&payout(&chain)).await;
+    let refused = chain.settle(&payout(&chain), None).await.unwrap_err();
     // An error this crate has no name for can still be looked up.
-    assert!(refused
-        .as_ref()
-        .unwrap_err()
-        .to_string()
-        .contains("0x00000000"));
-    let node_error = |e| matches!(e, Err(SettleError::Rpc(RpcError::Node { .. })));
-    assert!(node_error(refused));
+    let Reason::Refused(error) = refused.reason else {
+        panic!("{refused:?}");
+    };
+    assert!(error.to_string().contains("0x00000000"));
+    assert!(matches!(error, SettleError::Rpc(RpcError::Node { .. })));
     // `cast sig 'ERC20InsufficientBalance(address,uint256,uint256)'`
     node.set(|s| s.revert = Some("0xe450d38c"));
-    let refused = chain.settle(&payout(&chain)).await.unwrap_err();
+    let refused = chain.settle(&payout(&chain), None).await.unwrap_err();
     let contract = DEPLOYMENT.rsplit(':').next().unwrap();
-    assert_eq!(refused, SettleError::FloatTooLow(contract.parse().unwrap()));
-    let text = refused.to_string();
+    let too_low = SettleError::FloatTooLow(contract.parse().unwrap());
+    assert_eq!(refused, not_sent(Reason::Refused(too_low.clone())));
+    let text = too_low.to_string();
     assert!(
         text.contains("too few tokens") && text.contains(contract),
         "{text}"
@@ -224,24 +262,287 @@ async fn a_payout_that_would_revert_or_cost_too_much_is_not_sent() {
     assert!(text.ends_with("check its balance, then send it more"));
     // A revert without data has no name to show, and is not taken for one of the above.
     node.set(|s| s.revert = Some("0x"));
-    let refused = chain.settle(&payout(&chain)).await.unwrap_err();
-    assert!(refused.to_string().ends_with("execution reverted"));
+    let refused = chain.settle(&payout(&chain), None).await.unwrap_err();
+    let text = refused.error().unwrap().to_string();
+    assert!(text.ends_with("execution reverted"));
+    assert!(matches!(refused.reason, Reason::Refused(_)));
 
     for price in [0, 20_000_000_001] {
         node.set(|s| (s.revert, s.gas_price) = (None, price));
-        let refused = chain.settle(&payout(&chain)).await;
-        assert_eq!(refused, Err(SettleError::GasPrice(price)));
+        let refused = chain.settle(&payout(&chain), None).await;
+        let price = Reason::Refused(SettleError::GasPrice(price));
+        assert_eq!(refused, Err(not_sent(price)));
     }
     assert_eq!(node.state().sent(), Vec::<String>::new());
+}
 
-    for price in [1, 20_000_000_000] {
+/// A transaction signed below what the network takes is never included and holds its account
+/// nonce, so a node that asks for less than 1 gwei gets 1 gwei.
+#[tokio::test]
+async fn the_price_is_the_nodes_between_the_floor_and_the_cap() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    // After `0x`, the list's prefix, its length and the account nonce: the price and its length.
+    let prices = [
+        (1, "843b9aca00"),
+        (999_999_999, "843b9aca00"),
+        (1_000_000_001, "843b9aca01"),
+        (20_000_000_000, "8504a817c800"),
+    ];
+    for (at, (price, signed)) in prices.into_iter().enumerate() {
         node.set(|s| s.gas_price = price);
-        chain.settle(&payout(&chain)).await.unwrap();
+        let sent = pay(&chain, &named(&chain, &at.to_string())).await;
+        assert_eq!(sent.note, None);
+        let raw = node.state().sent().pop().unwrap();
+        assert!(raw[8..].starts_with(signed), "{price}: {raw}");
     }
-    assert_eq!(node.state().sent().len(), 2);
+    assert_eq!(node.state().sent().len(), 4);
+}
 
+/// The bytes exist and may have left: the answer is the attempt, with what the node said.
+#[tokio::test]
+async fn a_send_the_node_refuses_is_still_an_attempt_and_is_not_sent_again_at_once() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
     node.set(|s| s.fail_send = true);
-    assert!(node_error(chain.settle(&payout(&chain)).await));
+    let first = pay(&chain, &payout(&chain)).await;
+    assert!(matches!(
+        first.note,
+        Some(SettleError::Rpc(RpcError::Node { .. }))
+    ));
+    node.set(|s| s.fail_send = false);
+    // Within the wait nothing goes out, by the memory or by the caller's record.
+    for earlier in [None, Some(&first.attempt)] {
+        let again = chain.settle(&payout(&chain), earlier).await.unwrap();
+        assert_eq!((again.attempt.tx, again.note), (first.attempt.tx, None));
+    }
+    // `tests/guards.rs` moves the clock: after the wait the same bytes go again.
+    assert_eq!(node.state().sent().len(), 1);
+}
+
+/// A node that already holds the bytes says so. That is what sending them again is for, and no
+/// fault to note.
+#[tokio::test]
+async fn bytes_the_node_already_holds_are_sent_without_a_note() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    let first = pay(&chain, &payout(&chain)).await.attempt;
+    let restarted = connect(&node).await.unwrap();
+    node.set(|s| s.already_known = true);
+    let asked = payout(&restarted);
+    let again = restarted.settle(&asked, Some(&first)).await.unwrap();
+    assert_eq!((again.attempt, again.note), (first, None));
+    assert_eq!(node.state().sent().len(), 2);
+}
+
+/// A new process has only the caller's record. It sends those bytes, and signs nothing: a record
+/// with one thing changed is refused before any request leaves.
+#[tokio::test]
+async fn a_new_process_sends_the_recorded_bytes_and_refuses_a_record_that_is_not_its_own() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    let first = pay(&chain, &payout(&chain)).await.attempt;
+    let sent = node.state().sent();
+
+    let restarted = connect(&node).await.unwrap();
+    node.set(|s| s.requests.clear());
+    let record = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut record = first.record.clone();
+        change(&mut record);
+        record
+    };
+    // The head of the record (version, account nonce, price, gas limit), its length, and the
+    // signed bytes behind it.
+    let changed: [(&str, Vec<u8>); 12] = [
+        ("empty", Vec::new()),
+        ("version", record(&|r| r[0] = 2)),
+        ("account nonce", record(&|r| r[8] ^= 1)),
+        ("price", record(&|r| r[16] ^= 1)),
+        ("price zero", record(&|r| r[9..17].fill(0))),
+        ("price above the cap", record(&|r| r[9..17].fill(0xff))),
+        ("gas limit", record(&|r| r[24] ^= 1)),
+        ("head only", record(&|r| r.truncate(25))),
+        ("cut", record(&|r| r.truncate(r.len() - 1))),
+        ("longer", record(&|r| r.push(0))),
+        ("signature", record(&|r| *r.last_mut().unwrap() ^= 1)),
+        ("a signed byte", record(&|r| r[25 + 70] ^= 1)),
+    ];
+    for (what, record) in changed {
+        assert_ne!(record, first.record, "{what}");
+        let forged = Attempt {
+            tx: first.tx,
+            record,
+        };
+        let refused = chain_refuses(&restarted, &payout(&chain), &forged).await;
+        assert!(refused, "{what}");
+    }
+    // The bytes of another payout, and this payout's bytes under another transaction id.
+    let other = named(&chain, "nonce-2");
+    assert!(chain_refuses(&restarted, &other, &first).await);
+    let mut renamed = first.clone();
+    renamed.tx[0] ^= 1;
+    assert!(chain_refuses(&restarted, &payout(&chain), &renamed).await);
+    assert_eq!(node.state().requests, Vec::<serde_json::Value>::new());
+
+    let again = restarted.settle(&payout(&chain), Some(&first)).await;
+    let again = again.unwrap();
+    assert_eq!((again.attempt, again.note), (first, None));
+    // The list was emptied after the first process: this is the new process's one send.
+    assert_eq!((sent.len(), node.state().sent()), (1, sent));
+}
+
+async fn chain_refuses(
+    chain: &BscSettlement,
+    payout: &PayoutOf<BscSettlement>,
+    record: &Attempt,
+) -> bool {
+    let unknown = NotSent {
+        earlier: Earlier::Unknown,
+        reason: Reason::Refused(SettleError::Record),
+    };
+    chain.settle(payout, Some(record)).await == Err(unknown)
+}
+
+/// The count in blocks passed the transaction's account nonce and the node has no receipt for it:
+/// it can never be included. That call signs nothing; the next one asks the contract first, and
+/// signs only when the contract does not know the invoice.
+#[tokio::test]
+async fn a_used_account_nonce_gets_a_new_signature_only_while_the_contract_is_not_paid() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    let first = pay(&chain, &payout(&chain)).await.attempt;
+    node.set(|s| (s.latest, s.pending) = (Some(1), Some(1)));
+    let lost = chain.settle(&payout(&chain), None).await;
+    let cannot = NotSent {
+        earlier: Earlier::CannotLand,
+        reason: Reason::AskContract,
+    };
+    assert_eq!(lost, Err(cannot));
+    assert_eq!(node.state().sent().len(), 1);
+
+    // The contract answers paid: no signature.
+    node.set(|s| s.revert = Some("0xb196a44a"));
+    let paid = chain.settle(&payout(&chain), None).await;
+    assert_eq!(paid, Err(not_sent(Reason::AskContract)));
+    assert_eq!(node.state().sent().len(), 1);
+
+    node.set(|s| s.revert = None);
+    let second = pay(&chain, &payout(&chain)).await;
+    assert_eq!(second.note, None);
+    assert_ne!(second.attempt.tx, first.tx);
+    let sent = node.state().sent();
+    // The account nonce 1, where the first had 0.
+    assert_eq!((&sent[0][6..8], &sent[1][6..8]), ("80", "01"));
+}
+
+/// Both counts are read again after the price. A node that does not answer one of them has not said
+/// that they stayed where they were, so the call gives no attempt and keeps none. A signature that
+/// was made and thrown away would not show here.
+#[tokio::test]
+async fn a_count_that_cannot_be_read_again_gets_no_attempt() {
+    for failing in ["latest", "pending"] {
+        let node = Node::start();
+        let chain = connect(&node).await.unwrap();
+        node.set(|s| s.fail_count_after_price = Some(failing));
+        let refused = chain.settle(&payout(&chain), None).await.unwrap_err();
+        assert_eq!(refused.earlier, Earlier::None);
+        let Reason::NoAnswer(error) = refused.reason else {
+            panic!("{refused:?}");
+        };
+        assert!(matches!(error, SettleError::Rpc(RpcError::Node { .. })));
+        // The call ended at that reading.
+        let last = node.state().requests.pop().unwrap();
+        assert_eq!(last["method"], "eth_getTransactionCount");
+        assert_eq!(last["params"][1], failing);
+
+        // Nothing holds the account nonce: another payout takes it.
+        node.set(|s| s.fail_count_after_price = None);
+        let other = pay(&chain, &named(&chain, "nonce-2")).await;
+        assert_eq!(other.note, None);
+        let sent = node.state().sent();
+        assert_eq!((sent.len(), &sent[0][6..8]), (1, "80"));
+    }
+}
+
+/// The node has no transaction of the first payout, which was only signed, or was sent and lost.
+/// While the contract has no payment for its invoice, or gives no answer, it holds its account
+/// nonce. Once the contract has one, to whomever it went, and the node answers for the count and
+/// the receipt, the next payout takes that account nonce. This node never has a receipt:
+/// `tests/guards.rs` has one that the count does not show.
+#[tokio::test]
+async fn only_a_payment_in_the_contract_frees_the_account_nonce_of_a_payout_the_node_lacks() {
+    // `cast keccak` of the payee and the amount of `payout`, and another word.
+    let as_asked = "6203dd68657862fa26bd7c4a12a3a2b3bbf2220be739d51860c5d12e036c38ec";
+    let otherwise = "11".repeat(32);
+    let held = Err(not_sent(Reason::Wait(SettleError::NumberHeld)));
+    for (payment, state) in [
+        (as_asked, PayoutState::PaidAsAsked),
+        (otherwise.as_str(), PayoutState::PaidOtherwise),
+    ] {
+        for handed_in in [false, true] {
+            let node = Node::start();
+            let chain = connect(&node).await.unwrap();
+            let (first, second) = (payout(&chain), named(&chain, "nonce-2"));
+            let signed = chain.settle(&first, None).await.unwrap();
+            if handed_in {
+                let sent = chain.settle(&first, Some(&signed.attempt)).await;
+                assert_eq!(sent.unwrap().note, None);
+            }
+            let before = node.state().sent().len();
+            assert_eq!(before, usize::from(handed_in));
+            // The node's pool is empty.
+            node.set(|s| s.pending = Some(0));
+
+            assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::NotPaid));
+            assert_eq!(chain.settle(&second, None).await, held, "{state:?}");
+            node.set(|s| s.refuse_read = Some(("0xf25a0a89", "limit exceeded")));
+            assert!(chain.is_settled(&first).await.is_err());
+            assert_eq!(chain.settle(&second, None).await, held, "{state:?}");
+            node.set(|s| (s.refuse_read, s.no_code) = (None, true));
+            assert_eq!(chain.is_settled(&first).await, Err(SettleError::Answer));
+            node.set(|s| s.no_code = false);
+            assert_eq!(chain.settle(&second, None).await, held, "{state:?}");
+
+            node.set(|s| s.payment = payment.to_owned());
+            for method in ["eth_getTransactionCount", "eth_getTransactionReceipt"] {
+                node.set(|s| s.refuse = Some(method));
+                assert_eq!(chain.is_settled(&first).await, Ok(state));
+                node.set(|s| s.refuse = None);
+                let refused = chain.settle(&second, None).await;
+                assert_eq!(refused, held, "{state:?} {method}");
+            }
+            assert_eq!(chain.is_settled(&first).await, Ok(state));
+            assert_eq!(pay(&chain, &second).await.note, None, "{state:?}");
+            let sent = node.state().sent();
+            assert_eq!((sent.len(), &sent[before][6..8]), (before + 1, "80"));
+            assert!(sent[before].contains(&hex::encode(second.nonce_hash)));
+        }
+    }
+}
+
+/// Rule F8: what leaves this crate in an answer prints no nonce hash, transaction id or signed byte.
+#[tokio::test]
+async fn an_answer_prints_nothing_of_the_transaction() {
+    let node = Node::start();
+    let chain = connect(&node).await.unwrap();
+    let sent = pay(&chain, &payout(&chain)).await;
+    let raw = node.state().sent().pop().unwrap();
+    let printed = format!("{sent:?} {:?} {chain:?}", sent.attempt);
+    for secret in [
+        hex::encode(sent.attempt.tx),
+        hex::encode(payout(&chain).nonce_hash),
+        raw[2..].to_owned(),
+    ] {
+        assert!(!printed.contains(&secret[..16]), "{printed}");
+    }
+    // The bytes as a list of numbers, which is how a derived `Debug` would print them.
+    for bytes in [&sent.attempt.tx[..8], &sent.attempt.record[25..33]] {
+        let listed = format!("{bytes:?}");
+        assert!(
+            !printed.contains(listed.trim_matches(['[', ']'])),
+            "{printed}"
+        );
+    }
 }
 
 /// Account nonce 0, 1 gwei and 200000 gas, then the contract, no value and the calldata that
@@ -250,7 +551,7 @@ async fn a_payout_that_would_revert_or_cost_too_much_is_not_sent() {
 async fn the_transaction_calls_the_contract_with_the_payout_and_was_tried_first() {
     let node = Node::start();
     let chain = connect(&node).await.unwrap();
-    chain.settle(&payout(&chain)).await.unwrap();
+    pay(&chain, &payout(&chain)).await;
     let state = node.state();
     let mut calls = state.requests.iter().map(|r| &r["params"][0]);
     let trial = calls.find(|call| call.get("from").is_some()).unwrap();
@@ -273,6 +574,8 @@ async fn the_transaction_calls_the_contract_with_the_payout_and_was_tried_first(
     assert!(sent[0][6..].starts_with(&fields), "{sent:?}");
 }
 
+/// One of the two signs. The other waits until the first one's bytes are with the node, and then
+/// signs on the next account nonce.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_payouts_at_once_use_two_account_nonces() {
     let node = Node::start();
@@ -280,8 +583,18 @@ async fn two_payouts_at_once_use_two_account_nonces() {
     let first = payout(&chain);
     let mut second = first.clone();
     second.nonce_hash = chain.nonce_hash("nonce-2");
-    let (one, two) = tokio::join!(chain.settle(&first), chain.settle(&second));
-    assert_ne!(one.unwrap(), two.unwrap());
+    let (one, two) = tokio::join!(chain.settle(&first, None), chain.settle(&second, None));
+    let held = Err(not_sent(Reason::Wait(SettleError::NumberHeld)));
+    let (signed, waiting) = match (one, two) {
+        (Ok(signed), waits) if waits == held => ((&first, signed), &second),
+        (waits, Ok(signed)) if waits == held => ((&second, signed), &first),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(node.state().sent().len(), 0);
+    let sent = chain.settle(signed.0, Some(&signed.1.attempt)).await;
+    assert_eq!(sent.unwrap().note, None);
+    let other = pay(&chain, waiting).await;
+    assert_ne!(other.attempt.tx, signed.1.attempt.tx);
     // 0xf8, one length byte, then the nonce: RLP writes 0 as 0x80.
     let sent = node.state().sent();
     let nonces: Vec<_> = sent.iter().map(|raw| &raw[6..8]).collect();

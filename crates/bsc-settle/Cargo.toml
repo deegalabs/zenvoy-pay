@@ -19,7 +19,7 @@ secp256k1 = { version = "=0.33.1", default-features = false, features = ["std", 
 serde_json.workspace = true
 sha3 = { version = "=0.10.9", default-features = false }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 zeroize.workspace = true
 
 [dev-dependencies]
@@ -27,7 +27,7 @@ bsc-settle = { workspace = true, features = ["fake"] }
 rcgen.workspace = true
 rustls.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 
 [lints]
 workspace = true
