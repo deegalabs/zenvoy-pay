@@ -797,7 +797,8 @@ pub(crate) struct Deep {
     pub value_zat: u64,
 }
 
-/// Those of `payments` that are deep in `scan`, in the order of their ids.
+/// Those of `payments` that are deep in `scan`, in the same order: the bound on how many payments are kept
+/// depends on it.
 fn deep_of(
     params: &ChainParams,
     heights: &InvoiceHeights,
@@ -808,30 +809,45 @@ fn deep_of(
         let place = p.paid.place;
         place.is_deep(params, heights, scan.scanned, scan.tip)
     };
-    let deep = payments.iter().filter(is_deep).filter_map(|payment| {
+    let deep = payments.iter().filter(is_deep);
+    deep.filter_map(|payment| {
         mined_height(payment.paid.place).map(|height| Deep {
             txid: payment.txid,
             height,
             value_zat: payment.paid.value_zat.get(),
         })
-    });
-    let mut deep: Vec<Deep> = deep.collect();
-    deep.sort_unstable_by_key(|payment| payment.txid);
-    deep
+    })
+    .collect()
 }
 
-/// The deep payments of the invoice in the row `id`, as they are stored, that were read since `since`.
+/// The deep payments of the invoice in the row `id`, as they are stored, in the order they were stored.
 pub(crate) fn deep_payments(
     tx: &Transaction<'_>,
     params: &ChainParams,
     id: i64,
     invoice: &Invoice,
-    since: ReadingNumber,
 ) -> Result<Vec<Deep>, DbError> {
-    let mut payments = stored_payments(tx, id)?;
-    payments.retain(|payment| payment.reading >= since);
+    let payments = stored_payments(tx, id)?;
     let scan = stored_scan(tx)?;
     Ok(deep_of(params, &invoice.heights, &scan, &payments))
+}
+
+/// Whether these stored payments confirm the invoice at the stored heights. It writes nothing.
+pub(crate) fn confirms(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    invoice: &Invoice,
+    payments: Vec<Payment>,
+) -> Result<bool, ApplyError> {
+    let (_, receiver) = id_and_receiver(tx, invoice)?;
+    let scan = stored_scan(tx)?;
+    let answers = Answers {
+        scan: &scan,
+        since: ReadingNumber::FIRST,
+        readings: &[],
+    };
+    let checked = check_answers(params, invoice, &receiver, None, payments, &answers)?;
+    Ok(checked.decision.view == View::Confirmed)
 }
 
 /// What another source says of an invoice, by its own tip and by `readings` of it alone: its deep

@@ -375,7 +375,7 @@ fn print_invoice(found: &Found, out: &mut impl Write) -> io::Result<()> {
             "the contract holds another payout for this invoice; a person has to look at it"
         }
         State::Confirmed | State::Settling | State::FailedPayout => {
-            "not known to be paid yet, and it will be: do not pay by hand"
+            "not finished: do not pay by hand"
         }
         State::Expired => "none: no payment was found",
         _ => "none yet; one can follow: do not pay by hand",
@@ -396,9 +396,11 @@ fn print_invoice(found: &Found, out: &mut impl Write) -> io::Result<()> {
     }
     for (transaction, end) in &found.transactions {
         let end = match end.as_deref() {
-            Some("paid") => "the contract held the payout after it",
+            Some("paid") => "the contract held a payout of the invoice after it",
             Some("reverted") => "it was reverted",
-            Some(_) => "it can no longer be included",
+            Some("cannot_land") => "it can no longer be included",
+            Some("never_sent") => "it was never sent",
+            Some(_) => "what became of it is not known",
             None => "it may still be included",
         };
         writeln!(out, "transaction 0x{}: {end}", hex::encode(transaction))?;

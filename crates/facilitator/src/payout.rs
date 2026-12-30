@@ -13,24 +13,37 @@
 //!   never pays in another way.
 //!
 //! An invoice is queued, that is moved to `SETTLING`, only when a second Zcash source shows the same deep
-//! payments in the same blocks as the first one, and the first one shows them again after that. The
-//! transaction that moves it compares both. Nothing new is signed on such an agreement once it is older
-//! than [`AGREED_FOR`], and none outlives the process.
+//! payments in the same blocks as the first one, and the first one shows them again after that. Each
+//! source has to name the same blocks before and after its answers. The transaction that moves the invoice
+//! compares both sources, with every deep payment that is stored then. The adapter is not asked for a new
+//! signature on such an agreement once it is older than [`AGREED_FOR`], and none outlives the process.
+//! Right before that, what is stored of the wallet has to confirm the invoice still.
 //!
 //! Every end is one that the payout chain cannot take back: the adapter reads the contract, and what
 //! became of a transaction, in a block that the chain calls final. That such a block stays is the chain's
-//! word. While the chain names no new final block, payouts wait.
+//! word. A step starts only when the node names a final block, and while it names no new one nothing ends.
+//! A receipt is taken as one of the node's present chain: an address with several nodes behind it can give
+//! one of another chain. Then the end of a transaction in the record can be wrong, and a retry can wait
+//! longer. The payment cannot: only the contract, read in a final block, makes an invoice `SETTLED`.
 //!
 //! What this does not cover:
 //!
-//! - A payment of a customer can leave the Zcash chain after its payout was signed. The depth `k` is the
+//! - A payment of a customer can leave the Zcash chain after both sources showed it: after its payout was
+//!   signed, or within [`AGREED_FOR`] before that when the watcher did not see it yet. The depth `k` is the
 //!   protection against that, and the merchant keeps the payout.
-//! - A queued invoice whose payment left the chain waits for a person, also when another payment covers
-//!   it: no state leads back from `SETTLING`. The operator gets an error line.
+//! - A queued invoice whose payment left the chain, or is in another block now, can wait for a person: no
+//!   state leads back from `SETTLING`, and its payments are not read again by the watcher. The operator
+//!   gets an error line.
+//! - The age of an agreement is measured when the adapter is called. The adapter can ask its node several
+//!   questions before it signs.
+//! - A clock that was set forward while the process was down shortens the wait after a setback. There are
+//!   [`MOST_ATTEMPTS`] transactions at most all the same.
+//! - A surplus is what was seen when it was reported. After the payout is queued it is not corrected.
 //! - All payouts share one settler account and its order of numbers. A transaction that the node does not
 //!   take, or does not put in a block, holds every later one until it is through. That is a wait with a
-//!   line, not a failed payout. An invoice that waits for anything else holds no other, but for a short
-//!   time after a start.
+//!   line, not a failed payout. The same holds at any time for a signed transaction that was not handed to
+//!   the adapter yet, because the contract gave no answer: nothing is signed for another invoice before it.
+//!   An invoice that waits for anything else holds no other.
 //!
 //! What the caller of [`Worker::run`] owes it, because only the caller sees the turns of the watcher:
 //!
@@ -46,7 +59,8 @@
 //! the database was never sent, and one that was handed in counts as one that may be included, however
 //! the process ended. After a start every attempt without an end is handed in again before anything is
 //! signed, also for an invoice that turns out to be paid. Both Zcash sources are asked again before a
-//! signature. The wait after a setback goes on, or starts again when the clock was set back.
+//! signature. The wait after a setback goes on, or starts again when the clock was set back. When the
+//! contract holds a payment of the invoice, a transaction that was never handed in ends as never sent.
 //!
 //! Every line for the operator names the row of the invoice and never its nonce, a hash, a key or a
 //! transaction (rule F8).
@@ -74,8 +88,7 @@ use zcash_watch::{AccountKeys, BlockFeed, WalletError, HASH_BYTES};
 use crate::db::{Db, DbError};
 use crate::invoice::{self, ApplyError, Deep, Invoice};
 use crate::sync::QUESTION_LIMIT;
-use crate::verify::ReadingNumber;
-use crate::watch::{agrees, apply_known, covers, store_reports, Birthdays};
+use crate::watch::{agrees, apply_known, covers, still_confirms, store_reports, Birthdays};
 use records::{Open, Outcome, Stored};
 
 /// The time between two rounds.
@@ -175,6 +188,8 @@ pub struct Config<S, C, W> {
     pub clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
+const WAITS: &str = "a payout waits; do not pay by hand";
+
 /// Why an invoice that is to be paid is not paid yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wait {
@@ -188,6 +203,8 @@ enum Wait {
     SecondNotDeep,
     FirstSilent,
     FirstChanged,
+    NotInWallet,
+    TooSlow,
     AskedAgain,
     PaidAndOpen,
     OtherAndOpen,
@@ -217,6 +234,8 @@ impl Wait {
             Self::SecondNotDeep => "the payment is not deep enough at the second Zcash source",
             Self::FirstSilent => "the first Zcash source gave no answer after the second one",
             Self::FirstChanged => "the first Zcash source did not show the same payments again",
+            Self::NotInWallet => "the wallet does not have the payment deep in its block any more",
+            Self::TooSlow => "the Zcash sources took longer to agree than an agreement lasts",
             Self::AskedAgain => "the contract holds a payment and is asked once more",
             Self::PaidAndOpen => {
                 "the merchant is paid, and another transaction of the invoice may still be included"
@@ -224,7 +243,7 @@ impl Wait {
             Self::OtherAndOpen => {
                 "the contract holds another payout, and a transaction of the invoice may still be included"
             }
-            Self::EarlierFirst => "the transactions of other invoices go first after a start",
+            Self::EarlierFirst => "a signed transaction of another invoice goes first",
             Self::InFlight => "its transaction waits for a block, or for that block to be final",
             Self::NotInContract => {
                 "its transaction is in a block and the contract does not know it"
@@ -235,19 +254,28 @@ impl Wait {
             Self::Adapter => "another transaction of the settler account is in the way",
             Self::NoAnswer => "the node gave no answer that can be used",
             Self::Record => "the stored transaction cannot be proven",
-            Self::TooMany => "as many transactions were signed as may be",
+            Self::TooMany => "as many transactions were signed as may be: a person has to look at it",
         }
     }
 
-    /// Whether only a person ends it. In `SETTLING` that is also a payment that a source does not show
-    /// any more: no state leads back from there.
-    const fn needs_a_person(self, state: State) -> bool {
+    /// What the operator is told when only a person can end it. In `SETTLING` that is also a payment that
+    /// is not where it was: no state leads back from there.
+    const fn for_a_person(self, state: State) -> Option<&'static str> {
         match self {
-            Self::OtherDeployment | Self::Record | Self::TooMany => true,
-            Self::SecondUnknown | Self::SecondMempool | Self::SecondBlock | Self::FirstChanged => {
-                matches!(state, State::Settling)
+            Self::OtherDeployment | Self::Record | Self::TooMany => Some(WAITS),
+            Self::SecondUnknown
+            | Self::SecondMempool
+            | Self::SecondBlock
+            | Self::FirstChanged
+            | Self::NotInWallet
+                if matches!(state, State::Settling) =>
+            {
+                Some(
+                    "a payout waits and nothing more is signed for it: check the payment of the invoice \
+                    on the Zcash chain; do not pay by hand",
+                )
             }
-            _ => false,
+            _ => None,
         }
     }
 }
@@ -447,12 +475,13 @@ where
         let state = row.invoice.state;
         let may_be_out = attempts.iter().any(|a| a.handed_in && a.is_open);
         let (issued_at_ms, reason) = (row.invoice.issued_at_ms, why.name());
-        if why.needs_a_person(state) || (is_long && !is_news) {
-            tracing::error!(invoice = id, issued_at_ms, %state, reason, may_be_out,
-                "a payout waits; do not pay by hand");
+        let signed = attempts.len();
+        let for_a_person = why.for_a_person(state);
+        if for_a_person.is_some() || (is_long && !is_news) {
+            let text = for_a_person.unwrap_or(WAITS);
+            tracing::error!(invoice = id, issued_at_ms, %state, reason, signed, may_be_out, "{text}");
         } else {
-            tracing::info!(invoice = id, issued_at_ms, %state, reason, may_be_out,
-                "a payout waits; do not pay by hand");
+            tracing::info!(invoice = id, issued_at_ms, %state, reason, signed, may_be_out, "{WAITS}");
         }
         Ok(())
     }
@@ -496,8 +525,7 @@ where
         let asked_at = Instant::now();
         let (stored, deep) = self.db.write(|tx| {
             let stored = invoice::stored_payments(tx, id)?;
-            let all = ReadingNumber::FIRST;
-            let deep = invoice::deep_payments(tx, params, id, &row.invoice, all)?;
+            let deep = invoice::deep_payments(tx, params, id, &row.invoice)?;
             Ok::<_, DbError>((stored, deep))
         })?;
         if deep.is_empty() {
@@ -511,6 +539,7 @@ where
         // After the last answer of the second source, so that nothing that was read before it counts.
         let since = invoice::begin_reading(&self.db)?;
         let chain = config.sources.first();
+        let before = hashes(chain, &deep).await;
         let mut readings = Vec::new();
         for payment in &stored {
             let number = invoice::begin_reading(&self.db)?;
@@ -537,14 +566,16 @@ where
             if applied.state != row.invoice.state {
                 return Ok(Look::Moved);
             }
-            let Some(first_blocks) = first_blocks.filter(|_| !is_silent) else {
+            let first = before.zip(first_blocks).filter(|_| !is_silent);
+            let Some((before, first_blocks)) = first else {
                 return Ok(Look::Waits(Wait::FirstSilent));
             };
             // Every one has to agree with what the wallet has now.
-            if agreed.len() < asked {
+            if agreed.len() < asked || before != first_blocks {
                 return Ok(Look::Waits(Wait::FirstChanged));
             }
-            if invoice::deep_payments(tx, params, id, &row.invoice, since)? != deep {
+            // One that was stored since was asked for at no source.
+            if invoice::deep_payments(tx, params, id, &row.invoice)? != deep {
                 return Ok(Look::Waits(Wait::FirstChanged));
             }
             if first_blocks != blocks {
@@ -576,6 +607,9 @@ where
         let Some(Ok(tip)) = question(source.tip()).await else {
             return Ok(Err(Wait::SecondSilent));
         };
+        let Some(before) = hashes(source, deep).await else {
+            return Ok(Err(Wait::SecondSilent));
+        };
         let mut readings = Vec::new();
         for payment in deep {
             let (wallet, account, txid) = (&config.wallet, row.open.account, &payment.txid);
@@ -597,7 +631,12 @@ where
         if opinion.as_deref() != Some(deep) {
             return Ok(Err(Wait::SecondNotDeep));
         }
-        Ok(hashes(source, deep).await.ok_or(Wait::SecondSilent))
+        Ok(match hashes(source, deep).await {
+            None => Err(Wait::SecondSilent),
+            // It went to another chain, so nobody knows in which of the two it had them.
+            Some(after) if after != before => Err(Wait::SecondBlock),
+            Some(after) => Ok(after),
+        })
     }
 
     /// One step of a queued payout.
@@ -633,7 +672,8 @@ where
                 Err(not_sent) => return self.not_sent(row, &payout, attempt, not_sent).await,
             }
         }
-        Ok(())
+        // Each other way out of a pass has its reason. Only agreements that were old at once lead here.
+        self.wait(row, Wait::TooSlow, None)
     }
 
     /// The one call that pays. The adapter knows the transaction it was given from then on.
@@ -687,7 +727,7 @@ where
             return Ok(false);
         }
         self.db.write(|tx| {
-            records::end_all(tx, id)?;
+            records::never_sent(tx, id)?;
             records::waits_no_more(tx, id)?;
             moved(tx, id, State::Settling, end)
         })?;
@@ -727,7 +767,7 @@ where
                             issued_at_ms = row.invoice.issued_at_ms,
                             "a transaction of a paid invoice cannot be proven; do not pay by hand"
                         );
-                        Outcome::Paid
+                        Outcome::NotProven
                     }
                 },
             };
@@ -755,7 +795,15 @@ where
         }
         let agreed = self.memory.agreed.get(&id);
         if agreed.is_some_and(|agreed| agreed.elapsed() < AGREED_FOR) {
-            return Ok(Next::Sign);
+            let params = &self.config.params;
+            let is_confirmed = self
+                .db
+                .write(|tx| still_confirms(tx, params, id, &row.invoice))?;
+            if is_confirmed {
+                return Ok(Next::Sign);
+            }
+            self.wait(row, Wait::NotInWallet, None)?;
+            return Ok(Next::Leave);
         }
         match self.look(row, Purpose::Renew).await? {
             Look::Agreed => Ok(Next::AskAgain),
@@ -822,11 +870,8 @@ where
             }
         };
         if let Some((outcome, why)) = ended {
-            if let Some(attempt) = attempt {
-                self.db
-                    .write(|tx| records::end(tx, attempt.id, Some(outcome)))?;
-            }
-            self.set_back(row, None)?;
+            let end = attempt.map(|attempt| (attempt.id, outcome));
+            self.set_back(row, end, None)?;
             return self.wait(row, why, detail.as_deref());
         }
         match not_sent.reason {
@@ -841,18 +886,27 @@ where
                     return Ok(());
                 }
                 self.wait(row, Wait::Refused, detail.as_deref())?;
-                self.set_back(row, Some(State::FailedPayout))
+                self.set_back(row, None, Some(State::FailedPayout))
             }
         }
     }
 
-    /// Nothing is signed for the invoice before the next wait is over, which is longer each time.
-    fn set_back(&mut self, row: &Row, to: Option<State>) -> Result<(), Failure> {
+    /// Nothing is signed for the invoice before the next wait is over, which is longer each time. The end
+    /// of the transaction that leads to it is written with it, so no process finds the one alone.
+    fn set_back(
+        &mut self,
+        row: &Row,
+        end: Option<(i64, Outcome)>,
+        to: Option<State>,
+    ) -> Result<(), Failure> {
         let (id, now_ms) = (row.open.id, self.now()?);
         let setbacks = records::queued(self.db.conn(), id)?.setbacks;
         let wait = wait_after(setbacks);
         let from = row.invoice.state;
         self.db.write(|tx| {
+            if let Some((attempt, outcome)) = end {
+                records::end(tx, attempt, Some(outcome))?;
+            }
             let next_try_ms = now_ms.saturating_add(millis(wait));
             records::set_back(tx, id, setbacks.saturating_add(1), next_try_ms)?;
             to.map_or(Ok(()), |to| moved(tx, id, from, to))

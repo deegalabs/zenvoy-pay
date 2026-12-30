@@ -25,8 +25,9 @@ pub struct Found {
     pub is_refused: bool,
     /// Why its payout waits, when the payout worker wrote that down.
     pub waits_for: Option<String>,
-    /// The transactions that were signed for its payout, oldest first, and what the database holds of the
-    /// end of each. Without an end one may still be included.
+    /// The transactions that the facilitator signed for its payout, oldest first, and what the database
+    /// holds of the end of each. Without an end one may still be included. One can have been reverted or
+    /// never sent, and one that somebody else sent is not among them.
     pub transactions: Vec<(PayoutTxId, Option<String>)>,
 }
 

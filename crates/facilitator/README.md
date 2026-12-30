@@ -110,11 +110,12 @@ state: SETTLED
 served: yes
 refused after a restore: no
 payout to the merchant: paid
-transaction 0x<HASH>: the contract held the payout after it
+transaction 0x<HASH>: the contract held a payout of the invoice after it
 ```
 
-There is one last line for each transaction that was signed for the payout, and none when the contract held the payout
-before the service signed one. A block explorer shows what the transaction paid. The hash leads to the invoice, so give
+There is one last line for each transaction that the service signed for the payout, with what became of it. It can have
+been reverted or never sent. A transaction that somebody else sent is not there, so there can be no line for an invoice
+that is paid. A block explorer shows what a transaction did, and nothing for one that was never sent. The hash leads to the invoice, so give
 it only to the payer and the merchant of that invoice.
 
 ## After a restore
@@ -192,9 +193,8 @@ The state of a refused invoice still moves with its payments, and one that was p
 other: from `CONFIRMED`, and not from every state. One that stays in `UNDER_REVIEW`, for example, is not paid out. No
 command starts the payouts in this version, so they follow later. The rule for every refused invoice:
 
-- Do not pay the merchant by hand. The payout follows, and a second one by hand cannot be taken back.
-- Do not refund the payer. The merchant is paid for the invoice, so the merchant settles with a payer who was not
-  served.
+- Do not pay the merchant by hand. A payout can still follow, and a second one by hand cannot be taken back.
+- Do not refund the payer. The payout is for the merchant, so the merchant settles with a payer who was not served.
 
 A payer or a merchant who asks has the nonce of the invoice: see [what became of an invoice](#what-became-of-an-invoice).
 

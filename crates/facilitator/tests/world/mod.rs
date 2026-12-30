@@ -47,6 +47,10 @@ pub struct Source {
     pub feed: Feed,
     /// Another server, once a test sets it.
     pub next: Mutex<Option<Arc<Feed>>>,
+    /// The next answer about a transaction is the last one before [`Source::next`] is this.
+    pub then: Mutex<Option<Arc<Feed>>>,
+    /// How long an answer about a transaction or a hash takes.
+    pub delay: Mutex<Duration>,
     pub answers: Mutex<HashMap<[u8; 32], Answer>>,
     /// The transactions that were asked for.
     pub asked: Mutex<Vec<[u8; 32]>>,
@@ -74,6 +78,8 @@ impl Source {
             questions: Mutex::default(),
             silent: Mutex::default(),
             mute: Mutex::default(),
+            then: Mutex::default(),
+            delay: Mutex::default(),
             missing: None,
             open: Semaphore::new(1_000_000),
             panics: Mutex::new(false),
@@ -103,6 +109,13 @@ impl Source {
         std::mem::take(&mut self.questions.lock().unwrap())
     }
 
+    async fn late(&self) {
+        let delay = *self.delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
     fn question(&self, kind: &'static str) {
         self.questions.lock().unwrap().push(kind);
     }
@@ -126,6 +139,10 @@ impl ChainSource for Source {
             || self.mute.lock().unwrap().contains(txid)
         {
             tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.late().await;
+        if let Some(then) = self.then.lock().unwrap().take() {
+            *self.next.lock().unwrap() = Some(then);
         }
         let answer = self.answers.lock().unwrap().get(txid).cloned();
         answer.unwrap_or(Ok(None))
@@ -162,6 +179,7 @@ impl BlockFeed for Source {
         heights: RangeInclusive<u32>,
     ) -> Result<Vec<(u32, [u8; 32])>, SourceError> {
         self.question("hashes");
+        self.late().await;
         match self.next() {
             Some(feed) => feed.hashes(heights).await,
             None => self.feed.hashes(heights).await,

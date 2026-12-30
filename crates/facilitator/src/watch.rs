@@ -637,6 +637,23 @@ pub(crate) fn apply_known(
     }
 }
 
+/// Whether the payments of the invoice in the row `id` that the wallet [`agrees`] with confirm it, as they
+/// are stored. It asks nobody and writes nothing.
+pub(crate) fn still_confirms(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    id: i64,
+    invoice: &invoice::Invoice,
+) -> Result<bool, ApplyError> {
+    let mut agreed = Vec::new();
+    for payment in invoice::stored_payments(tx, id)? {
+        if agrees(tx, &payment.txid, payment.paid.place)? {
+            agreed.push(payment);
+        }
+    }
+    invoice::confirms(tx, params, invoice, agreed)
+}
+
 impl Accounts {
     /// Whether the wallet scans `account` from the height of issue `issued` on.
     fn cover(&self, account: u32, issued: u32) -> bool {

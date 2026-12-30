@@ -31,8 +31,8 @@ CREATE TABLE payout_attempt (
     -- was never sent. With it the transaction may be included at any time, whatever happened after.
     handed_in_at_ms INTEGER CHECK (handed_in_at_ms >= 0),
     -- What became of it in a final block of the payout chain, or null while it may be included.
-    outcome TEXT CHECK (outcome IN ('reverted', 'cannot_land', 'paid')),
-    CHECK (outcome IS NULL OR outcome = 'paid' OR handed_in_at_ms IS NOT NULL)
+    outcome TEXT CHECK (outcome IN ('reverted', 'cannot_land', 'paid', 'never_sent', 'not_proven')),
+    CHECK (outcome IS NULL OR (outcome = 'never_sent') = (handed_in_at_ms IS NULL))
 ) STRICT;
 
 CREATE INDEX payout_attempt_by_invoice ON payout_attempt (invoice_id, id);

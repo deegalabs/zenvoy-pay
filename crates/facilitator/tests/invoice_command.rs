@@ -92,12 +92,19 @@ fn the_transactions_of_the_payout_are_told_with_their_ends() {
         "UPDATE invoice SET state = 'SETTLED' WHERE id = 2".to_owned(),
         "INSERT INTO payout (invoice_id, queued_at_ms) VALUES (2, 5)".to_owned(),
     ];
-    let ends = ["'reverted'", "'cannot_land'", "NULL", "'paid'"];
-    for (n, end) in (1..).zip(ends) {
+    let ends = [
+        ("5", "'reverted'"),
+        ("5", "'cannot_land'"),
+        ("5", "NULL"),
+        ("5", "'paid'"),
+        ("NULL", "'never_sent'"),
+        ("5", "'not_proven'"),
+    ];
+    for (n, (handed_in, end)) in (1..).zip(ends) {
         changes.push(format!(
             "INSERT INTO payout_attempt \
             (invoice_id, txid, record, signed_at_ms, handed_in_at_ms, outcome) \
-            VALUES (2, x'{}', x'00', 5, 5, {end})",
+            VALUES (2, x'{}', x'00', 5, {handed_in}, {end})",
             format!("{n:02x}").repeat(32)
         ));
     }
@@ -105,13 +112,16 @@ fn the_transactions_of_the_payout_are_told_with_their_ends() {
     let (dir, nonce) = closed(&changes);
     let (done, text) = ask(dir.path(), &nonce, &[]);
     assert!(done, "{text}");
-    let [one, two, three, four] = ["01", "02", "03", "04"].map(|byte| byte.repeat(32));
+    let [one, two, three, four, five, six] =
+        ["01", "02", "03", "04", "05", "06"].map(|byte| byte.repeat(32));
     let end = format!(
         "payout to the merchant: paid\n\
         transaction 0x{one}: it was reverted\n\
         transaction 0x{two}: it can no longer be included\n\
         transaction 0x{three}: it may still be included\n\
-        transaction 0x{four}: the contract held the payout after it\n"
+        transaction 0x{four}: the contract held a payout of the invoice after it\n\
+        transaction 0x{five}: it was never sent\n\
+        transaction 0x{six}: what became of it is not known\n"
     );
     assert!(text.ends_with(&end), "{text}");
 }

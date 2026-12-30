@@ -79,8 +79,12 @@ pub(super) enum Outcome {
     Reverted,
     /// Its account nonce was used by another transaction.
     CannotLand,
-    /// The contract holds a payment of the invoice.
+    /// The contract holds a payment of the invoice, which may be by this transaction.
     Paid,
+    /// It was not handed to the adapter before the contract held a payment of the invoice.
+    NeverSent,
+    /// The same as [`Outcome::Paid`], but the adapter cannot account for this transaction.
+    NotProven,
 }
 
 impl Outcome {
@@ -89,6 +93,8 @@ impl Outcome {
             Self::Reverted => "reverted",
             Self::CannotLand => "cannot_land",
             Self::Paid => "paid",
+            Self::NeverSent => "never_sent",
+            Self::NotProven => "not_proven",
         }
     }
 }
@@ -163,10 +169,11 @@ pub(super) fn end(
     Ok(())
 }
 
-/// The contract holds a payment of the invoice, so none of its open attempts pays any more.
-pub(super) fn end_all(tx: &Transaction<'_>, id: i64) -> Result<(), DbError> {
-    let sql = "UPDATE payout_attempt SET outcome = ?2 WHERE invoice_id = ?1 AND outcome IS NULL";
-    tx.execute(sql, params![id, Outcome::Paid.name()])?;
+/// Ends the attempts of an invoice that were never handed in. Nobody hands them in after that.
+pub(super) fn never_sent(tx: &Transaction<'_>, id: i64) -> Result<(), DbError> {
+    let sql = "UPDATE payout_attempt SET outcome = ?2 \
+        WHERE invoice_id = ?1 AND outcome IS NULL AND handed_in_at_ms IS NULL";
+    tx.execute(sql, params![id, Outcome::NeverSent.name()])?;
     Ok(())
 }
 
