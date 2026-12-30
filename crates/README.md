@@ -24,7 +24,9 @@ Known limits of the watcher in `facilitator`:
   and nothing is reported. The invoice stays `UNDER_REVIEW` until a new payment, or a scan that went back, has it read
   again. The loop has to let a step end before it stops, and a crash there needs the operator. The same holds for a
   payment that the wallet finds after the watch of its review ended: when the step stops at that point, the review
-  keeps its state although the payments may be enough.
+  keeps its state although the payments may be enough. The last reading also moves nothing when one payment of the
+  invoice cannot be read in it, even one that is not needed. The step reports that payment, and the review keeps its
+  state although the others may be enough.
 - An invoice that is `EXPIRED` stays so. When a reorganisation, or another wallet file, brings a payment in time into the
   chain after the scan passed the lifetime of the invoice, the step reports it, and a person has to settle it. The
   report says `after_expired`, or `over_bound` when the invoice has as many payments as are kept for one.
@@ -41,12 +43,13 @@ Known limits of the watcher in `facilitator`:
   or a payout starts.
 - The wallet file must hold the keys that the addresses of the shops come from. `import-accounts` and
   `merchant register` compare them. The watcher does not. With another key under the same account
-  number it sees no payment of that shop, and closes as unpaid every invoice that was issued at the birthday of that
-  account or later.
+  number it sees no payment of that shop. It closes as unpaid the invoices in which no payment was found and that were
+  issued at the birthday of that account or later.
 - While a step reads a transaction that the wallet lists in another block than before, the decided height is below that
   block. When that is below the deadline of an invoice, although the scan had passed it, a payment that a call first
-  finds in the mempool then counts as found. It is not served. The invoice goes to `UNDER_REVIEW` and does not expire,
-  and payments in time that reach the amount still take it out of there.
+  finds in the mempool then counts as found. It is not served. The invoice goes to `UNDER_REVIEW` and does not expire.
+  Payments in time that reach the amount take it out of there when a step or a call can read all of its payments
+  before its watch ends.
 - One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
   Before a loop runs the steps, the operator needs a way to set such a transaction aside.
 
