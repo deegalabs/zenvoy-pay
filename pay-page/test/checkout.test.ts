@@ -1310,6 +1310,22 @@ for (const state of ["CREATED", "UNDERPAID"] as const) {
   });
 }
 
+test("changed terms preserve the highest credit and carry progress through reload", async () => {
+  const source = new FakeInvoiceSource("UNDERPAID");
+  const { view } = await mount("", source);
+  assert.match(local.get(progressKey())!, /:UNDERPAID:4000000$/);
+  source.expiresAt++;
+  source.state = "SEEN";
+  view.clickButton("Check status");
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "This invoice changed");
+  noRequest(view);
+  assert.match(local.get(progressKey())!, /:SEEN:4000000$/);
+  const reload = await mount("state=UNDERPAID");
+  assert.equal(reload.view.querySelector("h1").textContent, "Payment status moved backwards");
+  noRequest(reload.view);
+});
+
 test("the original terms stay pinned across progress, repeated reads and a missing invoice", async () => {
   const source = new FakeInvoiceSource();
   const { view, options } = await mount("", source);
@@ -3317,6 +3333,65 @@ test("a failed progress write blocks the partial request", async t => {
   noRequest(view);
 });
 
+test("a failed progress save while hidden keeps the wallet blocked on return", async t => {
+  const source = new FakeInvoiceSource();
+  const { view, options, encoded } = await mount("", source);
+  const connect = t.mock.method(options.browser, "connect");
+  const pay = t.mock.method(options.browser, "pay");
+  const lock = Promise.withResolvers<void>();
+  const request = mock.fn((_name: string, action: () => boolean) => lock.promise.then(action));
+  Object.assign(window, { navigator: { locks: { request } } });
+  t.after(() => { Reflect.deleteProperty(window, "navigator"); });
+  const write = t.mock.method(globals.window.localStorage, "setItem", (key: string, value: string) => {
+    if (key === progressKey()) throw Error("quota");
+    local.set(key, value);
+  });
+
+  source.state = "UNDERPAID";
+  startWallet(view);
+  await setImmediate();
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal(write.mock.callCount(), 0);
+  setHidden(true);
+  lock.resolve();
+  await setImmediate();
+  assert.equal(write.mock.calls[0].arguments[0], progressKey());
+  setHidden(false);
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  noRequest(view);
+  assert.equal(encoded.length, 1);
+  assert.equal(connect.mock.callCount(), 0);
+  assert.equal(pay.mock.callCount(), 0);
+});
+
+test("an older tab keeps newer progress when both writes are queued", async t => {
+  const older = new FakeInvoiceSource();
+  const newer = new FakeInvoiceSource();
+  const a = await mount("", older);
+  const b = await mount("", newer);
+  const writes: (() => void)[] = [];
+  const locks = { request(_name: string, action: () => boolean) {
+    return new Promise<boolean>(resolve => writes.push(() => resolve(action())));
+  } };
+  Object.assign(window, { navigator: { locks } });
+  t.after(() => { Reflect.deleteProperty(window, "navigator"); });
+
+  newer.state = "CONFIRMED";
+  older.state = "UNDERPAID";
+  b.view.clickButton("Check status");
+  a.view.clickButton("Check status");
+  await setImmediate();
+  assert.equal(writes.length, 2);
+  writes[0]();
+  const saved = local.get(progressKey())!;
+  assert.match(saved, /:CONFIRMED:/);
+  writes[1]();
+  await setImmediate();
+  assert.equal(local.get(progressKey()), saved);
+  noRequest(a.view);
+});
+
 for (const order of ["earlier first", "later first"]) {
   test("two tabs preserve progress with " + order, async t => {
     Object.assign(window, { navigator });
@@ -3463,6 +3538,116 @@ for (const last of ["SEEN", "SETTLED"]) {
   });
 }
 
+for (const [initial, reported] of [["OFFLINE", "4000000"], ["UNDERPAID", "4100000"]]) {
+  test("an UNDERPAID event with no stored record still lets the shop read save progress after " + initial, async () => {
+    const { view, options } = await mount("state=" + initial);
+    local.delete(progressKey());
+    const [notify] = storageListeners;
+    notify({ key: progressKey(), newValue: Date.now() + ":UNDERPAID:" + reported } as StorageEvent);
+    assert.equal(local.has(progressKey()), false);
+    if (initial === "OFFLINE") options.source = new FakeInvoiceSource("UNDERPAID");
+    view.clickButton("Check status");
+    await setImmediate();
+    assert.match(local.get(progressKey()) ?? "", /^\d+:UNDERPAID:4000000$/);
+  });
+}
+
+test("a missing progress record after a live event cannot leave the original request open", async () => {
+  const { view, encoded } = await mount();
+  const [notify] = storageListeners;
+  notify({ key: progressKey(), newValue: Date.now() + ":UNDERPAID:4000000" } as StorageEvent);
+  noRequest(view);
+  assert.doesNotMatch(view.textContent, /new invoice/i);
+  await setImmediate();
+  poll();
+  await setImmediate();
+  noRequest(view);
+  assert.equal(encoded.length, 1);
+});
+
+test("a reported payment withdraws other browser advice even when its record is gone", async t => {
+  t.mock.method(globals.window.localStorage, "setItem", () => { throw Error("quota"); });
+  const { view } = await mount();
+  assert.match(view.textContent, /another browser/i);
+  const [notify] = storageListeners;
+  notify({ key: progressKey(), newValue: Date.now() + ":SEEN:0" } as StorageEvent);
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.doesNotMatch(view.textContent, /another browser|new invoice/i);
+  noRequest(view);
+});
+
+test("a reported payment is not forgotten when an older record has replaced it", async () => {
+  const { view } = await mount("state=UNDERPAID");
+  assert.ok(view.querySelector(".qr"));
+  assert.match(local.get(progressKey()) ?? "", /:UNDERPAID:/);
+  const [notify] = storageListeners;
+  notify({ key: progressKey(), newValue: Date.now() + ":SEEN:0" } as StorageEvent);
+  await setImmediate();
+  // The shop still answers UNDERPAID, which would ask for the difference.
+  noRequest(view);
+});
+
+test("an invalid stored record blocks payment at once, whatever the event reports", async () => {
+  const { view } = await mount("state=UNDERPAID");
+  assert.ok(view.querySelector(".qr"));
+  local.set(progressKey(), "broken");
+  const [notify] = storageListeners;
+  notify({ key: progressKey(), newValue: Date.now() + ":UNDERPAID:4000000" } as StorageEvent);
+  noRequest(view);
+});
+
+test("an unreadable record in an event withdraws other browser advice", async t => {
+  const { view } = await mount();
+  t.mock.method(globals.window.localStorage, "getItem", () => { throw Error("storage"); });
+  const [notify] = storageListeners;
+  notify({ key: progressKey(), newValue: "broken" } as StorageEvent);
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.doesNotMatch(view.textContent, /another browser|new invoice/i);
+  noRequest(view);
+});
+
+test("known progress is saved again when its record has expired", async () => {
+  const { view } = await mount("state=UNDERPAID");
+  local.set(progressKey(), Date.now() - 86_400_000 + ":UNDERPAID:4000000");
+  view.clickButton("Check status");
+  await setImmediate();
+  const [written] = (local.get(progressKey()) ?? "").split(":");
+  assert.ok(Date.now() - Number(written) < 60_000);
+});
+
+test("an expired progress event preserves the warning for unreadable corrupt storage", async t => {
+  local.set(progressKey(), "broken");
+  const store = globals.window.localStorage;
+  t.mock.method(store, "setItem", () => { throw Error("quota"); });
+  const { view } = await mount();
+  assert.doesNotMatch(view.textContent, /another browser|new invoice/i);
+  const assertUnchanged = trackUnknown(t, view);
+  t.mock.method(store, "getItem", () => { throw Error("storage"); });
+  const [notify] = storageListeners;
+  notify({ key: progressKey(), newValue: Date.now() - 86_400_000 + ":SEEN:0" } as StorageEvent);
+  await setImmediate();
+  assert.doesNotMatch(view.textContent, /another browser|new invoice/i);
+  assertUnchanged();
+});
+
+test("a progress event safely blocks payment when storage becomes unreadable", async t => {
+  const { view } = await mount();
+  assert.ok(view.querySelector(".qr"));
+  const [notify] = storageListeners;
+  const newValue = Date.now() + ":SEEN:0";
+  local.set(progressKey(), newValue);
+  t.mock.method(globals.window.localStorage, "getItem", () => { throw Error("storage"); });
+  assert.doesNotThrow(() => notify({ key: progressKey(), newValue } as StorageEvent));
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  noRequest(view);
+  view.clickButton("Check status");
+  await setImmediate();
+  noRequest(view);
+  assert.doesNotMatch(view.textContent, /another browser/i);
+});
+
 test("progress from another tab withdraws a first request before the next read", async () => {
   const source = new FakeInvoiceSource();
   const first = await mount("", source);
@@ -3578,6 +3763,119 @@ test("storage that reads but cannot write blocks the first request", async t => 
   }
 });
 
+for (const state of ["OFFLINE", "CREATED"]) {
+  test("a live marker rules out another browser with full storage and " + state, async t => {
+    local.set(marker(), String(Date.now()));
+    t.mock.method(globals.window.localStorage, "setItem", () => { throw Error("quota"); });
+    const { view, encoded } = await mount("state=" + state);
+    assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+    assert.deepEqual(encoded, []);
+    noRequest(view);
+    assert.doesNotMatch(view.textContent, /another browser/i);
+  });
+}
+
+for (const via of ["storage event", "review", "wallet request"]) {
+  test("a marker from a " + via + " rules out another browser on later checks", async t => {
+    const { view } = await mount("wallet=unknown");
+    if (via !== "wallet request") local.set(marker(), String(Date.now()));
+    if (via === "storage event") {
+      const [notify] = storageListeners;
+      notify({ key: marker(), newValue: local.get(marker()) } as StorageEvent);
+    } else {
+      startWallet(view);
+      await setImmediate();
+    }
+    assertMarked();
+    noRequest(view);
+    t.mock.method(globals.window.localStorage, "getItem", () => { throw Error("storage"); });
+    view.clickButton("Check status");
+    await setImmediate();
+    assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+    noRequest(view);
+    assert.doesNotMatch(view.textContent, /another browser/i);
+  });
+}
+
+for (const record of ["marker", "progress"]) {
+  test("a refused browser lock does not hide a known " + record, async t => {
+    if (record === "marker") local.set(marker(), String(Date.now()));
+    else await mount("state=UNDERPAID");
+    Object.assign(window, { navigator: { locks: { request: () => Promise.reject(Error("lock")) } } });
+    t.after(() => { Reflect.deleteProperty(window, "navigator"); });
+    const { view, encoded } = await mount();
+    assert.deepEqual(encoded, []);
+    noRequest(view);
+    assert.doesNotMatch(view.textContent, /another browser/i);
+  });
+}
+
+test("a failed marker read does not hide known progress", async t => {
+  await mount("state=UNDERPAID");
+  const store = globals.window.localStorage;
+  const get = store.getItem;
+  t.mock.method(store, "getItem", (key: string) => {
+    if (key === marker()) throw Error("storage");
+    return get.call(store, key);
+  });
+  const { view, encoded } = await mount();
+  assert.deepEqual(encoded, []);
+  noRequest(view);
+  assert.doesNotMatch(view.textContent, /another browser/i);
+});
+
+test("a marker written during cleanup blocks payment at once", async t => {
+  const other = "zenvoy:pending:" + "a".repeat(64);
+  local.set(other, "1");
+  const store = globals.window.localStorage;
+  const remove = store.removeItem;
+  t.mock.method(store, "removeItem", (key: string) => {
+    if (key === other) local.set(marker(), String(Date.now()));
+    return remove.call(store, key);
+  });
+  const { view, encoded } = await mount();
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.deepEqual(encoded, []);
+  noRequest(view);
+});
+
+test("a tab that cannot save still learns progress from another tab", async t => {
+  t.mock.method(globals.window.localStorage, "setItem", () => { throw Error("quota"); });
+  const { view } = await mount();
+  const newValue = Date.now() + ":SEEN:1000000";
+  local.set(progressKey(), newValue);
+  const [notify] = storageListeners;
+  notify({ key: progressKey(), newValue } as StorageEvent);
+  await setImmediate();
+  noRequest(view);
+  assert.doesNotMatch(view.textContent, /another browser/i);
+});
+
+test("clearing a declined wallet request allows other browser advice if storage later fails", async t => {
+  const { view } = await mount("wallet=declined");
+  startWallet(view);
+  await setImmediate();
+  assert.equal(local.has(marker()), false);
+  t.mock.method(globals.window.localStorage, "getItem", () => { throw Error("storage"); });
+  view.clickButton("Back to invoice");
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+  assert.match(view.textContent, /another browser/i);
+  noRequest(view);
+});
+
+test("a marker that could not be cleared still rules out another browser", async t => {
+  const { view } = await mount("wallet=declined");
+  t.mock.method(globals.window.localStorage, "removeItem", () => { throw Error("storage"); });
+  startWallet(view);
+  await setImmediate();
+  assertMarked();
+  t.mock.method(globals.window.localStorage, "getItem", () => { throw Error("storage"); });
+  view.clickButton("Back to invoice");
+  await setImmediate();
+  assert.doesNotMatch(view.textContent, /another browser/i);
+});
+
 test("full storage does not hide known progress", async t => {
   await mount("state=UNDERPAID");
   t.mock.method(globals.window.localStorage, "setItem", () => { throw Error("quota"); });
@@ -3585,6 +3883,19 @@ test("full storage does not hide known progress", async t => {
   assert.deepEqual(encoded, []);
   noRequest(view);
   assert.doesNotMatch(view.textContent, /another browser/);
+});
+
+test("a successful load remembers stored progress before the shop answers", async () => {
+  local.set(progressKey(), Date.now() + ":UNDERPAID:4100000");
+  const read = Promise.withResolvers<Invoice | null>();
+  const { view, encoded } = await mount("", { get: () => read.promise });
+  // Another tab removes the record after load, before the shop reports a lower credit.
+  local.delete(progressKey());
+  read.resolve(await new FakeInvoiceSource("UNDERPAID").get(sampleNonce));
+  await setImmediate();
+  assert.equal(view.querySelector("h1").textContent, "Checking your payment");
+  assert.deepEqual(encoded, []);
+  noRequest(view);
 });
 
 test("the storage check leaves nothing behind", async () => {
@@ -3617,6 +3928,25 @@ test("progress is read and written inside one browser lock", async t => {
   assert.ok(write > 0);
   assert.equal(seen[write - 1], seen[write].replace("setItem", "getItem"));
 });
+
+for (const record of ["marker", "progress"]) {
+  test("checkout restores this invoice's " + record + " before cleanup", async t => {
+    if (record === "marker") local.set(marker(), String(Date.now()));
+    else local.set(progressKey(), Date.now() + ":UNDERPAID:4000000");
+    const expired = marker("other");
+    local.set(expired, "1");
+    t.mock.method(globals.window.localStorage, "removeItem", (key: string) => {
+      if (key === expired) throw Error("storage");
+      return local.delete(key);
+    });
+    const { view, encoded } = await mount();
+    assert.equal(view.querySelector("h1").textContent, "Unknown outcome");
+    assert.deepEqual(encoded, []);
+    noRequest(view);
+    if (record === "progress") assert.match(view.textContent, /Payment status moved backwards/);
+    assert.doesNotMatch(view.textContent, /another browser/i);
+  });
+}
 
 test("expired records leave before the storage check", async t => {
   const old = "zenvoy:progress:" + "0".repeat(64);
