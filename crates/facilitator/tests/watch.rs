@@ -1099,6 +1099,24 @@ async fn a_step_that_stops_has_taken_back_an_invoice_whose_payment_left_the_list
     assert_eq!(world.state(&invoice), State::Seen);
 }
 
+#[tokio::test]
+async fn the_list_is_not_stored_without_the_heights() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    world.step_at(HEIGHT + 1).await;
+    world.mine(&pay(&invoice, AMOUNT), HEIGHT + 2);
+    world.scan(HEIGHT + 3);
+    world.change(
+        "CREATE TRIGGER no_heights BEFORE UPDATE OF scanned_height ON scan \
+        BEGIN SELECT RAISE(ABORT, 'no heights'); END",
+    );
+    assert!(matches!(world.step().await, Err(StepError::Db(_))));
+    assert!(world.texts("SELECT hex(txid) FROM listed").is_empty());
+    world.change("DROP TRIGGER no_heights");
+    world.step().await.unwrap();
+    assert_eq!(world.texts("SELECT hex(txid) FROM listed").len(), 1);
+}
+
 /// So the blocks are decided again when the step after a stop does not come before other ones.
 #[tokio::test]
 async fn a_step_that_stops_has_not_decided_a_block_the_wallet_lists_anew() {

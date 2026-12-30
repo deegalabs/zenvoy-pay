@@ -844,6 +844,12 @@ fn a_payment_first_named_after_e_keeps_no_invoice_open_when_it_is_not_read() {
         };
         let case = format!("{named_at} {place:?} {covered}");
         assert_eq!(shop.world.state(&invoice), wanted, "{case}");
+        if !covered {
+            // The wallet of the call covers the account. It closes nothing, also not by a part.
+            shop.chain.answer(named.txid, Err(SourceError::Unavailable));
+            assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
+            assert_eq!(shop.world.state(&invoice), State::Created, "{case}");
+        }
     }
 }
 
