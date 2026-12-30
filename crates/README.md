@@ -49,8 +49,10 @@ does one of these, with a clock that is right:
 The command leaves the time as it is and says why when the database holds a call that was accepted under one of the
 keys, whichever merchant had it then. It names the files of the keys that the service would not start with, all at once.
 When there are none, it names the files of all other keys that were used. It cannot see that a key is old when no call
-was accepted under it, or only by a version that did not write the keys down. It refuses the database of such a version
-and leaves it as it is. It also leaves the time when the clock is not behind. After it, the service does not start with
+was accepted under it, or only by a version that did not write the keys down. It does not upgrade the database of such a
+version, and refuses it. Every other command that opens the database upgrades it, `merchant new-key` too. After that
+`clock-reset` still refuses while no key is written down, and the operator has to wait as above. It also leaves the
+time when the clock is not behind. After it, the service does not start with
 a key that a call was accepted under before, so do not put an old file back. It never starts with a key that a call of
 another merchant was accepted under, so give no key to a second merchant. The command prints this, with times in Unix
 milliseconds and merchants by the numbers of their rows:

@@ -70,9 +70,10 @@ enum Command {
     /// While the clock is behind the latest time at which a call was accepted, no call is accepted. This
     /// sets that time back to 0. The calls that were accepted before would then be good again, so first
     /// give every merchant a new key, one that nobody ever used. When a call was accepted under one of the
-    /// keys, the time stays and those keys are named. It knows only the calls that the database holds a key
-    /// of: a key that was used elsewhere, or for no accepted call, is taken for a new one. The service does
-    /// not start again with a key that a call was accepted under before this.
+    /// keys, the time stays and those keys are named, first the ones that the service would not start with.
+    /// It knows only the calls that the database holds a key of: a key that was used elsewhere, or for no
+    /// accepted call, is taken for a new one. The service does not start again with a key that a call was
+    /// accepted under before this.
     ///
     /// Prints the time from before, how many keys were checked and, for each merchant with invoices
     /// that were issued later than now, its row, their number and the time of the last one. Those
