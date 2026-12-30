@@ -703,6 +703,28 @@ fn a_payment_the_wallet_did_not_find_is_not_counted_by_a_call_from_before_the_sc
     }
 }
 
+/// One transaction pays two merchants, and the account of one of them was missing when it was applied.
+#[test]
+fn an_invoice_is_not_closed_before_its_payment_is_read_for_the_account_that_is_back() {
+    let mut shop = shop();
+    let (mine, theirs) = (shop.issue(1), shop.issue(3));
+    let paid = [to(&mine, 0, 0, AMOUNT), to(&theirs, 1, 0, AMOUNT)];
+    let paid = transaction(Pool::Paid, &paid);
+    shop.chain.place(&paid, Place::Mined(HEIGHT + 5));
+    let account = shop.world.said.accounts.remove(&0).unwrap();
+    shop.world.mine(&paid, HEIGHT + 5);
+    wait(shop.world.step_at(L));
+    let states = |shop: &Shop| [&mine, &theirs].map(|invoice| shop.world.state(invoice));
+    assert_eq!(states(&shop), [State::Created, State::Confirmed]);
+
+    shop.world.said.accounts.insert(0, account);
+    wait(shop.world.cut_step(paid.txid));
+    assert_eq!(result(&shop.verify(&mine, None)), "not-yet");
+    assert_eq!(states(&shop), [State::Created, State::Confirmed]);
+    wait(shop.world.step()).unwrap();
+    assert_eq!(states(&shop), [State::Confirmed; 2]);
+}
+
 #[test]
 fn a_proof_for_another_request_is_refused() {
     let mut shop = shop();
