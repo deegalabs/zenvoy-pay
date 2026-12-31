@@ -8,12 +8,13 @@ mod world;
 
 use std::time::Duration;
 
-use facilitator::invoice::ReadError;
+use facilitator::invoice::{self, ReadError};
 use facilitator::sync::QUESTION_LIMIT;
 use facilitator::verify::{CheckError, MAX_TRANSACTIONS};
 use facilitator::watch::{look, step, Left, Round, StepError, Why};
 use pay_core::invoice::State;
 use pay_core::params::{MAX_TIP_ABOVE_SCAN, TESTNET};
+use rusqlite::Transaction;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use world::support::{self, blocks, transaction, Pool, HEIGHT};
@@ -793,18 +794,20 @@ async fn every_payment_of_an_invoice_that_is_not_read_is_reported() {
 async fn a_payment_that_no_step_has_time_for_is_reported() {
     let mut world = world();
     let invoice = world.issue(0, HEIGHT);
-    let (paid, silent) = (pay(&invoice, AMOUNT), pay(&invoice, 1));
-    world.mine(&paid, HEIGHT + 1);
+    let (silent, paid) = (pay(&invoice, 1), pay(&invoice, AMOUNT - 1));
+    world.mine(&silent, HEIGHT + 1);
+    world.mine(&paid, HEIGHT + 2);
     world.step_at(HEIGHT + 9).await;
-    world.mine(&silent, HEIGHT + 2);
     *world.source.silent.lock().unwrap() = Some(silent.txid);
     // Long enough for the step to reach its first question while every other test runs.
     world.limit = Duration::from_secs(2);
-    for _ in 0..2 {
+    world.source.take_asked();
+    for told in [0, 2] {
         world.step().await.unwrap();
+        assert_eq!(world.source.take_asked(), [silent.txid]);
+        assert_eq!(world.reported().len(), told);
     }
-    let reported = world.reported();
-    assert!(reported.contains(&"not_read transaction -1 - 1".to_owned()));
+    assert_eq!(world.reported(), ["not_read transaction -1 - 1"; 2]);
 }
 
 #[tokio::test]
@@ -1264,6 +1267,214 @@ async fn an_invoice_that_used_the_time_of_a_step_goes_behind_the_others() {
     assert_eq!(world.source.take_asked(), [paid.txid, silent.txid]);
 }
 
+/// Three invoices, each with a payment that is confirmed. The first two get no answer any more, and the
+/// answer for the third comes too late for what they leave of a step. With `more` it has another payment
+/// too, for which the answer comes at once.
+async fn a_third_invoice_is_cut_short(more: bool) {
+    let mut world = world();
+    let invoices = [(); 3].map(|()| world.issue(0, HEIGHT));
+    if more {
+        world.mine(&pay(&invoices[2], 1), HEIGHT + 1);
+        world.step_at(HEIGHT + 1).await;
+    }
+    let paid = [0, 1, 2].map(|n| pay(&invoices[n], AMOUNT));
+    for (n, one) in (2..).zip(&paid) {
+        world.mine(one, HEIGHT + n);
+    }
+    world.step_at(HEIGHT + 9).await;
+    let silent = paid[..2].iter().map(|one| one.txid);
+    world.source.mute.lock().unwrap().extend(silent);
+    let late = (paid[2].txid, Duration::from_millis(1500));
+    *world.source.slow.lock().unwrap() = Some(late);
+    world.question = Duration::from_secs(2);
+    world.listed = Some(Duration::from_secs(1));
+    world.limit = Duration::from_secs(5);
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoices[2]), State::Seen, "{more}");
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoices[2]), State::Confirmed, "{more}");
+}
+
+#[tokio::test]
+async fn an_invoice_whose_reading_is_cut_short_is_the_first_of_the_next_step() {
+    a_third_invoice_is_cut_short(false).await;
+}
+
+#[tokio::test]
+async fn an_invoice_with_one_answer_of_two_is_the_first_of_the_next_step() {
+    a_third_invoice_is_cut_short(true).await;
+}
+
+#[tokio::test]
+async fn an_invoice_that_needs_more_than_a_step_does_not_keep_out_the_others() {
+    let mut world = world();
+    let (long, other) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let silent = [1, 2, 3, 4].map(|value| pay(&long, value));
+    for one in &silent {
+        world.mine(one, HEIGHT + 1);
+    }
+    let paid = pay(&other, AMOUNT);
+    world.mine(&paid, HEIGHT + 2);
+    world.step_at(HEIGHT + 9).await;
+    let silent = silent.iter().map(|one| one.txid);
+    world.source.mute.lock().unwrap().extend(silent);
+    world.question = Duration::from_secs(1);
+    world.limit = Duration::from_secs(3);
+    world.source.take_asked();
+    world.step().await.unwrap();
+    assert!(!world.source.take_asked().contains(&paid.txid));
+    world.step().await.unwrap();
+    assert_eq!(world.source.take_asked()[0], paid.txid);
+}
+
+#[tokio::test]
+async fn an_invoice_that_a_step_had_no_time_for_keeps_its_turn() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let paid = [pay(&one, AMOUNT), pay(&two, AMOUNT)];
+    for (n, payment) in (1..).zip(&paid) {
+        world.mine(payment, HEIGHT + n);
+    }
+    world.step_at(HEIGHT + 9).await;
+    // A new transaction uses all the time of the step.
+    let silent = pay(&one, 1);
+    world.mine(&silent, HEIGHT + 9);
+    world.source.mute.lock().unwrap().insert(silent.txid);
+    world.limit = Duration::from_secs(2);
+    world.source.take_asked();
+    let turns = "SELECT cast(tried AS TEXT) FROM payment ORDER BY id";
+    let before = world.texts(turns);
+    world.step().await.unwrap();
+    assert_eq!(world.source.take_asked(), [silent.txid]);
+    assert_eq!(world.texts(turns), before);
+
+    world.source.mute.lock().unwrap().clear();
+    world.limit = Duration::from_secs(60);
+    world.step().await.unwrap();
+    let order = [silent.txid, paid[0].txid, paid[1].txid];
+    assert_eq!(world.source.take_asked(), order);
+}
+
+/// Of new invoices, of old ones on which nothing was paid before, and of the one that waits.
+#[tokio::test]
+async fn new_payments_do_not_go_before_an_invoice_that_waits() {
+    let mut world = world();
+    let old = world.issue(0, HEIGHT);
+    let invoices = [(); 3].map(|()| world.issue(0, HEIGHT));
+    let paid = [0, 1, 2].map(|n| pay(&invoices[n], AMOUNT));
+    for (n, one) in (1..).zip(&paid) {
+        world.mine(one, HEIGHT + n);
+    }
+    world.step_at(HEIGHT + 9).await;
+    let [first, second, waits] = paid.map(|one| one.txid);
+    world.source.mute.lock().unwrap().extend([first, second]);
+    // One invoice uses all the time that a step has for the known payments.
+    world.listed = Some(Duration::from_secs(1));
+    world.limit = Duration::from_secs(2);
+    world.source.take_asked();
+    world.step().await.unwrap();
+    assert_eq!(world.source.take_asked(), [first]);
+    let new = world.issue(0, HEIGHT);
+    let (on_new, on_old) = (pay(&new, AMOUNT), pay(&old, AMOUNT));
+    world.mine(&on_new, HEIGHT + 4);
+    world.mine(&on_old, HEIGHT + 5);
+    let more = pay(&invoices[2], 1);
+    world.mine(&more, HEIGHT + 6);
+    world.step().await.unwrap();
+    let asked = world.source.take_asked();
+    assert_eq!(asked, [on_new.txid, on_old.txid, more.txid, second]);
+
+    world.source.mute.lock().unwrap().clear();
+    world.limit = Duration::from_secs(60);
+    world.step().await.unwrap();
+    let asked = world.source.take_asked();
+    let order = [waits, more.txid, first, on_new.txid, on_old.txid, second];
+    assert_eq!(asked, order);
+}
+
+#[tokio::test]
+async fn a_call_does_not_change_the_order_of_the_invoices() {
+    let mut world = world();
+    let old = invoice::begin_reading(&world.db).unwrap();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let paid = [pay(&one, AMOUNT), pay(&two, AMOUNT)];
+    for (n, payment) in (1..).zip(&paid) {
+        world.mine(payment, HEIGHT + n);
+    }
+    world.step_at(HEIGHT + 9).await;
+    let order = paid.each_ref().map(|payment| payment.txid);
+    // The step after it asks for both, and gets no answer about the second.
+    world.source.answer(order[1], Err(SourceError::Unavailable));
+    world.step().await.unwrap();
+    world.source.place(&paid[1], Place::Mined(HEIGHT + 2));
+
+    // One call reads the first payment now. Another one read the second long ago and is late, and with it
+    // a payment that is new.
+    let new = invoice::begin_reading(&world.db).unwrap();
+    let named = pay(&two, 1);
+    world.source.place(&named, Place::Mempool);
+    let turns = "SELECT cast(tried AS TEXT) FROM payment ORDER BY id LIMIT 2";
+    let before = world.texts(turns);
+    for (invoice, txid, number) in [
+        (&one, order[0], new),
+        (&two, order[1], old),
+        (&two, named.txid, old),
+    ] {
+        let tip = HEIGHT + 9;
+        let read = invoice::read_transaction(&world.source, &world.said, 0, &txid, number, tip);
+        let reading = read.await.unwrap();
+        let apply = |tx: &Transaction<'_>| {
+            invoice::apply(tx, &TESTNET, &invoice.nonce, true, number, &[reading])
+        };
+        world.db.write(apply).unwrap();
+    }
+    assert_eq!(world.texts(turns), before);
+    world.source.take_asked();
+    world.step().await.unwrap();
+    assert_eq!(world.source.take_asked(), [order[0], order[1], named.txid]);
+}
+
+/// The database fails in the reading of the first payment, and then where that reading is stored.
+#[tokio::test]
+async fn an_invoice_that_ends_the_step_is_not_the_first_of_the_next_one() {
+    for in_the_question in [true, false] {
+        let mut world = world();
+        let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+        let paid = [pay(&one, AMOUNT), pay(&two, AMOUNT)];
+        for (n, payment) in (1..).zip(&paid) {
+            world.mine(payment, HEIGHT + n);
+        }
+        // The first of these steps reads them from the wallet's list, the other one by their invoices.
+        world.step_at(HEIGHT + 9).await;
+        world.step().await.unwrap();
+        let [first, second] = paid.map(|payment| payment.txid);
+        if in_the_question {
+            // The step takes the next number, and its first question the one after that. From then on the
+            // height is one that no block has.
+            world.change(
+                "CREATE TRIGGER broken AFTER UPDATE OF last_reading ON scan \
+                WHEN NEW.last_reading = (SELECT max(tried) FROM payment) + 2 \
+                BEGIN UPDATE scan SET scanned_height = 5000000000; END",
+            );
+        } else {
+            let hex: String = first.iter().map(|byte| format!("{byte:02x}")).collect();
+            world.change(&format!(
+                "CREATE TRIGGER broken BEFORE INSERT ON payment WHEN NEW.txid = x'{hex}' \
+                BEGIN SELECT RAISE(ABORT, 'broken'); END"
+            ));
+        }
+        world.source.take_asked();
+        assert!(matches!(world.step().await, Err(StepError::Db(_))));
+        assert_eq!(world.source.take_asked(), [first], "{in_the_question}");
+        world.change("DROP TRIGGER broken");
+        let height = HEIGHT + 9;
+        world.change(&format!("UPDATE scan SET scanned_height = {height}"));
+        world.step().await.unwrap();
+        let asked = world.source.take_asked();
+        assert_eq!(asked, [second, first], "{in_the_question}");
+    }
+}
+
 /// The number at which each transaction of the list was last asked for, in the order of the heights.
 fn tried(world: &World) -> Vec<String> {
     world.texts("SELECT cast(tried AS TEXT) FROM listed ORDER BY height, txid")
@@ -1538,12 +1749,14 @@ async fn another_amount_is_reported_for_the_transaction_that_has_it() {
     }
     world.step_at(HEIGHT + 1).await;
     world.change("UPDATE payment SET value_zat = 9 WHERE value_zat = 2");
+    world.mine(&pay(&invoice, 4), HEIGHT + 1);
     let done = world.step().await.unwrap();
     let left: Vec<_> = done.left.iter().map(|left| left.txid).collect();
     assert_eq!(left, [paid[1].txid]);
     assert_eq!(world.reported(), ["other_amount transaction -1 - 1"]);
     let missed = "SELECT value_zat || ' ' || missed FROM payment ORDER BY value_zat";
-    assert_eq!(world.texts(missed), ["1 0", "3 0", "9 1"]);
+    // Only the reading from the wallet's list is stored, so the others were missed.
+    assert_eq!(world.texts(missed), ["1 1", "3 1", "4 0", "9 1"]);
 }
 
 #[tokio::test]

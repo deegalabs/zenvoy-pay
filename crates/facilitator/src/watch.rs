@@ -8,8 +8,8 @@
 //!
 //! A step has two parts, first the wallet's list and then the known payments, and a part of its time is only
 //! for the second. Each asks for as many as its time allows. The transactions of the list have their turn in
-//! the order in which they came on the list or last had it. With a very slow source a known payment can be
-//! left out again and again, and its invoice is delayed for as long.
+//! the order in which they came on the list or last had it. The invoices have theirs in the order in which
+//! their first payment was stored or they last had it.
 //!
 //! Two heights are kept. `scanned_height` is what the wallet says. `decided_height` alone closes
 //! invoices. The first write of a step puts it below the lowest transaction of the wallet's list that was
@@ -246,6 +246,7 @@ pub async fn step<S: ChainSource + Sync>(
         seen,
         round,
         fresh: HashSet::new(),
+        asked_about_one: false,
         outcome: Outcome {
             scanned: seen.scanned,
             decided,
@@ -270,6 +271,8 @@ struct Step<'a, S> {
     /// The payments this step has read and stored already: the row id of the invoice, and the
     /// transaction. One transaction can pay an invoice whose account the wallet does not have.
     fresh: HashSet<(i64, [u8; TXID_BYTES])>,
+    /// Whether the known payments of an invoice were asked for.
+    asked_about_one: bool,
     outcome: Outcome,
 }
 
@@ -514,62 +517,90 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         if !covered {
             self.outcome.not_covered.push(invoice.id);
         }
+        let (params, now_ms, since) = (self.params, self.round.now_ms, self.since);
+        let (nonce, id) = (&invoice.nonce, invoice.id);
         let (mut readings, mut unread) = (Vec::new(), Vec::new());
+        let (mut asked, mut cut, mut ended) = (false, false, None);
         for txid in &invoice.payments {
-            if self.fresh.contains(&(invoice.id, *txid)) {
+            if self.fresh.contains(&(id, *txid)) {
                 continue;
             }
-            match self.read_again(invoice.account, txid).await {
+            let done = self.read_again(invoice.account, txid).await;
+            asked |= !matches!(done, Err(Failure::Left(Why::NotAsked)));
+            match done {
                 Ok(reading) => readings.push(reading),
-                Err(Failure::Step(error)) => return Err(error),
+                Err(Failure::Step(error)) => {
+                    ended = Some(error);
+                    break;
+                }
                 Err(Failure::Left(why)) => {
-                    // When there was no time to ask, it keeps its place among the invoices.
-                    let asked = !matches!(why, Why::NotAsked);
-                    let tried = asked.then(|| invoice::begin_reading(self.db));
-                    unread.push((*txid, tried.transpose()?, why));
+                    cut |= matches!(why, Why::NotAsked | Why::OutOfTime);
+                    unread.push((*txid, why));
                 }
             }
         }
-        let (params, now_ms, since) = (self.params, self.round.now_ms, self.since);
-        let (nonce, id) = (&invoice.nonce, invoice.id);
+        // One that the end of the time cut short is the first of the next step and has all of it. One that
+        // was the first already goes on, or it would keep out the others.
+        let turn = asked && (!cut || !self.asked_about_one || ended.is_some());
+        self.asked_about_one |= asked;
+        if turn {
+            // Also when the step ends here: the next one then begins with another invoice.
+            self.db.write(|tx| invoice::used_its_turn(tx, id))?;
+        }
+        if let Some(error) = ended {
+            return Err(error);
+        }
+        // Counted together with what the answers bring, and only when the invoice had its turn: one that
+        // waits for it was not missed.
+        let miss = |tx: &Transaction<'_>, txids: Vec<[u8; TXID_BYTES]>| {
+            let counted = txids.into_iter().filter(|_| turn);
+            let counted = counted.map(|txid| Ok((txid, invoice::miss(tx, id, &txid, since)?)));
+            counted.collect::<Result<HashMap<_, _>, DbError>>()
+        };
         let every = unread.is_empty();
         let applied = self.db.write(|tx| {
+            let missed = miss(tx, unread.iter().map(|(txid, _)| *txid).collect())?;
             let applied = if every {
                 invoice::apply(tx, params, nonce, covered, since, &readings)?
             } else {
                 invoice::step_back_or_close(tx, params, nonce, covered, since, &readings)?
             };
-            Ok::<_, Failure>(store_reports(tx, &applied, id, now_ms)?)
+            Ok::<_, Failure>((store_reports(tx, &applied, id, now_ms)?, missed))
         });
-        match applied {
-            Ok(added) => self.outcome.reported += added,
+        let missed = match applied {
+            Ok((added, missed)) => {
+                self.outcome.reported += added;
+                missed
+            }
             Err(Failure::Step(error)) => return Err(error),
             Err(Failure::Left(why)) => {
                 // None of the readings is stored, so they do not count.
-                let back = |tx: &Transaction<'_>| {
+                let back = self.db.write(|tx| {
+                    let missed = miss(tx, invoice.payments.clone())?;
                     invoice::step_back_or_close(tx, params, nonce, covered, since, &[])?;
-                    Ok::<_, Failure>(())
-                };
-                if let Err(Failure::Step(error)) = self.db.write(back) {
-                    return Err(error);
-                }
+                    Ok::<_, Failure>(missed)
+                });
                 let named = match why {
                     Why::Check(CheckError::OtherAmount { txid }) => txid,
                     // A sum is of all of them.
                     _ => invoice.payments.first().copied().unwrap_or_default(),
                 };
-                unread.push((named, Some(invoice::begin_reading(self.db)?), why));
+                unread.push((named, why));
+                match back {
+                    Ok(missed) => missed,
+                    Err(Failure::Step(error)) => return Err(error),
+                    // What is stored is refused too.
+                    Err(Failure::Left(_)) => HashMap::new(),
+                }
             }
-        }
+        };
         // One that no later step reads again has to be told now.
         let decided = self.outcome.decided;
         let last = !invoice.state.is_watched(params, &invoice.heights, decided);
-        for (txid, tried, why) in unread {
-            let miss = |tx: &Transaction<'_>| invoice::miss(tx, id, &txid, tried);
-            let missed: Option<u32> = self.db.write(miss)?;
+        for (txid, why) in unread {
+            let twice = missed.get(&txid).is_some_and(|steps| *steps > 1);
             // A place that differs is news the first time.
-            let again =
-                last || matches!(why, Why::OtherPlace) || missed.is_some_and(|steps| steps > 1);
+            let again = last || twice || matches!(why, Why::OtherPlace);
             self.leave(txid, None, Some(id), again, why)?;
         }
         Ok(())
@@ -873,8 +904,8 @@ struct Watched {
     payments: Vec<[u8; TXID_BYTES]>,
 }
 
-/// The invoices whose payments are still read. Those without a payment come first, then the one that
-/// was asked about longest ago, with an answer or without one.
+/// The invoices whose payments are still read, in the order of their turns. Those without a payment come
+/// first: nothing is asked about them.
 ///
 /// One with a payment that was read after `since` is there whatever its heights say, because its
 /// other payments have to be read too before it moves.
@@ -897,7 +928,7 @@ fn watched(
         "SELECT i.id, i.nonce, i.state, i.issued_height, i.deadline, i.lifetime, m.account, \
         (SELECT max(reading) FROM payment WHERE invoice_id = i.id) AS last_reading \
         FROM invoice i JOIN merchant m ON m.id = i.merchant_id WHERE i.state IN ({marks}) \
-        ORDER BY (SELECT ifnull(max(tried), 0) FROM payment WHERE invoice_id = i.id), i.id"
+        ORDER BY (SELECT ifnull(min(tried), 0) FROM payment WHERE invoice_id = i.id), i.id"
     );
     let mut payments = db
         .conn()

@@ -1059,19 +1059,26 @@ fn stored_reason(tx: &Transaction<'_>, id: i64) -> Result<ReviewReason, DbError>
         .ok_or(DbError::Corrupt("review"))
 }
 
-/// Notes that a step did not read a payment that is stored. Gives the number of such steps since it was
-/// read last, or `None` when the invoice has no such payment. `tried` is a number taken after the
-/// question, and `None` when there was no time to ask.
+/// Puts an invoice behind all the others. The lowest number of its payments says when it is asked about, so
+/// all of them get the same new one.
+pub(crate) fn used_its_turn(tx: &Transaction<'_>, id: i64) -> Result<(), DbError> {
+    let number = next_reading(tx)?;
+    let sql = "UPDATE payment SET tried = ?2 WHERE invoice_id = ?1";
+    tx.execute(sql, params![id, number.0])?;
+    Ok(())
+}
+
+/// Counts a payment as missed, unless it was read since `since`. Gives how often it was missed since its
+/// last reading.
 pub(crate) fn miss(
     tx: &Transaction<'_>,
     id: i64,
     txid: &[u8; TXID_BYTES],
-    tried: Option<ReadingNumber>,
-) -> Result<Option<u32>, DbError> {
-    let sql = "UPDATE payment SET missed = missed + 1, tried = ifnull(?3, tried) WHERE invoice_id = ?1 AND txid = ?2 \
-        RETURNING missed";
-    let missed = tx.query_row(sql, params![id, txid, tried.map(|n| n.0)], |row| row.get(0));
-    Ok(missed.optional()?)
+    since: ReadingNumber,
+) -> Result<u32, DbError> {
+    let sql = "UPDATE payment SET missed = missed + (reading < ?3) \
+        WHERE invoice_id = ?1 AND txid = ?2 RETURNING missed";
+    Ok(tx.query_row(sql, params![id, txid, since.0], |row| row.get(0))?)
 }
 
 const fn place_name(place: Place) -> &'static str {
@@ -1120,16 +1127,17 @@ pub(crate) fn stored_payments(tx: &Transaction<'_>, id: i64) -> Result<Vec<Payme
     Ok(payments)
 }
 
+/// A new payment takes the last number given out, however old its reading is. After that only
+/// [`used_its_turn`] writes its turn.
 fn store_payment(tx: &Transaction<'_>, id: i64, payment: &Payment) -> Result<(), DbError> {
     tx.execute(
         "INSERT INTO payment (invoice_id, txid, value_zat, place, mined_height, seen_mined, \
         first_seen_decided, reading, tried) \
         VALUES (:invoice_id, :txid, :value_zat, :place, :mined_height, :seen_mined, \
-        :first_seen_decided, :reading, :reading) \
+        :first_seen_decided, :reading, (SELECT last_reading FROM scan)) \
         ON CONFLICT (invoice_id, txid) DO UPDATE SET place = excluded.place, \
         mined_height = excluded.mined_height, seen_mined = excluded.seen_mined, \
-        reading = excluded.reading, missed = 0, \
-        tried = excluded.tried",
+        reading = excluded.reading, missed = 0",
         named_params! {
             ":invoice_id": id,
             ":txid": payment.txid,

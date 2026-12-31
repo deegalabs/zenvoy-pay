@@ -17,9 +17,9 @@ Known limits of the watcher in `facilitator`:
   process. Inside one process nothing refuses a second watcher: the command that starts it has to.
 - See [who is trusted](../README.md#who-is-trusted) for the limits of the Zcash source.
 - A step asks for as many of the transactions the wallet lists, and of the known payments, as its time allows
-  (`LISTED_LIMIT`, `STEP_LIMIT` and `QUESTION_LIMIT` in `facilitator/src/sync.rs`). With a very slow source a known
-  payment can be left out again and again, and its invoice is delayed for as long. What waits may be in no report, so
-  the loop has to log it from what a step gives back.
+  (`LISTED_LIMIT`, `STEP_LIMIT` and `QUESTION_LIMIT` in `facilitator/src/sync.rs`). An invoice whose payments need
+  more time than a step has for them is not read whole, and can be delayed for as long as the source is that slow.
+  What waits may be in no report, so the loop has to log it from what a step gives back.
 - An invoice keeps its payments in the order in which they are stored, and only so many (`spec/v1.md`, section 1). So
   one in time can be left out. It does not count, and not every call reports it.
 - What was applied while the wallet did not have the account of a merchant stays among the transactions to ask for,

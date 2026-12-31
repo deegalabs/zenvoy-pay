@@ -17,8 +17,8 @@ CREATE TABLE payment (
     reading INTEGER NOT NULL CHECK (reading > 0),
     -- In how many steps the payment was to be read and was not, since the last reading.
     missed INTEGER NOT NULL DEFAULT 0 CHECK (missed >= 0),
-    -- The number at which the last question for it ended, with an answer or without one. The payments
-    -- are asked for in this order.
+    -- The last number that was taken when it was first stored, and then the one at which its invoice last
+    -- had its turn. The invoice with the lowest one is asked about first.
     tried INTEGER NOT NULL DEFAULT 0 CHECK (tried >= 0),
     UNIQUE (invoice_id, txid),
     CHECK ((place = 'mined') = (mined_height IS NOT NULL)),

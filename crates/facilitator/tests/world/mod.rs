@@ -62,6 +62,8 @@ pub struct Source {
     pub silent: Mutex<Option<[u8; 32]>>,
     /// More of them.
     pub mute: Mutex<HashSet<[u8; 32]>>,
+    /// One that is answered only after this time.
+    pub slow: Mutex<Option<([u8; 32], Duration)>>,
     /// A block that is in no answer.
     pub missing: Option<u32>,
     /// A transaction that no block holds, whatever the answer about it says.
@@ -84,6 +86,7 @@ impl Source {
             mute: Mutex::default(),
             then: Mutex::default(),
             delay: Mutex::default(),
+            slow: Mutex::default(),
             missing: None,
             blockless: Mutex::default(),
             open: Semaphore::new(1_000_000),
@@ -167,6 +170,10 @@ impl ChainSource for Source {
         self.late().await;
         if let Some(then) = self.then.lock().unwrap().take() {
             *self.next.lock().unwrap() = Some(then);
+        }
+        let slow = *self.slow.lock().unwrap();
+        if let Some((_, time)) = slow.filter(|(slow, _)| slow == txid) {
+            tokio::time::sleep(time).await;
         }
         let answer = self.answers.lock().unwrap().get(txid).cloned();
         answer.unwrap_or(Ok(None))
