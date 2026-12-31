@@ -377,7 +377,7 @@ fn print_invoice(found: &Found, out: &mut impl Write) -> io::Result<()> {
         State::Confirmed | State::Settling | State::FailedPayout => {
             "not finished: do not pay by hand"
         }
-        State::Expired => "none: no payment was found",
+        State::Expired => "none: no payment was found before the invoice expired",
         _ => "none yet; one can follow: do not pay by hand",
     };
     let (row, merchant) = (found.row, found.merchant_row);

@@ -1009,7 +1009,7 @@ async fn an_invoice_with_a_payment_that_is_not_read_goes_to_no_review_before_l()
     let review = "SELECT reason || ' ' || received_zat FROM review";
     assert_eq!(world.texts(review), [format!("dropped {}", AMOUNT / 2)]);
 
-    // A step that reads nothing writes no newer evidence.
+    // This later silent step leaves the review evidence unchanged.
     let at_tip = "SELECT cast(at_tip AS TEXT) FROM review";
     let before = world.texts(at_tip);
     world.step_at(lifetime + 1).await;

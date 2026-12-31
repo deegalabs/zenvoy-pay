@@ -651,8 +651,8 @@ pub fn step_back(
 /// [`step_back`] for a step, which knows whether the account is `covered`. When the scan passed the
 /// lifetime of the invoice, and each payment that could not be read was missed twice since its last reading,
 /// it also closes an invoice in which no payment was found, or brings an open one to a review for what was
-/// read of its payments last. Up to `decided_height` every payment on the wallet's list was applied, so
-/// one that is in time there is among them.
+/// read of its payments last. For a covered account every payment on the wallet's list up to
+/// `decided_height` was applied, so one that is in time there is among them.
 pub(crate) fn step_back_or_close(
     tx: &Transaction<'_>,
     params: &ChainParams,

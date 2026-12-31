@@ -41,12 +41,12 @@ Known limits of the watcher in `facilitator`:
 - An invoice that is `EXPIRED` stays so. When a reorganisation, or another wallet file, brings a payment in time into the
   chain after the scan passed the lifetime of the invoice, the step reports it, and a person has to settle it. The
   report says `after_expired`, or `over_bound` when the invoice has as many payments as are kept for one.
-- After the scan passed the lifetime of an invoice, a payment that cannot be read holds it until the payment was
-  missed twice since it was last read. Then what was read before decides, when the wallet scans the account of the
-  merchant. An invoice in which no payment was found is closed, and an open one goes to a review when its payments
-  give a reason for it. A payment is missed when its invoice had its turn in a step and no reading of it was stored,
-  also when that step had no time left to ask for it. So a reorganisation that the wallet follows only after that can
-  leave a paid invoice `EXPIRED`.
+- After the scan passed the lifetime of an invoice, a payment that cannot be read holds it until the payment was missed
+  twice since it was last read. Then what was read before decides, when the wallet scans the account of the merchant. An
+  invoice in which no payment was found is closed, and an open one goes to a review when its payments give a reason for
+  it. A payment on the step's list is missed when its invoice had its turn in a step and it has no stored reading
+  numbered at or after the step's first write, also when that step had no time left to ask for it. So a reorganisation
+  that the wallet follows only after that can leave a paid invoice `EXPIRED`.
 - An invoice that was paid in full and in time by what was read last stays `SEEN` while one of its payments cannot be
   read, or while the source goes on to name a block in which the wallet does not list it any more. It counts for the
   most that its merchant may have open. The steps report the payment, and a person has to look at it. When the source

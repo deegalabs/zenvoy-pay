@@ -1066,6 +1066,8 @@ fn a_call_that_cannot_read_a_payment_brings_its_invoice_to_no_review() {
     for height in [3, 4] {
         wait(shop.world.step_at(HEIGHT + height));
     }
+    // The steps left it as it was, so it is the call that is looked at below.
+    assert_eq!(shop.world.state(&invoice), State::Underpaid);
     for txid in paid {
         shop.chain.answer(txid, silent());
     }
@@ -1089,6 +1091,27 @@ fn payments_that_are_refused_together_keep_no_invoice_open() {
     for state in [State::Created, State::Expired] {
         wait(shop.world.step_at(L));
         assert_eq!(shop.world.state(&invoice), state);
+    }
+}
+
+/// The stored rows add up to more than a number can hold, so what is stored is refused too.
+#[test]
+fn payments_that_are_refused_as_they_are_stored_count_no_miss() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    for value in 1..=3 {
+        let named = shop.paid(&invoice, value, Place::Mempool);
+        assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+        shop.world.source.place(&named, Place::Mempool);
+    }
+    let most = i64::MAX;
+    shop.world
+        .change(&format!("UPDATE payment SET value_zat = {most}"));
+    for height in [L, L + 1, L + 2] {
+        wait(shop.world.step_at(height));
+        assert_eq!(shop.world.state(&invoice), State::Underpaid);
+        let missed = "SELECT cast(missed AS TEXT) FROM payment";
+        assert_eq!(shop.world.texts(missed), ["0"; 3]);
     }
 }
 
