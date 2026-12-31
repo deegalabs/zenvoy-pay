@@ -47,7 +47,7 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-  # The Rust adapter against the real contract on a local anvil.
+  # The Rust adapter and the payout worker against the real contract on a local anvil.
   settlement:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -68,6 +68,8 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Test
         run: cargo test -p bsc-settle --test anvil --locked -- --ignored --nocapture
+      - name: Kill the payout worker around a send
+        run: cargo test -p facilitator --test payout_kill --locked -- --ignored --nocapture
 
   lint:
     runs-on: ubuntu-latest
