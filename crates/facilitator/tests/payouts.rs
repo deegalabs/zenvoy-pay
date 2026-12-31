@@ -1125,7 +1125,7 @@ async fn the_same_height_in_another_block_is_no_agreement() {
     let other = "the second Zcash source has the payment in another block";
     let mute = |_: &Feed| {
         let mut feed = feed_at(DEEP);
-        feed.hashes = Some(Err(SourceError::Unavailable));
+        feed.blocks = Some(Err(SourceError::Unavailable));
         feed
     };
     let fork = |feed: &Feed| {
@@ -1493,9 +1493,7 @@ async fn a_payment_that_cannot_be_true_leaves_no_older_reading_to_count() {
 /// A source that has the payment in one chain and answers for its block from another one.
 #[tokio::test(start_paused = true)]
 async fn a_source_that_changes_its_chain_between_two_answers_agrees_with_nothing() {
-    let second = "the second Zcash source has the payment in another block";
-    let first = "the first Zcash source did not show the same payments again";
-    for (of_second, why) in [(true, second), (false, first)] {
+    for (of_second, why) in [(true, NO_FIT), (false, NOT_AGAIN)] {
         let mut desk = desk();
         let (invoice, _) = desk.confirmed().await;
         let mut other = Feed::of(&desk.first().feed.chain.fork(1, MINED, &[NONE; 4]));
@@ -1512,6 +1510,99 @@ async fn a_source_that_changes_its_chain_between_two_answers_agrees_with_nothing
         assert_eq!(desk.state(&invoice), State::Confirmed, "{why}");
         assert_eq!(desk.waits(), [why]);
     }
+}
+
+const NO_FIT: &str = "the answers of the second Zcash source do not fit each other";
+const NOT_AGAIN: &str = "the first Zcash source did not show the same payments again";
+
+/// Several servers can stand behind one address: one names the block, and another one, on another chain,
+/// says that the payment is at that height. Another payment is in the block.
+#[tokio::test(start_paused = true)]
+async fn a_block_that_does_not_hold_the_payment_is_no_agreement() {
+    for (at_first, why) in [(false, NO_FIT), (true, NOT_AGAIN)] {
+        let mut desk = desk();
+        let (invoice, paid) = desk.confirmed().await;
+        desk.mine(&pay(&invoice, AMOUNT), MINED);
+        desk.world.step_at(DEEP).await;
+        desk.watched_now();
+        let source = [desk.second(), desk.first()][usize::from(at_first)];
+        *source.blockless.lock().unwrap() = Some(paid.txid);
+        desk.round().await;
+        assert_eq!(desk.state(&invoice), State::Confirmed, "{why}");
+        assert_eq!(desk.waits(), [why]);
+        let source = [desk.second(), desk.first()][usize::from(at_first)];
+        *source.blockless.lock().unwrap() = None;
+        desk.rounds(4).await;
+        assert_eq!(desk.state(&invoice), State::Settled, "{why}");
+    }
+}
+
+/// The payment is deep at one of the two tips that the second source names, and not at the other one.
+#[tokio::test(start_paused = true)]
+async fn the_lower_tip_of_the_second_source_decides_how_deep_a_payment_is() {
+    for (before, after) in [(DEEP, DEEP - 1), (DEEP - 1, DEEP)] {
+        let mut desk = desk();
+        let (invoice, _) = desk.confirmed().await;
+        *desk.second().next.lock().unwrap() = Some(Arc::new(feed_at(before)));
+        *desk.second().then.lock().unwrap() = Some(Arc::new(feed_at(after)));
+        desk.round().await;
+        assert_eq!(desk.state(&invoice), State::Confirmed, "{before}");
+        let shallow = "the payment is not deep enough at the second Zcash source";
+        assert_eq!(desk.waits(), [shallow]);
+        *desk.second().next.lock().unwrap() = Some(Arc::new(feed_at(DEEP)));
+        desk.round().await;
+        assert_eq!(desk.state(&invoice), State::Settling, "{before}");
+    }
+}
+
+/// Both sources agreed on a payment. Another one, or the same one in another block, is what confirms the
+/// invoice when the payout is to be signed.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_signed_for_a_payment_that_no_source_was_asked_for() {
+    let mut desk = desk();
+    let (invoice, paid) = desk.confirmed().await;
+    desk.round().await;
+    assert_eq!(desk.state(&invoice), State::Settling);
+    desk.world.said.listed.clear();
+    let other = pay(&invoice, AMOUNT);
+    desk.world.mine(&other, MINED);
+    desk.world.step_at(DEEP).await;
+    desk.watched_now();
+    desk.second().take_asked();
+    desk.round().await;
+    assert_eq!(desk.second().take_asked(), [paid.txid, other.txid]);
+    let unknown = "the second Zcash source does not have the payment";
+    assert_eq!(desk.waits(), [unknown]);
+    // The agreement of before does not count again when its payment is back.
+    desk.world.list(&paid, MINED);
+    desk.world.step_at(DEEP).await;
+    desk.watched_now();
+    desk.round().await;
+    assert!(desk.attempts().is_empty());
+    desk.second().place(&other, Place::Mined(MINED));
+    desk.first().place(&other, Place::Mined(MINED));
+    desk.rounds(4).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+    assert_eq!(desk.sent().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_payment_in_another_block_since_the_agreement_is_asked_for_again() {
+    let mut desk = desk();
+    let (invoice, paid) = desk.confirmed().await;
+    desk.round().await;
+    assert_eq!(desk.state(&invoice), State::Settling);
+    desk.world.mine(&paid, HEIGHT);
+    desk.world.step_at(DEEP).await;
+    desk.watched_now();
+    desk.round().await;
+    assert!(desk.attempts().is_empty());
+    let elsewhere = "the second Zcash source has the payment in another block";
+    assert_eq!(desk.waits(), [elsewhere]);
+    desk.mine(&paid, HEIGHT);
+    desk.rounds(4).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+    assert_eq!(desk.sent().len(), 1);
 }
 
 /// Another payment is stored while the sources are asked, with a number from before they were.
@@ -1612,7 +1703,7 @@ async fn sources_that_are_too_slow_for_an_agreement_are_a_reason_to_wait() {
     assert_eq!(desk.state(&invoice), State::Settling);
     desk.round().await;
     assert!(desk.attempts().is_empty());
-    let slow = "the Zcash sources took longer to agree than an agreement lasts";
+    let slow = "each agreement of the Zcash sources was too old when the payout was to be signed";
     assert_eq!(desk.waits(), [slow]);
 }
 
@@ -1633,6 +1724,9 @@ async fn the_end_of_a_transaction_and_the_wait_after_it_are_one_write() {
     desk.world.change("DROP TRIGGER stopped");
     desk.round().await;
     assert_eq!(desk.attempts(), ["reverted"]);
+    let now = desk.now.load(Ordering::SeqCst);
+    let sql = format!("SELECT setbacks || ' ' || (next_try_ms - {now}) FROM payout");
+    assert_eq!(desk.world.texts(&sql), ["1 30000"]);
 }
 
 /// A transaction was signed and stored, and the invoice was paid from outside before it was handed in.

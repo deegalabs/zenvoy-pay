@@ -46,16 +46,20 @@ fn closed(changes: &[&str]) -> (tempfile::TempDir, String) {
 
 #[test]
 fn the_command_says_what_became_of_the_invoice_and_whether_its_merchant_was_paid() {
-    let by_hand = "do not pay by hand";
+    let not_finished = "not finished: do not pay by hand";
+    let none_yet = "none yet; one can follow: do not pay by hand";
     for (state, payout) in [
         ("SETTLED", "paid"),
-        ("CONFIRMED", by_hand),
-        ("SETTLING", by_hand),
-        ("FAILED_PAYOUT", by_hand),
-        ("SEEN", by_hand),
-        ("UNDER_REVIEW", by_hand),
-        ("EXPIRED", "no payment was found"),
-        ("PAYOUT_MISMATCH", "a person has to look at it"),
+        ("CONFIRMED", not_finished),
+        ("SETTLING", not_finished),
+        ("FAILED_PAYOUT", not_finished),
+        ("SEEN", none_yet),
+        ("UNDER_REVIEW", none_yet),
+        ("EXPIRED", "none: no payment was found"),
+        (
+            "PAYOUT_MISMATCH",
+            "the contract holds another payout for this invoice; a person has to look at it",
+        ),
     ] {
         let change = format!("UPDATE invoice SET state = '{state}' WHERE id = 2");
         let (dir, nonce) = closed(&[&change]);
@@ -66,8 +70,7 @@ fn the_command_says_what_became_of_the_invoice_and_whether_its_merchant_was_paid
             refused after a restore: no\npayout to the merchant: "
         );
         let said = text.strip_prefix(&start).unwrap();
-        assert!(said.ends_with(&format!("{payout}\n")), "{state}: {said}");
-        assert_eq!(said.lines().count(), 1);
+        assert_eq!(said, format!("{payout}\n"), "{state}");
         assert!(!text.contains(&nonce));
     }
 }

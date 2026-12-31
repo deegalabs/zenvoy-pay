@@ -113,8 +113,9 @@ payout to the merchant: paid
 transaction 0x<HASH>: the contract held a payout of the invoice after it
 ```
 
-There is one last line for each transaction that the service signed for the payout, with what became of it. It can have
-been reverted or never sent. A transaction that somebody else sent is not there, so there can be no line for an invoice
+There is one last line for each transaction that the service signed for the payout and stored, with what became of it.
+One that was signed just before the service stopped may not be stored: it was not sent. A stored one can have been
+reverted or never sent. A transaction that somebody else sent is not there, so there can be no line for an invoice
 that is paid. A block explorer shows what a transaction did, and nothing for one that was never sent. The hash leads to the invoice, so give
 it only to the payer and the merchant of that invoice.
 

@@ -46,7 +46,7 @@ use zcash_watch::{
 use crate::db::{Db, DbError};
 use crate::invoice::{self, Applied, ApplyError, ReadError};
 use crate::verify::{
-    mined_height, CheckError, Reading, ReadingNumber, Report, ReportReason, MAX_STORED,
+    mined_height, CheckError, Payment, Reading, ReadingNumber, Report, ReportReason, MAX_STORED,
 };
 
 /// The pool of a report about one output that a payment could be made with.
@@ -637,21 +637,16 @@ pub(crate) fn apply_known(
     }
 }
 
-/// Whether the payments of the invoice in the row `id` that the wallet [`agrees`] with confirm it, as they
-/// are stored. It asks nobody and writes nothing.
-pub(crate) fn still_confirms(
-    tx: &Transaction<'_>,
-    params: &ChainParams,
-    id: i64,
-    invoice: &invoice::Invoice,
-) -> Result<bool, ApplyError> {
+/// The payments of the invoice in the row `id` that the wallet [`agrees`] with, as they are stored. It asks
+/// nobody.
+pub(crate) fn in_wallet(tx: &Transaction<'_>, id: i64) -> Result<Vec<Payment>, DbError> {
     let mut agreed = Vec::new();
     for payment in invoice::stored_payments(tx, id)? {
         if agrees(tx, &payment.txid, payment.paid.place)? {
             agreed.push(payment);
         }
     }
-    invoice::confirms(tx, params, invoice, agreed)
+    Ok(agreed)
 }
 
 impl Accounts {

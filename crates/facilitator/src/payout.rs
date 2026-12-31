@@ -14,14 +14,16 @@
 //!
 //! An invoice is queued, that is moved to `SETTLING`, only when a second Zcash source shows the same deep
 //! payments in the same blocks as the first one, and the first one shows them again after that. Each
-//! source has to name the same blocks before and after its answers. The transaction that moves the invoice
-//! compares both sources, with every deep payment that is stored then. The adapter is not asked for a new
-//! signature on such an agreement once it is older than [`AGREED_FOR`], and none outlives the process.
-//! Right before that, what is stored of the wallet has to confirm the invoice still.
+//! source has to name the same blocks before and after its other answers, and each block has to name its
+//! payments among its transactions. The transaction that moves the invoice compares both sources, with
+//! every deep payment that is stored then. The adapter is not asked for a new signature on such an
+//! agreement once it is older than [`AGREED_FOR`], and none outlives the process. Right before that, the
+//! payments that the sources agreed on have to confirm the invoice still, by what is stored of the wallet.
 //!
 //! Every end is one that the payout chain cannot take back: the adapter reads the contract, and what
 //! became of a transaction, in a block that the chain calls final. That such a block stays is the chain's
-//! word. A step starts only when the node names a final block, and while it names no new one nothing ends.
+//! word. A step starts only when the node names a final block. The two answers that end a payout can be
+//! read in the same one.
 //! A receipt is taken as one of the node's present chain: an address with several nodes behind it can give
 //! one of another chain. Then the end of a transaction in the record can be wrong, and a retry can wait
 //! longer. The payment cannot: only the contract, read in a final block, makes an invoice `SETTLED`.
@@ -34,11 +36,14 @@
 //! - A queued invoice whose payment left the chain, or is in another block now, can wait for a person: no
 //!   state leads back from `SETTLING`, and its payments are not read again by the watcher. The operator
 //!   gets an error line.
-//! - The age of an agreement is measured when the adapter is called. The adapter can ask its node several
-//!   questions before it signs.
+//! - The age of an agreement and the payments in the wallet are looked at when the adapter is called. It
+//!   sends its node up to six requests before it signs, each with a time limit: that is short, and about
+//!   two minutes at worst. What changes in that time stops nothing. The worker cannot drop a signature that
+//!   it has: the adapter would keep the account's next number for it, and every other payout would wait.
 //! - A clock that was set forward while the process was down shortens the wait after a setback. There are
 //!   [`MOST_ATTEMPTS`] transactions at most all the same.
-//! - A surplus is what was seen when it was reported. After the payout is queued it is not corrected.
+//! - A surplus is what was seen when it was reported. After the payout is queued it may no longer be
+//!   corrected.
 //! - All payouts share one settler account and its order of numbers. A transaction that the node does not
 //!   take, or does not put in a block, holds every later one until it is through. That is a wait with a
 //!   line, not a failed payout. The same holds at any time for a signed transaction that was not handed to
@@ -88,7 +93,8 @@ use zcash_watch::{AccountKeys, BlockFeed, WalletError, HASH_BYTES};
 use crate::db::{Db, DbError};
 use crate::invoice::{self, ApplyError, Deep, Invoice};
 use crate::sync::QUESTION_LIMIT;
-use crate::watch::{agrees, apply_known, covers, still_confirms, store_reports, Birthdays};
+use crate::verify::Payment;
+use crate::watch::{agrees, apply_known, covers, in_wallet, store_reports, Birthdays};
 use records::{Open, Outcome, Stored};
 
 /// The time between two rounds.
@@ -200,6 +206,7 @@ enum Wait {
     SecondUnknown,
     SecondMempool,
     SecondBlock,
+    SecondChanged,
     SecondNotDeep,
     FirstSilent,
     FirstChanged,
@@ -231,11 +238,14 @@ impl Wait {
             Self::SecondUnknown => "the second Zcash source does not have the payment",
             Self::SecondMempool => "the second Zcash source has the payment in no block",
             Self::SecondBlock => "the second Zcash source has the payment in another block",
+            Self::SecondChanged => "the answers of the second Zcash source do not fit each other",
             Self::SecondNotDeep => "the payment is not deep enough at the second Zcash source",
             Self::FirstSilent => "the first Zcash source gave no answer after the second one",
             Self::FirstChanged => "the first Zcash source did not show the same payments again",
             Self::NotInWallet => "the wallet does not have the payment deep in its block any more",
-            Self::TooSlow => "the Zcash sources took longer to agree than an agreement lasts",
+            Self::TooSlow => {
+                "each agreement of the Zcash sources was too old when the payout was to be signed"
+            }
             Self::AskedAgain => "the contract holds a payment and is asked once more",
             Self::PaidAndOpen => {
                 "the merchant is paid, and another transaction of the invoice may still be included"
@@ -296,14 +306,29 @@ enum Look {
     Waits(Wait),
 }
 
+/// What both Zcash sources said the same of.
+struct Agreement {
+    /// When they were asked. Not from a clock that can be set, so it is never younger than it is.
+    asked_at: Instant,
+    payments: Vec<Deep>,
+}
+
+impl Agreement {
+    /// Whether they were asked for this payment and have it in the block where it is stored now.
+    fn covers(&self, payment: &Payment) -> bool {
+        let is_it =
+            |p: &Deep| p.txid == payment.txid && payment.paid.place == Place::Mined(p.height);
+        self.payments.iter().any(is_it)
+    }
+}
+
 /// What this process learned. A new process learns it again.
 #[derive(Default)]
 struct Memory {
     /// The transactions that the adapter of this process was given.
     handed_in: HashSet<PayoutTxId>,
-    /// When both Zcash sources were last asked and agreed, by the row of the invoice. Not from a clock
-    /// that can be set, so an agreement is never younger than it is.
-    agreed: HashMap<i64, Instant>,
+    /// What both Zcash sources agreed on last, by the row of the invoice.
+    agreed: HashMap<i64, Agreement>,
     /// When the wait after the last setback is over.
     next_try: HashMap<i64, Instant>,
     /// The first of two answers that end a payout, by the row of the invoice.
@@ -539,7 +564,7 @@ where
         // After the last answer of the second source, so that nothing that was read before it counts.
         let since = invoice::begin_reading(&self.db)?;
         let chain = config.sources.first();
-        let before = hashes(chain, &deep).await;
+        let before = blocks_with(chain, &deep).await;
         let mut readings = Vec::new();
         for payment in &stored {
             let number = invoice::begin_reading(&self.db)?;
@@ -550,7 +575,7 @@ where
             }
         }
         let is_silent = readings.len() < stored.len();
-        let first_blocks = hashes(chain, &deep).await;
+        let after = blocks_with(chain, &deep).await;
         let now_ms = self.now()?;
         let look = self.db.write(|tx| {
             let nonce = &row.invoice.nonce;
@@ -566,12 +591,14 @@ where
             if applied.state != row.invoice.state {
                 return Ok(Look::Moved);
             }
-            let first = before.zip(first_blocks).filter(|_| !is_silent);
-            let Some((before, first_blocks)) = first else {
-                return Ok(Look::Waits(Wait::FirstSilent));
+            let first_blocks = match both(before, after) {
+                Err(Unfit::Silent) => return Ok(Look::Waits(Wait::FirstSilent)),
+                _ if is_silent => return Ok(Look::Waits(Wait::FirstSilent)),
+                Err(Unfit::NoFit) => return Ok(Look::Waits(Wait::FirstChanged)),
+                Ok(first_blocks) => first_blocks,
             };
             // Every one has to agree with what the wallet has now.
-            if agreed.len() < asked || before != first_blocks {
+            if agreed.len() < asked {
                 return Ok(Look::Waits(Wait::FirstChanged));
             }
             // One that was stored since was asked for at no source.
@@ -589,13 +616,16 @@ where
             Ok::<_, Failure>(Look::Agreed)
         })?;
         if matches!(look, Look::Agreed) {
-            self.memory.agreed.insert(id, asked_at);
+            let payments = deep;
+            self.memory
+                .agreed
+                .insert(id, Agreement { asked_at, payments });
         }
         Ok(look)
     }
 
     /// The blocks in which the second source has `deep`, when it has each one at the same height and they
-    /// confirm the invoice at its own tip.
+    /// confirm the invoice at the lower of the two tips that it names before and after that.
     async fn second(
         &mut self,
         config: &Config<S, C, W>,
@@ -607,9 +637,7 @@ where
         let Some(Ok(tip)) = question(source.tip()).await else {
             return Ok(Err(Wait::SecondSilent));
         };
-        let Some(before) = hashes(source, deep).await else {
-            return Ok(Err(Wait::SecondSilent));
-        };
+        let before = blocks_with(source, deep).await;
         let mut readings = Vec::new();
         for payment in deep {
             let (wallet, account, txid) = (&config.wallet, row.open.account, &payment.txid);
@@ -624,6 +652,16 @@ where
                 Place::NotOnChain | Place::Gone => return Ok(Err(Wait::SecondUnknown)),
             }
         }
+        let blocks = match both(before, blocks_with(source, deep).await) {
+            Ok(blocks) => blocks,
+            Err(Unfit::Silent) => return Ok(Err(Wait::SecondSilent)),
+            Err(Unfit::NoFit) => return Ok(Err(Wait::SecondChanged)),
+        };
+        // Each tip can be the one of another server behind the address.
+        let Some(Ok(last)) = question(source.tip()).await else {
+            return Ok(Err(Wait::SecondSilent));
+        };
+        let tip = tip.min(last);
         let (params, invoice) = (&config.params, &row.invoice);
         let opinion = self
             .db
@@ -631,12 +669,7 @@ where
         if opinion.as_deref() != Some(deep) {
             return Ok(Err(Wait::SecondNotDeep));
         }
-        Ok(match hashes(source, deep).await {
-            None => Err(Wait::SecondSilent),
-            // It went to another chain, so nobody knows in which of the two it had them.
-            Some(after) if after != before => Err(Wait::SecondBlock),
-            Some(after) => Ok(after),
-        })
+        Ok(Ok(blocks))
     }
 
     /// One step of a queued payout.
@@ -794,16 +827,24 @@ where
             return Ok(Next::Leave);
         }
         let agreed = self.memory.agreed.get(&id);
-        if agreed.is_some_and(|agreed| agreed.elapsed() < AGREED_FOR) {
-            let params = &self.config.params;
-            let is_confirmed = self
-                .db
-                .write(|tx| still_confirms(tx, params, id, &row.invoice))?;
-            if is_confirmed {
+        if let Some(agreed) = agreed.filter(|a| a.asked_at.elapsed() < AGREED_FOR) {
+            let (params, invoice) = (&self.config.params, &row.invoice);
+            let (by_agreed, by_any) = self.db.write(|tx| {
+                let held = in_wallet(tx, id)?;
+                let mut counted = held.clone();
+                counted.retain(|payment| agreed.covers(payment));
+                let by_agreed = invoice::confirms(tx, params, invoice, counted)?;
+                Ok::<_, Failure>((by_agreed, invoice::confirms(tx, params, invoice, held)?))
+            })?;
+            if by_agreed {
                 return Ok(Next::Sign);
             }
-            self.wait(row, Wait::NotInWallet, None)?;
-            return Ok(Next::Leave);
+            if !by_any {
+                self.wait(row, Wait::NotInWallet, None)?;
+                return Ok(Next::Leave);
+            }
+            // Others confirm it, and nobody asked the sources for those.
+            self.memory.agreed.remove(&id);
         }
         match self.look(row, Purpose::Renew).await? {
             Look::Agreed => Ok(Next::AskAgain),
@@ -941,15 +982,46 @@ fn millis(time: Duration) -> i64 {
 /// The hash of each block that holds a payment, by its height.
 type Hashes = BTreeMap<u32, [u8; HASH_BYTES]>;
 
-/// The blocks that `source` has at the heights of `deep`, or `None` when it does not give each of them.
-async fn hashes<C: BlockFeed>(source: &C, deep: &[Deep]) -> Option<Hashes> {
+/// Why the blocks of a source prove no place of a payment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unfit {
+    /// It did not give each of them.
+    Silent,
+    /// One does not hold its payment, or the source has another block there now.
+    NoFit,
+}
+
+/// The blocks that `source` has at the heights of `deep`, when each one holds its payments. A block comes
+/// with its hash and the ids of its transactions in one answer, so the two are of the same block, whoever
+/// gave the answers about the transactions.
+async fn blocks_with<C: BlockFeed>(source: &C, deep: &[Deep]) -> Result<Hashes, Unfit> {
     let mut found = Hashes::new();
+    let mut fits = true;
     for height in deep.iter().map(|p| p.height).collect::<BTreeSet<_>>() {
-        let answer = question(source.hashes(height..=height)).await?.ok()?;
-        let (_, hash) = answer.into_iter().find(|(at, _)| *at == height)?;
-        found.insert(height, hash);
+        let answer = question(source.blocks(height..=height)).await;
+        let blocks = answer.and_then(Result::ok).ok_or(Unfit::Silent)?;
+        let block = blocks.iter().find(|b| b.height == u64::from(height));
+        let block = block.ok_or(Unfit::Silent)?;
+        let hash = block.hash.as_slice().try_into();
+        found.insert(height, hash.map_err(|_| Unfit::Silent)?);
+        let ids: HashSet<&[u8]> = block.vtx.iter().map(|t| t.txid.as_slice()).collect();
+        let mut here = deep.iter().filter(|p| p.height == height);
+        fits &= here.all(|p| ids.contains(p.txid.as_slice()));
     }
-    Some(found)
+    if fits {
+        Ok(found)
+    } else {
+        Err(Unfit::NoFit)
+    }
+}
+
+/// The blocks of a source, when they are the same `before` and `after` its other answers.
+fn both(before: Result<Hashes, Unfit>, after: Result<Hashes, Unfit>) -> Result<Hashes, Unfit> {
+    match (before, after) {
+        (Err(Unfit::Silent), _) | (_, Err(Unfit::Silent)) => Err(Unfit::Silent),
+        (Ok(before), Ok(after)) if before == after => Ok(after),
+        _ => Err(Unfit::NoFit),
+    }
 }
 
 /// The answer to one question of a Zcash source, or `None` when it did not come in time.

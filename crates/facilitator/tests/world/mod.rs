@@ -27,10 +27,12 @@ use pay_core::params::TESTNET;
 use pay_core::settlement::Settlement;
 use rand::rngs::SysRng;
 use rusqlite::Connection;
-use support::{blocks, data_dir, key, transaction, Feed, Pool, TestTransaction, Transfer, HEIGHT};
+use support::{
+    block_hash, blocks, data_dir, key, transaction, Feed, Pool, TestTransaction, Transfer, HEIGHT,
+};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
-use zcash_client_backend::proto::compact_formats::CompactBlock;
+use zcash_client_backend::proto::compact_formats::{CompactBlock, CompactTx};
 use zcash_client_backend::proto::service::TreeState;
 use zcash_watch::{
     AccountKeys, BlockFeed, ChainSource, Detected, Found, Place, SourceError, ViewingKey,
@@ -49,7 +51,7 @@ pub struct Source {
     pub next: Mutex<Option<Arc<Feed>>>,
     /// The next answer about a transaction is the last one before [`Source::next`] is this.
     pub then: Mutex<Option<Arc<Feed>>>,
-    /// How long an answer about a transaction or a hash takes.
+    /// How long an answer about a transaction or a block takes.
     pub delay: Mutex<Duration>,
     pub answers: Mutex<HashMap<[u8; 32], Answer>>,
     /// The transactions that were asked for.
@@ -62,6 +64,8 @@ pub struct Source {
     pub mute: Mutex<HashSet<[u8; 32]>>,
     /// A block that is in no answer.
     pub missing: Option<u32>,
+    /// A transaction that no block holds, whatever the answer about it says.
+    pub blockless: Mutex<Option<[u8; 32]>>,
     /// Each question for the tip takes one of these.
     pub open: Semaphore,
     /// Whether the next question for the tip ends in a panic.
@@ -81,6 +85,7 @@ impl Source {
             then: Mutex::default(),
             delay: Mutex::default(),
             missing: None,
+            blockless: Mutex::default(),
             open: Semaphore::new(1_000_000),
             panics: Mutex::new(false),
         }
@@ -113,6 +118,25 @@ impl Source {
         let delay = *self.delay.lock().unwrap();
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Puts the transactions into the block that the answers about them name.
+    fn fill(&self, block: &mut CompactBlock) {
+        let blockless = *self.blockless.lock().unwrap();
+        block
+            .vtx
+            .retain(|held| Some(&held.txid[..]) != blockless.as_ref().map(|id| &id[..]));
+        for (txid, answer) in &*self.answers.lock().unwrap() {
+            let Ok(Some(found)) = answer else { continue };
+            let is_here = matches!(found.place, Place::Mined(at) if u64::from(at) == block.height);
+            let is_held = block.vtx.iter().any(|held| held.txid == txid);
+            if is_here && !is_held && blockless != Some(*txid) {
+                block.vtx.push(CompactTx {
+                    txid: txid.to_vec(),
+                    ..CompactTx::default()
+                });
+            }
         }
     }
 
@@ -157,13 +181,21 @@ impl ChainSource for Source {
 impl BlockFeed for Source {
     async fn blocks(&self, heights: RangeInclusive<u32>) -> Result<Vec<CompactBlock>, SourceError> {
         self.question("blocks");
+        self.late().await;
         if self.missing.is_some_and(|height| heights.contains(&height)) {
             return Err(SourceError::Unavailable);
         }
-        match self.next() {
-            Some(feed) => feed.blocks(heights).await,
-            None => self.feed.blocks(heights).await,
+        let next = self.next();
+        let feed = next.as_deref().unwrap_or(&self.feed);
+        let mut given = feed.blocks(heights.clone()).await?;
+        // The blocks before the first of the feed are there too, as they are in its hashes.
+        let first = u32::try_from(feed.chain.0[0].height).unwrap();
+        let before = *heights.start()..first.min(heights.end().saturating_add(1));
+        given.splice(0..0, before.map(older_block));
+        for block in &mut given {
+            self.fill(block);
         }
+        Ok(given)
     }
 
     async fn tree_state(&self, height: u32) -> Result<TreeState, SourceError> {
@@ -184,6 +216,14 @@ impl BlockFeed for Source {
             Some(feed) => feed.hashes(heights).await,
             None => self.feed.hashes(heights).await,
         }
+    }
+}
+
+fn older_block(height: u32) -> CompactBlock {
+    CompactBlock {
+        height: u64::from(height),
+        hash: block_hash(0, height).to_vec(),
+        ..CompactBlock::default()
     }
 }
 
