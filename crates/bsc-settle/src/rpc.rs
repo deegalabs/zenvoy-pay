@@ -134,6 +134,24 @@ impl RpcClient {
         self.quantity("eth_getTransactionCount", params).await
     }
 
+    /// The newest block the node calls final: `eth_getBlockByNumber` with the tag `finalized`. No block
+    /// is an error. Public BSC nodes name it and refuse to read state at the tag itself, so state is
+    /// read at the hash.
+    pub async fn final_block(&self) -> Result<FinalBlock, RpcError> {
+        const METHOD: &str = "eth_getBlockByNumber";
+        let block = self.request(METHOD, json!(["finalized", false])).await?;
+        let named = quantity(&block["number"]).zip(hash(&block["hash"]));
+        let (height, hash) = named.ok_or(RpcError::Malformed(METHOD))?;
+        Ok(FinalBlock { height, hash })
+    }
+
+    /// `eth_getTransactionCount` at `block`: every account nonce below it is used there. A node that
+    /// does not have the block answers with an error.
+    pub async fn nonce_at(&self, account: Address, block: &FinalBlock) -> Result<u64, RpcError> {
+        let params = json!([account.to_string(), block.id()]);
+        self.quantity("eth_getTransactionCount", params).await
+    }
+
     /// `eth_gasPrice`, in wei.
     pub async fn gas_price(&self) -> Result<u64, RpcError> {
         self.quantity("eth_gasPrice", json!([])).await
@@ -141,8 +159,17 @@ impl RpcClient {
 
     /// `eth_call` of a view function, on the latest block.
     pub async fn read(&self, contract: Address, data: &[u8]) -> Result<Vec<u8>, RpcError> {
-        let call = json!({ "to": contract.to_string(), "data": to_hex(data) });
-        self.call(call).await
+        self.call(view(contract, data), json!("latest")).await
+    }
+
+    /// [`Self::read`] at `block`.
+    pub async fn read_at(
+        &self,
+        contract: Address,
+        data: &[u8],
+        block: &FinalBlock,
+    ) -> Result<Vec<u8>, RpcError> {
+        self.call(view(contract, data), block.id()).await
     }
 
     /// `eth_call` of a transaction before it is signed: an error when it would revert or run out of
@@ -160,12 +187,12 @@ impl RpcClient {
             "gas": format!("{gas:#x}"),
             "data": to_hex(data),
         });
-        self.call(call).await.map(drop)
+        self.call(call, json!("latest")).await.map(drop)
     }
 
-    async fn call(&self, call: Value) -> Result<Vec<u8>, RpcError> {
+    async fn call(&self, call: Value, block: Value) -> Result<Vec<u8>, RpcError> {
         const METHOD: &str = "eth_call";
-        let result = self.request(METHOD, json!([call, "latest"])).await?;
+        let result = self.request(METHOD, json!([call, block])).await?;
         bytes(&result).ok_or(RpcError::Malformed(METHOD))
     }
 
@@ -225,6 +252,25 @@ impl RpcClient {
             None => Err(RpcError::Malformed(method)),
         }
     }
+}
+
+/// A block that the node calls final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalBlock {
+    pub height: u64,
+    pub hash: [u8; 32],
+}
+
+impl FinalBlock {
+    /// The block parameter that names it by its hash (EIP-1898).
+    fn id(&self) -> Value {
+        json!({ "blockHash": to_hex(&self.hash) })
+    }
+}
+
+/// The call of a view function.
+fn view(contract: Address, data: &[u8]) -> Value {
+    json!({ "to": contract.to_string(), "data": to_hex(data) })
 }
 
 fn http_error(error: &reqwest::Error) -> RpcError {
@@ -375,6 +421,27 @@ mod tests {
         let call = json!({ "to": b.to_string(), "data": "0xab" });
         assert_eq!(sent["params"], json!([call, "latest"]));
 
+        let block = FinalBlock {
+            height: 0x10,
+            hash: [0x44; 32],
+        };
+        let at = json!({ "blockHash": to_hex(&[0x44; 32]) });
+        let (rpc, sent) = result(json!({ "number": "0x10", "hash": to_hex(&[0x44; 32]) }));
+        assert_eq!(rpc.final_block().await, Ok(block));
+        let sent = sent.join().unwrap();
+        assert_eq!(sent["method"], "eth_getBlockByNumber");
+        assert_eq!(sent["params"], json!(["finalized", false]));
+
+        let (rpc, sent) = result(json!("0x7"));
+        assert_eq!(rpc.nonce_at(a, &block).await, Ok(7));
+        let sent = sent.join().unwrap();
+        assert_eq!(sent["method"], "eth_getTransactionCount");
+        assert_eq!(sent["params"], json!([a.to_string(), at]));
+
+        let (rpc, sent) = result(json!("0x0102"));
+        assert_eq!(rpc.read_at(b, &[0xab], &block).await, Ok(vec![1, 2]));
+        assert_eq!(sent.join().unwrap()["params"], json!([call, at]));
+
         let (rpc, sent) = result(json!("0x"));
         assert_eq!(rpc.try_out(a, b, 200, &[0xab]).await, Ok(()));
         let call = json!({
@@ -388,6 +455,21 @@ mod tests {
         let sent = sent.join().unwrap();
         assert_eq!(sent["method"], "eth_sendRawTransaction");
         assert_eq!(sent["params"], json!(["0xf801"]));
+    }
+
+    #[tokio::test]
+    async fn a_node_that_names_no_final_block_gives_no_answer() {
+        let hash = to_hex(&[0x44; 32]);
+        for named in [
+            Value::Null,
+            json!({ "number": "0x10" }),
+            json!({ "hash": hash }),
+            json!({ "number": null, "hash": hash }),
+        ] {
+            let (rpc, _) = result(named);
+            let refused = Err(RpcError::Malformed("eth_getBlockByNumber"));
+            assert_eq!(rpc.final_block().await, refused);
+        }
     }
 
     #[tokio::test]

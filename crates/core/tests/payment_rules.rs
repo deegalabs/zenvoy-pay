@@ -8,6 +8,7 @@ mod common;
 const ACCEPTED: &str = "crates/facilitator/src/accepted.rs";
 const DB: &str = "crates/facilitator/src/db.rs";
 const INVOICE: &str = "crates/facilitator/src/invoice.rs";
+const PAYOUT: &str = "crates/facilitator/src/payout.rs";
 const VERIFY: &str = "crates/facilitator/src/verify.rs";
 const WATCH: &str = "crates/facilitator/src/watch.rs";
 
@@ -26,6 +27,8 @@ const ONCE: &[(&str, &[&str])] = &[
     ("UPDATEinvoiceSETstate", &[INVOICE]),
     ("UPDATEinvoiceSETserved_at_ms", &[VERIFY]),
     ("UPDATEinvoiceSETrefused_at_ms", &[DB]),
+    ("settlement.settle(", &[PAYOUT]),
+    ("invoice::payout_move(", &[PAYOUT]),
     ("INTOreported", &[WATCH]),
     ("INTOdetection", &[WATCH]),
     ("DELETEFROMdetection", &[WATCH]),

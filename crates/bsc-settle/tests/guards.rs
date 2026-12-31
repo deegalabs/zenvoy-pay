@@ -87,6 +87,12 @@ const UNKNOWN: NotSent<SettleError> = NotSent {
     reason: Reason::Refused(SettleError::Record),
 };
 
+/// The contract holds a payment of the invoice, and the node shows no receipt of the transaction.
+const PAID: NotSent<SettleError> = NotSent {
+    earlier: Earlier::Unknown,
+    reason: Reason::AskContract,
+};
+
 async fn paid(chain: &Fake, payout: &Order) -> bool {
     chain.is_settled(payout).await == Ok(PayoutState::PaidAsAsked)
 }
@@ -235,12 +241,9 @@ async fn an_account_nonce_used_from_outside_is_not_signed_over_when_the_contract
     let outside = chain.send_outside(&one);
     assert!(succeeded(&chain, outside).await);
 
+    // The payment may be ours, from a node that is late with the receipt, so ours is not called displaced.
     let lost = chain.settle(&one, Some(&first.attempt)).await;
-    let cannot = NotSent {
-        earlier: Earlier::CannotLand,
-        reason: Reason::AskContract,
-    };
-    assert_eq!(lost, Err(cannot));
+    assert_eq!(lost, Err(PAID));
     // The caller did not ask the contract, and comes straight back: the trial call stops it.
     for earlier in [None, Some(&first.attempt)] {
         let answer = chain.settle(&one, earlier).await.unwrap_err();
@@ -469,7 +472,7 @@ async fn false_answers_that_the_account_nonce_was_used_never_pay_twice() {
     chain.hold();
     let first = stored_and_sent(&chain, &asked).await;
     for _ in 0..10 {
-        chain.answer_counts(1, 1, 1);
+        chain.answer_final_counts(1, 1);
         let lost = chain.settle(&asked, None).await.unwrap_err();
         assert_eq!(lost.earlier, Earlier::CannotLand);
         // The honest chain: the transaction still waits, and this process no longer knows it.
@@ -480,12 +483,13 @@ async fn false_answers_that_the_account_nonce_was_used_never_pay_twice() {
         tokio::time::advance(WAIT).await;
     }
 
-    // A node that lies for as long as it takes does get a second signature: three answers in a
-    // row. The first transaction was never withdrawn, both reach a block, and the contract pays
+    // A node that lies for as long as it takes does get a second signature. The first transaction was never withdrawn, both reach a block, and the contract pays
     // the invoice once. That last guard is not this crate's (`contracts/src/Settlement.sol`).
+    chain.answer_final_counts(1, 1);
     chain.answer_counts(1, 1, 3);
     let lost = chain.settle(&asked, None).await.unwrap_err();
     assert_eq!(lost.earlier, Earlier::CannotLand);
+    chain.answer_counts(1, 1, 1);
     let second = stored_and_sent(&chain, &asked).await;
     assert_ne!(second.attempt.tx, first.attempt.tx);
     chain.mine();
@@ -588,8 +592,8 @@ async fn nothing_reaches_the_node_before_the_caller_hands_the_attempt_in() {
     assert!(paid(&chain, &one).await);
 }
 
-/// A node answers once that the waiting transaction has a receipt. The count in blocks does not
-/// show it, so it is not believed: the transaction stays the payout's, nothing is signed, and the
+/// A node answers once that the waiting transaction has a receipt. The count in the final block does
+/// not show it, so it is not believed: the transaction stays the payout's, nothing is signed, and the
 /// payout is paid by it without a restart.
 #[tokio::test(start_paused = true)]
 async fn a_receipt_the_count_does_not_show_is_not_believed() {
@@ -600,7 +604,7 @@ async fn a_receipt_the_count_does_not_show_is_not_believed() {
     chain.answer_a_false_receipt();
     let doubted = sent(&chain, &one, None).await;
     assert_eq!(doubted.attempt, first.attempt);
-    assert_eq!(doubted.note, Some(SettleError::Counts));
+    assert_eq!(doubted.note, Some(SettleError::NotFinal));
     // The transaction is still known: no second signature, and the next shop signs above it.
     let again = sent(&chain, &one, None).await;
     assert_eq!((again.attempt, again.note), (first.attempt.clone(), None));
@@ -712,15 +716,19 @@ async fn a_waiting_payout_above_a_replaced_block_sends_the_lost_bytes_again() {
     assert!(paid(&chain, &one).await && paid(&chain, &two).await);
 }
 
-/// A block arrives between the count and the receipt of a waiting transaction. The count is read
-/// once more, and the receipt is believed in the same call.
+/// A block arrives after the final block of a call was named. The receipt is above that block, so it is
+/// believed in the next call and not in this one, and the bytes do not go out again.
 #[tokio::test(start_paused = true)]
-async fn a_block_between_the_count_and_the_receipt_is_seen_in_the_same_call() {
+async fn a_block_that_arrives_in_a_call_ends_nothing_before_the_next_one() {
     let chain = chain();
     let one = payout(&chain, "a", SHOP);
     chain.hold();
     let first = stored_and_sent(&chain, &one).await;
     chain.mine_after_next_count();
+    tokio::time::advance(WAIT).await;
+    let not_yet = sent(&chain, &one, None).await;
+    assert_eq!(not_yet.note, Some(SettleError::NotFinal));
+    assert_eq!(sends(&chain, &one), 1);
     let landed = chain.settle(&one, None).await.unwrap_err();
     assert!(matches!(landed.earlier, Earlier::Landed(r) if r.tx == first.attempt.tx));
     assert_eq!(landed.reason, Reason::AskContract);
@@ -734,7 +742,7 @@ async fn a_late_count_beside_the_contracts_answer_keeps_the_account_nonce() {
     let chain = chain();
     let (one, two) = (payout(&chain, "a", SHOP), payout(&chain, "b", OTHER_SHOP));
     stored_and_sent(&chain, &one).await;
-    chain.answer_counts(0, 0, 1);
+    chain.answer_final_counts(0, 1);
     assert!(paid(&chain, &one).await);
     chain.answer_counts(0, 0, 2);
     let held = chain.settle(&two, None).await;
@@ -773,7 +781,7 @@ async fn bytes_that_were_not_handed_in_are_not_sent_after_a_false_receipt() {
     let (one, two) = (payout(&chain, "a", SHOP), payout(&chain, "b", OTHER_SHOP));
     let signed = sent(&chain, &one, None).await;
     chain.answer_a_false_receipt();
-    chain.answer_counts(1, 1, 1);
+    chain.answer_final_counts(1, 1);
     let landed = chain.settle(&one, None).await.unwrap_err();
     assert!(matches!(landed.earlier, Earlier::Landed(r) if r.tx == signed.attempt.tx));
     for _ in 0..2 {
@@ -852,9 +860,9 @@ async fn an_unknown_transaction_at_any_place_among_ours_stops_new_signatures() {
 }
 
 /// The contract answers that the invoice was paid to someone else while our transaction waits.
-/// The adapter forgets the transaction and signs nothing for the invoice.
+/// The transaction goes on holding its account nonce until its end is final, and nothing is signed.
 #[tokio::test(start_paused = true)]
-async fn an_invoice_paid_otherwise_drops_the_waiting_transaction_and_signs_nothing() {
+async fn an_invoice_paid_otherwise_keeps_the_waiting_transaction_and_signs_nothing() {
     let chain = chain();
     let one = payout(&chain, "a", SHOP);
     chain.hold();
@@ -865,13 +873,14 @@ async fn an_invoice_paid_otherwise_drops_the_waiting_transaction_and_signs_nothi
         Ok(())
     );
     assert_eq!(chain.is_settled(&one).await, Ok(PayoutState::PaidOtherwise));
-    // The transaction in the pool is no longer this process's own.
+    let waiting = sent(&chain, &one, Some(&first.attempt)).await;
     assert_eq!(
-        chain.settle(&one, None).await,
-        waits(SettleError::OtherSender)
+        (waiting.attempt, waiting.note),
+        (first.attempt.clone(), None)
     );
     chain.mine();
-    assert!(!succeeded(&chain, first.attempt.tx).await);
+    let landed = chain.settle(&one, None).await.unwrap_err();
+    assert!(matches!(landed.earlier, Earlier::Landed(r) if !r.succeeded));
     assert_eq!(chain.settle(&one, None).await, Err(ASK));
     assert_eq!(sends(&chain, &one), 1);
 }
@@ -1022,4 +1031,119 @@ async fn a_count_at_a_used_account_nonce_without_bytes_gets_no_signature() {
         assert_eq!(lost, waits(SettleError::NumberLost));
     }
     assert_eq!(sends(&chain, &two), 0);
+}
+
+/// Our transaction is in the newest block, which is not final. That ends nothing: when the block is
+/// replaced the same bytes go out again, and nothing else was signed.
+#[tokio::test(start_paused = true)]
+async fn a_payout_ends_only_in_a_final_block() {
+    let chain = chain();
+    let one = payout(&chain, "a", SHOP);
+    chain.hold_finality();
+    let first = stored_and_sent(&chain, &one).await;
+    assert!(succeeded(&chain, first.attempt.tx).await);
+    assert!(!paid(&chain, &one).await);
+    for earlier in [None, Some(&first.attempt)] {
+        let waiting = sent(&chain, &one, earlier).await;
+        assert_eq!(waiting.attempt, first.attempt);
+        assert_eq!(waiting.note, Some(SettleError::NotFinal));
+    }
+
+    chain.replace_block();
+    tokio::time::advance(WAIT).await;
+    let again = sent(&chain, &one, None).await;
+    assert_eq!(again.attempt, first.attempt);
+    assert_eq!(sends(&chain, &one), 2);
+    assert!(!paid(&chain, &one).await);
+    chain.finalize();
+    assert!(paid(&chain, &one).await);
+    let landed = chain.settle(&one, Some(&first.attempt)).await.unwrap_err();
+    assert!(matches!(landed.earlier, Earlier::Landed(r) if r.succeeded));
+}
+
+/// A revert and a lost account nonce are ends too: before a final block shows them nothing is signed,
+/// and the same bytes are the payout's once the block is replaced.
+#[tokio::test(start_paused = true)]
+async fn a_transaction_that_reverted_or_lost_its_place_is_open_until_that_is_final() {
+    for reverted in [true, false] {
+        let chain = chain();
+        let one = payout(&chain, "a", SHOP);
+        chain.hold();
+        let first = stored_and_sent(&chain, &one).await;
+        chain.hold_finality();
+        if reverted {
+            chain.pause();
+            chain.mine();
+            assert!(!succeeded(&chain, first.attempt.tx).await);
+            chain.unpause();
+        } else {
+            chain.use_number();
+        }
+        for _ in 0..3 {
+            tokio::time::advance(WAIT).await;
+            let waiting = sent(&chain, &one, Some(&first.attempt)).await;
+            assert_eq!(waiting.attempt, first.attempt, "{reverted}");
+            assert_eq!(waiting.note, Some(SettleError::NotFinal), "{reverted}");
+        }
+        assert_eq!(sends(&chain, &one), 1, "{reverted}");
+
+        chain.finalize();
+        let ended = chain.settle(&one, Some(&first.attempt)).await.unwrap_err();
+        match ended.earlier {
+            Earlier::Landed(receipt) => assert!(reverted && !receipt.succeeded),
+            earlier => assert_eq!((earlier, reverted), (Earlier::CannotLand, false)),
+        }
+        let second = stored_and_sent(&chain, &one).await;
+        assert_ne!(second.attempt.tx, first.attempt.tx, "{reverted}");
+    }
+}
+
+/// The node is late with the receipt of a payout that is in the final block. The contract is paid in
+/// that same block, so the transaction is not called displaced, also when the contract is paused.
+#[tokio::test(start_paused = true)]
+async fn a_hidden_receipt_of_a_paid_invoice_does_not_make_its_transaction_displaced() {
+    let chain = chain();
+    let one = payout(&chain, "a", SHOP);
+    let first = stored_and_sent(&chain, &one).await;
+    chain.pause();
+    for adapter in [&chain, &chain.restarted()] {
+        chain.hide_receipts(1);
+        let answer = adapter.settle(&one, Some(&first.attempt)).await;
+        assert_eq!(answer, Err(PAID));
+    }
+    assert!(paid(&chain, &one).await);
+    assert_eq!(sends(&chain, &one), 1);
+}
+
+/// A receipt above the final block is not one of it, whatever the count there says.
+#[tokio::test(start_paused = true)]
+async fn a_receipt_above_the_final_block_ends_nothing() {
+    let chain = chain();
+    let one = payout(&chain, "a", SHOP);
+    chain.hold_finality();
+    let first = stored_and_sent(&chain, &one).await;
+    chain.answer_final_counts(1, 1);
+    let waiting = sent(&chain, &one, None).await;
+    assert_eq!(waiting.attempt, first.attempt);
+    assert_eq!(waiting.note, Some(SettleError::NotFinal));
+}
+
+/// A node that names no final block ends nothing and gets no signature and no bytes.
+#[tokio::test(start_paused = true)]
+async fn without_a_final_block_nothing_ends_and_nothing_goes_out() {
+    let chain = chain();
+    let one = payout(&chain, "a", SHOP);
+    chain.hold();
+    let first = stored_and_sent(&chain, &one).await;
+    chain.drop_pool();
+    chain.name_no_final_block(true);
+    tokio::time::advance(WAIT).await;
+    assert!(chain.is_settled(&one).await.is_err());
+    let waiting = sent(&chain, &one, Some(&first.attempt)).await;
+    assert_eq!(waiting.attempt, first.attempt);
+    assert!(matches!(waiting.note, Some(SettleError::Rpc(_))));
+    assert_eq!(sends(&chain, &one), 1);
+    chain.name_no_final_block(false);
+    sent(&chain, &one, Some(&first.attempt)).await;
+    assert_eq!(sends(&chain, &one), 2);
 }

@@ -3,16 +3,18 @@
 An x402 facilitator: a merchant on BNB Chain takes a shielded ZEC payment and is paid in a mock token.
 Zcash testnet and BSC testnet only.
 
-**Status: foundations, testnet only. Not audited by a third party.** The rules, the pins, the checks and the settlement
-contract are here. The service that takes payments does not run yet: its server and its watcher are libraries that no
-command starts. `facilitator` has only five commands: `check`, `restored`, which is run after a restore of the
-database, `clock-reset`, which is run after its clock was ahead, `import-accounts`, which puts the viewing keys into
-the wallet, and `merchant`, which registers a shop or gives it a new API key
-([state of each crate](crates/README.md)). The [pay page](pay-page/README.md) reads invoices from a registered shop
-on testnet only. No shop is registered yet. No one has tested a payment through the page with a real wallet.
+**Status: foundations, testnet only. Not audited by a third party.** The rules, the pins, the checks and the
+settlement contract are here. The service that takes payments does not run yet: its server and its watcher are
+libraries that no command starts. `facilitator` has only six commands: `check`, `restored`, which is run after a
+restore of the database, `clock-reset`, which is run after its clock was ahead, `invoice`, which tells what became of
+one invoice, `import-accounts`, which puts the viewing keys into the wallet, and `merchant`, which registers a shop
+or gives it a new API key ([state of each crate](crates/README.md)). The [pay page](pay-page/README.md) reads
+invoices from a registered shop on testnet only. No shop is registered yet. No one has tested a payment through the
+page with a real wallet.
 
 The watcher, a library that no command starts yet, can confirm a payment without a proof from the buyer. The payout
-worker is not built yet. This is the rule it will follow ([rule F4](spec/v1.md#1-rules-and-owners)):
+worker is a library too, and no command starts it yet. This is the rule it follows
+([rule F4](spec/v1.md#1-rules-and-owners)):
 
 > A payment made in time is settled to the merchant even if nobody presents it; it is not served after the nonce's lifetime ends.
 
@@ -27,7 +29,7 @@ Outside inputs and keys. What a merchant trusts the service itself with is in th
 | Who | What depends on them | Limits |
 |---|---|---|
 | Zcash testnet lightwalletd ([`TESTNET.zcash.lightwalletd`](crates/core/src/params.rs)) | Serving and `CONFIRMED` depend on one server's tip, blocks and transactions. A server that reports a payment that never happened can get it confirmed and served. | The watcher checks [block consistency](crates/zcash-watch/README.md#sync) and [payment details](spec/v1.md#1-rules-and-owners). It does not verify transaction proofs, signatures or inclusion in a block. See the [rule for a second source before payout](spec/v1.md#24-confirmations-payment-deadline-and-nonce-lifetime). |
-| BSC testnet RPC chosen by the operator | The adapter reads `paymentOf(invoiceKey)` at the latest block. A false match would mean `SETTLED` without a payout, and the merchant unpaid. No payout runs yet. | No second node checks the answer. The adapter compares it with the [hash of the payee and amount](spec/v1.md#22-nonce-and-invoice-key), which a lying node can compute too. The [connection checks](spec/v1.md#1-rules-and-owners) rely on the same node. |
+| BSC testnet RPC chosen by the operator | The adapter reads `paymentOf(invoiceKey)` in the block that the node calls final. Repeated false matches can mean `SETTLED` without a payout, and the merchant unpaid. No command starts the payouts yet. | No second node checks the answer. The adapter compares it with the [hash of the payee and amount](spec/v1.md#22-nonce-and-invoice-key), which a lying node can compute too. The [connection checks](spec/v1.md#1-rules-and-owners) rely on the same node. |
 | [Merchant API key](spec/v1.md#if-a-merchant-key-leaks) | A leaked key lets its holder issue invoices, use up the merchant's open and 24-hour invoice caps and, for a nonce they know, read the invoice or use its `serve` answer. | The holder cannot read another merchant's invoices or redirect payouts. |
 
 ## Layout

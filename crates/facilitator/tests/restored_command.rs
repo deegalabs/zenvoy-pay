@@ -60,8 +60,8 @@ fn refused(data_dir: &Path) -> usize {
 fn list(now: usize) -> String {
     format!(
         "invoices in the database: 3\n\
-        invoice 1 of merchant 1: CREATED\n\
-        invoice 3 of merchant 2: UNDERPAID\n\
+        invoice 1 of merchant 1, issued at 0: CREATED\n\
+        invoice 3 of merchant 2, issued at 0: UNDERPAID\n\
         invoices refused by this run: {now}\n\
         invoices refused in all: 2\n"
     )

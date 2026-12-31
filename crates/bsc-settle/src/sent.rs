@@ -11,9 +11,12 @@
 //!   same bytes again and no second signature. They go out at most once in [`RESEND_AFTER`],
 //!   except that a stored attempt handed in while nothing here waits for its invoice, as after a
 //!   restart, is due at once.
+//! - What became of a transaction is decided in one place, [`fate`], and only by a final block: the one
+//!   the node names for the tag `finalized`. Until then the transaction may still be included, whatever
+//!   a receipt or a count says.
 //! - A new transaction is signed for it only in a later call, after the contract was tried again,
-//!   and only when the node showed its account nonce used by another transaction, or showed the
-//!   transaction in a block that is still there.
+//!   and only when a final block shows the transaction, or shows its account nonce used by another
+//!   one while the contract does not know the invoice there.
 //! - A new payout takes the pending account nonce only when every transaction between the two counts
 //!   is one this process recorded and was handed back.
 //! - The newest [`LANDED_KEPT`] transactions of ours that were seen in a block are kept, by account
@@ -26,6 +29,10 @@
 //! without a signature; the rest is not seen. A block can be replaced, the pool can drop a
 //! transaction, another holder of the key can send, and a node can be late or wrong. Then the rules
 //! on what is signed, and when bytes go out again, can fail.
+//!
+//! That a final block is never replaced is the chain's word, and which block is final is the node's.
+//! When the chain names no new one, nothing ends and the payouts wait. The memory of the transactions
+//! that were seen in a final block then serves only against a node that contradicts itself.
 //!
 //! What that costs. The contract refuses to pay an invoice that has a payment, so the chain never
 //! holds two. Each signature can cost up to [`GAS_LIMIT`] at [`MAX_GAS_PRICE`], as the fee of a
@@ -53,8 +60,9 @@ use pay_core::settlement::{Attempt, Earlier, NotSent, Payout, PayoutState, Reaso
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+use crate::rpc::FinalBlock;
 use crate::tx::SignedTx;
-use crate::{Address, SettleError, TokenAmount};
+use crate::{payout_state, Address, SettleError, TokenAmount};
 
 /// The same bytes are not sent to the node more often than this, but for an attempt handed in anew.
 pub(crate) const RESEND_AFTER: Duration = Duration::from_secs(30);
@@ -98,6 +106,16 @@ pub(crate) struct Counts {
 
 /// What [`settle`] asks of a chain.
 pub(crate) trait Node: Sync {
+    /// The newest block the node calls final.
+    fn final_block(&self) -> impl Future<Output = Result<FinalBlock, SettleError>> + Send;
+    /// The settler's count at `block`: every account nonce below it is used there.
+    fn used_at(&self, block: &FinalBlock) -> impl Future<Output = Result<u64, SettleError>> + Send;
+    /// What the contract stores at `block` for the invoice of `key`: zero while it is not paid.
+    fn payment_at(
+        &self,
+        block: &FinalBlock,
+        key: &[u8; 32],
+    ) -> impl Future<Output = Result<[u8; 32], SettleError>> + Send;
     fn counts(&self) -> impl Future<Output = Result<Counts, SettleError>> + Send;
     fn receipt(
         &self,
@@ -296,6 +314,46 @@ async fn counts<N: Node>(node: &N) -> Result<Counts, SettleError> {
     Ok(counts)
 }
 
+/// What a final block says of one of our transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// It may still be included.
+    Open,
+    /// The node shows it in a block that is not final.
+    NotFinal,
+    /// It is in a final block.
+    Landed(Receipt),
+    /// Its account nonce is used in a final block, and the node shows no receipt of it. The contract
+    /// does not know the invoice there, so this one did not pay it.
+    Displaced,
+    /// The same, but the contract holds a payment of the invoice there. The payment may be this
+    /// transaction, from a node that is late with its receipt, so it is not called displaced.
+    Paid,
+}
+
+/// The one place that says what became of the transaction `tx` of ours, with the account nonce `number`,
+/// for the invoice of `key`. Every read of the state is at `block`.
+async fn fate<N: Node>(
+    node: &N,
+    block: &FinalBlock,
+    key: &[u8; 32],
+    number: u64,
+    tx: [u8; 32],
+) -> Result<Fate, SettleError> {
+    let used = node.used_at(block).await?;
+    let receipt = node.receipt(tx).await?;
+    if number >= used {
+        return Ok(receipt.map_or(Fate::Open, |_| Fate::NotFinal));
+    }
+    match receipt {
+        Some(receipt) if receipt.height <= block.height => Ok(Fate::Landed(receipt)),
+        // The node contradicts itself: the account nonce is used below, by this one or not.
+        Some(_) => Ok(Fate::NotFinal),
+        None if node.payment_at(block, key).await? == [0; 32] => Ok(Fate::Displaced),
+        None => Ok(Fate::Paid),
+    }
+}
+
 /// Counts that do not fit are a wait; no counts are no answer.
 fn unread(error: SettleError) -> Reason<SettleError> {
     match error {
@@ -364,44 +422,42 @@ async fn again<N: Node>(
         let (attempt, note) = (attempt.clone(), Some(note));
         Ok(Sent { attempt, note })
     };
-    // The count before the receipt: when a block with this transaction arrives between the two, it
-    // shows as a receipt, not as a used account nonce without one.
-    let mut counts = match self::counts(node).await {
+    let block = match node.final_block().await {
+        Ok(block) => block,
+        Err(error) => return live(error),
+    };
+    let counts = match self::counts(node).await {
         Ok(counts) => counts,
         Err(error) => return live(error),
     };
-    match node.receipt(hash).await {
+    // Nothing is signed in a call that finds an end: the caller asks the contract and comes back after
+    // its wait.
+    let ended = |earlier| {
+        Err(NotSent {
+            earlier,
+            reason: Reason::AskContract,
+        })
+    };
+    match fate(node, &block, &key, number, hash).await {
         Err(error) => return live(error),
-        Ok(Some(receipt)) => {
-            // A receipt that the count in blocks does not show is not believed: the count is read
-            // once more, for the block that arrived between the two.
-            if counts.latest <= number {
-                counts = match self::counts(node).await {
-                    Ok(counts) => counts,
-                    Err(error) => return live(error),
-                };
-            }
-            if counts.latest <= number {
-                return live(SettleError::Counts);
-            }
+        Ok(Fate::Landed(receipt)) => {
             if let Some(entry) = memory.entries.remove(&key) {
                 memory.land(key, entry);
             }
-            return Err(NotSent {
-                earlier: Earlier::Landed(receipt),
-                reason: Reason::AskContract,
-            });
+            return ended(Earlier::Landed(receipt));
         }
-        Ok(None) => {}
-    }
-    if number < counts.latest {
-        // Another transaction used the account nonce. Nothing is signed in this call: the caller
-        // asks the contract and comes back after its wait.
-        memory.entries.remove(&key);
-        return Err(NotSent {
-            earlier: Earlier::CannotLand,
-            reason: Reason::AskContract,
-        });
+        Ok(Fate::Displaced) => {
+            memory.entries.remove(&key);
+            return ended(Earlier::CannotLand);
+        }
+        Ok(Fate::Paid) => {
+            memory.entries.remove(&key);
+            return ended(Earlier::Unknown);
+        }
+        Ok(Fate::NotFinal) => return live(SettleError::NotFinal),
+        // Another transaction has the account nonce for now. Its block can still be replaced.
+        Ok(Fate::Open) if number < counts.latest => return live(SettleError::NotFinal),
+        Ok(Fate::Open) => {}
     }
     let mut note = None;
     if number > counts.pending {
@@ -508,50 +564,46 @@ async fn first<N: Node>(node: &N, memory: &mut Memory, key: [u8; 32], payout: &O
     })
 }
 
-/// The contract's answer for the invoice of `key` is `state`. "Not paid" changes nothing here: the
-/// transaction may still be included. When the invoice is paid, to whomever, its transaction is
-/// kept by its account nonce when the node shows it in a block, and dropped when the node has no
-/// receipt for it: then another transaction paid. An answer that cannot be read, or a receipt the
-/// count does not show, changes nothing: the transaction goes on holding its account nonce. The
-/// node is asked without the lock, so a slow node does not hold the payouts for an answer that is
-/// already known.
-pub(crate) async fn answered<N: Node>(
+/// What the contract stores for the invoice of `payout`, whose invoice key is `key`, in the newest final
+/// block. "Not paid" changes nothing here: the transaction may still be included. When the invoice is
+/// paid, to whomever, its transaction is let go once [`fate`] says the same block has its end, or when
+/// the caller never handed it in, since then nobody has its bytes. Until then it goes on holding its
+/// account nonce. The node is asked without the lock, so a slow node does not hold the payouts for an
+/// answer that is already known.
+pub(crate) async fn is_settled<N: Node>(
     node: &N,
     memory: &Mutex<Memory>,
     key: &[u8; 32],
-    state: PayoutState,
-) {
+    payout: &Order,
+) -> Result<PayoutState, SettleError> {
+    let block = node.final_block().await?;
+    let state = payout_state(&node.payment_at(&block, key).await?, payout);
     if state == PayoutState::NotPaid {
-        return;
+        return Ok(state);
     }
-    let known = memory.lock().await.entries.get(key).map(|e| e.signed.hash);
-    let Some(hash) = known else {
-        return;
+    let known = |memory: &Memory| {
+        let entry = memory.entries.get(key);
+        entry.map(|e| (e.terms.number, e.signed.hash))
     };
-    let latest = counts(node).await.map(|counts| counts.latest);
-    let receipt = node.receipt(hash).await;
+    let Some((number, hash)) = known(&*memory.lock().await) else {
+        return Ok(state);
+    };
+    let fate = fate(node, &block, key, number, hash).await;
     let mut memory = memory.lock().await;
     // A call of `settle` may have dealt with the entry in between.
-    if memory
-        .entries
-        .get(key)
-        .is_none_or(|e| e.signed.hash != hash)
-    {
-        return;
-    }
-    let Some(number) = memory.entries.get(key).map(|e| e.terms.number) else {
-        return;
+    let Some(entry) = memory.entries.get(key).filter(|e| e.signed.hash == hash) else {
+        return Ok(state);
     };
-    let in_a_block = match (latest, receipt) {
-        (Ok(latest), Ok(Some(_))) if latest > number => true,
-        (Ok(_), Ok(None)) => false,
-        _ => return,
-    };
-    if let Some(entry) = memory.entries.remove(key) {
-        if in_a_block {
-            memory.land(*key, entry);
+    let is_over = matches!(fate, Ok(Fate::Displaced | Fate::Paid)) || !entry.stored;
+    let landed = matches!(fate, Ok(Fate::Landed(_)));
+    if landed || is_over {
+        if let Some(entry) = memory.entries.remove(key) {
+            if landed {
+                memory.land(*key, entry);
+            }
         }
     }
+    Ok(state)
 }
 
 #[cfg(test)]

@@ -32,6 +32,8 @@ pub trait Contract {
     fn hold(&self);
     /// Puts the waiting payouts in one block and stops holding.
     fn mine(&self);
+    /// Every block up to the present one is final after this.
+    fn finalize(&self);
     /// Sends the payout with the settler's key and not through the adapter, as a second process
     /// with the key would. The adapter itself sends no second transaction for a payout while the
     /// first one waits.
@@ -111,6 +113,7 @@ impl<C: Contract> Run<'_, C> {
         for _ in 0..100 {
             if let Some(receipt) = self.0.adapter().receipt(tx).await.unwrap() {
                 assert_eq!(receipt.tx, tx);
+                self.0.finalize();
                 return receipt.succeeded;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

@@ -719,23 +719,8 @@ fn check(
     since: ReadingNumber,
     readings: &[Reading],
 ) -> Result<(i64, Scan, Checked), ApplyError> {
-    let (id, receiver): (i64, [u8; 43]) = tx.query_row(
-        "SELECT i.id, m.receiver FROM invoice i JOIN merchant m ON m.id = i.merchant_id \
-        WHERE i.nonce = ?1",
-        [&invoice.nonce],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let scan = tx.query_row(
-        "SELECT scanned_height, decided_height, tip FROM scan",
-        [],
-        |row| {
-            Ok(Scan {
-                scanned: row.get(0)?,
-                decided: row.get(1)?,
-                tip: row.get(2)?,
-            })
-        },
-    )?;
+    let (id, receiver) = id_and_receiver(tx, invoice)?;
+    let scan = stored_scan(tx)?;
     let scan = Scan {
         decided: scan.decided.filter(|_| covered),
         ..scan
@@ -744,20 +729,159 @@ fn check(
         State::UnderReview => Some(stored_reason(tx, id)?),
         _ => None,
     };
+    let stored = marked_payments(tx, id)?;
+    let answers = Answers {
+        scan: &scan,
+        since,
+        readings,
+    };
+    let checked = check_answers(params, invoice, &receiver, last_reason, stored, &answers)?;
+    Ok((id, scan, checked))
+}
+
+/// The stored payments of the invoice in the row `id`, each with the mark whether the wallet agrees with its
+/// place now, whoever read it and when. One without the mark serves, confirms and pays out nothing.
+pub(crate) fn marked_payments(tx: &Transaction<'_>, id: i64) -> Result<Vec<Payment>, DbError> {
+    let mut payments = stored_payments(tx, id)?;
+    for payment in &mut payments {
+        payment.agreed = agrees(tx, &payment.txid, payment.paid.place)?;
+    }
+    Ok(payments)
+}
+
+/// How far a source is, and what was read of it.
+struct Answers<'a> {
+    scan: &'a Scan,
+    since: ReadingNumber,
+    readings: &'a [Reading],
+}
+
+fn check_answers(
+    params: &ChainParams,
+    invoice: &Invoice,
+    receiver: &[u8; 43],
+    last_reason: Option<ReviewReason>,
+    stored: Vec<Payment>,
+    answers: &Answers<'_>,
+) -> Result<Checked, CheckError> {
     let terms = Terms {
         nonce: &invoice.nonce,
-        receiver: &receiver,
+        receiver,
         amount_zat: invoice.amount_zat,
         heights: invoice.heights,
         last_reason,
     };
-    let mut stored = stored_payments(tx, id)?;
-    for payment in &mut stored {
-        // It serves and confirms only while the wallet agrees with its place, whoever read it and when.
-        payment.agreed = agrees(tx, &payment.txid, payment.paid.place)?;
-    }
-    let checked = check_payment(params, &terms, &scan, stored, since, readings)?;
-    Ok((id, scan, checked))
+    let (scan, since) = (answers.scan, answers.since);
+    check_payment(params, &terms, scan, stored, since, answers.readings)
+}
+
+/// The id of the row of an invoice, and the receiver of its merchant.
+fn id_and_receiver(tx: &Transaction<'_>, invoice: &Invoice) -> Result<(i64, [u8; 43]), DbError> {
+    let sql = "SELECT i.id, m.receiver FROM invoice i JOIN merchant m ON m.id = i.merchant_id \
+        WHERE i.nonce = ?1";
+    let row = tx.query_row(sql, [&invoice.nonce], |row| Ok((row.get(0)?, row.get(1)?)));
+    Ok(row?)
+}
+
+fn stored_scan(tx: &Transaction<'_>) -> Result<Scan, DbError> {
+    let sql = "SELECT scanned_height, decided_height, tip FROM scan";
+    let scan = tx.query_row(sql, [], |row| {
+        Ok(Scan {
+            scanned: row.get(0)?,
+            decided: row.get(1)?,
+            tip: row.get(2)?,
+        })
+    });
+    Ok(scan?)
+}
+
+/// A payment that is in time and deep. It has no `Debug`: the transaction leads to the invoice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Deep {
+    pub txid: [u8; TXID_BYTES],
+    pub height: u32,
+    pub value_zat: u64,
+}
+
+/// Those of `payments` that are deep in `scan`, in the same order: the bound on how many payments are kept
+/// depends on it.
+fn deep_of(
+    params: &ChainParams,
+    heights: &InvoiceHeights,
+    scan: &Scan,
+    payments: &[Payment],
+) -> Vec<Deep> {
+    let is_deep = |p: &&Payment| {
+        let place = p.paid.place;
+        place.is_deep(params, heights, scan.scanned, scan.tip)
+    };
+    let deep = payments.iter().filter(is_deep);
+    deep.filter_map(|payment| {
+        mined_height(payment.paid.place).map(|height| Deep {
+            txid: payment.txid,
+            height,
+            value_zat: payment.paid.value_zat.get(),
+        })
+    })
+    .collect()
+}
+
+/// The deep payments of the invoice in the row `id` that the wallet agrees with, in the order they were
+/// stored.
+pub(crate) fn deep_payments(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    id: i64,
+    invoice: &Invoice,
+) -> Result<Vec<Deep>, DbError> {
+    let mut payments = marked_payments(tx, id)?;
+    payments.retain(|payment| payment.agreed);
+    let scan = stored_scan(tx)?;
+    Ok(deep_of(params, &invoice.heights, &scan, &payments))
+}
+
+/// Whether those of these [`marked_payments`] that the wallet agrees with confirm the invoice at the stored
+/// heights. It writes nothing.
+pub(crate) fn confirms(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    invoice: &Invoice,
+    payments: Vec<Payment>,
+) -> Result<bool, ApplyError> {
+    let (_, receiver) = id_and_receiver(tx, invoice)?;
+    let scan = stored_scan(tx)?;
+    let answers = Answers {
+        scan: &scan,
+        since: ReadingNumber::FIRST,
+        readings: &[],
+    };
+    let checked = check_answers(params, invoice, &receiver, None, payments, &answers)?;
+    Ok(checked.current == View::Confirmed)
+}
+
+/// What another source says of an invoice, by its own tip and by `readings` of it alone: its deep
+/// payments when they confirm the invoice, and `None` when they do not. It writes nothing.
+pub(crate) fn second_opinion(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    invoice: &Invoice,
+    tip: u32,
+    readings: &[Reading],
+) -> Result<Option<Vec<Deep>>, ApplyError> {
+    let (_, receiver) = id_and_receiver(tx, invoice)?;
+    let scan = Scan {
+        scanned: Some(tip),
+        decided: None,
+        tip: Some(tip),
+    };
+    let answers = Answers {
+        scan: &scan,
+        since: ReadingNumber::FIRST,
+        readings,
+    };
+    let checked = check_answers(params, invoice, &receiver, None, Vec::new(), &answers)?;
+    let confirmed = checked.decision.view == View::Confirmed;
+    Ok(confirmed.then(|| deep_of(params, &invoice.heights, &scan, &checked.payments)))
 }
 
 /// What a state does with a view.
@@ -860,10 +984,9 @@ fn transition(
         Step::Stay | Step::Evidence => {}
         Step::Move(states) => {
             for next in states {
-                tx.execute(
-                    "UPDATE invoice SET state = ?2 WHERE id = ?1",
-                    params![id, next.name()],
-                )?;
+                if !set_state(tx, id, state, *next)? {
+                    return Err(DbError::Corrupt("state").into());
+                }
                 state = *next;
             }
         }
@@ -896,6 +1019,36 @@ fn transition(
         served_by,
         reports,
     })
+}
+
+/// The one write of a state. It says whether the row `id` was in `from` and is in `to` now. A move that
+/// section 3 does not have is an error, whatever the row holds.
+fn set_state(tx: &Transaction<'_>, id: i64, from: State, to: State) -> Result<bool, DbError> {
+    if !from.can_become(to) {
+        return Err(DbError::Corrupt("state"));
+    }
+    let sql = "UPDATE invoice SET state = ?3 WHERE id = ?1 AND state = ?2";
+    Ok(tx.execute(sql, params![id, from.name(), to.name()])? == 1)
+}
+
+/// Moves an invoice on the way of its payout: from CONFIRMED into SETTLING, and on from there. The
+/// payments make every other move ([`apply`]). It says whether the row was in `from`.
+pub(crate) fn payout_move(
+    tx: &Transaction<'_>,
+    id: i64,
+    from: State,
+    to: State,
+) -> Result<bool, DbError> {
+    let of_a_payout = |state| {
+        matches!(
+            state,
+            State::Settling | State::FailedPayout | State::Settled | State::PayoutMismatch
+        )
+    };
+    if !of_a_payout(to) {
+        return Err(DbError::Corrupt("state"));
+    }
+    set_state(tx, id, from, to)
 }
 
 fn stored_reason(tx: &Transaction<'_>, id: i64) -> Result<ReviewReason, DbError> {
@@ -1004,6 +1157,21 @@ mod tests {
         View::Expired,
         View::Unchanged,
     ];
+
+    /// The payout makes only the moves of a payout, also when the table of the states has another one.
+    #[test]
+    fn a_payout_moves_an_invoice_to_no_state_of_a_payment() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let table =
+            "CREATE TABLE invoice (id INTEGER, state TEXT); INSERT INTO invoice VALUES (1, ?)";
+        let sql = table.replace('?', &format!("'{}'", State::Seen.name()));
+        conn.execute_batch(&sql).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert!(State::Seen.can_become(State::Confirmed));
+        assert!(payout_move(&tx, 1, State::Seen, State::Confirmed).is_err());
+        assert!(set_state(&tx, 1, State::Seen, State::Confirmed).unwrap());
+        assert!(payout_move(&tx, 1, State::Confirmed, State::Settling).unwrap());
+    }
 
     /// The state whose name a view has. The other two views are no state.
     fn named(view: View) -> Option<State> {

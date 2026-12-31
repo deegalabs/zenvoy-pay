@@ -96,9 +96,9 @@ impl Debug for Attempt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent<E> {
     /// The payout's transaction, to store and to hand back. When it is not the one handed in, the
-    /// adapter holds another one for the invoice; that alone says nothing of the one handed in. It
-    /// can be an attempt whose outcome was [`Earlier::Landed`]: its block was left, so that outcome
-    /// no longer counts, and it is not a new attempt.
+    /// adapter holds another one for the invoice; that alone says nothing of the one handed in. From a
+    /// node that contradicts itself it can be an attempt whose outcome was [`Earlier::Landed`]: that
+    /// outcome no longer counts, and it is not a new attempt.
     pub attempt: Attempt,
     /// Why the transaction may not have reached the node, or why it waits. For the operator; it
     /// changes nothing in what the caller does.
@@ -118,17 +118,22 @@ pub struct NotSent<E> {
 pub enum Earlier {
     /// The adapter knew of no attempt.
     None,
-    /// It is in a block. That is not a payout: ask [`Settlement::is_settled`].
+    /// It is in a block that the chain calls final. That is not a payout: ask
+    /// [`Settlement::is_settled`].
     Landed(Receipt),
-    /// The node shows its account nonce used by another transaction. The adapter signs nothing in
-    /// the call that finds this.
+    /// Its account nonce is used in a block that the chain calls final, there is no receipt of it, and
+    /// the contract does not know the invoice there. The adapter signs nothing in the call that finds
+    /// this.
     CannotLand,
     /// The attempt is not of this payout and this adapter, or the adapter did not look at it.
     /// Nothing is known about its transaction, and it may still be included. After a record it
     /// could not prove, the adapter signs nothing for the invoice until it is handed an attempt it
     /// can prove, with the payee and the amount that attempt was signed for, or until it is started
     /// again. A payout of another deployment, or one whose payee or amount is not the one its
-    /// waiting transaction was signed for, is answered so too, and nothing is kept of that.
+    /// waiting transaction was signed for, is answered so too, and nothing is kept of that. With
+    /// [`Reason::AskContract`] it is something else: a final block holds a payment of the invoice and
+    /// has the account nonce used, and the node shows no receipt, so the payment may be this
+    /// transaction. It cannot be included any more after that block.
     Unknown,
 }
 
@@ -170,8 +175,8 @@ pub type Settled<S> = Result<Sent<<S as Settlement>::Error>, NotSent<<S as Settl
 /// The adapter, not the caller, decides whether a transaction may go out. For an invoice that has a
 /// transaction which may still be included, as far as its node shows, the only bytes it sends are
 /// those same bytes. It signs a new transaction only when its node shows that the earlier one can no
-/// longer be included, or shows it in a block while the contract does not know the invoice. A node
-/// that answers wrongly can get a second signature; the contract then refuses the second payout.
+/// longer be included, or shows it in a block while the contract does not know the invoice, both as of
+/// a block that the chain calls final. A node that answers wrongly can get a second signature; the contract then refuses the second payout.
 ///
 /// What the caller must do:
 ///
@@ -185,10 +190,10 @@ pub type Settled<S> = Result<Sent<<S as Settlement>::Error>, NotSent<<S as Settl
 ///   out is to start the adapter again, for an attempt that no call ever handed in.
 /// - After a start, hand in the attempts of all open invoices before asking for a payout that has
 ///   none: until then the adapter does not know which account nonces they hold.
-/// - Take every answer of `is_settled` as one for the block it was read from, and ask again later
-///   when more than that counts: a replaced block can take a payment with it. Keep every attempt
-///   until then. When an invoice is not paid and its newest attempt had an outcome, hand that
-///   attempt in once more.
+/// - Take "not paid" as an answer for a block that is a little old: a payment may be in a newer one.
+///   A paid answer stays, as far as the chain keeps its word on final blocks.
+/// - Hand in the open attempts of an invoice that is paid too, until they have an outcome: one that
+///   was sent holds its account nonce until then.
 /// - Keep the payee and the amount of an invoice as they were when its first attempt was signed.
 /// - Count the attempts of an invoice and stop for a person after a few: the adapter does not.
 /// - Call `settle` for one invoice from one task at a time.
@@ -222,8 +227,8 @@ pub trait Settlement: Send + Sync {
         earlier: Option<&Attempt>,
     ) -> impl Future<Output = Settled<Self>> + Send;
 
-    /// What the contract records for this payout's invoice, in the latest block. That block can
-    /// still be replaced, which is accepted for a testnet.
+    /// What the contract records for this payout's invoice in the newest block that the chain calls
+    /// final. While the chain names none, this is an error.
     fn is_settled(
         &self,
         payout: &PayoutOf<Self>,

@@ -6,14 +6,15 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod foundry;
 mod node;
 mod scenario;
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use bsc_settle::{Address, BscSettlement, ConnectError, SettleError};
+use foundry::Anvil;
 use node::{secret, OWNER, SETTLER, SETTLER_KEY};
 use pay_core::params::{LOCAL_CHAIN_ID, TESTNET};
 use pay_core::settlement::{
@@ -21,71 +22,8 @@ use pay_core::settlement::{
 };
 use scenario::MERCHANT;
 
-const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts");
 /// Account 0 of the published anvil mnemonic.
 const OWNER_KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-
-struct Anvil {
-    process: Child,
-    url: String,
-}
-
-impl Drop for Anvil {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
-}
-
-impl Anvil {
-    fn start() -> Self {
-        let mut process = Command::new("anvil")
-            .args(["--port", "0"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|e| panic!("anvil: {e}"));
-        let mut lines = BufReader::new(process.stdout.take().unwrap()).lines();
-        let address = lines.find_map(|line| {
-            let line = line.unwrap();
-            line.strip_prefix("Listening on ").map(str::to_owned)
-        });
-        // Keeps the pipe open: anvil writes a line for each request.
-        std::thread::spawn(move || lines.for_each(drop));
-        let url = format!("http://{}", address.unwrap());
-        Self { process, url }
-    }
-
-    /// Runs a Foundry tool against this node and returns what it prints.
-    fn run(&self, tool: &str, args: &[&str]) -> String {
-        let out = Command::new(tool)
-            .args(args)
-            .env("ETH_RPC_URL", &self.url)
-            .current_dir(CONTRACTS)
-            .output()
-            .unwrap_or_else(|e| panic!("{tool}: {e}"));
-        let error = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{tool} {args:?}: {error}");
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    }
-
-    /// Deploys as the owner, whose account anvil has unlocked.
-    fn deploy(&self, contract: &str, args: &[&str]) -> String {
-        let target = format!("src/{contract}.sol:{contract}");
-        let mut all = vec!["create", &target, "--broadcast", "--json"];
-        all.extend(["--unlocked", "--from", OWNER, "--constructor-args"]);
-        all.extend(args);
-        let out = self.run("forge", &all);
-        let json = &out[out.find('{').unwrap()..];
-        let json: serde_json::Value = serde_json::from_str(json).unwrap();
-        json["deployedTo"].as_str().unwrap().to_owned()
-    }
-
-    fn send(&self, contract: &str, call: &[&str]) {
-        let mut all = vec!["send", "--unlocked", "--from", OWNER, contract];
-        all.extend(call);
-        self.run("cast", &all);
-    }
-}
 
 /// The real contract, for the steps that the fake runs too.
 struct OnAnvil<'a> {
@@ -158,6 +96,10 @@ impl scenario::Contract for OnAnvil<'_> {
     fn mine(&self) {
         self.rpc(&["evm_mine"]);
         self.rpc(&["evm_setAutomine", "true"]);
+    }
+
+    fn finalize(&self) {
+        self.anvil.finalize();
     }
 
     /// The key is the published one of anvil's account 1, which holds nothing outside this node.
@@ -249,6 +191,11 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     let sent = chain.settle(&first, Some(&signed.attempt)).await.unwrap();
     assert_eq!((sent.attempt.tx, sent.note), (tx, None));
     assert!(mined(&chain, tx).await.succeeded);
+    // In a block, and not yet in a final one: the node's own word for that block, read at its hash.
+    assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::NotPaid));
+    let waiting = chain.settle(&first, Some(&signed.attempt)).await.unwrap();
+    assert_eq!(waiting.note, Some(SettleError::NotFinal));
+    anvil.finalize();
     assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::PaidAsAsked));
 
     let hash = format!("0x{}", hex::encode(tx));
@@ -305,12 +252,15 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     for payout in [&second, &third] {
         let sent = scenario::pay(&chain, payout).await;
         assert!(mined(&chain, sent.attempt.tx).await.succeeded);
+        anvil.finalize();
     }
 
     let cap = scenario::DAILY_CAP.to_string();
     let contract = anvil.deploy("Settlement", &[&token, SETTLER, OWNER, &cap]);
     params.contract = Some(address_bytes(&contract));
     let adapter = BscSettlement::connect(&params, &url, &key).await.unwrap();
+    // The contract is read in the final block, so it has to be there.
+    anvil.finalize();
     let anvil = &anvil;
     scenario::run(&OnAnvil {
         anvil,

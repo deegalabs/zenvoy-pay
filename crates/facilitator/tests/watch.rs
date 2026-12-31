@@ -1592,6 +1592,32 @@ async fn an_amount_that_no_row_holds_is_reported_and_the_others_go_on() {
     }
 }
 
+/// The chain dropped the payment and has another one of the same amount in its place. Nothing was paid
+/// above the amount, so the operator must not read that. It is a surplus when the wallet has both again.
+#[tokio::test]
+async fn a_payment_in_the_place_of_a_dropped_one_is_no_surplus() {
+    for height in [HEIGHT + 1, HEIGHT + 2] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (dropped, other) = (pay(&invoice, AMOUNT), pay(&invoice, AMOUNT));
+        world.mine(&dropped, HEIGHT + 1);
+        world.step_at(HEIGHT + 2).await;
+        assert_eq!(world.state(&invoice), State::Seen);
+
+        world.said.listed.clear();
+        world.source.place(&dropped, Place::NotOnChain);
+        world.mine(&other, height);
+        world.step_at(deep(height)).await;
+        assert_eq!(world.state(&invoice), State::Confirmed);
+        assert!(world.reported().is_empty(), "{:?}", world.reported());
+
+        world.mine(&dropped, height);
+        world.step_at(deep(height)).await;
+        let surplus = format!("possible_surplus transaction -1 {AMOUNT} 1");
+        assert_eq!(world.reported(), [surplus]);
+    }
+}
+
 #[tokio::test]
 async fn many_small_payments_do_not_keep_out_one_that_reaches_the_amount() {
     let mut world = world();
@@ -1613,7 +1639,12 @@ async fn many_small_payments_do_not_keep_out_one_that_reaches_the_amount() {
     assert_eq!(world.state(&invoice), State::Confirmed);
     assert_eq!(world.payments().len(), MAX_TRANSACTIONS + 1);
     let over = format!("over_bound transaction -1 {} 1", most + 1);
-    assert_eq!(world.reported()[1..], [over]);
+    // The small ones count too, so all of them together are above the amount.
+    let surplus = format!(
+        "possible_surplus transaction -1 {} 1",
+        most * (most + 1) / 2
+    );
+    assert_eq!(world.reported()[1..], [over, surplus]);
 }
 
 #[tokio::test]

@@ -93,6 +93,37 @@ Check that `--merchant-keys-dir` is the directory the service reads: in another 
 command warns only when it finds no file there. The old key is refused from that start on, unless a rollback brings its
 file back: see step 6 of [the steps](#steps) after a restore. The address of the shop stays.
 
+## What became of an invoice
+
+With the service stopped, this reads the nonce of one invoice from standard input and never prints it:
+
+```
+facilitator invoice --data-dir <PATH>
+```
+
+It prints this, with the time in Unix milliseconds and the invoice and its merchant by the numbers of their rows:
+
+```
+invoice 2 of merchant 3
+issued at: 1800000000000
+state: SETTLED
+served: yes
+refused after a restore: no
+payout to the merchant: paid
+transaction 0x<HASH>: the contract held a payout of the invoice after it
+```
+
+When the payout worker recorded why the payout waits, `last recorded payout wait: <REASON>` comes next. The invoice
+may have moved on since. There is one last line for each transaction that the service signed for the payout and
+stored, with what became of it. One that was signed just before the service stopped may not be stored: it was not
+sent. A stored one can have been reverted or never sent. A transaction that somebody else sent is not there, so there
+can be no line for an invoice that is paid. A block explorer shows what a transaction did, and nothing for one that
+was never sent. The hash leads to the invoice, so give it only to the payer and the merchant of that invoice.
+
+It does not show whether more than the amount was paid. That can be reported as a row of the table `reported` with the
+reason `possible_surplus`. The row is a hint: after a reorganisation of the Zcash chain it can be too much, or missing.
+Check the wallet before anything is paid back.
+
 ## After a restore
 
 After any restore of the database file `invoices.sqlite`, whatever the age of the backup, run this before the service
@@ -119,13 +150,13 @@ the number of invoices in the file, against what you expect. It prints this:
 
 ```
 invoices in the database: 3
-invoice 1 of merchant 1: CREATED
-invoice 3 of merchant 3: UNDERPAID
+invoice 1 of merchant 1, issued at 1800000000000: CREATED
+invoice 3 of merchant 3, issued at 1800000060000: UNDERPAID
 invoices refused by this run: 2
 invoices refused in all: 2
 ```
 
-The numbers of an invoice and of a merchant are those of their rows. The list holds every refused invoice, also those
+The numbers of an invoice and of a merchant are those of their rows, and the times are in Unix milliseconds. The list holds every refused invoice, also those
 of an earlier run. When the list was lost or could not be printed, run the command again before the service starts: it
 prints the whole list. Once the service has started after the command, do not run it again until the next restore: it
 would refuse the invoices issued since.
@@ -164,13 +195,14 @@ sqlite3 -readonly -header <OLD PATH>/invoices.sqlite "SELECT invoice.id, merchan
 An invoice with a `served_at_ms` was served. Match the invoices by merchant, time and amount, not by row number: row
 numbers are used again after a restore, so a number in the old file or in an older log may name another invoice.
 
-No payout runs in this version. The state of a refused invoice still moves with its payments. When payouts exist, a
-refused invoice that was paid is paid out by its state, like any other: from `CONFIRMED`, and not from every state. One
-that stays in `UNDER_REVIEW`, for example, is not paid out. So there are two ways to pay twice:
+The state of a refused invoice still moves with its payments, and one that was paid is paid out by its state, like any
+other: from `CONFIRMED`, and not from every state. One that stays in `UNDER_REVIEW`, for example, is not paid out. No
+command starts the payouts in this version, so they follow later. The rule for every refused invoice:
 
-- Do not pay the merchant by hand. A payout may follow later.
-- Before you refund a payer by hand, remember that the merchant may still be paid for that invoice later. Settle it with
-  both, the payer and the merchant.
+- Do not pay the merchant by hand. A payout can still follow, and a second one by hand cannot be taken back.
+- Do not refund the payer. The payout is for the merchant, so the merchant settles with a payer who was not served.
+
+A payer or a merchant who asks has the nonce of the invoice: see [what became of an invoice](#what-became-of-an-invoice).
 
 A refused invoice reads as `none` for its merchant, also when it is paid. It still counts as an open invoice of its
 merchant until its state ends by itself.

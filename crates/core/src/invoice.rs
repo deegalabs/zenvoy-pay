@@ -179,6 +179,25 @@ pub enum Place {
     Gone,
 }
 
+impl Place {
+    /// Whether a payment in this place is in time and deep enough for its payout to be queued, when
+    /// `scanned` is the last block read and `tip` the chain tip.
+    pub fn is_deep(
+        self,
+        params: &ChainParams,
+        heights: &InvoiceHeights,
+        scanned: Option<u32>,
+        tip: Option<u32>,
+    ) -> bool {
+        match (self, tip) {
+            (Self::Mined(at), Some(tip)) => {
+                heights.mined_in_time(at) && params.is_deep_in_the_scan(at, tip, scanned)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// What one transaction pays to an invoice: the sum of its outputs that carry the invoice's memo to
 /// the merchant's receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,12 +292,7 @@ pub fn decide(params: &ChainParams, facts: &Facts<'_>) -> Result<Decision, SumTo
         Place::Mempool => !passed_deadline,
         Place::NotOnChain | Place::Gone => false,
     };
-    let deep = |place| match (place, facts.tip) {
-        (Place::Mined(at), Some(tip)) => {
-            counts(place) && params.is_deep_in_the_scan(at, tip, facts.scanned)
-        }
-        _ => false,
-    };
+    let deep = |place: Place| place.is_deep(params, heights, facts.scanned, facts.tip);
     let serves = |place| match place {
         Place::Mempool => {
             counts(place)

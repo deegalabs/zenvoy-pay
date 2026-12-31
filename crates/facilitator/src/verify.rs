@@ -2,7 +2,7 @@
 //! the digest of the request, the payments of the invoice, and whether it was served.
 //!
 //! [`check_payment`] is the one place that compares the memo and the receiver of an output with an
-//! invoice. It asks no network and no database, and [`crate::invoice::apply`] is its only caller.
+//! invoice. It asks no network and no database, and only [`crate::invoice`] calls it.
 
 use std::num::NonZeroU64;
 
@@ -116,6 +116,10 @@ pub enum ReportReason {
     OtherBytes,
     /// [`CheckError::OtherAmount`].
     OtherAmount,
+    /// More than the amount may have been paid in time. The amount of the report is what is above it, of
+    /// this transaction. It is a hint and no account: after a reorganisation it can be too much, or
+    /// missing. The payout is the one of the invoice, and nothing is paid back.
+    Surplus,
     /// [`CheckError::Sum`]. What one transaction pays can be over the largest amount a row holds, too.
     Sum,
 }
@@ -135,6 +139,7 @@ impl ReportReason {
             Self::OtherPlace => "other_place",
             Self::OtherBytes => "other_bytes",
             Self::OtherAmount => "other_amount",
+            Self::Surplus => "possible_surplus",
             Self::Sum => "sum",
         }
     }
@@ -349,6 +354,8 @@ pub fn check_payment(
         }
     }
 
+    reports.extend(surplus(terms, &payments));
+
     let is_present = |p: &&Payment| p.agreed && p.reading >= since;
     let decide_of = |used: &mut dyn Iterator<Item = &Payment>| {
         let paid: Vec<Paid> = used.map(|payment| payment.paid).collect();
@@ -380,6 +387,29 @@ pub fn check_payment(
         current: current.view,
         reports,
     })
+}
+
+/// What the payments in blocks up to E are above the amount, in the order they were stored. One that the
+/// wallet does not agree with does not count: another payment can be in its place.
+fn surplus(terms: &Terms<'_>, payments: &[Payment]) -> Vec<Report> {
+    let mut reports = Vec::new();
+    let mut left = terms.amount_zat;
+    let counts = |p: &&Payment| {
+        let height = mined_height(p.paid.place);
+        p.agreed && height.is_some_and(|height| terms.heights.mined_in_time(height))
+    };
+    for payment in payments.iter().filter(counts) {
+        let value = payment.paid.value_zat.get();
+        let above = value.saturating_sub(left);
+        left = left.saturating_sub(value);
+        if above > 0 {
+            reports.push(Report {
+                value_zat: above,
+                ..Report::of_payment(payment, ReportReason::Surplus)
+            });
+        }
+    }
+    reports
 }
 
 #[cfg(test)]

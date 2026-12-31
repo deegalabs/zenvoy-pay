@@ -24,12 +24,15 @@ use pay_core::datadir::DataDir;
 use pay_core::invoice::State;
 use pay_core::memo;
 use pay_core::params::TESTNET;
+use pay_core::settlement::Settlement;
 use rand::rngs::SysRng;
 use rusqlite::Connection;
-use support::{blocks, data_dir, key, transaction, Feed, Pool, TestTransaction, Transfer, HEIGHT};
+use support::{
+    block_hash, blocks, data_dir, key, transaction, Feed, Pool, TestTransaction, Transfer, HEIGHT,
+};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
-use zcash_client_backend::proto::compact_formats::CompactBlock;
+use zcash_client_backend::proto::compact_formats::{CompactBlock, CompactTx};
 use zcash_client_backend::proto::service::TreeState;
 use zcash_watch::{
     AccountKeys, BlockFeed, ChainSource, Detected, Found, Place, SourceError, ViewingKey,
@@ -46,6 +49,10 @@ pub struct Source {
     pub feed: Feed,
     /// Another server, once a test sets it.
     pub next: Mutex<Option<Arc<Feed>>>,
+    /// The next answer about a transaction is the last one before [`Source::next`] is this.
+    pub then: Mutex<Option<Arc<Feed>>>,
+    /// How long an answer about a transaction or a block takes.
+    pub delay: Mutex<Duration>,
     pub answers: Mutex<HashMap<[u8; 32], Answer>>,
     /// The transactions that were asked for.
     pub asked: Mutex<Vec<[u8; 32]>>,
@@ -57,6 +64,8 @@ pub struct Source {
     pub mute: Mutex<HashSet<[u8; 32]>>,
     /// A block that is in no answer.
     pub missing: Option<u32>,
+    /// A transaction that no block holds, whatever the answer about it says.
+    pub blockless: Mutex<Option<[u8; 32]>>,
     /// Each question for the tip takes one of these.
     pub open: Semaphore,
     /// Whether the next question for the tip ends in a panic.
@@ -73,7 +82,10 @@ impl Source {
             questions: Mutex::default(),
             silent: Mutex::default(),
             mute: Mutex::default(),
+            then: Mutex::default(),
+            delay: Mutex::default(),
             missing: None,
+            blockless: Mutex::default(),
             open: Semaphore::new(1_000_000),
             panics: Mutex::new(false),
         }
@@ -102,6 +114,32 @@ impl Source {
         std::mem::take(&mut self.questions.lock().unwrap())
     }
 
+    async fn late(&self) {
+        let delay = *self.delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Puts the transactions into the block that the answers about them name.
+    fn fill(&self, block: &mut CompactBlock) {
+        let blockless = *self.blockless.lock().unwrap();
+        block
+            .vtx
+            .retain(|held| Some(&held.txid[..]) != blockless.as_ref().map(|id| &id[..]));
+        for (txid, answer) in &*self.answers.lock().unwrap() {
+            let Ok(Some(found)) = answer else { continue };
+            let is_here = matches!(found.place, Place::Mined(at) if u64::from(at) == block.height);
+            let is_held = block.vtx.iter().any(|held| held.txid == txid);
+            if is_here && !is_held && blockless != Some(*txid) {
+                block.vtx.push(CompactTx {
+                    txid: txid.to_vec(),
+                    ..CompactTx::default()
+                });
+            }
+        }
+    }
+
     fn question(&self, kind: &'static str) {
         self.questions.lock().unwrap().push(kind);
     }
@@ -126,6 +164,10 @@ impl ChainSource for Source {
         {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        self.late().await;
+        if let Some(then) = self.then.lock().unwrap().take() {
+            *self.next.lock().unwrap() = Some(then);
+        }
         let answer = self.answers.lock().unwrap().get(txid).cloned();
         answer.unwrap_or(Ok(None))
     }
@@ -139,13 +181,21 @@ impl ChainSource for Source {
 impl BlockFeed for Source {
     async fn blocks(&self, heights: RangeInclusive<u32>) -> Result<Vec<CompactBlock>, SourceError> {
         self.question("blocks");
+        self.late().await;
         if self.missing.is_some_and(|height| heights.contains(&height)) {
             return Err(SourceError::Unavailable);
         }
-        match self.next() {
-            Some(feed) => feed.blocks(heights).await,
-            None => self.feed.blocks(heights).await,
+        let next = self.next();
+        let feed = next.as_deref().unwrap_or(&self.feed);
+        let mut given = feed.blocks(heights.clone()).await?;
+        // The blocks before the first of the feed are there too, as they are in its hashes.
+        let first = u32::try_from(feed.chain.0[0].height).unwrap();
+        let before = *heights.start()..first.min(heights.end().saturating_add(1));
+        given.splice(0..0, before.map(older_block));
+        for block in &mut given {
+            self.fill(block);
         }
+        Ok(given)
     }
 
     async fn tree_state(&self, height: u32) -> Result<TreeState, SourceError> {
@@ -161,10 +211,19 @@ impl BlockFeed for Source {
         heights: RangeInclusive<u32>,
     ) -> Result<Vec<(u32, [u8; 32])>, SourceError> {
         self.question("hashes");
+        self.late().await;
         match self.next() {
             Some(feed) => feed.hashes(heights).await,
             None => self.feed.hashes(heights).await,
         }
+    }
+}
+
+fn older_block(height: u32) -> CompactBlock {
+    CompactBlock {
+        height: u64::from(height),
+        hash: block_hash(0, height).to_vec(),
+        ..CompactBlock::default()
     }
 }
 
@@ -295,13 +354,17 @@ impl World {
         let id = ChainId::new(TESTNET.settlement.chain_id).unwrap();
         let contract = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
         let chain = FakeSettlement::new(id, contract.parse().unwrap(), 100);
-        let at = IssuedAt { height, now_ms };
+        self.issue_on(&chain, index, IssuedAt { height, now_ms })
+    }
+
+    /// An invoice that is paid out by this adapter.
+    pub fn issue_on<S: Settlement>(&mut self, chain: &S, index: usize, at: IssuedAt) -> Invoice {
         let new = NewInvoice {
             merchant: self.merchants[index],
             request_digest: [7; 32],
             amount_zat: AMOUNT,
         };
-        invoice::issue(&mut self.db, &TESTNET, &chain, &mut SysRng, at, &new).unwrap()
+        invoice::issue(&mut self.db, &TESTNET, chain, &mut SysRng, at, &new).unwrap()
     }
 
     /// The wallet lists the transaction in the block `height`, and the source says the same.

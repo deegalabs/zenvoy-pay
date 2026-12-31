@@ -33,7 +33,7 @@ pub use rpc::RpcError;
 pub use types::{Address, AddressError, AmountError, ChainId, ChainNotAllowed, TokenAmount};
 
 use key::SettlerKey;
-use rpc::RpcClient;
+use rpc::{FinalBlock, RpcClient};
 use sent::{Counts, Memory, Terms, GAS_LIMIT, MAX_GAS_PRICE};
 use tx::{LegacyTx, SignedTx};
 
@@ -111,6 +111,8 @@ pub enum SettleError {
     NumberLost,
     #[error("the transaction's account nonce is above the node's count; it cannot be included before the nonces below it are used")]
     AbovePending,
+    #[error("the transaction's account nonce is used in a block that is not final yet, so nothing is sent or signed")]
+    NotFinal,
     #[error("the stored record of the earlier transaction is not of this payout and this key")]
     Record,
 }
@@ -239,11 +241,7 @@ impl Settlement for BscSettlement {
     async fn is_settled(&self, payout: &PayoutOf<Self>) -> Result<PayoutState, SettleError> {
         own(&self.deployment, payout)?;
         let key = self.invoice_key(&payout.nonce_hash);
-        let answer = self.rpc.read(self.contract, &abi::payment_of(&key)).await?;
-        let paid = abi::word(&answer).ok_or(SettleError::Answer)?;
-        let state = payout_state(&paid, payout);
-        sent::answered(self, &self.sent, &key, state).await;
-        Ok(state)
+        sent::is_settled(self, &self.sent, &key, payout).await
     }
 
     async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, SettleError> {
@@ -266,6 +264,24 @@ fn already_known(error: &RpcError) -> bool {
 }
 
 impl sent::Node for BscSettlement {
+    async fn final_block(&self) -> Result<FinalBlock, SettleError> {
+        Ok(self.rpc.final_block().await?)
+    }
+
+    async fn used_at(&self, block: &FinalBlock) -> Result<u64, SettleError> {
+        Ok(self.rpc.nonce_at(self.key.address(), block).await?)
+    }
+
+    async fn payment_at(
+        &self,
+        block: &FinalBlock,
+        key: &[u8; 32],
+    ) -> Result<[u8; 32], SettleError> {
+        let call = abi::payment_of(key);
+        let answer = self.rpc.read_at(self.contract, &call, block).await?;
+        abi::word(&answer).ok_or(SettleError::Answer)
+    }
+
     async fn counts(&self) -> Result<Counts, SettleError> {
         let settler = self.key.address();
         Ok(Counts {

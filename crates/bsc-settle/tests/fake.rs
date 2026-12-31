@@ -59,6 +59,10 @@ impl scenario::Contract for FakeSettlement {
         self.mine();
     }
 
+    fn finalize(&self) {
+        self.finalize();
+    }
+
     fn send_outside(&self, payout: &PayoutOf<Self>) -> PayoutTxId {
         self.send_outside(payout)
     }

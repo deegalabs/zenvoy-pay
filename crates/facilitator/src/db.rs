@@ -45,6 +45,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0008.sql"),
     include_str!("../migrations/0009.sql"),
     include_str!("../migrations/0010.sql"),
+    include_str!("../migrations/0011.sql"),
 ];
 
 /// How long a statement waits for another connection of this process before it fails.
@@ -158,6 +159,11 @@ impl Db {
     /// the version it has.
     pub(crate) fn open_since(dir: &Arc<DataDir>, oldest: usize) -> Result<Self, DbError> {
         Self::open_with(dir, MIGRATIONS, oldest)
+    }
+
+    /// As [`Db::open_since`] with the version of this program, so no table is changed.
+    pub(crate) fn open_present(dir: &Arc<DataDir>) -> Result<Self, DbError> {
+        Self::open_since(dir, MIGRATIONS.len())
     }
 
     /// With 0 as `oldest` a database that is missing is created.
@@ -299,6 +305,8 @@ pub struct Refused {
     pub row: i64,
     /// The number of the row of its merchant.
     pub merchant_row: i64,
+    /// Tells it from another invoice that had the same row before the restore.
+    pub issued_at_ms: i64,
     /// Its state now, which goes on after the refusal.
     pub state: State,
 }
@@ -327,18 +335,21 @@ pub(crate) fn refuse_unserved(tx: &Transaction<'_>, now_ms: i64) -> Result<Resto
     );
     let refused_now = tx.execute(&refuse, [now_ms])?;
     let list = format!(
-        "SELECT id, merchant_id, state FROM invoice \
+        "SELECT id, merchant_id, issued_at_ms, state FROM invoice \
         WHERE served_at_ms IS NULL AND NOT ({NOT_REFUSED}) ORDER BY id"
     );
     let mut statement = tx.prepare(&list)?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?;
     let mut refused = Vec::new();
     for found in rows {
-        let (row, merchant_row, state): (i64, i64, String) = found?;
+        let (row, merchant_row, issued_at_ms, state): (i64, i64, i64, String) = found?;
         let state = State::from_name(&state).ok_or(DbError::Corrupt("state"))?;
         refused.push(Refused {
             row,
             merchant_row,
+            issued_at_ms,
             state,
         });
     }
@@ -534,13 +545,16 @@ mod tests {
     }
 
     /// The tables of the version of this program.
-    const TABLES: [&str; 12] = [
+    const TABLES: [&str; 15] = [
         "accepted",
         "detection",
         "invoice",
         "listed",
         "merchant",
         "payment",
+        "payout",
+        "payout_attempt",
+        "payout_wait",
         "reported",
         "review",
         "review_tx",
@@ -561,6 +575,22 @@ mod tests {
     }
 
     const NEXT: &str = "ALTER TABLE invoice ADD COLUMN note TEXT; CREATE TABLE extra (id INTEGER);";
+
+    /// The files have the numbers from 1 on without a gap, and each one is in the list at its number.
+    #[test]
+    fn the_migrations_are_all_the_files_in_the_order_of_their_numbers() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        let numbered = (1..=MIGRATIONS.len()).map(|number| format!("{number:04}.sql"));
+        assert_eq!(names, numbered.collect::<Vec<_>>());
+        for (name, listed) in names.iter().zip(MIGRATIONS) {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), *listed);
+        }
+    }
 
     /// Every migration of this program, from the version before it, with rows of that version in
     /// place: add the rows of a new version here when a migration is added.
@@ -1651,6 +1681,53 @@ mod tests {
             .conn()
             .execute("INSERT INTO scan (id) VALUES (2)", [])
             .is_err());
+    }
+
+    #[test]
+    fn a_signed_transaction_and_its_payout_stay_as_they_were_stored() {
+        let (_tmp, dir) = dir();
+        let db = Db::open(&dir).unwrap();
+        db.conn().execute(MERCHANT, [1]).unwrap();
+        for id in [1, 2] {
+            db.conn().execute(INVOICE, [id]).unwrap();
+        }
+        let run = |sql: &str| db.conn().execute(sql, []);
+        let attempt = "INSERT INTO payout_attempt (invoice_id, txid, record, signed_at_ms) VALUES";
+        assert!(run(&format!("{attempt} (1, zeroblob(32), x'01', 5)")).is_err());
+        let payout = "INSERT INTO payout (invoice_id, queued_at_ms) VALUES (1, 5)";
+        run(payout).unwrap();
+        run(&format!("{attempt} (1, zeroblob(32), x'01', 5)")).unwrap();
+        for (sql, why) in [
+            (payout, "UNIQUE"),
+            ("DELETE FROM payout", "never deleted"),
+            ("DELETE FROM payout_attempt", "never deleted"),
+            (
+                "UPDATE payout_attempt SET txid = randomblob(32)",
+                "never changes",
+            ),
+            ("UPDATE payout_attempt SET record = x'02'", "never changes"),
+            ("UPDATE payout_attempt SET invoice_id = 2", "never changes"),
+            (
+                "UPDATE payout_attempt SET signed_at_ms = 6",
+                "never changes",
+            ),
+            ("UPDATE payout_attempt SET outcome = 'lost'", "CHECK"),
+            // The node never had it, so nothing became of it there.
+            ("UPDATE payout_attempt SET outcome = 'reverted'", "CHECK"),
+        ] {
+            let error = run(sql).unwrap_err().to_string();
+            assert!(error.contains(why), "{sql}: {error}");
+        }
+        run("UPDATE payout_attempt SET handed_in_at_ms = 7").unwrap();
+        for changed in ["8", "NULL"] {
+            let sql = format!("UPDATE payout_attempt SET handed_in_at_ms = {changed}");
+            let error = run(&sql).unwrap_err().to_string();
+            assert!(error.contains("never changes"), "{error}");
+        }
+        // The end of it can change: the block that held it can be left.
+        for outcome in ["'reverted'", "NULL", "'cannot_land'", "'paid'"] {
+            run(&format!("UPDATE payout_attempt SET outcome = {outcome}")).unwrap();
+        }
     }
 
     fn foreign(sql: &str) -> (tempfile::TempDir, Db) {
