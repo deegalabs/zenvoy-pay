@@ -46,6 +46,9 @@
 //!   sends its node up to six requests before it signs, each with a time limit: that is short, and about
 //!   two minutes at worst. What changes in that time stops nothing. The worker cannot drop a signature that
 //!   it has: the adapter would keep the account's next number for it, and every other payout would wait.
+//! - So a transaction that is signed and was not handed in yet is handed in later without a new look at
+//!   the payment. That wait has no limit: it lasts for as long as the contract gives no answer, the watcher
+//!   is not ready or its tip is too old. The payment can have left the chain by then.
 //! - A clock that was set forward while the process was down shortens the wait after a setback. At most
 //!   [`MOST_ATTEMPTS`] transactions are recorded all the same.
 //! - A possible surplus is a hint and no account. After a reorganisation it can be too much, or missing,
@@ -54,17 +57,18 @@
 //!   account nonce free at the node can block later signatures. Transactions already accepted into the
 //!   pool still have to be mined in nonce order. That is a wait with a line, not a failed payout. The
 //!   same holds at any time for a signed transaction that was not handed to the adapter yet, because the
-//!   contract gave no answer: nothing is signed for another invoice before it. An invoice that waits for
+//!   contract gave no answer, the watcher is not ready or its tip is too old: nothing is signed for
+//!   another invoice before it. An invoice that waits for
 //!   anything else holds no other.
 //!
-//! What the caller of [`Worker::run`] owes it, because only the caller sees the turns of the watcher:
-//!
-//! - It starts the worker after a turn of this process whose step ended without an error, so that what is
-//!   stored is of the wallet that is there now.
-//! - It asks for no new move to `SETTLING` while the last turn reports a trouble of the wallet. The
-//!   worker has no switch for that yet; without one the caller stops the worker.
-//!
-//! The worker does not check either one. By itself it relies on what it reads of both sources at the time.
+//! What only the caller of [`Worker::new`] sees is the turns of the watcher, so it says whether the watcher is
+//! ready: `ready` is to hold true while the last turn of this process was good
+//! ([`Turn::is_good`](crate::sync::Turn::is_good)). When nobody can set it any more it counts as false.
+//! The worker checks readiness before it queues an invoice, tries a failed payout again, asks for a new
+//! signature or marks a first hand-in. It checks that the tip is recent before it asks for a new signature
+//! or marks a first hand-in. What changes after a check and before the write or the call that follows does
+//! not stop that one. A marked transaction may be out: it is followed, also after a restart. So the worker
+//! may start before the first turn. Apart from that it relies on what it reads of both sources at the time.
 //!
 //! What a restart finds. An attempt is stored before it is handed to the adapter, and that it is handed
 //! in is stored before that is done. The call that signs sends nothing. So a transaction that is not in
@@ -207,6 +211,7 @@ const WAITS: &str = "a payout waits; do not pay by hand";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wait {
     OtherDeployment,
+    NotReady,
     NoContract,
     NoRecentScan,
     SecondSilent,
@@ -241,6 +246,7 @@ impl Wait {
     const fn name(self) -> &'static str {
         match self {
             Self::OtherDeployment => "it was issued for another contract",
+            Self::NotReady => "the watcher's last turn did not end well, or there was none yet",
             Self::NoContract => "no answer could be read from the contract",
             Self::NoRecentScan => "the watcher stored no chain tip a short time ago",
             Self::SecondSilent => "the second Zcash source gave no answer",
@@ -378,6 +384,7 @@ impl From<ApplyError> for Failure {
 pub struct Worker<S, C, W> {
     config: Arc<Config<S, C, W>>,
     db: Db,
+    ready: Receiver<bool>,
     memory: Memory,
 }
 
@@ -387,15 +394,25 @@ struct Row {
     invoice: Invoice,
 }
 
+/// The last value stays when the one who set it is gone, so that is asked too.
+fn is_ready(ready: &Receiver<bool>) -> bool {
+    ready.has_changed().is_ok() && *ready.borrow()
+}
+
 impl<S, C, W> Worker<S, C, W>
 where
     S: Settlement,
     C: BlockFeed + Sync,
     W: AccountKeys + Birthdays + Sync,
 {
-    pub fn new(config: Arc<Config<S, C, W>>, db: Db) -> Self {
-        let memory = Memory::default();
-        Self { config, db, memory }
+    /// While `ready` does not hold true, nothing new is paid (see above).
+    pub fn new(config: Arc<Config<S, C, W>>, db: Db, ready: Receiver<bool>) -> Self {
+        Self {
+            config,
+            db,
+            ready,
+            memory: Memory::default(),
+        }
     }
 
     /// Rounds until `stop` holds true or nobody can set it any more. A step that began is not cut off, so
@@ -451,6 +468,9 @@ where
                 // None of its transactions is open, so nothing is to be handed in before that.
                 if !self.is_due(row.open.id)? {
                     return Ok(());
+                }
+                if !is_ready(&self.ready) {
+                    return self.wait(&row, Wait::NotReady, None);
                 }
                 self.try_again(&row)?;
                 row.invoice.state = State::Settling;
@@ -528,6 +548,9 @@ where
     /// the contract answers changes nothing here: an invoice that is paid already takes the same way, and
     /// nothing is signed for it.
     async fn queue(&mut self, row: &Row) -> Result<(), Failure> {
+        if !is_ready(&self.ready) {
+            return self.wait(row, Wait::NotReady, None);
+        }
         let payout = row.invoice.payout::<S>()?;
         if let Err(error) = self.config.settlement.is_settled(&payout).await {
             return self.wait(row, Wait::NoContract, Some(&error.to_string()));
@@ -547,6 +570,23 @@ where
         }
     }
 
+    /// Why no transaction may go out for the first time now, as far as the watcher is asked.
+    fn not_now(&self) -> Result<Option<Wait>, DbError> {
+        if !is_ready(&self.ready) {
+            return Ok(Some(Wait::NotReady));
+        }
+        let tip = self.recent_tip()?;
+        Ok(tip.is_none().then_some(Wait::NoRecentScan))
+    }
+
+    /// The chain tip that the watcher stored, when it read it a short while ago.
+    fn recent_tip(&self) -> Result<Option<u32>, DbError> {
+        let (params, now_ms) = (&self.config.params, (self.config.clock)());
+        let tip = records::tip(self.db.conn())?;
+        let tip = tip.filter(|(_, read_ms)| params.tip_is_recent(*read_ms, now_ms));
+        Ok(tip.map(|(tip, _)| tip))
+    }
+
     /// Asks the second source for the deep payments and then the first one for all of them. When both
     /// say the same, what `purpose` is for is written in the transaction that compares them.
     async fn look(&mut self, row: &Row, purpose: Purpose) -> Result<Look, Failure> {
@@ -554,12 +594,9 @@ where
         let (params, id, account) = (&config.params, row.open.id, row.open.account);
         let birthday = config.wallet.birthday(account)?;
         let covered = covers(birthday, row.invoice.issued_height);
-        let Some((tip, read_ms)) = records::tip(self.db.conn())? else {
+        let Some(tip) = self.recent_tip()? else {
             return Ok(Look::Waits(Wait::NoRecentScan));
         };
-        if !params.tip_is_recent(read_ms, (config.clock)()) {
-            return Ok(Look::Waits(Wait::NoRecentScan));
-        }
         let asked_at = Instant::now();
         let (stored, deep, confirms) = self.db.write(|tx| {
             let stored = invoice::marked_payments(tx, id)?;
@@ -622,6 +659,10 @@ where
             }
             if first_blocks != blocks {
                 return Ok(Look::Waits(Wait::SecondBlock));
+            }
+            // The sources took their time.
+            if !is_ready(&self.ready) {
+                return Ok(Look::Waits(Wait::NotReady));
             }
             if purpose == Purpose::Queue {
                 records::queue(tx, id, now_ms)?;
@@ -699,6 +740,12 @@ where
             let stored = records::attempts(self.db.conn(), id)?;
             // An end is final, so only one without an end can still be included.
             let attempt = stored.iter().rev().find(|a| a.is_open);
+            // One that was never handed in is not out yet, so it is as new as one that is not signed.
+            if attempt.is_some_and(|attempt| !attempt.handed_in) {
+                if let Some(why) = self.not_now()? {
+                    return self.wait(row, why, None);
+                }
+            }
             match attempt {
                 // Written first: whatever happens in the call, the transaction may be out after it.
                 Some(attempt) => {
@@ -836,6 +883,11 @@ where
         }
         // The reason for the setback stays the one the operator sees.
         if !self.is_due(id)? {
+            return Ok(Next::Leave);
+        }
+        // Asked for here too: an agreement of the sources can be older than the last turn.
+        if let Some(why) = self.not_now()? {
+            self.wait(row, why, None)?;
             return Ok(Next::Leave);
         }
         let unended = records::unended(self.db.conn(), self.config.settlement.deployment())?;

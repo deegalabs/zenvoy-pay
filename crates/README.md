@@ -55,6 +55,10 @@ Known limits of the watcher in `facilitator`:
 - A stored `CONFIRMED` is not enough for a payout. A step that gets no usable chain tip changes nothing, and one that
   wrote new heights may not have read the payments again yet. The payout has to read them itself, in the step that
   queues it (rule F4), a short time after a step wrote its heights and not while the wallet is stopped.
+- A payout that is signed is not dropped. When it could not be given to the settlement adapter yet, because the watcher
+  was not ready, its chain tip was too old or the contract gave no answer, it is given later without asking for the
+  payment again. That wait has no limit, and the payment can have left the chain by then. The merchant is paid once all
+  the same.
 - The first write of a step takes an invoice back from `CONFIRMED` when the payments that the wallet still lists where
   they were read, and deep enough, do not reach the amount any more. The step may stop there. The invoice is
   `CONFIRMED` again when a later step or a call has read its payments, and enough of them are in time and deep.
