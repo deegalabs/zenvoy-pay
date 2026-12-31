@@ -1629,6 +1629,41 @@ async fn a_long_wait_is_told_once_and_again_after_an_hour() {
     );
 }
 
+/// An operator who sees one line after another, each with another reason, still has to be told that the payout
+/// does not come.
+#[tokio::test(start_paused = true)]
+async fn a_long_wait_is_an_error_also_when_its_reason_changes() {
+    http::collect_the_log();
+    for goes_back in [false, true] {
+        let mut desk = desk();
+        let (invoice, paid) = desk.confirmed().await;
+        let mark = marked(&desk, &invoice, 666_000_001 + i64::from(goes_back));
+        desk.second().answer(paid.txid, Ok(None));
+        let errors = || {
+            let lines = http::logged(&mark).into_iter();
+            lines.filter(|line| line.contains("ERROR")).count()
+        };
+        let id = desk.world.id(&invoice);
+        for (minutes, expected) in [(59, 0), (62, 1), (119, 1), (123, 2)] {
+            while desk.now.load(Ordering::SeqCst) < NOW_MS as u64 + minutes * 60_000 {
+                if goes_back {
+                    // As when a step had no time for its payment.
+                    for state in ["SEEN", "CONFIRMED"] {
+                        let sql = format!("UPDATE invoice SET state = '{state}' WHERE id = {id}");
+                        desk.world.change(&sql);
+                        desk.round().await;
+                    }
+                } else {
+                    desk.ready.send_modify(|ready| *ready = !*ready);
+                    desk.round().await;
+                }
+                desk.pass(HALF_MINUTE).await;
+            }
+            assert_eq!(errors(), expected, "{goes_back} {minutes}");
+        }
+    }
+}
+
 /// The payment of a queued invoice left the chain. No state leads back, so the operator is told at once.
 #[tokio::test(start_paused = true)]
 async fn a_queued_invoice_whose_payment_left_the_chain_is_an_error_at_once() {

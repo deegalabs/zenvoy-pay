@@ -125,7 +125,7 @@ const MAX_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How many transactions are signed for one invoice. After that a person has to look at it.
 const MOST_ATTEMPTS: usize = 5;
 
-/// An invoice that waits longer than this for one reason is an error in the log, once in this time.
+/// A payout that waits longer than this, whatever for, is an error in the log, once in this time.
 const LONG_WAIT: Duration = Duration::from_secs(60 * 60);
 
 /// A step asks the contract, stores what was signed and hands it in: one pass for each, and one for the
@@ -352,7 +352,7 @@ struct Memory {
     next_try: HashMap<i64, Instant>,
     /// The first of two answers that end a payout, by the row of the invoice.
     answered: HashMap<i64, (PayoutState, Instant)>,
-    /// When the operator was last told of a long wait.
+    /// Since when the payout waits, for one reason or another, or when an error last said so.
     told: HashMap<i64, Instant>,
 }
 
@@ -529,13 +529,13 @@ where
         if !is_news && !is_long {
             return Ok(());
         }
-        *told = now;
         let state = row.invoice.state;
         let may_be_out = attempts.iter().any(|a| a.handed_in && a.is_open);
         let (issued_at_ms, reason) = (row.invoice.issued_at_ms, why.name());
         let signed = attempts.len();
         let for_a_person = why.for_a_person(state);
-        if for_a_person.is_some() || (is_long && !is_news) {
+        if for_a_person.is_some() || is_long {
+            *told = now;
             let text = for_a_person.unwrap_or(WAITS);
             tracing::error!(invoice = id, issued_at_ms, %state, reason, signed, may_be_out, "{text}");
         } else {
