@@ -10,18 +10,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use facilitator::sync::{turn, Trouble, Turn, WalletSync, SYNC_LIMIT};
+use pay_core::datadir::DataDir;
 use pay_core::invoice::State;
 use pay_core::params::TESTNET;
-use world::support::{birthday, blocks, key, scan, Blocks, Feed, HEIGHT};
+use world::support::{birthday, blocks, data_dir, key, scan, Blocks, Feed, HEIGHT};
 use world::{pay, seed, world, Source, World, AMOUNT, NOW_MS};
 use zcash_watch::{Place, Wallet};
 
 /// The wallet file of `world`, with the two accounts.
 fn wallet(world: &World) -> Wallet {
-    let mut wallet = Wallet::open(&world.dir).unwrap();
-    for account in [0, 1] {
-        let key = key(seed(account));
-        wallet.import(account, &key, &birthday(HEIGHT)).unwrap();
+    wallet_in(&world.dir, &[0, 1])
+}
+
+/// The wallet file of `dir`, with these accounts added.
+fn wallet_in(dir: &Arc<DataDir>, accounts: &[u32]) -> Wallet {
+    let mut wallet = Wallet::open(dir).unwrap();
+    for account in accounts {
+        let key = key(seed(*account));
+        wallet.import(*account, &key, &birthday(HEIGHT)).unwrap();
     }
     wallet
 }
@@ -34,6 +40,11 @@ fn sync(world: &World, wallet: Wallet, source: Source) -> (WalletSync<Source>, A
 
 async fn next(world: &mut World, sync: &mut WalletSync<Source>) -> Turn {
     turn(sync, &mut world.db, &TESTNET, NOW_MS).await
+}
+
+/// The height of the wallet in the step. What a turn itself says is the last block it read, if any.
+fn scanned(turn: &Turn) -> Option<u32> {
+    turn.step.as_ref().unwrap().as_ref().unwrap().scanned
 }
 
 fn decided(turn: &Turn) -> Option<u32> {
@@ -178,4 +189,98 @@ fn a_turn_can_run_in_a_task() {
     let source = Source::of(Feed::of(&blocks(HEIGHT, &[&[]])));
     let (mut sync, _) = sync(&world, wallet(&world), source);
     moves(&turn(&mut sync, &mut world.db, &TESTNET, NOW_MS));
+}
+
+/// A payment that the chain does not have any more is not counted from its old block, whichever wallet
+/// file comes after the reorganisation that the old one could not follow.
+#[tokio::test]
+async fn a_wallet_file_from_another_time_brings_no_old_payment_back() {
+    // `None` is a new file. The others scanned the old chain up to this height, as a copy from then.
+    for copied_at in [None, Some(0), Some(50)] {
+        let mut world = world();
+        let invoice = world.issue(0, HEIGHT);
+        let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+        let (one, two) = ([&first], [&second]);
+        let mut contents: Vec<&[_]> = vec![&[]; 159];
+        contents[1] = &one;
+        let old = blocks(HEIGHT, &contents);
+        let mut contents: Vec<&[_]> = vec![&[]; 160];
+        contents[131] = &two;
+        let new = old.fork(1, HEIGHT + 1, &contents);
+
+        let (_other, dir) = data_dir();
+        let mut other = wallet_in(&dir, &[0, 1]);
+        if let Some(height) = copied_at {
+            scan(&mut other, &Blocks(old.0[..=height].to_vec()));
+        }
+
+        let source = Source::of(Feed::of(&old));
+        source.place(&first, Place::Mined(HEIGHT + 1));
+        source.place(&second, Place::Mined(HEIGHT + 132));
+        let (mut sync, source) = sync(&world, wallet(&world), source);
+        for _ in 0..2 {
+            next(&mut world, &mut sync).await;
+        }
+        assert_eq!(world.state(&invoice), State::UnderReview);
+        *source.next.lock().unwrap() = Some(Arc::new(Feed::of(&new)));
+        let done = next(&mut world, &mut sync).await;
+        assert!(matches!(done.synced.trouble, Some(Trouble::Stopped { .. })));
+        drop(sync);
+
+        // The source repeats the old block of the first payment.
+        let mut sync = WalletSync::new(dir, other, source);
+        for _ in 0..3 {
+            let done = next(&mut world, &mut sync).await;
+            // In one turn, so no step sees the wallet on its way.
+            assert_eq!(scanned(&done), Some(HEIGHT + 160), "{copied_at:?}");
+            let state = world.state(&invoice);
+            assert_eq!(state, State::UnderReview, "{copied_at:?}");
+        }
+    }
+}
+
+/// The first half of a payment is below every block that is still read when the account comes back.
+#[tokio::test]
+async fn an_account_that_was_missing_from_the_wallet_brings_its_payments_back() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (first, second) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+    let (one, two) = ([&first], [&second]);
+    let mut contents: Vec<&[_]> = vec![&[]; 158];
+    contents[1] = &one;
+    let long = blocks(HEIGHT, &contents);
+    let short = Blocks(long.0[..=133].to_vec());
+    let mut contents: Vec<&[_]> = vec![&[]; 34];
+    contents[6] = &two;
+    let last = long.fork(1, HEIGHT + 126, &contents);
+
+    let source = Source::of(Feed::of(&short));
+    source.place(&first, Place::Mined(HEIGHT + 1));
+    source.place(&second, Place::Mined(HEIGHT + 132));
+    let (mut sync, source) = sync(&world, wallet(&world), source);
+    next(&mut world, &mut sync).await;
+    drop(sync);
+    let serve = |chain: &Blocks| *source.next.lock().unwrap() = Some(Arc::new(Feed::of(chain)));
+
+    let (_other, dir) = data_dir();
+    let without = wallet_in(&dir, &[1]);
+    let mut sync = WalletSync::new(Arc::clone(&dir), without, Arc::clone(&source));
+    serve(&long);
+    for _ in 0..3 {
+        next(&mut world, &mut sync).await;
+    }
+    drop(sync);
+    assert_eq!(world.state(&invoice), State::UnderReview);
+
+    let with = wallet_in(&dir, &[0]);
+    let mut sync = WalletSync::new(dir, with, Arc::clone(&source));
+    serve(&last);
+    // The wallet reads the blocks again for the account, and follows the reorganisation.
+    let mut done = next(&mut world, &mut sync).await;
+    for _ in 0..3 {
+        done = next(&mut world, &mut sync).await;
+    }
+    assert!(done.synced.trouble.is_none(), "{:?}", done.synced);
+    assert_eq!(scanned(&done), Some(HEIGHT + 159));
+    assert_eq!(world.state(&invoice), State::Confirmed);
 }

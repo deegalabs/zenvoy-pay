@@ -577,11 +577,15 @@ fn a_place_that_the_wallet_does_not_agree_with_changes_nothing() {
     shop.read_to(HEIGHT + 20);
     let invoice = shop.issue(1);
     let payment = pay(&invoice, AMOUNT);
-    shop.chain.place(&payment, Place::Mined(HEIGHT + 1));
     let before = shop.rows();
-    assert_eq!(result(&shop.verify(&invoice, Some(&payment))), "not-yet");
-    assert_eq!(shop.world.state(&invoice), State::Created);
-    assert_eq!(shop.rows(), before);
+    for scanned in [1, 20] {
+        let place = Place::Mined(HEIGHT + scanned);
+        shop.chain.place(&payment, place);
+        let answer = shop.verify(&invoice, Some(&payment));
+        assert_eq!(result(&answer), "not-yet", "{scanned}");
+        assert_eq!(shop.world.state(&invoice), State::Created);
+        assert_eq!(shop.rows(), before);
+    }
 
     // One that is stored is as one that could not be read: what else is known does not serve.
     shop.chain.place(&payment, Place::Mempool);
@@ -629,7 +633,7 @@ fn a_payment_the_wallet_lists_is_served_before_the_watcher_has_read_it() {
 }
 
 #[test]
-fn a_payment_the_wallet_lists_in_another_block_now_keeps_its_invoice_where_it_is() {
+fn a_payment_the_wallet_lists_in_another_block_now_takes_its_invoice_back() {
     let mut shop = shop();
     let deep = |mined| mined + TESTNET.zcash.confirmations - 1;
     let [moved, other] = [1; 2].map(|n| shop.issue(n));
@@ -638,22 +642,259 @@ fn a_payment_the_wallet_lists_in_another_block_now_keeps_its_invoice_where_it_is
         shop.world.mine(payment, HEIGHT + 1);
     }
     wait(shop.world.step_at(deep(HEIGHT + 1)));
-    for payment in &payments {
-        shop.world.mine(payment, HEIGHT + 2);
-    }
-    shop.world.scan(deep(HEIGHT + 2));
+    // In two blocks, so that the step asks for the first one first.
+    shop.world.mine(&payments[0], HEIGHT + 2);
+    shop.world.mine(&payments[1], HEIGHT + 3);
+    shop.world.scan(deep(HEIGHT + 3));
     // The step has written what the wallet lists, and waits for the first transaction.
     wait(shop.world.cut_step(payments[0].txid));
     let states = |shop: &Shop| [&moved, &other].map(|invoice| shop.world.state(invoice));
-    assert_eq!(states(&shop), [State::Confirmed; 2]);
+    assert_eq!(states(&shop), [State::Seen; 2]);
 
     shop.chain.place(&payments[0], Place::Mined(HEIGHT + 2));
     assert_eq!(shop.verify(&moved, None), serves(&payments[0]));
-    assert_eq!(states(&shop), [State::Confirmed; 2]);
+    assert_eq!(states(&shop), [State::Confirmed, State::Seen]);
     // The block it was in before is not its place any more.
     shop.chain.place(&payments[1], Place::Mined(HEIGHT + 1));
     assert_eq!(result(&shop.verify(&other, None)), "not-yet");
     assert!(!shop.is_served(&other));
+}
+
+/// The payment was stored when its block was not scanned yet, by another call. The first call had no
+/// payment to read, and waits for its answer while a whole step runs.
+#[test]
+fn a_payment_the_wallet_did_not_find_is_not_counted_by_a_call_from_before_the_scan() {
+    // Whether the payment is the whole amount, and whether the source still answers for it.
+    for (whole, answers) in [(true, true), (false, true), (true, false)] {
+        let mut shop = shop();
+        let invoice = shop.issue(1);
+        let [claimed, half] = [if whole { AMOUNT } else { AMOUNT / 2 }, AMOUNT / 2]
+            .map(|value_zat| pay(&invoice, value_zat));
+        let other = pay(&invoice, AMOUNT);
+        for source in [&*shop.chain, &shop.world.source] {
+            source.place(&claimed, Place::Mined(HEIGHT + 2));
+        }
+        // The tip is old, so that the second call serves nothing.
+        shop.world.change("UPDATE scan SET tip_read_at_ms = 0");
+        *shop.chain.silent.lock().unwrap() = Some(other.txid);
+        shop.chain.take_asked();
+        let calls = [&other, &claimed].map(|named| proof(1, &invoice.nonce, Some(named)));
+        let (server, chain) = (shop.running.as_ref().unwrap(), &shop.chain);
+        let world = &mut shop.world;
+        let answer = std::thread::scope(|scope| {
+            let first = scope.spawn(|| answer_of(server, &calls[0]));
+            while !chain.asked.lock().unwrap().contains(&other.txid) {
+                std::thread::yield_now();
+            }
+            assert_eq!(result(&answer_of(server, &calls[1])), "not-yet");
+            assert_eq!(world.payments().len(), 1);
+            // The wallet scans the block, and the payment is not in it.
+            if !whole {
+                world.mine(&half, HEIGHT + 3);
+            }
+            if !answers {
+                let answer = Err(SourceError::Unavailable);
+                world.source.answer(claimed.txid, answer);
+            }
+            let done = wait(world.step_at(HEIGHT + 6));
+            assert!(done.left.iter().any(|left| left.txid == claimed.txid));
+            *chain.silent.lock().unwrap() = None;
+            first.join().unwrap()
+        });
+        assert_eq!(result(&answer), "not-yet", "{whole} {answers}");
+        assert!(!shop.is_served(&invoice));
+        assert_ne!(shop.world.state(&invoice), State::Confirmed);
+    }
+}
+
+/// Nothing says yet that the wallet did not find it.
+#[test]
+fn a_block_is_no_place_of_a_payment_while_the_wallet_scanned_none() {
+    // The list can hold what was found before an account made the wallet scan from below again.
+    for listed in [false, true] {
+        let mut shop = shop();
+        let invoice = shop.issue(1);
+        let payment = pay(&invoice, AMOUNT);
+        shop.world.scan(E + 3);
+        shop.world.said.scanned = None;
+        shop.world.at_tip = false;
+        if listed {
+            shop.world.mine(&payment, HEIGHT + 1);
+        }
+        wait(shop.world.step()).unwrap();
+        shop.chain.place(&payment, Place::Mined(HEIGHT + 1));
+        let answer = shop.verify(&invoice, Some(&payment));
+        assert_eq!(result(&answer), "not-yet", "{listed}");
+        assert!(shop.world.payments().is_empty());
+
+        shop.world.mine(&payment, HEIGHT + 1);
+        shop.world.at_tip = true;
+        wait(shop.world.step_at(E + 3));
+        assert_eq!(shop.verify(&invoice, None), serves(&payment));
+    }
+}
+
+/// One transaction pays two merchants, and the account of one of them was missing when it was applied.
+#[test]
+fn a_block_is_not_decided_before_its_payment_is_read_for_the_account_that_is_back() {
+    for the_other_is_gone in [false, true] {
+        let mut shop = shop();
+        let (mine, theirs) = (shop.issue(1), shop.issue(3));
+        let paid = [to(&mine, 0, 0, AMOUNT), to(&theirs, 1, 0, AMOUNT)];
+        let paid = transaction(Pool::Paid, &paid);
+        shop.chain.place(&paid, Place::Mined(HEIGHT + 5));
+        let account = shop.world.said.accounts.remove(&0).unwrap();
+        shop.world.mine(&paid, HEIGHT + 5);
+        wait(shop.world.step_at(L));
+        assert_eq!(shop.world.state(&mine), State::Created);
+        assert_eq!(shop.world.state(&theirs), State::Confirmed);
+
+        shop.world.said.accounts.insert(0, account);
+        if the_other_is_gone {
+            shop.world.said.accounts.remove(&1);
+        }
+        wait(shop.world.cut_step(paid.txid));
+        let decided = format!("{L} {} {L}", HEIGHT + 4);
+        assert_eq!(shop.world.stored(), decided, "{the_other_is_gone}");
+        assert_eq!(result(&shop.verify(&mine, None)), "not-yet");
+        assert_eq!(shop.world.state(&mine), State::Created);
+        wait(shop.world.step()).unwrap();
+        assert_eq!(shop.world.state(&mine), State::Confirmed);
+    }
+}
+
+/// The wallet of the step is another one than the call asked, and does not have the account.
+#[test]
+fn a_call_closes_no_invoice_by_a_scan_that_ended_after_it_began() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let paid = pay(&invoice, AMOUNT);
+    wait(shop.world.step_at(L - 1));
+    let other = pay(&invoice, AMOUNT);
+    *shop.chain.silent.lock().unwrap() = Some(other.txid);
+    shop.chain.take_asked();
+    let call = proof(1, &invoice.nonce, Some(&other));
+    let (server, chain) = (shop.running.as_ref().unwrap(), &shop.chain);
+    let world = &mut shop.world;
+    let (answer, account) = std::thread::scope(|scope| {
+        let call = scope.spawn(|| answer_of(server, &call));
+        while !chain.asked.lock().unwrap().contains(&other.txid) {
+            std::thread::yield_now();
+        }
+        let account = world.said.accounts.remove(&0).unwrap();
+        wait(world.step_at(L));
+        *chain.silent.lock().unwrap() = None;
+        (call.join().unwrap(), account)
+    });
+    assert_eq!(result(&answer), "not-yet");
+    assert_eq!(shop.world.state(&invoice), State::Created);
+
+    shop.world.said.accounts.insert(0, account);
+    shop.world.mine(&paid, E);
+    wait(shop.world.step()).unwrap();
+    assert_eq!(shop.world.state(&invoice), State::Confirmed);
+}
+
+/// Such a payment counts only when it is mined, and up to L the wallet's list has none of it.
+#[test]
+fn a_payment_first_named_after_e_keeps_no_invoice_open_when_it_is_not_read() {
+    // The source says a block without it, nothing, or the mempool. In the last case the reading is
+    // refused, since the row has another amount. At L the heights of the step are there, and its reading
+    // of the invoices is not.
+    let block = Some(Place::Mined(HEIGHT + 5));
+    for (named_at, place, covered) in [
+        (E, block, true),
+        (E, None, true),
+        (E, Some(Place::Mempool), true),
+        (L, block, true),
+        (E, block, false),
+        (E, Some(Place::Mempool), false),
+    ] {
+        let mut shop = shop();
+        let invoice = shop.issue(1);
+        shop.read_to(named_at);
+        let named = shop.paid(&invoice, AMOUNT, Place::Mempool);
+        assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+        assert_eq!(shop.world.payments().len(), 1);
+        assert_eq!(shop.world.state(&invoice), State::Created);
+
+        if let Some(place) = place {
+            shop.world.source.place(&named, place);
+        } else {
+            let silent = Err(SourceError::Unavailable);
+            shop.world.source.answer(named.txid, silent);
+        }
+        if place == Some(Place::Mempool) {
+            let other = "UPDATE payment SET value_zat = value_zat - 1";
+            shop.world.change(other);
+        }
+        if !covered {
+            shop.world.said.accounts.get_mut(&0).unwrap().1 = HEIGHT + 1;
+        }
+        if named_at < L {
+            wait(shop.world.step_at(L - 1));
+            assert_eq!(shop.world.state(&invoice), State::Created);
+        }
+        let done = wait(shop.world.step_at(L));
+        assert_eq!(done.left.len(), 1);
+        let wanted = if covered {
+            State::Expired
+        } else {
+            State::Created
+        };
+        let case = format!("{named_at} {place:?} {covered}");
+        assert_eq!(shop.world.state(&invoice), wanted, "{case}");
+        if !covered {
+            // The wallet of the call covers the account. It closes nothing, also not by a part.
+            shop.chain.answer(named.txid, Err(SourceError::Unavailable));
+            assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
+            assert_eq!(shop.world.state(&invoice), State::Created, "{case}");
+        }
+    }
+}
+
+/// The first write of the step puts the decided height below E again, so a payment that is first named
+/// then counts as found although it is too late.
+#[test]
+fn a_late_payment_named_while_a_step_reads_is_reviewed_and_one_in_time_still_counts() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let moved = transaction(Pool::Paid, &[transfer("no invoice", 0, 0, 1)]);
+    shop.world.mine(&moved, HEIGHT + 2);
+    wait(shop.world.step_at(E));
+    shop.world.mine(&moved, E - 1);
+    wait(shop.world.cut_step(moved.txid));
+    assert_eq!(shop.world.stored(), format!("{E} {} {E}", E - 2));
+
+    let late = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    shop.world.source.place(&late, Place::Mempool);
+    assert_eq!(result(&shop.verify(&invoice, Some(&late))), "not-yet");
+    assert_eq!(shop.world.state(&invoice), State::Seen);
+    wait(shop.world.step()).unwrap();
+    assert_eq!(shop.world.state(&invoice), State::UnderReview);
+
+    shop.world.mine(&pay(&invoice, AMOUNT), E);
+    wait(shop.world.step_at(L));
+    assert_eq!(shop.world.state(&invoice), State::Confirmed);
+}
+
+#[test]
+fn a_payment_in_time_that_is_listed_and_not_read_keeps_its_invoice_open() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    shop.read_to(E);
+    let named = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+
+    // The chain went back, and the payment is in the block E of the new one.
+    shop.world.mine(&named, E);
+    let silent = Err(SourceError::Unavailable);
+    shop.world.source.answer(named.txid, silent);
+    wait(shop.world.step_at(L));
+    assert_eq!(shop.world.state(&invoice), State::Created);
+    shop.world.source.place(&named, Place::Mined(E));
+    wait(shop.world.step()).unwrap();
+    assert_eq!(shop.world.state(&invoice), State::Confirmed);
 }
 
 #[test]
@@ -1424,8 +1665,9 @@ fn a_database_that_is_busy_marks_nothing_and_asks_to_come_again() {
     assert_eq!(shop.verify(&invoice, None), serves(&payment));
 }
 
+/// A step does, and only when the account is scanned since the issue.
 #[test]
-fn a_call_closes_an_invoice_only_when_the_account_is_scanned_since_the_issue() {
+fn a_call_closes_no_invoice_and_the_next_step_does() {
     for (birthday, state) in [(HEIGHT, State::Expired), (HEIGHT + 1, State::Created)] {
         let mut shop = shop();
         shop.world.said.accounts.get_mut(&0).unwrap().1 = birthday;
@@ -1433,8 +1675,27 @@ fn a_call_closes_an_invoice_only_when_the_account_is_scanned_since_the_issue() {
         let invoice = shop.issue(1);
         shop.read_to(L);
         assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
+        assert_eq!(shop.world.state(&invoice), State::Created);
+        wait(shop.world.step_at(L));
         assert_eq!(shop.world.state(&invoice), state);
     }
+}
+
+/// The heights are those of a wallet without the account, and the call asks one that has it.
+#[test]
+fn a_call_closes_no_invoice_by_the_scan_of_another_wallet() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let paid = pay(&invoice, AMOUNT);
+    let account = shop.world.said.accounts.remove(&0).unwrap();
+    wait(shop.world.step_at(L));
+    assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
+    assert_eq!(shop.world.state(&invoice), State::Created);
+
+    shop.world.said.accounts.insert(0, account);
+    shop.world.mine(&paid, E);
+    wait(shop.world.step()).unwrap();
+    assert_eq!(shop.world.state(&invoice), State::Confirmed);
 }
 
 #[test]

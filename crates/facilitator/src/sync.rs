@@ -280,7 +280,7 @@ pub async fn turn<F: BlockFeed + Send + Sync + 'static>(
         until: Instant::now() + STEP_LIMIT,
         question: QUESTION_LIMIT,
     };
-    let seen = sync.wallet().map(|wallet| look(db, params, wallet));
+    let seen = sync.wallet().map(|wallet| look(db, wallet));
     let step = match seen {
         None => None,
         Some(Err(error)) => Some(Err(error)),

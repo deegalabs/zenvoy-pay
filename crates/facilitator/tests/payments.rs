@@ -109,7 +109,15 @@ impl Shop {
         invoice::begin_reading(&self.db).unwrap()
     }
 
+    /// The wallet has the transaction where the source has it.
     fn reading(&self, tx: u8, place: Place, outputs: Vec<Output>) -> Reading {
+        let raw = self.raw();
+        let sql = "DELETE FROM listed WHERE txid = ?1";
+        raw.execute(sql, [[tx; 32]]).unwrap();
+        if let Place::Mined(height) = place {
+            let sql = "INSERT INTO listed (txid, height) VALUES (?1, ?2)";
+            raw.execute(sql, params![[tx; 32], height]).unwrap();
+        }
         Reading {
             number: self.number(),
             txid: [tx; 32],
@@ -379,6 +387,28 @@ fn an_invoice_that_is_not_confirmed_does_not_move_by_a_part_of_its_payments() {
         assert_eq!(shop.db.write(back).unwrap().state, before);
         assert_eq!(shop.apply(&invoice, &[]).unwrap().state, State::Seen);
     }
+}
+
+/// The wallet does not list the payment any more, so what is stored does not count. It is still the
+/// newer answer of the two.
+#[test]
+fn an_older_answer_does_not_replace_a_newer_one_that_does_not_count() {
+    let mut shop = shop();
+    let invoice = shop.issue();
+    shop.scan(AT.height + 5);
+    let older = shop.reading(1, Place::Gone, Vec::new());
+    let mined = Place::Mined(AT.height + 2);
+    let applied = shop.pay(&invoice, 1, mined, AMOUNT / 2);
+    assert_eq!(applied.state, State::Underpaid);
+    shop.raw().execute("DELETE FROM listed", []).unwrap();
+
+    let before = shop.rows();
+    let applied = shop.apply(&invoice, &[older]).unwrap();
+    assert_eq!(applied.state, State::Underpaid);
+    assert_eq!(shop.rows(), before);
+    // A newer one does.
+    let applied = shop.pay(&invoice, 1, Place::Gone, 0);
+    assert_eq!(applied.state, State::UnderReview);
 }
 
 #[test]

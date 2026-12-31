@@ -54,6 +54,11 @@ impl std::fmt::Debug for Output {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReadingNumber(pub(crate) i64);
 
+impl ReadingNumber {
+    /// Every reading that was given out has this number or a higher one.
+    pub(crate) const FIRST: Self = Self(1);
+}
+
 /// What a source answered about one transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reading {
@@ -71,6 +76,9 @@ pub struct Payment {
     pub txid: [u8; 32],
     pub paid: Paid,
     pub reading: ReadingNumber,
+    /// Whether the wallet agrees with the place. While it does not, the payment does not count as read,
+    /// whatever the caller asks for. The number stays, so that no older reading takes its place.
+    pub agreed: bool,
 }
 
 /// How far the chain was read (the table `scan`).
@@ -312,6 +320,7 @@ pub fn check_payment(
             if reading.number > known.reading {
                 known.paid.place = reading.place;
                 known.reading = reading.number;
+                known.agreed = true;
             }
             continue;
         }
@@ -327,6 +336,7 @@ pub fn check_payment(
                 first_seen: scan.decided,
             },
             reading: reading.number,
+            agreed: true,
         };
         let held = payments.len();
         if held >= MOST_TRANSACTIONS || (held >= MAX_TRANSACTIONS && value < terms.amount_zat) {
@@ -339,8 +349,8 @@ pub fn check_payment(
         }
     }
 
-    let decide_from = |first: Option<ReadingNumber>| {
-        let used = payments.iter().filter(|p| Some(p.reading) >= first);
+    let is_present = |p: &&Payment| p.agreed && p.reading >= since;
+    let decide_of = |used: &mut dyn Iterator<Item = &Payment>| {
         let paid: Vec<Paid> = used.map(|payment| payment.paid).collect();
         decide(
             params,
@@ -355,9 +365,9 @@ pub fn check_payment(
             },
         )
     };
-    let all = decide_from(None)?;
-    let current = decide_from(Some(since))?;
-    let mut present = payments.iter().filter(|p| p.reading >= since);
+    let all = decide_of(&mut payments.iter())?;
+    let current = decide_of(&mut payments.iter().filter(is_present))?;
+    let mut present = payments.iter().filter(is_present);
     let served_by = current.served_by.and_then(|first| present.nth(first));
     Ok(Checked {
         served_by: served_by.map(|payment| payment.txid),

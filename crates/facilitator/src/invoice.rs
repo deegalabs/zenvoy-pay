@@ -25,6 +25,7 @@ use crate::verify::{
     check_payment, mined_height, CheckError, Checked, Output, Payment, Reading, ReadingNumber,
     Report, ReportReason, Scan, Terms,
 };
+use crate::watch::agrees;
 
 /// Random bytes in a nonce: 128 bits (rule S1).
 const NONCE_BYTES: usize = 16;
@@ -420,7 +421,7 @@ fn view(
 /// passed E, so the check is one that closes nothing. The scan can be past E while the state does not
 /// say so, for as long as the payments of the invoice cannot be read.
 fn received(tx: &Transaction<'_>, params: &ChainParams, invoice: &Invoice) -> Result<u64, DbError> {
-    match check(tx, params, invoice, false, ReadingNumber(0), &[]) {
+    match check(tx, params, invoice, false, ReadingNumber::FIRST, &[]) {
         Ok((_, _, checked)) => Ok(checked.decision.received_zat),
         Err(ApplyError::Db(error)) => Err(error),
         Err(ApplyError::Check(_) | ApplyError::NoInvoice) => Err(DbError::Corrupt("payment")),
@@ -619,6 +620,20 @@ pub fn apply(
     judge(tx, params, nonce, covered, since, readings, Moves::All)
 }
 
+/// [`apply`] for a caller that asked the wallet for the account at another time than the scan was
+/// stored. That scan can be of another wallet, so nothing is closed by it: from CREATED to EXPIRED only
+/// the watcher moves an invoice.
+pub(crate) fn apply_open(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    nonce: &str,
+    covered: bool,
+    since: ReadingNumber,
+    readings: &[Reading],
+) -> Result<Applied, ApplyError> {
+    judge(tx, params, nonce, covered, since, readings, Moves::Open)
+}
+
 /// [`apply`] for a caller that could not read every payment of the invoice. The readings there are get
 /// stored, and the one move is from CONFIRMED to SEEN: when the payments read since `since` are not
 /// deep and enough without the others.
@@ -629,18 +644,33 @@ pub fn step_back(
     since: ReadingNumber,
     readings: &[Reading],
 ) -> Result<Applied, ApplyError> {
-    // Whether the invoice may be closed is no question here.
+    // Without an account that is covered nothing is closed.
     judge(tx, params, nonce, false, since, readings, Moves::Back)
 }
 
+/// [`step_back`] for a step, which knows whether the account is `covered`. It also closes an invoice in
+/// which no payment was found, as [`apply`] does. A payment that could not be read keeps none open:
+/// when it was not found before, only a block can make it count, and up to `decided_height` every
+/// payment on the wallet's list was applied.
+pub(crate) fn step_back_or_close(
+    tx: &Transaction<'_>,
+    params: &ChainParams,
+    nonce: &str,
+    covered: bool,
+    since: ReadingNumber,
+    readings: &[Reading],
+) -> Result<Applied, ApplyError> {
+    judge(tx, params, nonce, covered, since, readings, Moves::Back)
+}
+
 /// Takes every CONFIRMED invoice back whose payments, as they are stored, are not deep at the heights
-/// in `scan`. The one who writes these heights calls it in the same `tx`.
+/// in `scan` or not where the wallet's list has them. The one who writes these calls it in the same `tx`.
 pub(crate) fn step_back_all(tx: &Transaction<'_>, params: &ChainParams) -> Result<(), DbError> {
     let mut statement = tx.prepare("SELECT nonce FROM invoice WHERE state = ?1")?;
     let nonces = statement.query_map([State::Confirmed.name()], |row| row.get(0))?;
     let nonces: Vec<String> = nonces.collect::<Result<_, _>>()?;
     for nonce in nonces {
-        match step_back(tx, params, &nonce, ReadingNumber(0), &[]) {
+        match step_back(tx, params, &nonce, ReadingNumber::FIRST, &[]) {
             // What a check refuses is told when the payments are read.
             Ok(_) | Err(ApplyError::Check(_)) => {}
             Err(ApplyError::Db(error)) => return Err(error),
@@ -654,7 +684,9 @@ pub(crate) fn step_back_all(tx: &Transaction<'_>, params: &ChainParams) -> Resul
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Moves {
     All,
-    /// From CONFIRMED to SEEN only.
+    /// All but from CREATED to EXPIRED.
+    Open,
+    /// From CONFIRMED to SEEN, and from CREATED to EXPIRED.
     Back,
 }
 
@@ -719,7 +751,11 @@ fn check(
         heights: invoice.heights,
         last_reason,
     };
-    let stored = stored_payments(tx, id)?;
+    let mut stored = stored_payments(tx, id)?;
+    for payment in &mut stored {
+        // It serves and confirms only while the wallet agrees with its place, whoever read it and when.
+        payment.agreed = agrees(tx, &payment.txid, payment.paid.place)?;
+    }
     let checked = check_payment(params, &terms, &scan, stored, since, readings)?;
     Ok((id, scan, checked))
 }
@@ -806,8 +842,11 @@ fn transition(
         payments.iter().filter(|p| p.paid.is_found(heights))
     };
     let confirmed = invoice.state == State::Confirmed;
+    let closes = invoice.state == State::Created && decision.view == View::Expired;
     let view = match moves {
         Moves::All => Some(decision.view),
+        Moves::Open => (!closes).then_some(decision.view),
+        Moves::Back if closes => Some(View::Expired),
         Moves::Back => (confirmed && current != View::Confirmed).then_some(View::Seen),
     };
     // From CONFIRMED to SEEN is a step back.
@@ -921,6 +960,8 @@ pub(crate) fn stored_payments(tx: &Transaction<'_>, id: i64) -> Result<Vec<Payme
                 first_seen: row.get("first_seen_decided")?,
             },
             reading: ReadingNumber(row.get("reading")?),
+            // Whoever decides by the rows asks the wallet's list first, as `check` does.
+            agreed: false,
         });
     }
     Ok(payments)

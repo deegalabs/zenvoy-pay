@@ -232,7 +232,8 @@ impl Look {
         Ok(serve)
     }
 
-    /// Puts what was read into the payments of the invoice, as a step of the watcher does.
+    /// Puts what was read into the payments of the invoice, as a step of the watcher does. Only a step
+    /// closes an invoice.
     fn apply(
         &self,
         tx: &Transaction<'_>,
@@ -260,7 +261,7 @@ impl Look {
         };
         let every = stored.len() == self.stored.len();
         let all = |readings: &[Reading]| {
-            invoice::apply(tx, params, nonce, read.covered, self.since, readings)
+            invoice::apply_open(tx, params, nonce, read.covered, self.since, readings)
         };
         let back =
             |readings: &[Reading]| invoice::step_back(tx, params, nonce, self.since, readings);

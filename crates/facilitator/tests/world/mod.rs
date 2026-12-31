@@ -324,7 +324,7 @@ impl World {
     }
 
     pub async fn step(&mut self) -> Result<Outcome, StepError> {
-        let seen = look(&self.db, &TESTNET, &self.said)?;
+        let seen = look(&self.db, &self.said)?;
         let round = self.round();
         step(&mut self.db, &TESTNET, &self.source, &seen, round).await
     }
@@ -333,7 +333,7 @@ impl World {
     pub async fn cut_step(&mut self, txid: [u8; 32]) {
         *self.source.silent.lock().unwrap() = Some(txid);
         self.source.take_asked();
-        let seen = look(&self.db, &TESTNET, &self.said).unwrap();
+        let seen = look(&self.db, &self.said).unwrap();
         let round = self.round();
         let source = &self.source;
         let asked = async {
