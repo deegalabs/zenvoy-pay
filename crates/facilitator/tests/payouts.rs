@@ -1537,6 +1537,29 @@ async fn a_block_that_does_not_hold_the_payment_is_no_agreement() {
     }
 }
 
+/// Two payments in one block: it is one question before the payments and one after them.
+#[tokio::test(start_paused = true)]
+async fn a_block_is_asked_for_once_before_its_payments_and_once_after_them() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    desk.mine(&pay(&invoice, AMOUNT), MINED);
+    desk.world.step_at(DEEP).await;
+    desk.watched_now();
+    desk.round().await;
+    assert_eq!(desk.state(&invoice), State::Settling);
+    let first = ["blocks", "transaction", "transaction", "blocks"];
+    assert_eq!(desk.first().take_questions(), first);
+    let second = [
+        "tip",
+        "blocks",
+        "transaction",
+        "transaction",
+        "blocks",
+        "tip",
+    ];
+    assert_eq!(desk.second().take_questions(), second);
+}
+
 /// The payment is deep at one of the two tips that the second source names, and not at the other one.
 #[tokio::test(start_paused = true)]
 async fn the_lower_tip_of_the_second_source_decides_how_deep_a_payment_is() {
@@ -1703,7 +1726,7 @@ async fn sources_that_are_too_slow_for_an_agreement_are_a_reason_to_wait() {
     assert_eq!(desk.state(&invoice), State::Settling);
     desk.round().await;
     assert!(desk.attempts().is_empty());
-    let slow = "each agreement of the Zcash sources was too old when the payout was to be signed";
+    let slow = "no agreement of the Zcash sources held until the payout was to be signed";
     assert_eq!(desk.waits(), [slow]);
 }
 

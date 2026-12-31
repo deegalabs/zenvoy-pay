@@ -36,6 +36,9 @@
 //! - A queued invoice whose payment left the chain, or is in another block now, can wait for a person: no
 //!   state leads back from `SETTLING`, and its payments are not read again by the watcher. The operator
 //!   gets an error line.
+//! - A tip is a height without a hash. When several servers stand behind the address of the second source,
+//!   both tips can be of one and the blocks with the payments of another, on which these are less than `k`
+//!   deep. The first source and the wallet have them `k` deep, and the block is the same at both sources.
 //! - The age of an agreement and the payments in the wallet are looked at when the adapter is called. It
 //!   sends its node up to six requests before it signs, each with a time limit: that is short, and about
 //!   two minutes at worst. What changes in that time stops nothing. The worker cannot drop a signature that
@@ -211,7 +214,7 @@ enum Wait {
     FirstSilent,
     FirstChanged,
     NotInWallet,
-    TooSlow,
+    NoneHeld,
     AskedAgain,
     PaidAndOpen,
     OtherAndOpen,
@@ -243,8 +246,8 @@ impl Wait {
             Self::FirstSilent => "the first Zcash source gave no answer after the second one",
             Self::FirstChanged => "the first Zcash source did not show the same payments again",
             Self::NotInWallet => "the wallet does not have the payment deep in its block any more",
-            Self::TooSlow => {
-                "each agreement of the Zcash sources was too old when the payout was to be signed"
+            Self::NoneHeld => {
+                "no agreement of the Zcash sources held until the payout was to be signed"
             }
             Self::AskedAgain => "the contract holds a payment and is asked once more",
             Self::PaidAndOpen => {
@@ -625,7 +628,8 @@ where
     }
 
     /// The blocks in which the second source has `deep`, when it has each one at the same height and they
-    /// confirm the invoice at the lower of the two tips that it names before and after that.
+    /// confirm the invoice at the lower of the two tips that it names before and after that. Nothing shows
+    /// that a tip is of the server that gave the blocks.
     async fn second(
         &mut self,
         config: &Config<S, C, W>,
@@ -705,8 +709,9 @@ where
                 Err(not_sent) => return self.not_sent(row, &payout, attempt, not_sent).await,
             }
         }
-        // Each other way out of a pass has its reason. Only agreements that were old at once lead here.
-        self.wait(row, Wait::TooSlow, None)
+        // Each other way out of a pass has its reason. Here every pass made an agreement that did not hold
+        // until the next one: it was too old by then, or other payments confirm the invoice now.
+        self.wait(row, Wait::NoneHeld, None)
     }
 
     /// The one call that pays. The adapter knows the transaction it was given from then on.
