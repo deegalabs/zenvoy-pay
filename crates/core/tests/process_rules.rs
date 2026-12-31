@@ -197,12 +197,16 @@ const NETWORK_USES: &[(&str, &[&str])] = &[
     (
         API,
         &[
-            "use tokio::net::TcpListener;",
+            "use tokio::net::{TcpListener, TcpSocket};",
+            "    socket: TcpSocket,",
             "    listener: TcpListener,",
             "if !address.ip().is_loopback() {
             return Err(ServerError::NotLoopback(address));
         }",
-            "listener: TcpListener::bind(address).await?,",
+            "SocketAddr::V4(_) => TcpSocket::new_v4()?,",
+            "SocketAddr::V6(_) => TcpSocket::new_v6()?,",
+            "socket.bind(address)?;",
+            "listener: self.socket.listen(MOST_QUEUED)?,",
             "use hyper_util::rt::{TokioIo, TokioTimer};",
             "use hyper_util::server::graceful::GracefulShutdown;",
             "use hyper_util::service::TowerToHyperService;",
@@ -353,6 +357,11 @@ const NETWORK_NAMES: &[&str] = &[
 /// How the source names the type that starts another program, which could connect in its place.
 const PROGRAMS: &[&str] = &["process::Command", "process::{", "process::*"];
 
+/// The API only takes connections. Its socket is listed, and this call on it would open one. The files
+/// of its modules, which reach the socket too, are in the directory `api`.
+const OPENS: &str = "connect(";
+const API_FILES: &str = "crates/facilitator/src/api";
+
 /// The names in `src` that reach the network, the uses `NETWORK_USES` gives `path` aside.
 fn network_names_in(path: &str, src: &str) -> Vec<String> {
     let mut rest = src.to_owned();
@@ -363,7 +372,10 @@ fn network_names_in(path: &str, src: &str) -> Vec<String> {
     let words = rest.split(|c: char| !c.is_alphanumeric() && c != '_');
     let network = words.filter(|w| NETWORK_NAMES.contains(w));
     let programs = PROGRAMS.iter().copied().filter(|p| src.contains(p));
-    network.chain(programs).map(str::to_owned).collect()
+    let is_opened = path.starts_with(API_FILES) && src.contains(OPENS);
+    let opens = is_opened.then_some(OPENS);
+    let found = network.chain(programs).chain(opens);
+    found.map(str::to_owned).collect()
 }
 
 #[test]
@@ -423,6 +435,18 @@ fn the_network_check_refuses_a_client_that_is_not_listed() {
     assert_eq!(network_names_in(RPC, &one.repeat(2)), ["reqwest"]);
     assert_eq!(network_names_in(RPC, "reqwest::get(url)"), ["reqwest"]);
     assert_eq!(network_names_in(TLS, one), ["reqwest"]);
+
+    // The socket of the API is listed, and could open a connection too.
+    let sources = common::product_sources();
+    let (_, api) = sources.iter().find(|(path, _)| path == API).unwrap();
+    assert!(network_names_in(API, api).is_empty());
+    let opens = "self.socket.connect(address)";
+    assert_eq!(
+        network_names_in(API, &format!("{api}{opens}")),
+        ["connect("]
+    );
+    let within = "crates/facilitator/src/api/verify.rs";
+    assert_eq!(network_names_in(within, opens), ["connect("]);
 }
 
 /// How the source of a server names a body that something else than `merchant_client::api::read` has

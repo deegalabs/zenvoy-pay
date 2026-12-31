@@ -9,6 +9,7 @@
 //! holds a key, a MAC, a nonce or what a decoder said about a body.
 
 use std::future::{poll_fn, Future};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -37,7 +38,7 @@ use pay_core::params::ChainParams;
 use pay_core::settlement::Settlement;
 use rand::rngs::SysRng;
 use rusqlite::{params, ErrorCode, Transaction};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{timeout_at, Instant};
 use zcash_watch::{AccountKeys, ChainSource};
@@ -64,6 +65,9 @@ const MAX_BODY: usize = 16 * 1024;
 /// How far the time of a call may be from the server's clock, before it or after it. For as long the
 /// id of an accepted call is remembered after its time.
 const WINDOW_MS: u64 = 60_000;
+
+/// The backlog requested from the system.
+const MOST_QUEUED: u32 = 128;
 
 /// How often one line of the log may come back while its reason stays.
 const ONCE_A_MINUTE: Limit = Limit {
@@ -268,7 +272,7 @@ pub enum ServerError {
     #[error("{0} is not an address of this machine alone")]
     NotLoopback(SocketAddr),
     #[error("cannot listen: {0}")]
-    Listen(#[from] std::io::Error),
+    Listen(#[from] io::Error),
     #[error(
         "a merchant may ask the chain for {0} transactions at once, which is not more than the {most} \
         payments one invoice may hold",
@@ -279,8 +283,16 @@ pub enum ServerError {
     Keys(#[from] KeysError),
 }
 
-/// The server, listening.
+/// The server, with its address and not listening yet.
 pub struct Server {
+    socket: TcpSocket,
+    router: Router,
+    head: Duration,
+    connections: usize,
+}
+
+/// The server, listening.
+pub struct Listening {
     listener: TcpListener,
     router: Router,
     head: Duration,
@@ -288,9 +300,9 @@ pub struct Server {
 }
 
 impl Server {
-    /// Listens at `address`, which only programs of this machine reach. HTTPS, and everybody else,
-    /// is the part of a proxy in front.
-    pub async fn bind<S, C, W>(
+    /// Takes `address`, which only programs of this machine reach. HTTPS, and everybody else, is the part
+    /// of a proxy in front. Nobody can connect before [`Server::listen`].
+    pub fn bind<S, C, W>(
         address: SocketAddr,
         db: Db,
         config: Config<S, C, W>,
@@ -317,6 +329,15 @@ impl Server {
             reads: Buckets::new(config.timing.reads_per_merchant),
             behind: Buckets::new(ONCE_A_MINUTE),
         };
+        let socket = match address {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        // A new start does not have to wait for what the last one left at the address.
+        socket.set_reuseaddr(true)?;
+        socket.bind(address)?;
+        // Without this another program could listen here until this one does.
+        socket.set_reuseaddr(false)?;
         let service = Arc::new(Service {
             held: Arc::new(Mutex::new(held)),
             peers: std::sync::Mutex::new(Buckets::new(config.timing.per_peer)),
@@ -324,7 +345,7 @@ impl Server {
             config,
         });
         Ok(Self {
-            listener: TcpListener::bind(address).await?,
+            socket,
             router: Router::new().fallback(front::<S, C, W>).with_state(service),
             head,
             connections,
@@ -332,9 +353,24 @@ impl Server {
     }
 
     pub fn address(&self) -> std::io::Result<SocketAddr> {
-        self.listener.local_addr()
+        self.socket.local_addr()
     }
 
+    /// From here on the system takes connections, and they wait for [`Listening::run`]. Before this it
+    /// refuses them, so no call waits that would be carried out after its client gave up.
+    pub fn listen(self) -> io::Result<Listening> {
+        // As at the bind: closed connections of the last start may still be at the address.
+        self.socket.set_reuseaddr(true)?;
+        Ok(Listening {
+            listener: self.socket.listen(MOST_QUEUED)?,
+            router: self.router,
+            head: self.head,
+            connections: self.connections,
+        })
+    }
+}
+
+impl Listening {
     /// Answers calls until `stop` ends, and then those that are under way.
     ///
     /// A connection carries one call, and only two times are limited: the one until its head is there,

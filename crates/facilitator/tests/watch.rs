@@ -1263,6 +1263,25 @@ async fn a_step_that_stops_has_taken_back_an_invoice_whose_payment_left_the_list
     assert_eq!(world.state(&invoice), State::Seen);
 }
 
+/// The first write of a step never raises this height.
+#[tokio::test]
+async fn an_error_of_the_second_write_of_the_heights_says_so_too() {
+    let mut world = world();
+    world.step_at(HEIGHT + 1).await;
+    world.scan(HEIGHT + 3);
+    world.change(
+        "CREATE TRIGGER no_decided BEFORE UPDATE OF decided_height ON scan \
+        WHEN NEW.decided_height > OLD.decided_height \
+        BEGIN SELECT RAISE(ABORT, 'no decided'); END",
+    );
+    let error = world.step().await.unwrap_err().to_string();
+    let at = format!("the list and the heights at the chain tip {}: ", HEIGHT + 3);
+    assert!(error.starts_with(&at), "{error}");
+    let heights = "SELECT scanned_height || ' ' || decided_height FROM scan";
+    let stored = format!("{} {}", HEIGHT + 3, HEIGHT + 1);
+    assert_eq!(world.texts(heights), [stored]);
+}
+
 #[tokio::test]
 async fn the_list_is_not_stored_without_the_heights() {
     let mut world = world();
@@ -1274,7 +1293,9 @@ async fn the_list_is_not_stored_without_the_heights() {
         "CREATE TRIGGER no_heights BEFORE UPDATE OF scanned_height ON scan \
         BEGIN SELECT RAISE(ABORT, 'no heights'); END",
     );
-    assert!(matches!(world.step().await, Err(StepError::Db(_))));
+    let error = world.step().await.unwrap_err().to_string();
+    let at = format!("the list and the heights at the chain tip {}: ", HEIGHT + 3);
+    assert!(error.starts_with(&at), "{error}");
     assert!(world.texts("SELECT hex(txid) FROM listed").is_empty());
     world.change("DROP TRIGGER no_heights");
     world.step().await.unwrap();
@@ -1622,7 +1643,13 @@ async fn an_invoice_that_ends_the_step_is_not_the_first_of_the_next_one() {
             ));
         }
         world.source.take_asked();
-        assert!(matches!(world.step().await, Err(StepError::Db(_))));
+        let error = world.step().await.unwrap_err();
+        // The operator is told at which invoice it was.
+        let id = world.id(&one);
+        assert!(
+            error.to_string().starts_with(&format!("invoice {id}: ")),
+            "{error}"
+        );
         assert_eq!(world.source.take_asked(), [first], "{in_the_question}");
         world.change("DROP TRIGGER broken");
         let height = HEIGHT + 9;
@@ -1869,10 +1896,16 @@ async fn a_transaction_that_ends_the_step_is_not_the_first_of_the_next_one() {
         BEGIN SELECT RAISE(ABORT, 'broken'); END",
         HEIGHT + 1
     ));
-    assert!(matches!(world.step().await, Err(StepError::Db(_))));
-    assert_eq!(world.source.take_asked(), [broken.txid]);
-    assert!(matches!(world.step().await, Err(StepError::Db(_))));
-    assert_eq!(world.source.take_asked(), [paid.txid, broken.txid]);
+    for asked in [vec![broken.txid], vec![paid.txid, broken.txid]] {
+        let error = world.step().await.unwrap_err().to_string();
+        // The operator is told where it was, and not by the id of the transaction.
+        let at = format!(
+            "a transaction that the wallet has in block {}: ",
+            HEIGHT + 1
+        );
+        assert!(error.starts_with(&at), "{error}");
+        assert_eq!(world.source.take_asked(), asked);
+    }
 }
 
 #[tokio::test]

@@ -23,7 +23,10 @@ rand.workspace = true
 rusqlite = { workspace = true, features = ["bundled", "backup"] }
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "sync", "time"] }
+# rt-multi-thread: the watcher, the worker and the API each wait for the database now and then, and the
+# others go on meanwhile. signal: SIGTERM and SIGINT stop the service once what is under way has ended; it
+# brings `signal-hook-registry`, which tokio itself names for this.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tracing.workspace = true
 zcash-watch.workspace = true
 zeroize.workspace = true
@@ -34,7 +37,7 @@ bsc-settle = { workspace = true, features = ["fake"] }
 orchard.workspace = true
 prost.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }
 zcash_client_backend.workspace = true
 zcash_keys.workspace = true
 zcash_primitives.workspace = true

@@ -2,8 +2,7 @@
 //! merchants call.
 //!
 //! The binary is `main.rs`. What the service does with invoices is here, so that the tests call what
-//! runs. Of all this, the binary has commands only for [`accounts`], [`clock_reset`], [`lookup`],
-//! [`registration`] and [`restore`] yet.
+//! runs. [`serve`] puts the parts of the running service together.
 
 mod accepted;
 pub mod accounts;
@@ -16,6 +15,7 @@ pub mod merchant;
 pub mod payout;
 pub mod registration;
 pub mod restore;
+pub mod serve;
 pub mod sync;
 pub mod verify;
 pub mod watch;

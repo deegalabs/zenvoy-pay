@@ -1,32 +1,43 @@
+mod log;
+
 use std::ffi::{OsStr, OsString};
+use std::future::{poll_fn, Future};
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::task::Poll;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use bsc_settle::BscSettlement;
+use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use facilitator::accounts::{self, Accounts, Checks};
+use facilitator::api::{Keys, ServerError, Timing};
 use facilitator::clock_reset::{self, ClockReset};
 use facilitator::db::Restored;
 use facilitator::lookup::{self, Found};
+use facilitator::payout::Sources;
 use facilitator::registration::{self, NewShop, Place, Registered};
 use facilitator::restore;
+use facilitator::serve::{self, Service};
 use facilitator::sync::QUESTION_LIMIT;
 use pay_core::invoice::State;
 use pay_core::params::TESTNET;
 use pay_core::secrets;
 use pay_core::settlement::Settlement;
 use rand::rngs::SysRng;
+use tokio::signal::unix::{signal, SignalKind};
 use zcash_watch::Lightwalletd;
 
 /// Zenvoy Pay facilitator (testnets only).
 ///
 /// No key and no URL is an argument: each is in a file. A word in the wrong place is refused without
-/// being printed. A flag in the place of the command, and a value given to `--help` or `--version`,
-/// are printed in the error: never give a key as a flag or as the value of one.
+/// being printed, and so is a flag that does not exist or a value where none belongs.
 #[derive(Parser)]
 #[command(version, disable_help_subcommand = true)]
 struct Cli {
@@ -48,6 +59,16 @@ enum Command {
         #[arg(hide = true, allow_hyphen_values = true)]
         rest: Vec<OsString>,
     },
+    /// Runs the service: it watches for payments, answers the merchants and pays them.
+    ///
+    /// Run `import-accounts` and `merchant register` first, and `restored` after a restore. It makes no
+    /// database and no wallet, and does not start when the wallet is not the one that the database
+    /// followed. It answers no call before the wallet is at the chain tip, and then prints the address it
+    /// listens at. The log goes to standard error. SIGTERM or SIGINT stops it: it ends what is under way
+    /// first, which can take some minutes.
+    ///
+    /// Never run a second one with the same settler key, also not on a copy of the data directory.
+    Serve(#[command(flatten)] ServeArgs),
     /// Run it only after a restore of the database: it refuses every invoice that was not served yet.
     ///
     /// The restored file does not hold what was served after the backup, so none of its unserved
@@ -194,6 +215,34 @@ enum MerchantCommand {
 }
 
 #[derive(Args)]
+struct ServeArgs {
+    /// The data directory of the service, mode 0700.
+    #[arg(long, value_name = "PATH")]
+    data_dir: PathBuf,
+    /// The directory of the API keys, mode 0700, with one file for each shop.
+    #[arg(long, value_name = "PATH")]
+    merchant_keys_dir: PathBuf,
+    /// File with the settler key, mode 0600. It is not the key of the owner of the payout contract.
+    #[arg(long, value_name = "PATH")]
+    settler_key_file: PathBuf,
+    /// File with the URL of the BSC node, mode 0600: a provider's URL often holds a key.
+    #[arg(long, value_name = "PATH")]
+    bsc_rpc_url_file: PathBuf,
+    /// File with the https URL of the lightwalletd server, mode 0600: it can hold a key.
+    #[arg(long, value_name = "PATH")]
+    lightwalletd_url_file: PathBuf,
+    /// The same for a second server, of another operator. Nothing is paid unless both agree.
+    #[arg(long, value_name = "PATH")]
+    second_lightwalletd_url_file: PathBuf,
+    /// The address for the calls of the merchants, which only programs of this machine reach.
+    #[arg(long, value_name = "ADDRESS:PORT", default_value = "127.0.0.1:8403")]
+    listen: OsString,
+    /// Anything else, refused without being printed: it may be a pasted key.
+    #[arg(hide = true, allow_hyphen_values = true)]
+    rest: Vec<OsString>,
+}
+
+#[derive(Args)]
 struct ShopArgs {
     /// The data directory of the service, mode 0700. The service must be stopped.
     #[arg(long, value_name = "PATH")]
@@ -211,6 +260,29 @@ impl ShopArgs {
         Place {
             data_dir: &self.data_dir,
             keys_dir: &self.merchant_keys_dir,
+        }
+    }
+}
+
+impl Cli {
+    /// Takes the place of the one of [`Parser`], which shows the argument that it refuses.
+    fn parse() -> Self {
+        let error = match Self::try_parse() {
+            Ok(cli) => return cli,
+            Err(error) => error,
+        };
+        match error.kind() {
+            // What is asked for, and the names of what is missing.
+            ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            | ErrorKind::MissingRequiredArgument => error.exit(),
+            kind => {
+                let line =
+                    "an argument is wrong. It is not shown, since it may be a pasted key: see \
+                    `facilitator --help`\n";
+                clap::Error::raw(kind, line).exit()
+            }
         }
     }
 }
@@ -251,6 +323,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("settlement through {}: ok", settlement.deployment());
             }
         }
+        Command::Serve(args) => run_service(&args)?,
         Command::Restored { data_dir, rest } => {
             if !rest.is_empty() {
                 anyhow::bail!("restored takes no other argument; no invoice was refused");
@@ -338,12 +411,107 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             // Dropped unread: it may be a pasted key.
             drop(words);
             anyhow::bail!(
-                "the command must be check, restored, clock-reset, invoice, import-accounts or \
+                "the command must be check, serve, restored, clock-reset, invoice, import-accounts or \
                 merchant"
             );
         }
     }
     Ok(())
+}
+
+fn run_service(args: &ServeArgs) -> anyhow::Result<()> {
+    if !args.rest.is_empty() {
+        anyhow::bail!("serve takes no other argument; the service did not start");
+    }
+    let listen: Option<SocketAddr> = args.listen.to_str().and_then(|text| text.parse().ok());
+    let listen = listen.context("--listen is not an IP address with a port")?;
+    // The server refuses it too, but only after the node was asked.
+    if !listen.ip().is_loopback() {
+        return Err(ServerError::NotLoopback(listen).into());
+    }
+    tracing::subscriber::set_global_default(log::Lines::new(io::stderr())).context("log")?;
+    log::tell_of_panics();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        // From here on a signal is a stop. While the service still starts, it ends the start, unless that
+        // fails first.
+        let mut stop = Box::pin(stop_signal().context("signals")?);
+        let mut starting = pin!(start(args, listen));
+        let started = poll_fn(|cx| match stop.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(None),
+            Poll::Pending => starting.as_mut().poll(cx).map(Some),
+        });
+        let Some(service) = started.await.transpose()? else {
+            tracing::info!("the service was stopped before it began");
+            return Ok(());
+        };
+        let address = service.address()?;
+        let answers = move || {
+            // The service runs: a closed standard output is no failure.
+            let _ = writeln!(io::stdout(), "listening on {address}");
+        };
+        Ok(service.run(stop, answers).await?)
+    })
+}
+
+/// Opens the files, and then asks the node. Nothing is sent.
+async fn start(
+    args: &ServeArgs,
+    listen: SocketAddr,
+) -> anyhow::Result<Service<BscSettlement, Lightwalletd>> {
+    // Held from here on, before anything is asked or sent.
+    let opened = accounts::open(&args.data_dir)?;
+    let settler_key = secrets::load(&args.settler_key_file).context("settler key")?;
+    let bsc_url = secrets::load(&args.bsc_rpc_url_file).context("BSC node URL")?;
+    let first = secrets::load(&args.lightwalletd_url_file).context("lightwalletd URL")?;
+    let second = secrets::load(&args.second_lightwalletd_url_file);
+    let second = second.context("second lightwalletd URL")?;
+    let keys = Keys::load(&opened.db, &args.merchant_keys_dir)?;
+    let first = std::str::from_utf8(first.expose()).ok();
+    let second = std::str::from_utf8(second.expose()).ok();
+    let sources = Sources::connect(
+        first.context("the lightwalletd URL is not text")?,
+        second.context("the second lightwalletd URL is not text")?,
+        |url| Lightwalletd::new(url, QUESTION_LIMIT),
+    )
+    .context("lightwalletd")?;
+    let settlement = BscSettlement::connect(&TESTNET.settlement, &bsc_url, &settler_key);
+    let config = serve::Config {
+        params: TESTNET,
+        settlement: Arc::new(settlement.await.context("settlement")?),
+        sources,
+        keys,
+        clock: clock_ms,
+        timing: Timing::default(),
+        pause: serve::PAUSE,
+    };
+    Ok(Service::bind(opened, listen, config)?)
+}
+
+/// Ends with the first SIGTERM or SIGINT. From this call on neither of them ends the process.
+fn stop_signal() -> io::Result<impl Future<Output = ()>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        poll_fn(|cx| {
+            if terminate.poll_recv(cx).is_ready() || interrupt.poll_recv(cx).is_ready() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    })
+}
+
+/// The clock of the service. One that is before 1970 gives 0, which is no time that anything is accepted
+/// or issued at.
+fn clock_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn now_ms() -> anyhow::Result<i64> {
@@ -549,6 +717,14 @@ mod tests {
             "check settler_key_file",
             "check bsc_rpc_url_file",
             "check rest",
+            "serve data_dir",
+            "serve merchant_keys_dir",
+            "serve settler_key_file",
+            "serve bsc_rpc_url_file",
+            "serve lightwalletd_url_file",
+            "serve second_lightwalletd_url_file",
+            "serve listen",
+            "serve rest",
             "restored data_dir",
             "restored rest",
             "clock-reset data_dir",

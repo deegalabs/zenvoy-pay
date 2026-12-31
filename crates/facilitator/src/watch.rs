@@ -80,13 +80,41 @@ struct Account {
     birthday: Option<u32>,
 }
 
-/// The accounts of the merchant rows that the wallet has.
+/// What the wallet had of some accounts when it was asked: their keys, and the heights they are scanned
+/// from. Whoever reads payments without the wallet file uses it.
 #[derive(Debug, Clone, Default)]
-struct Accounts(BTreeMap<u32, Account>);
+pub struct WalletAccounts(BTreeMap<u32, Account>);
 
-impl AccountKeys for Accounts {
+impl WalletAccounts {
+    /// Those of `accounts` that `wallet` has.
+    pub fn of(
+        wallet: &(impl AccountKeys + Birthdays),
+        accounts: impl IntoIterator<Item = u32>,
+    ) -> Result<Self, WalletError> {
+        let mut there = BTreeMap::new();
+        for account in accounts {
+            if let Some(key) = wallet.viewing_key(account)? {
+                let birthday = wallet.birthday(account)?;
+                there.insert(account, Account { key, birthday });
+            }
+        }
+        Ok(Self(there))
+    }
+
+    fn has(&self, account: u32) -> bool {
+        self.0.contains_key(&account)
+    }
+}
+
+impl AccountKeys for WalletAccounts {
     fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError> {
         Ok(self.0.get(&account).map(|account| account.key.clone()))
+    }
+}
+
+impl Birthdays for WalletAccounts {
+    fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError> {
+        Ok(self.0.get(&account).and_then(|account| account.birthday))
     }
 }
 
@@ -96,7 +124,7 @@ pub struct Seen {
     scanned: Option<u32>,
     /// Every transaction that the wallet found and has in a block.
     listed: Vec<Detected>,
-    accounts: Accounts,
+    accounts: WalletAccounts,
     /// Whether the wallet has the account of every merchant row.
     every_account: bool,
 }
@@ -173,6 +201,55 @@ pub enum StepError {
     Wallet(#[from] WalletError),
     #[error(transparent)]
     Db(#[from] DbError),
+    /// What was found out about one item could not be written or read. The next step begins with another.
+    #[error("{item}: {error}")]
+    At { item: Item, error: DbError },
+}
+
+/// What a step was at when the database failed. It names no transaction id: the log of the service does
+/// not hold what a payment can be found by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Item {
+    /// A transaction that the wallet has in the block of this height.
+    Listed(u32),
+    /// The row of an invoice.
+    Invoice(i64),
+    /// The wallet's list and the heights, at this chain tip.
+    Heights(u32),
+}
+
+impl std::fmt::Display for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Listed(height) => {
+                write!(f, "a transaction that the wallet has in block {height}")
+            }
+            Self::Invoice(id) => write!(f, "invoice {id}"),
+            Self::Heights(tip) => write!(f, "the list and the heights at the chain tip {tip}"),
+        }
+    }
+}
+
+impl StepError {
+    /// The same error with what the step was at, when it is one of the database.
+    fn at(self, item: Item) -> Self {
+        match self {
+            Self::Db(error) => Self::At { item, error },
+            other => other,
+        }
+    }
+
+    /// Whether a row is there that this program cannot read. No later step could.
+    pub fn unreadable(&self) -> Option<&'static str> {
+        match self {
+            Self::Db(DbError::Corrupt(what))
+            | Self::At {
+                error: DbError::Corrupt(what),
+                ..
+            } => Some(what),
+            _ => None,
+        }
+    }
 }
 
 impl From<rusqlite::Error> for StepError {
@@ -186,16 +263,9 @@ pub fn look<W: WalletScan + AccountKeys + Birthdays>(
     db: &Db,
     wallet: &W,
 ) -> Result<Seen, StepError> {
-    let mut accounts = Accounts::default();
-    let mut every_account = true;
-    for account in merchant_accounts(db)? {
-        if let Some(key) = wallet.viewing_key(account)? {
-            let birthday = wallet.birthday(account)?;
-            accounts.0.insert(account, Account { key, birthday });
-        } else {
-            every_account = false;
-        }
-    }
+    let of_merchants = merchant_accounts(db)?;
+    let accounts = WalletAccounts::of(wallet, of_merchants.iter().copied())?;
+    let every_account = of_merchants.iter().all(|account| accounts.has(*account));
     Ok(Seen {
         scanned: wallet.fully_scanned()?,
         listed: wallet.detected_since(0)?,
@@ -231,14 +301,15 @@ pub async fn step<S: ChainSource + Sync>(
     let (scanned, before) = heights(db.conn())?;
     let now_ms = round.now_ms;
     // Both heights are empty, or lower, after the wallet was taken back or made again.
-    let (decided, since) = db.write(|tx| {
+    let written = db.write(|tx| {
         store_list(tx, &seen.listed)?;
         let below = lowest_not_applied(tx)?.map(|height| height.saturating_sub(1));
         let decided = lower(before.min(seen.scanned), below);
         store_heights(tx, params, seen.scanned, decided, tip, now_ms)?;
         // A call before this one compared its places with the list from before. Its reading is an old one.
         Ok::<_, StepError>((decided, invoice::next_reading(tx)?))
-    })?;
+    });
+    let (decided, since) = written.map_err(|error| error.at(Item::Heights(tip)))?;
     let mut step = Step {
         since,
         db,
@@ -323,6 +394,7 @@ impl<S: ChainSource + Sync> Step<'_, S> {
     async fn detections(&mut self, before: Option<u32>) -> Result<(), StepError> {
         let (mut first, mut over) = (true, false);
         for item in &in_turn(self.db.conn())? {
+            let at = |error: StepError| error.at(Item::Listed(item.height));
             let done = if over {
                 // No number is taken for the ones that wait, however many there are.
                 Err(Why::NotAsked.into())
@@ -340,16 +412,18 @@ impl<S: ChainSource + Sync> Step<'_, S> {
             first = false;
             if asked {
                 // Also when the step ends here: the next one then begins with another transaction.
-                self.db.write(|tx| used_its_turn(tx, &item.txid))?;
+                let used = self.db.write(|tx| used_its_turn(tx, &item.txid));
+                used.map_err(|error| at(error.into()))?;
             }
             match done {
                 Ok(()) => self.outcome.applied += 1,
-                Err(Failure::Step(error)) => return Err(error),
+                Err(Failure::Step(error)) => return Err(at(error)),
                 Err(Failure::Left(why)) => {
                     // An answer that is late once is no news. One that was missing in the step
                     // before too is.
                     let again = before.is_some_and(|before| item.height <= before);
-                    self.leave(item.txid, Some(item.height), None, again, why)?;
+                    self.leave(item.txid, Some(item.height), None, again, why)
+                        .map_err(at)?;
                 }
             }
         }
@@ -488,8 +562,10 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         let (scanned, tip) = (self.outcome.scanned, self.outcome.tip);
         let decided = lower(scanned, below);
         let (params, now_ms) = (self.params, self.round.now_ms);
-        self.db
-            .write(|tx| store_heights(tx, params, scanned, decided, tip, now_ms))?;
+        let written = self
+            .db
+            .write(|tx| store_heights(tx, params, scanned, decided, tip, now_ms));
+        written.map_err(|error| error.at(Item::Heights(tip)))?;
         self.outcome.decided = decided;
         Ok(())
     }
@@ -501,7 +577,8 @@ impl<S: ChainSource + Sync> Step<'_, S> {
         // Without a height every invoice that can be watched is, and `None` is below every height.
         let decided = before.min(self.outcome.decided);
         for invoice in watched(self.db, self.params, decided, Some(self.since))? {
-            self.refresh(&invoice).await?;
+            let done = self.refresh(&invoice).await;
+            done.map_err(|error| error.at(Item::Invoice(invoice.id)))?;
         }
         Ok(())
     }
@@ -670,7 +747,7 @@ pub(crate) fn apply_known(
     }
 }
 
-impl Accounts {
+impl WalletAccounts {
     /// Whether the wallet scans `account` from the height of issue `issued` on.
     fn cover(&self, account: u32, issued: u32) -> bool {
         let birthday = self.0.get(&account).and_then(|account| account.birthday);

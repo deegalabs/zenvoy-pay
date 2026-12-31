@@ -155,11 +155,17 @@ impl<F: BlockFeed + Send + Sync + 'static> WalletSync<F> {
     }
 
     /// Waits for a scan that is still at work, however long it takes. A program calls it before it ends, so
-    /// that the scan is not cut off.
-    pub async fn finish(self) {
-        if let Some(running) = self.running {
-            // What it did is in the wallet file, and the next start reads it there.
-            let _ = running.await;
+    /// that the scan is not cut off. What it did is in the wallet file, and the next start reads it there.
+    /// The error is [`SyncCause::Ended`], for a panic of the scan, also inside the wallet work. The next start
+    /// scans again after any other error, so that is none here.
+    pub async fn finish(self) -> Result<(), SyncCause> {
+        let Some(running) = self.running else {
+            return Ok(());
+        };
+        match running.await {
+            Err(_) => Err(SyncCause::Ended),
+            Ok((_, Err(error))) if matches!(error.cause, SyncCause::Ended) => Err(error.cause),
+            Ok(_) => Ok(()),
         }
     }
 

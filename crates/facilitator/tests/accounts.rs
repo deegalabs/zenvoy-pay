@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use facilitator::accounts::{import, Accounts, AccountsError, Checks};
-use facilitator::db::FILE;
-use pay_core::datadir::DataDir;
+use facilitator::accounts::{import, open, Accounts, AccountsError, Checks};
+use facilitator::db::{DbError, FILE};
+use facilitator::watch::Birthdays;
+use pay_core::datadir::{DataDir, DataDirError};
 use rusqlite::Connection;
 use zcash_client_backend::data_api::AccountBirthday;
 use zcash_watch::{
@@ -700,4 +701,151 @@ async fn a_refusal_changes_nothing_in_the_database() {
     let server = Server::at(HEIGHT + 1000);
     assert!(into(tmp.path(), HEIGHT + 1, &server).await.is_err());
     assert_eq!(rows(), before);
+}
+
+/// Makes the wallet file in `data` with these accounts, by number and key, scanned over `scanned` blocks.
+fn make_wallet(data: &Path, accounts: &[(u32, u8)], from: u32, scanned: usize) {
+    let dir = Arc::new(DataDir::open(data).unwrap());
+    let mut wallet = Wallet::open(&dir).unwrap();
+    for (account, seed) in accounts {
+        wallet
+            .import(*account, &key(*seed), &birthday(from))
+            .unwrap();
+    }
+    if scanned > 0 {
+        scan(&mut wallet, &blocks(from, &vec![&[][..]; scanned]));
+    }
+}
+
+const BOTH: [(u32, u8); 2] = [(0, HOSTED), (1, EVIDENCE)];
+const FOLLOWED: &str = "UPDATE scan SET scanned_height = 4200004, decided_height = 4200004, \
+    tip = 4200004, tip_read_at_ms = 5";
+
+/// Every file of a directory, with what is in it.
+fn files(data: &Path) -> Vec<(OsString, Vec<u8>)> {
+    let entries = std::fs::read_dir(data).unwrap().map(Result::unwrap);
+    let mut files: Vec<_> = entries
+        .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// The error of a start that is refused, which leaves each file as it was.
+fn refused(data: &Path) -> AccountsError {
+    let before = files(data);
+    let error = open(data).map(drop).unwrap_err();
+    assert!(files(data) == before, "{error}");
+    error
+}
+
+#[tokio::test]
+async fn the_service_opens_the_wallet_that_the_database_followed() {
+    let _alone = STARTS.lock().await;
+    // The second wallet is behind the database, as one is that comes back from its backup. The database of
+    // the third followed none yet.
+    for (followed, scanned) in [(true, 5), (true, 2), (false, 0)] {
+        let tmp = with_database(|world| {
+            world.issue(0, HEIGHT);
+            if followed {
+                world.change(FOLLOWED);
+            }
+        });
+        make_wallet(tmp.path(), &BOTH, HEIGHT, scanned);
+        let opened = open(tmp.path()).unwrap();
+        for (account, seed) in BOTH {
+            let there = opened.accounts.viewing_key(account).unwrap().unwrap();
+            assert!(there.is(&key(seed)));
+            assert_eq!(opened.accounts.birthday(account).unwrap(), Some(HEIGHT));
+        }
+        // Held for as long as the service has it.
+        assert!(matches!(
+            open(tmp.path()).map(drop),
+            Err(AccountsError::DataDir(DataDirError::InUse))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn the_service_makes_no_database_and_no_wallet() {
+    let _alone = STARTS.lock().await;
+    let Place { tmp: _tmp, data } = place();
+    assert!(matches!(
+        refused(&data),
+        AccountsError::Db(DbError::NoDatabase)
+    ));
+    let tmp = with_database(|_| {});
+    assert!(matches!(refused(tmp.path()), AccountsError::NotImported));
+    let tmp = with_database(|world| world.change(FOLLOWED));
+    assert!(matches!(refused(tmp.path()), AccountsError::WalletLost));
+}
+
+/// A file that was made again says nothing about what the database took from the lost one.
+#[tokio::test]
+async fn the_service_does_not_start_with_another_wallet() {
+    let _alone = STARTS.lock().await;
+    type Of = (&'static [(u32, u8)], u32, usize);
+    type Is = fn(&AccountsError) -> bool;
+    let cases: [(bool, Of, Is); 6] = [
+        // Both accounts, in a wallet that never followed the chain.
+        (true, (&BOTH, HEIGHT, 0), |e| {
+            matches!(e, AccountsError::WalletLost)
+        }),
+        (true, (&BOTH[..1], HEIGHT, 5), |e| {
+            matches!(e, AccountsError::WalletLost)
+        }),
+        (false, (&BOTH[..1], HEIGHT, 5), |e| {
+            matches!(e, AccountsError::NotImported)
+        }),
+        (false, (&BOTH[1..], HEIGHT, 0), |e| {
+            matches!(e, AccountsError::NotImported)
+        }),
+        (true, (&BOTH, HEIGHT + 1, 5), |e| {
+            matches!(
+                e,
+                AccountsError::AboveInvoice {
+                    invoice: HEIGHT,
+                    ..
+                }
+            )
+        }),
+        // The shop 3 is of the evidence account.
+        (
+            true,
+            (&[(0, HOSTED), (1, 9)], HEIGHT, 5),
+            |e| matches!(e, AccountsError::OtherShop(shop) if shop == "shop-3"),
+        ),
+    ];
+    for (at, (followed, (accounts, from, scanned), is_it)) in cases.into_iter().enumerate() {
+        let tmp = with_database(|world| {
+            world.issue(0, HEIGHT);
+            if followed {
+                world.change(FOLLOWED);
+            }
+        });
+        make_wallet(tmp.path(), accounts, from, scanned);
+        let error = refused(tmp.path());
+        assert!(is_it(&error), "{at}: {error}");
+    }
+}
+
+/// A wallet that was made in two runs can have one account that begins too late.
+#[tokio::test]
+async fn each_account_has_to_reach_the_oldest_invoice() {
+    let _alone = STARTS.lock().await;
+    for late in [0, 1] {
+        let tmp = with_database(|world| {
+            world.issue(0, HEIGHT);
+        });
+        for (account, seed) in BOTH {
+            let from = HEIGHT + u32::from(account == late);
+            make_wallet(tmp.path(), &[(account, seed)], from, 0);
+        }
+        let error = refused(tmp.path());
+        let is_it = matches!(
+            error,
+            AccountsError::AboveInvoice { birthday, invoice: HEIGHT } if birthday == HEIGHT + 1
+        );
+        assert!(is_it, "{late}: {error}");
+    }
 }
