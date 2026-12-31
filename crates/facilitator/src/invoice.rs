@@ -1041,9 +1041,34 @@ fn waits_for_a_payment(
     id: i64,
     since: ReadingNumber,
 ) -> Result<bool, DbError> {
-    let sql = "SELECT EXISTS (SELECT 1 FROM payment \
-        WHERE invoice_id = ?1 AND reading < ?2 AND missed < 2)";
-    Ok(tx.query_row(sql, params![id, since.0], |row| row.get(0))?)
+    let unread = unread(tx, id, since)?;
+    Ok(unread.iter().any(|(_, missed)| *missed < 2))
+}
+
+/// Whether each payment of the invoice was read since `since`, with these readings, which are not stored yet.
+/// The rows are asked under the write lock of `tx`: a call can have stored a payment that the caller does
+/// not know of.
+pub(crate) fn every_payment_is_read(
+    tx: &Transaction<'_>,
+    id: i64,
+    since: ReadingNumber,
+    readings: &[Reading],
+) -> Result<bool, DbError> {
+    let unread = unread(tx, id, since)?;
+    let is_in = |txid| readings.iter().any(|reading| reading.txid == txid);
+    Ok(unread.into_iter().all(|(txid, _)| is_in(txid)))
+}
+
+/// The payments of the invoice that have no stored reading since `since`, each with how often it was missed.
+fn unread(
+    tx: &Transaction<'_>,
+    id: i64,
+    since: ReadingNumber,
+) -> Result<Vec<([u8; TXID_BYTES], u32)>, DbError> {
+    let sql = "SELECT txid, missed FROM payment WHERE invoice_id = ?1 AND reading < ?2";
+    let mut statement = tx.prepare(sql)?;
+    let rows = statement.query_map(params![id, since.0], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The one write of a state. It says whether the row `id` was in `from` and is in `to` now. A move that

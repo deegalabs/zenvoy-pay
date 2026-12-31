@@ -162,6 +162,23 @@ impl Shop {
         }
     }
 
+    /// A call that began before the next step stores this payment of the whole amount during the first
+    /// question of that step.
+    fn stores_in_the_first_question(&self, to: &Invoice, paid: &TestTransaction, place: &str) {
+        // The step takes the next number, and its first question the one after that.
+        let sql = "SELECT cast(last_reading AS TEXT) FROM scan";
+        let first: i64 = self.world.texts(sql)[0].parse().unwrap();
+        let hex: String = paid.txid.iter().map(|b| format!("{b:02x}")).collect();
+        self.world.change(&format!(
+            "CREATE TRIGGER a_call AFTER UPDATE OF last_reading ON scan WHEN NEW.last_reading = {} \
+            BEGIN INSERT INTO payment (invoice_id, txid, value_zat, place, seen_mined, \
+            first_seen_decided, reading, tried) VALUES ({}, x'{hex}', {AMOUNT}, '{place}', 0, \
+            (SELECT decided_height FROM scan), {first}, {first}); END",
+            first + 2,
+            self.world.id(to),
+        ));
+    }
+
     fn raw(&self) -> Connection {
         Connection::open(self.world.tmp.path().join(FILE)).unwrap()
     }
@@ -974,20 +991,7 @@ fn a_payment_that_a_call_stores_while_a_step_reads_is_asked_for_before_the_invoi
     for one in [&named, &second] {
         shop.world.source.place(one, Place::Mempool);
     }
-    // The step takes the next number, and its first question the one after that.
-    let numbers = shop
-        .world
-        .texts("SELECT cast(last_reading AS TEXT) FROM scan");
-    let first: i64 = numbers[0].parse().unwrap();
-    let hex: String = second.txid.iter().map(|b| format!("{b:02x}")).collect();
-    shop.world.change(&format!(
-        "CREATE TRIGGER a_call AFTER UPDATE OF last_reading ON scan WHEN NEW.last_reading = {} \
-        BEGIN INSERT INTO payment (invoice_id, txid, value_zat, place, seen_mined, \
-        first_seen_decided, reading, tried) \
-        VALUES ({}, x'{hex}', {AMOUNT}, 'mempool', 0, {E}, {first}, {first}); END",
-        first + 2,
-        shop.world.id(&invoice),
-    ));
+    shop.stores_in_the_first_question(&invoice, &second, "mempool");
     shop.world.source.take_asked();
     wait(shop.world.step_at(L));
     assert_eq!(shop.world.source.take_asked(), [named.txid]);
@@ -996,6 +1000,27 @@ fn a_payment_that_a_call_stores_while_a_step_reads_is_asked_for_before_the_invoi
     wait(shop.world.step()).unwrap();
     assert_eq!(shop.world.source.take_asked(), [named.txid, second.txid]);
     assert_eq!(shop.world.state(&invoice), State::Expired);
+}
+
+/// The call read it in no block and not in the mempool, where it is back when the step reads the other one.
+#[test]
+fn a_payment_that_a_call_stores_while_a_step_reads_is_asked_for_before_a_review() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let small = shop.paid(&invoice, 1, Place::Mempool);
+    assert_eq!(result(&shop.verify(&invoice, Some(&small))), "not-yet");
+    let whole = pay(&invoice, AMOUNT);
+    shop.world.source.answer(small.txid, Ok(None));
+    shop.world.source.place(&whole, Place::Mempool);
+    shop.stores_in_the_first_question(&invoice, &whole, "not_on_chain");
+    shop.world.source.take_asked();
+    wait(shop.world.step_at(HEIGHT + 1));
+    assert_eq!(shop.world.source.take_asked(), [small.txid]);
+    assert_eq!(shop.world.payments().len(), 2);
+    assert_eq!(shop.world.state(&invoice), State::Underpaid);
+    wait(shop.world.step()).unwrap();
+    assert_eq!(shop.world.source.take_asked(), [small.txid, whole.txid]);
+    assert_eq!(shop.world.state(&invoice), State::Seen);
 }
 
 /// A call from before the last reading ends between two steps that get no answer.

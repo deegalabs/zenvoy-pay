@@ -1016,6 +1016,39 @@ async fn an_invoice_with_a_payment_that_is_not_read_goes_to_no_review_before_l()
     assert_eq!(world.texts(at_tip), before);
 }
 
+/// A call reads the payment where the wallet has it, and the source then names another block to the step.
+#[tokio::test]
+async fn an_answer_that_the_wallet_does_not_agree_with_is_not_made_up_for_by_a_call() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, AMOUNT);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 1).await;
+    assert_eq!(world.state(&invoice), State::Seen);
+    // The step takes the next number, and its question the one after that.
+    let sql = "SELECT cast(last_reading AS TEXT) FROM scan";
+    let last: i64 = world.texts(sql)[0].parse().unwrap();
+    world.change(&format!(
+        "CREATE TRIGGER a_call AFTER UPDATE OF last_reading ON scan WHEN NEW.last_reading = {} \
+        BEGIN UPDATE payment SET reading = NEW.last_reading; END",
+        last + 2
+    ));
+    world.source.place(&paid, Place::Mined(HEIGHT + 2));
+    let done = world.step_at(HEIGHT + 9).await;
+    assert!(matches!(
+        done.left[..],
+        [Left {
+            why: Why::OtherPlace,
+            ..
+        }]
+    ));
+    assert_eq!(world.state(&invoice), State::Seen);
+
+    world.source.place(&paid, Place::Mined(HEIGHT + 1));
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
 /// The wallet lists it one block later for a while. The step reads it there with the other payments, and
 /// not from the list.
 #[tokio::test]

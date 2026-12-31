@@ -558,8 +558,10 @@ impl<S: ChainSource + Sync> Step<'_, S> {
             let counted = counted.map(|txid| Ok((txid, invoice::miss(tx, id, &txid, since)?)));
             counted.collect::<Result<HashMap<_, _>, DbError>>()
         };
-        let every = unread.is_empty();
         let applied = self.db.write(|tx| {
+            // An answer that this step could not use is no reading, also when a call stored one in between.
+            let every =
+                unread.is_empty() && invoice::every_payment_is_read(tx, id, since, &readings)?;
             let missed = miss(tx, unread.iter().map(|(txid, _)| *txid).collect())?;
             let applied = if every {
                 invoice::apply(tx, params, nonce, covered, since, &readings)?
