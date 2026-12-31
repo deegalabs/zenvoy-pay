@@ -1,12 +1,13 @@
 //! The MAC of a request from a merchant to the facilitator (`spec/v1.md` 2.8).
 
 use std::fmt;
+use std::hint::black_box;
 
 use hmac::block_api::HmacCore;
 use hmac::digest::block_api::{Buffer, CoreProxy};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{line, Error};
 
@@ -125,14 +126,33 @@ const _: () = {
     cleared_on_drop::<Buffer<HmacCore<Sha256>>>();
 };
 
-fn over(key: &Key, bytes: &[u8]) -> Result<Hmac<Sha256>, Error> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key.bytes()).map_err(|_| Error::KeyText)?;
-    mac.update(bytes);
-    Ok(mac)
+/// More of the stack than a MAC uses: measured, not promised by the libraries. A debug build for a
+/// processor without instructions for SHA-256 needs the most, about half of this.
+const STACK_OF_A_MAC: usize = 16 * 1024;
+
+/// Makes the MAC of these bytes under the key and gives it to `end`. Nothing else puts a key into a MAC.
+///
+/// The library copies the key into a block on the stack and leaves it there. So all of the work is done
+/// in one call below this one, and then a second call zeros a 16 KiB stack buffer. No rule of the compiler
+/// says that the buffer covers what the first call used: that was measured, in a debug and a release build.
+fn over<T>(key: &Key, bytes: &[u8], end: impl FnOnce(Hmac<Sha256>) -> T) -> Result<T, Error> {
+    let done = below(key, bytes, end);
+    clear_the_stack();
+    done
 }
 
-fn keyed(key: &Key, call: &Call<'_>) -> Result<Hmac<Sha256>, Error> {
-    over(key, &canonical(call)?)
+#[inline(never)]
+fn below<T>(key: &Key, bytes: &[u8], end: impl FnOnce(Hmac<Sha256>) -> T) -> Result<T, Error> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.bytes()).map_err(|_| Error::KeyText)?;
+    mac.update(bytes);
+    Ok(end(mac))
+}
+
+#[inline(never)]
+fn clear_the_stack() {
+    let mut used = [0_u8; STACK_OF_A_MAC];
+    used.zeroize();
+    black_box(&used);
 }
 
 /// What the facilitator remembers a key by when it has let the key go. It says whether two keys are the
@@ -148,18 +168,23 @@ impl Fingerprint {
 
 /// The fingerprint of a key.
 pub fn fingerprint(key: &Key) -> Result<Fingerprint, Error> {
-    let mac = over(key, FINGERPRINT_LABEL.as_bytes())?;
-    Ok(Fingerprint(mac.finalize().into_bytes().into()))
+    let bytes = FINGERPRINT_LABEL.as_bytes();
+    over(key, bytes, |mac| {
+        Fingerprint(mac.finalize().into_bytes().into())
+    })
 }
 
 /// The MAC of a call under a merchant's key.
 pub fn tag(key: &Key, call: &Call<'_>) -> Result<[u8; 32], Error> {
-    Ok(keyed(key, call)?.finalize().into_bytes().into())
+    over(key, &canonical(call)?, |mac| {
+        mac.finalize().into_bytes().into()
+    })
 }
 
 /// Whether `tag` is the MAC of the call under the key, compared in constant time. A call that
 /// cannot be signed verifies nothing.
 #[must_use]
 pub fn verify(key: &Key, call: &Call<'_>, tag: &[u8]) -> bool {
-    keyed(key, call).is_ok_and(|mac| mac.verify_slice(tag).is_ok())
+    let is_it = |mac: Hmac<Sha256>| mac.verify_slice(tag).is_ok();
+    canonical(call).is_ok_and(|bytes| over(key, &bytes, is_it).unwrap_or(false))
 }
