@@ -208,8 +208,9 @@ pub fn look<W: WalletScan + AccountKeys + Birthdays>(
 /// watched invoice again, in this order.
 ///
 /// Nothing is written when the tip cannot be true for this wallet. A transaction that could not be read
-/// is left as it was, and the others go on. An invoice with such a payment stays where it is, but it is
-/// `CONFIRMED` only by payments that were read.
+/// is left as it was, and the others go on. An invoice with such a payment can move up to `SEEN` or
+/// `CONFIRMED` only by payments that were read. After its lifetime it can be closed or go to a review
+/// without them.
 pub async fn step<S: ChainSource + Sync>(
     db: &mut Db,
     params: &ChainParams,
@@ -507,8 +508,8 @@ impl<S: ChainSource + Sync> Step<'_, S> {
 
     /// Reads the payments of one invoice again and applies them together. When one of them cannot be
     /// read the others only take a CONFIRMED invoice back: the depth of a payment is not counted on
-    /// from an old answer. An invoice in which no payment was found is closed all the same, while its
-    /// merchant's account is covered.
+    /// from an old answer. After its lifetime an open invoice is closed or goes to a review all the same,
+    /// when each payment that is not read was missed twice and its merchant's account is covered.
     async fn refresh(&mut self, invoice: &Watched) -> Result<(), StepError> {
         let covered = self
             .seen
@@ -835,8 +836,8 @@ fn used_its_turn(tx: &Transaction<'_>, txid: &[u8; TXID_BYTES]) -> Result<(), Db
 }
 
 /// Puts the wallet's list in the place of the one before, and removes the mark of each transaction
-/// that is not on it. One that stays on the list keeps its turn, and a new one comes behind all that were
-/// there before.
+/// that is not on it at the marked height. One that stays on the list keeps its turn, and a new one
+/// comes behind all that were there before.
 fn store_list(tx: &Transaction<'_>, listed: &[Detected]) -> Result<(), DbError> {
     let turns: HashMap<[u8; TXID_BYTES], i64> = {
         let mut statement = tx.prepare("SELECT txid, tried FROM listed")?;
@@ -853,7 +854,8 @@ fn store_list(tx: &Transaction<'_>, listed: &[Detected]) -> Result<(), DbError> 
         let tried = turns.get(&item.txid).unwrap_or(&behind);
         insert.execute(params![item.txid, item.height, tried])?;
     }
-    let sql = "DELETE FROM detection WHERE txid NOT IN (SELECT txid FROM listed)";
+    let sql = "DELETE FROM detection WHERE NOT EXISTS (SELECT 1 FROM listed \
+        WHERE listed.txid = detection.txid AND listed.height = detection.height)";
     tx.execute(sql, [])?;
     Ok(())
 }

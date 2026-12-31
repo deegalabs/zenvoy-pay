@@ -648,10 +648,11 @@ pub fn step_back(
     judge(tx, params, nonce, false, since, readings, Moves::Back)
 }
 
-/// [`step_back`] for a step, which knows whether the account is `covered`. It also closes an invoice in
-/// which no payment was found, as [`apply`] does. A payment that could not be read keeps none open:
-/// when it was not found before, only a block can make it count, and up to `decided_height` every
-/// payment on the wallet's list was applied.
+/// [`step_back`] for a step, which knows whether the account is `covered`. When the scan passed the
+/// lifetime of the invoice, and each payment that could not be read was missed twice since its last reading,
+/// it also closes an invoice in which no payment was found, or brings an open one to a review for what was
+/// read of its payments last. Up to `decided_height` every payment on the wallet's list was applied, so
+/// one that is in time there is among them.
 pub(crate) fn step_back_or_close(
     tx: &Transaction<'_>,
     params: &ChainParams,
@@ -686,7 +687,7 @@ enum Moves {
     All,
     /// All but from CREATED to EXPIRED.
     Open,
-    /// From CONFIRMED to SEEN, and from CREATED to EXPIRED.
+    /// From CONFIRMED to SEEN, and after the lifetime from an open state to EXPIRED or UNDER_REVIEW.
     Back,
 }
 
@@ -706,7 +707,7 @@ fn judge(
             store_payment(tx, id, payment)?;
         }
     }
-    transition(tx, id, &invoice, &scan, checked, moves)
+    transition(tx, id, &invoice, &scan, checked, since, moves)
 }
 
 /// What the stored payments of an invoice and these readings say together, with the id of its row and
@@ -952,6 +953,7 @@ fn transition(
     invoice: &Invoice,
     scan: &Scan,
     checked: Checked,
+    since: ReadingNumber,
     moves: Moves,
 ) -> Result<Applied, ApplyError> {
     let Checked {
@@ -968,10 +970,21 @@ fn transition(
     let confirmed = invoice.state == State::Confirmed;
     let closes = invoice.state == State::Created && decision.view == View::Expired;
     let view = match moves {
-        Moves::All => Some(decision.view),
+        Moves::All if !closes => Some(decision.view),
         Moves::Open => (!closes).then_some(decision.view),
-        Moves::Back if closes => Some(View::Expired),
-        Moves::Back => (confirmed && current != View::Confirmed).then_some(View::Seen),
+        Moves::Back if confirmed => (current != View::Confirmed).then_some(View::Seen),
+        Moves::All | Moves::Back => {
+            let open = matches!(
+                invoice.state,
+                State::Created | State::Underpaid | State::Seen
+            );
+            let ends = closes || (open && matches!(decision.view, View::UnderReview(_)));
+            // A payment that is gone is a reason for a review at any height, so the height is asked for.
+            let over = scan
+                .decided
+                .is_some_and(|at| invoice.heights.scan_passed_lifetime(at));
+            (ends && over && !waits_for_a_payment(tx, id, since)?).then_some(decision.view)
+        }
     };
     // From CONFIRMED to SEEN is a step back.
     let rises = !confirmed && matches!(view, Some(View::Seen | View::Confirmed));
@@ -1019,6 +1032,18 @@ fn transition(
         served_by,
         reports,
     })
+}
+
+/// Whether a payment of the invoice was not read since `since` and was not missed twice yet: the source can
+/// be silent once, and the wallet can still have the blocks from before a reorganisation.
+fn waits_for_a_payment(
+    tx: &Transaction<'_>,
+    id: i64,
+    since: ReadingNumber,
+) -> Result<bool, DbError> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM payment \
+        WHERE invoice_id = ?1 AND reading < ?2 AND missed < 2)";
+    Ok(tx.query_row(sql, params![id, since.0], |row| row.get(0))?)
 }
 
 /// The one write of a state. It says whether the row `id` was in `from` and is in `to` now. A move that
@@ -1137,7 +1162,8 @@ fn store_payment(tx: &Transaction<'_>, id: i64, payment: &Payment) -> Result<(),
         :first_seen_decided, :reading, (SELECT last_reading FROM scan)) \
         ON CONFLICT (invoice_id, txid) DO UPDATE SET place = excluded.place, \
         mined_height = excluded.mined_height, seen_mined = excluded.seen_mined, \
-        reading = excluded.reading, missed = 0",
+        missed = iif(excluded.reading > payment.reading, 0, payment.missed), \
+        reading = excluded.reading",
         named_params! {
             ":invoice_id": id,
             ":txid": payment.txid,

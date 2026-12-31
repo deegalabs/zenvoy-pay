@@ -638,7 +638,7 @@ async fn a_confirmed_invoice_moves_back_while_another_payment_is_not_read() {
 
         world.said.listed.retain(|item| item.txid != paid.txid);
         world.source.answer(paid.txid, Ok(None));
-        for height in [7, 8, 200] {
+        for height in [7, 8, 100] {
             world.step_at(HEIGHT + height).await;
             assert_eq!(world.state(&invoice), State::Seen, "{silent} {height}");
         }
@@ -959,6 +959,129 @@ async fn a_payment_that_left_its_block_is_not_in_it_again_without_the_wallet() {
     world.mine(&second, invoice.heights.deadline);
     world.step_at(last + 1).await;
     assert_eq!(world.state(&invoice), State::UnderReview);
+    assert_eq!(world.reported(), ["other_place transaction -1 - 1"]);
+}
+
+/// The first step reads one of them from the wallet's list, so only the next one misses it.
+#[tokio::test]
+async fn a_payment_that_was_read_in_the_step_before_is_not_missed_twice() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (first, second) = (pay(&invoice, 1), pay(&invoice, 2));
+    world.mine(&first, HEIGHT + 1);
+    world.step_at(HEIGHT + 1).await;
+    let unavailable = || Err(SourceError::Unavailable);
+    world.source.answer(first.txid, unavailable());
+    world.mine(&second, HEIGHT + 2);
+    world.step_at(HEIGHT + 2).await;
+    world.source.answer(second.txid, unavailable());
+    for state in [State::Underpaid, State::UnderReview] {
+        world.step_at(invoice.heights.lifetime).await;
+        assert_eq!(world.state(&invoice), state);
+    }
+    let review = "SELECT reason || ' ' || received_zat FROM review";
+    assert_eq!(world.texts(review), ["underpaid 3"]);
+}
+
+/// One payment is gone, which is a reason for a review at any height. The other one is not read.
+#[tokio::test]
+async fn an_invoice_with_a_payment_that_is_not_read_goes_to_no_review_before_l() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (gone, silent) = (pay(&invoice, AMOUNT / 2), pay(&invoice, AMOUNT / 2));
+    world.mine(&gone, HEIGHT + 1);
+    world.mine(&silent, HEIGHT + 1);
+    world.step_at(HEIGHT + 9).await;
+    assert_eq!(world.state(&invoice), State::Confirmed);
+    world.said.listed.clear();
+    world.source.answer(gone.txid, Ok(None));
+    let unavailable = || Err(SourceError::Unavailable);
+    world.source.answer(silent.txid, unavailable());
+    world.step().await.unwrap();
+    world.source.answer(gone.txid, unavailable());
+    let lifetime = invoice.heights.lifetime;
+    for height in [HEIGHT + 9, HEIGHT + 10, lifetime - 1] {
+        world.step_at(height).await;
+        assert_eq!(world.state(&invoice), State::Seen, "{height}");
+    }
+    world.step_at(lifetime).await;
+    assert_eq!(world.state(&invoice), State::UnderReview);
+    let review = "SELECT reason || ' ' || received_zat FROM review";
+    assert_eq!(world.texts(review), [format!("dropped {}", AMOUNT / 2)]);
+
+    // A step that reads nothing writes no newer evidence.
+    let at_tip = "SELECT cast(at_tip AS TEXT) FROM review";
+    let before = world.texts(at_tip);
+    world.step_at(lifetime + 1).await;
+    assert_eq!(world.texts(at_tip), before);
+}
+
+/// The wallet lists it one block later for a while. The step reads it there with the other payments, and
+/// not from the list.
+#[tokio::test]
+async fn a_payment_that_is_back_in_its_block_is_applied_again_before_a_review() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (small, paid) = (pay(&invoice, 1), pay(&invoice, AMOUNT));
+    let (deadline, lifetime) = (invoice.heights.deadline, invoice.heights.lifetime);
+    world.mine(&small, HEIGHT + 1);
+    world.mine(&paid, deadline);
+    world.step_at(deadline).await;
+    assert_eq!(world.state(&invoice), State::Seen);
+
+    let unavailable = || Err(SourceError::Unavailable);
+    world.source.answer(small.txid, unavailable());
+    world.mine(&paid, deadline + 1);
+    *world.source.slow.lock().unwrap() = Some((paid.txid, Duration::from_millis(1500)));
+    world.listed = Some(Duration::from_millis(1000));
+    world.step_at(deadline + 1).await;
+    let late = format!("mined {} {AMOUNT}", deadline + 1);
+    assert_eq!(world.payments()[1], late);
+
+    *world.source.slow.lock().unwrap() = None;
+    world.mine(&paid, deadline);
+    world.source.answer(paid.txid, unavailable());
+    for _ in 0..3 {
+        world.step_at(lifetime).await;
+        assert_eq!(world.state(&invoice), State::Seen);
+    }
+    world.source.place(&small, Place::Mined(HEIGHT + 1));
+    world.source.place(&paid, Place::Mined(deadline));
+    world.step().await.unwrap();
+    assert_eq!(world.state(&invoice), State::Confirmed);
+}
+
+/// The wallet scans the account only from a block above the one the invoice was issued at.
+#[tokio::test]
+async fn an_invoice_of_an_account_that_is_not_covered_goes_to_no_review() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let paid = pay(&invoice, 1);
+    world.mine(&paid, HEIGHT + 1);
+    world.step_at(HEIGHT + 1).await;
+    world.said.accounts.get_mut(&0).unwrap().1 = HEIGHT + 1;
+    world
+        .source
+        .answer(paid.txid, Err(SourceError::Unavailable));
+    for _ in 0..3 {
+        world.step_at(invoice.heights.lifetime).await;
+        assert_eq!(world.state(&invoice), State::Underpaid);
+    }
+}
+
+/// The source goes on to say the block in which the wallet does not have it any more.
+#[tokio::test]
+async fn an_invoice_that_was_paid_in_time_by_what_was_read_last_goes_to_no_review() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    world.mine(&pay(&invoice, AMOUNT), HEIGHT + 1);
+    world.step_at(HEIGHT + 9).await;
+    world.said.listed.clear();
+    let lifetime = invoice.heights.lifetime;
+    for height in [lifetime, lifetime, lifetime + 50, lifetime + 50] {
+        world.step_at(height).await;
+        assert_eq!(world.state(&invoice), State::Seen);
+    }
     assert_eq!(world.reported(), ["other_place transaction -1 - 1"]);
 }
 

@@ -16,12 +16,12 @@ use bsc_settle::fake::FakeSettlement;
 use bsc_settle::ChainId;
 use facilitator::api::{Config, Keys, Limit, Timing};
 use facilitator::db::{Db, Refused, Restored, FILE};
-use facilitator::invoice::Invoice;
+use facilitator::invoice::{self, Invoice};
 use merchant_client::api::{INVOICES, READ, VERIFY};
 use merchant_client::mac;
 use pay_core::invoice::State;
 use pay_core::params::TESTNET;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use serde_json::{json, Value};
 use zcash_watch::{ChainSource, Found, Place, SourceError};
 
@@ -832,10 +832,10 @@ fn a_payment_first_named_after_e_keeps_no_invoice_open_when_it_is_not_read() {
         if !covered {
             shop.world.said.accounts.get_mut(&0).unwrap().1 = HEIGHT + 1;
         }
-        if named_at < L {
-            wait(shop.world.step_at(L - 1));
-            assert_eq!(shop.world.state(&invoice), State::Created);
-        }
+        // One step without it closes nothing.
+        let first = if named_at < L { L - 1 } else { L };
+        wait(shop.world.step_at(first));
+        assert_eq!(shop.world.state(&invoice), State::Created);
         let done = wait(shop.world.step_at(L));
         assert_eq!(done.left.len(), 1);
         let wanted = if covered {
@@ -851,6 +851,290 @@ fn a_payment_first_named_after_e_keeps_no_invoice_open_when_it_is_not_read() {
             assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
             assert_eq!(shop.world.state(&invoice), State::Created, "{case}");
         }
+    }
+}
+
+/// The source can be silent once, and the wallet can still have the blocks from before a reorganisation.
+#[test]
+fn a_payment_that_one_step_did_not_read_leaves_its_invoice_open() {
+    for (place, report) in [(None, "not_read"), (Some(Place::Mined(E)), "other_place")] {
+        for listed in [true, false] {
+            let mut shop = shop();
+            let invoice = shop.issue(1);
+            shop.read_to(E);
+            let named = shop.paid(&invoice, AMOUNT, Place::Mempool);
+            assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+            match place {
+                Some(place) => shop.world.source.place(&named, place),
+                None => {
+                    let silent = Err(SourceError::Unavailable);
+                    shop.world.source.answer(named.txid, silent);
+                }
+            }
+            wait(shop.world.step_at(L));
+            assert_eq!(shop.world.state(&invoice), State::Created);
+
+            if listed {
+                shop.world.mine(&named, E);
+            }
+            wait(shop.world.step()).unwrap();
+            let state = shop.world.state(&invoice);
+            if listed {
+                assert_eq!(state, State::Confirmed, "{report}");
+            } else {
+                assert_eq!(state, State::Expired, "{report}");
+                let told = format!("{report} transaction -1 - 1");
+                assert_eq!(shop.world.reported(), [told]);
+            }
+        }
+    }
+}
+
+/// Each step has time for one question.
+#[test]
+fn an_invoice_that_waits_for_its_turn_after_l_is_not_closed_without_it() {
+    let mut shop = shop();
+    let invoices = [(); 2].map(|()| shop.issue(1));
+    shop.read_to(E);
+    let named = invoices.each_ref().map(|invoice| {
+        let named = shop.paid(invoice, AMOUNT, Place::Mempool);
+        assert_eq!(result(&shop.verify(invoice, Some(&named))), "not-yet");
+        named.txid
+    });
+    shop.world.source.mute.lock().unwrap().extend(named);
+    shop.world.listed = Some(Duration::from_secs(1));
+    shop.world.limit = Duration::from_secs(2);
+    let (created, expired) = (State::Created, State::Expired);
+    for (asked, states) in [
+        (0, [created, created]),
+        (1, [created, created]),
+        (0, [expired, created]),
+        (1, [expired, expired]),
+    ] {
+        wait(shop.world.step_at(L));
+        assert_eq!(shop.world.source.take_asked(), [named[asked]]);
+        let now = invoices.each_ref().map(|invoice| shop.world.state(invoice));
+        assert_eq!(now, states);
+    }
+}
+
+#[test]
+fn an_invoice_whose_payments_need_more_than_a_step_is_closed() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    shop.read_to(E);
+    let named = [1, 2].map(|value| {
+        let named = shop.paid(&invoice, value, Place::Mempool);
+        assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+        named.txid
+    });
+    shop.world.source.mute.lock().unwrap().extend(named);
+    shop.world.listed = Some(Duration::from_secs(1));
+    shop.world.limit = Duration::from_secs(2);
+    for state in [State::Created, State::Expired] {
+        wait(shop.world.step_at(L));
+        assert_eq!(shop.world.source.take_asked(), [named[0]]);
+        assert_eq!(shop.world.state(&invoice), state);
+    }
+}
+
+/// The step before L gets an answer, and the database fails where it is stored.
+#[test]
+fn an_answer_that_could_not_be_stored_is_not_a_missing_one() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    shop.read_to(E);
+    let named = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+    shop.world.source.place(&named, Place::Mempool);
+    shop.world.change(
+        "CREATE TRIGGER broken BEFORE INSERT ON payment BEGIN SELECT RAISE(ABORT, 'broken'); END",
+    );
+    shop.world.scan(L - 1);
+    assert!(wait(shop.world.step()).is_err());
+    shop.world.change("DROP TRIGGER broken");
+
+    let silent = Err(SourceError::Unavailable);
+    shop.world.source.answer(named.txid, silent);
+    for state in [State::Created, State::Expired] {
+        wait(shop.world.step_at(L));
+        assert_eq!(shop.world.state(&invoice), state);
+    }
+}
+
+/// A call took its number before the step did, and stores a payment after the step made its list.
+#[test]
+fn a_payment_that_a_call_stores_while_a_step_reads_is_asked_for_before_the_invoice_is_closed() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    shop.read_to(E);
+    let named = shop.paid(&invoice, 1, Place::Mempool);
+    assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+    let second = pay(&invoice, AMOUNT);
+    for one in [&named, &second] {
+        shop.world.source.place(one, Place::Mempool);
+    }
+    // The step takes the next number, and its first question the one after that.
+    let numbers = shop
+        .world
+        .texts("SELECT cast(last_reading AS TEXT) FROM scan");
+    let first: i64 = numbers[0].parse().unwrap();
+    let hex: String = second.txid.iter().map(|b| format!("{b:02x}")).collect();
+    shop.world.change(&format!(
+        "CREATE TRIGGER a_call AFTER UPDATE OF last_reading ON scan WHEN NEW.last_reading = {} \
+        BEGIN INSERT INTO payment (invoice_id, txid, value_zat, place, seen_mined, \
+        first_seen_decided, reading, tried) \
+        VALUES ({}, x'{hex}', {AMOUNT}, 'mempool', 0, {E}, {first}, {first}); END",
+        first + 2,
+        shop.world.id(&invoice),
+    ));
+    shop.world.source.take_asked();
+    wait(shop.world.step_at(L));
+    assert_eq!(shop.world.source.take_asked(), [named.txid]);
+    assert_eq!(shop.world.payments().len(), 2);
+    assert_eq!(shop.world.state(&invoice), State::Created);
+    wait(shop.world.step()).unwrap();
+    assert_eq!(shop.world.source.take_asked(), [named.txid, second.txid]);
+    assert_eq!(shop.world.state(&invoice), State::Expired);
+}
+
+/// A call from before the last reading ends between two steps that get no answer.
+#[test]
+fn an_older_answer_takes_no_miss_back() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    shop.read_to(E);
+    let old = invoice::begin_reading(&shop.world.db).unwrap();
+    let named = shop.paid(&invoice, AMOUNT, Place::Mempool);
+    assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+    let silent = Err(SourceError::Unavailable);
+    shop.world.source.answer(named.txid, silent);
+    wait(shop.world.step_at(L));
+    assert_eq!(shop.world.state(&invoice), State::Created);
+
+    let (chain, said) = (&*shop.chain, &shop.world.said);
+    let read = invoice::read_transaction(chain, said, 0, &named.txid, old, L);
+    let reading = wait(read).unwrap();
+    let apply =
+        |tx: &Transaction<'_>| invoice::step_back(tx, &TESTNET, &invoice.nonce, old, &[reading]);
+    shop.world.db.write(apply).unwrap();
+    wait(shop.world.step()).unwrap();
+    assert_eq!(shop.world.state(&invoice), State::Expired);
+}
+
+/// One payment is gone, which is a reason for a review at any height, and no one can read the other one.
+#[test]
+fn a_call_that_cannot_read_a_payment_brings_its_invoice_to_no_review() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    let paid = [1, 2].map(|value| {
+        let paid = shop.paid(&invoice, value, Place::Mempool);
+        assert_eq!(result(&shop.verify(&invoice, Some(&paid))), "not-yet");
+        paid.txid
+    });
+    assert_eq!(shop.world.state(&invoice), State::Underpaid);
+    let silent = || Err(SourceError::Unavailable);
+    shop.world.source.answer(paid[0], Ok(None));
+    shop.world.source.answer(paid[1], silent());
+    wait(shop.world.step_at(HEIGHT + 2));
+    shop.world.source.answer(paid[0], silent());
+    for height in [3, 4] {
+        wait(shop.world.step_at(HEIGHT + height));
+    }
+    for txid in paid {
+        shop.chain.answer(txid, silent());
+    }
+    assert_eq!(result(&shop.verify(&invoice, None)), "not-yet");
+    assert_eq!(shop.world.state(&invoice), State::Underpaid);
+}
+
+/// None of the readings is stored then, so each of the payments was missed.
+#[test]
+fn payments_that_are_refused_together_keep_no_invoice_open() {
+    let mut shop = shop();
+    let invoice = shop.issue(1);
+    shop.read_to(E);
+    for value in 1..=3 {
+        let named = shop.paid(&invoice, value, Place::Mempool);
+        assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+        shop.world.source.place(&named, Place::Mempool);
+    }
+    let other = "UPDATE payment SET value_zat = 9 WHERE value_zat = 2";
+    shop.world.change(other);
+    for state in [State::Created, State::Expired] {
+        wait(shop.world.step_at(L));
+        assert_eq!(shop.world.state(&invoice), state);
+    }
+}
+
+/// A call at L can read what the steps could not. After L none is taken.
+#[test]
+fn a_call_after_l_does_not_keep_an_invoice_open() {
+    for (tip, after_the_call) in [(L, State::Created), (L + 1, State::Expired)] {
+        let mut shop = shop();
+        let invoice = shop.issue(1);
+        shop.read_to(E);
+        let named = shop.paid(&invoice, AMOUNT, Place::Mempool);
+        assert_eq!(result(&shop.verify(&invoice, Some(&named))), "not-yet");
+        let silent = Err(SourceError::Unavailable);
+        shop.world.source.answer(named.txid, silent);
+        wait(shop.world.step_at(tip));
+        assert_eq!(shop.world.state(&invoice), State::Created);
+        shop.verify(&invoice, Some(&named));
+        wait(shop.world.step()).unwrap();
+        assert_eq!(shop.world.state(&invoice), after_the_call, "{tip}");
+        wait(shop.world.step()).unwrap();
+        assert_eq!(shop.world.state(&invoice), State::Expired, "{tip}");
+    }
+}
+
+/// A call finds a payment in a block above E that the wallet did not scan yet. The wallet never lists
+/// it, and the source goes on to say that block.
+#[test]
+fn a_late_payment_that_is_never_read_again_brings_its_invoice_to_a_review() {
+    for state in [State::Created, State::Underpaid, State::Seen] {
+        let mut shop = shop();
+        let invoice = shop.issue(1);
+        if state == State::Underpaid {
+            let small = shop.paid(&invoice, 1, Place::Mined(HEIGHT + 2));
+            shop.world.source.place(&small, Place::Mined(HEIGHT + 2));
+            assert_eq!(result(&shop.verify(&invoice, Some(&small))), "not-yet");
+        }
+        if state == State::Seen {
+            let first = shop.paid(&invoice, AMOUNT, Place::Mempool);
+            shop.world.source.place(&first, Place::Mempool);
+            assert_eq!(result(&shop.verify(&invoice, Some(&first))), "serve");
+        }
+        let late = pay(&invoice, AMOUNT);
+        shop.world.source.place(&late, Place::Mined(E + 5));
+        if state == State::Seen {
+            // An invoice that was served takes no more calls, so this one is stored as a call would.
+            let sql = "INSERT INTO payment (invoice_id, txid, value_zat, place, mined_height, seen_mined, \
+                first_seen_decided, reading, tried) VALUES (?1, ?2, ?3, 'mined', ?4, 1, ?5, 1, 1)";
+            let row = (shop.world.id(&invoice), late.txid, AMOUNT, E + 5, E - 1);
+            shop.raw().execute(sql, row).unwrap();
+        } else {
+            shop.read_to(E - 1);
+            shop.world
+                .change(&format!("UPDATE scan SET tip = {}", E + 6));
+            shop.chain.place(&late, Place::Mined(E + 5));
+            assert_eq!(result(&shop.verify(&invoice, Some(&late))), "not-yet");
+        }
+        assert_eq!(shop.world.state(&invoice), state);
+
+        wait(shop.world.step_at(L));
+        assert_eq!(shop.world.state(&invoice), state);
+        wait(shop.world.step()).unwrap();
+        assert_eq!(shop.world.state(&invoice), State::UnderReview, "{state}");
+        let review =
+            "SELECT reason || ' ' || count(*) FROM review JOIN review_tx USING (invoice_id)";
+        let payments = shop.world.payments().len();
+        assert_eq!(shop.world.texts(review), [format!("late {payments}")]);
+
+        // The wallet finds one in time after all.
+        shop.world.mine(&pay(&invoice, AMOUNT), E);
+        wait(shop.world.step()).unwrap();
+        assert_eq!(shop.world.state(&invoice), State::Confirmed, "{state}");
     }
 }
 
