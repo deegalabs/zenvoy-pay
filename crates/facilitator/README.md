@@ -132,17 +132,18 @@ cannot listen after the good turn, it ends with an error: find out which program
 ### What the log says
 
 The log goes to standard error, one line for each event. It holds no key, no address of a server, no nonce and no
-transaction id. It names invoices and merchants by the numbers of their rows. A bad turn logs an additional error once
-at least five minutes have passed since the latest of startup, the last good turn and the last such error.
+transaction id. It names invoices and merchants by the numbers of their rows, and has amounts in zatoshis. A bad turn
+logs an additional error once at least five minutes have passed since the latest of startup, the last good turn and
+the last such error.
 
 - **A turn was not good.** The line has the cause. Mostly a source did not answer, and the next turn tries again after
   20 seconds. No payout is begun until a turn is good. The API stays open, and issues no invoice once the last tip is
   more than 50 seconds old.
-- **A turn ended at an invoice, a block, or the list and the heights, with an error of the database.** When the same
-  line comes back in every turn, the same part of the step keeps failing. Then all payouts wait, and after a new start
-  the API stays closed, until a person acts. Look at the disk first: whether it is full, or read-only. If it is not,
-  stop the service, keep a copy of the data directory as it is, and ask for help with the text of that line. Do not
-  change the database by hand.
+- **A turn ended at an invoice, a block, the list and the heights, or the refused invoices, with an error of the
+  database.** When the same line comes back in every turn, the same part of the step keeps failing. Then all payouts
+  wait, and after a new start the API stays closed, until a person acts. Look at the disk first: whether it is full,
+  or read-only. If it is not, stop the service, keep a copy of the data directory as it is, and ask for help with the
+  text of that line. Do not change the database by hand.
 - **A part of the service ended.** The service then stops by itself, with an exit code that is not 0. When the watcher
   keeps detecting a corrupt row, it stops again after every new start, so do not let a supervisor start it again for
   ever.
@@ -151,6 +152,8 @@ at least five minutes have passed since the latest of startup, the last good tur
 - **A payout waits for more than an hour.** Do not pay it by hand: a transaction may be out. The line gives the reason.
   The hour is counted from the first wait this process saw or the most recent wait error, so it begins again with each
   start.
+- **An invoice that was refused after a restore has a payment.** What to do depends on its state: see
+  [the refused invoices](#the-refused-invoices).
 
 ### Limits
 
@@ -256,7 +259,15 @@ facilitator refused-invoices --data-dir <PATH>
 It prints the lines of the list above as they are now, with the number of refused invoices. It refuses no invoice and
 changes none, however often it runs, so the invoices issued since the restore stay as they are.
 
-The list does not know whether a payer was served between the backup and the loss.
+The running service tells it too. When it finds that a refused invoice has a payment, its log gets one line with the
+rows of the invoice and of its merchant, the state, and how much of the amount was found by then. The table `reported`
+gets one row with the reason `refused_invoice`, for the first of those payments. This happens once for each invoice.
+The list shows what the service read last, so also what came later. For an invoice that the service no longer watches,
+such as one that is `EXPIRED`, a later change on the chain may not show. After a restore there can be many such lines
+at once, for the payments that were in the backup too. The line of the log is lost when the service is killed at that
+moment, and the row is not, so look at the list also when the log says nothing.
+
+Neither the log nor the list knows whether a payer was served between the backup and the loss.
 
 Some payments that name a refused invoice do not count for it, and the list does not show them: for example one to the
 address of another merchant, or one that came after many others for the same invoice. When the service can read them,

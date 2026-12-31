@@ -451,6 +451,17 @@ fn lines(turn: &Turn) -> Vec<Line> {
             ),
         );
     }
+    for paid in &done.refused_paid {
+        say(
+            false,
+            format!(
+                "invoice {} of merchant {}, refused after a restore, has a payment: {}, {} of {} zat \
+                found. Its payer may have been served before the restore. What to do depends on the state: \
+                crates/facilitator/README.md, \"The refused invoices\"",
+                paid.row, paid.merchant_row, paid.state, paid.found_zat, paid.amount_zat
+            ),
+        );
+    }
     if done.reported > 0 {
         say(
             false,
@@ -475,11 +486,12 @@ fn rows(all: &[i64]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use pay_core::invoice::State;
     use pay_core::params::TESTNET;
 
     use super::*;
     use crate::sync::Synced;
-    use crate::watch::{Item, Left, Outcome};
+    use crate::watch::{Item, Left, Outcome, RefusedPaid};
 
     fn turn_with(trouble: Option<Trouble>, step: Option<Result<Outcome, StepError>>) -> Turn {
         let synced = Synced {
@@ -548,6 +560,7 @@ mod tests {
         for (item, named) in [
             (Item::Listed(4_200_007), "block 4200007"),
             (Item::Invoice(12), "invoice 12"),
+            (Item::Refused, "the refused invoices"),
         ] {
             let error = DbError::Corrupt("review");
             let lines = texts(&turn_with(None, Some(Err(StepError::At { item, error }))));
@@ -609,6 +622,31 @@ mod tests {
             assert!(line.contains(part), "{line}");
             assert!(!line.contains("abab") && !line.contains("171"), "{line}");
         }
+    }
+
+    #[test]
+    fn a_refused_invoice_that_is_paid_has_a_line_of_its_own() {
+        let paid = |row, state| RefusedPaid {
+            row,
+            merchant_row: 7,
+            state,
+            amount_zat: 1_000_000,
+            found_zat: 7,
+        };
+        let done = Outcome {
+            refused_paid: vec![paid(3, State::Seen), paid(12, State::Expired)],
+            ..good()
+        };
+        let lines = texts(&turn_with(None, Some(Ok(done))));
+        let line = |row, state| {
+            let text = format!(
+                "invoice {row} of merchant 7, refused after a restore, has a payment: {state}, 7 of \
+                1000000 zat found. Its payer may have been served before the restore. What to do depends \
+                on the state: crates/facilitator/README.md, \"The refused invoices\""
+            );
+            (false, text)
+        };
+        assert_eq!(lines, [line(3, "SEEN"), line(12, "EXPIRED")]);
     }
 
     #[test]
