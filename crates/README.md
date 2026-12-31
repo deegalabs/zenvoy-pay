@@ -25,10 +25,11 @@ Known limits of the watcher in `facilitator`:
 - What was applied while the wallet did not have the account of a merchant stays among the transactions to ask for,
   until it was applied with every account or the wallet no longer lists it. When a step cannot read all of these, the
   decided height stays below the lowest one that was left, and it can be lower than after the step before. The unpaid
-  invoices of every merchant can then stay open for longer, and none is closed early. When the decided height falls
-  below the deadline of an invoice that the scan had passed, a payment that a call first finds in the mempool counts
-  as found, as described below for a transaction that is listed in another block. From the mempool it is served only
-  while the chain tip is below the deadline.
+  invoices of every merchant can then stay open for longer, and none is closed early. A merchant that has as many open
+  as it may have gets no new one for as long. When the decided height falls below the deadline of an invoice that the
+  scan had passed, a payment that a call first finds in the mempool counts as found, as described below for a
+  transaction that is listed in another block. From the mempool it is served only while the chain tip is below the
+  deadline.
 - A review is read a last time in the step that ends its watch. A step writes the heights twice: before it applies the
   wallet's list and after. When it stops after the second time and before this reading, the next step does not make it
   and nothing is reported. The invoice stays `UNDER_REVIEW` until a new payment, or a scan that went back, has it read
