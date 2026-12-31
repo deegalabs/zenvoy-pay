@@ -23,7 +23,7 @@ pub struct Found {
     pub is_served: bool,
     /// Whether it was refused after a restore ([`crate::restore`]).
     pub is_refused: bool,
-    /// Why its payout waits, when the payout worker wrote that down.
+    /// The last reason to wait that the payout worker recorded. The invoice may have moved on since.
     pub waits_for: Option<String>,
     /// The transactions that the facilitator signed for its payout, oldest first, and what the database
     /// holds of the end of each. Without an end one may still be included. One can have been reverted or

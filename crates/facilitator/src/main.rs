@@ -392,7 +392,7 @@ fn print_invoice(found: &Found, out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(out, "payout to the merchant: {payout}")?;
     if let Some(reason) = &found.waits_for {
-        writeln!(out, "the payout waits: {reason}")?;
+        writeln!(out, "last recorded payout wait: {reason}")?;
     }
     for (transaction, end) in &found.transactions {
         let end = match end.as_deref() {

@@ -820,6 +820,8 @@ async fn a_payout_that_lost_its_place_fails_only_once_that_is_known() {
     desk.chain().pause();
     desk.round().await;
     assert_eq!(desk.attempts(), ["cannot_land"]);
+    let used = "its account nonce was used and the transaction can no longer be included";
+    assert_eq!(desk.waits(), [used]);
     assert_eq!(desk.state(&invoice), State::Settling);
     desk.pass(HALF_MINUTE).await;
     desk.round().await;
@@ -908,7 +910,7 @@ async fn a_new_process_signs_nothing_before_it_knows_the_transactions_that_may_b
     desk.round().await;
     assert_eq!(desk.attempts(), ["open"]);
     let waits = [
-        "the contract was asked and gave no answer",
+        "no answer could be read from the contract",
         "a signed transaction of another invoice goes first",
     ];
     assert_eq!(desk.waits(), waits);
@@ -1369,7 +1371,7 @@ async fn a_transaction_that_the_node_declines_holds_the_later_ones_until_it_is_t
     let (two, _) = desk.confirmed().await;
     desk.chain().refuse_sends(true);
     desk.rounds(5).await;
-    let held = "another transaction of the settler account is in the way";
+    let held = "the settlement adapter is waiting";
     assert_eq!(desk.waits(), [IN_FLIGHT, held]);
     assert_eq!(desk.attempts(), ["open"]);
     desk.chain().refuse_sends(false);
@@ -1475,7 +1477,8 @@ async fn a_payment_that_the_wallet_has_elsewhere_now_queues_and_signs_nothing() 
         })
         .await;
         assert_eq!(desk.state(&invoice), state);
-        let waits: &[&str] = if is_queued { &[NOT_AGAIN] } else { &[] };
+        let disagree = "the first Zcash answers disagree with the wallet";
+        let waits: &[&str] = if is_queued { &[disagree] } else { &[] };
         assert_eq!(desk.waits(), waits);
         assert!(desk.attempts().is_empty());
     }
@@ -1502,7 +1505,7 @@ async fn a_part_of_the_payments_that_the_wallet_still_has_is_not_enough() {
     desk.pass(Duration::from_secs(11 * 60)).await;
     desk.second().take_questions();
     desk.round().await;
-    let gone = "the wallet does not have the payment deep in its block any more";
+    let gone = "the wallet's deep payments no longer confirm the invoice";
     assert_eq!(desk.waits(), [gone]);
     // No answer of a source would help.
     assert!(desk.second().take_questions().is_empty());
@@ -1697,7 +1700,7 @@ async fn a_payment_that_was_stored_since_is_asked_for_first() {
     let (round, ()) = tokio::join!(desk.worker.round(), watcher);
     round.unwrap();
     assert_eq!(desk.state(&invoice), State::Confirmed);
-    let changed = "the first Zcash source did not show the same payments again";
+    let changed = "the deep payments changed while the sources were asked";
     assert_eq!(desk.waits(), [changed]);
 }
 
@@ -1715,7 +1718,7 @@ async fn nothing_is_signed_for_a_payment_that_the_wallet_does_not_have() {
     desk.second().take_questions();
     desk.round().await;
     assert!(desk.attempts().is_empty());
-    let gone = "the wallet does not have the payment deep in its block any more";
+    let gone = "the wallet's deep payments no longer confirm the invoice";
     assert_eq!(desk.waits(), [gone]);
     let last = http::logged(&mark).pop().unwrap();
     let check = "check the payment of the invoice on the Zcash chain";

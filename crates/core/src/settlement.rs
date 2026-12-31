@@ -121,7 +121,7 @@ pub enum Earlier {
     /// It is in a block that the chain calls final. That is not a payout: ask
     /// [`Settlement::is_settled`].
     Landed(Receipt),
-    /// Its account nonce is used by another transaction in a block that the chain calls final, and
+    /// Its account nonce is used in a block that the chain calls final, there is no receipt of it, and
     /// the contract does not know the invoice there. The adapter signs nothing in the call that finds
     /// this.
     CannotLand,

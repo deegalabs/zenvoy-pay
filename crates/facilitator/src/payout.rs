@@ -23,8 +23,8 @@
 //!
 //! Every end is one that the payout chain cannot take back: the adapter reads the contract, and what
 //! became of a transaction, in a block that the chain calls final. That such a block stays is the chain's
-//! word. A step starts only when the node names a final block. The two answers that end a payout can be
-//! read in the same one.
+//! word. A step starts only when the node names a final block. The two answers that make an
+//! invoice `SETTLED` or `PAYOUT_MISMATCH` can be read in the same one.
 //! A receipt is taken as one of the node's present chain: an address with several nodes behind it can give
 //! one of another chain. Then the end of a transaction in the record can be wrong, and a retry can wait
 //! longer. The payment cannot: only the contract, read in a final block, makes an invoice `SETTLED`.
@@ -39,13 +39,13 @@
 //!   block again, or others that confirm the invoice, and both sources agree.
 //! - A tip is a height without a hash. When several servers stand behind the address of the second source,
 //!   both tips can be of one and the blocks with the payments of another, on which these are less than `k`
-//!   deep. The first source and the wallet have them `k` deep, and the block is the same at both sources.
+//!   deep. The stored wallet scan has them `k` deep at that height, and both sources show the same block.
 //! - The age of an agreement and the payments in the wallet are looked at when the adapter is called. It
 //!   sends its node up to six requests before it signs, each with a time limit: that is short, and about
 //!   two minutes at worst. What changes in that time stops nothing. The worker cannot drop a signature that
 //!   it has: the adapter would keep the account's next number for it, and every other payout would wait.
-//! - A clock that was set forward while the process was down shortens the wait after a setback. There are
-//!   [`MOST_ATTEMPTS`] transactions at most all the same.
+//! - A clock that was set forward while the process was down shortens the wait after a setback. At
+//!   most [`MOST_ATTEMPTS`] transactions are recorded all the same.
 //! - A surplus is what was seen when it was reported. After the payout is queued it may no longer be
 //!   corrected.
 //! - All payouts share one settler account and its order of numbers. A transaction that the node does not
@@ -214,6 +214,8 @@ enum Wait {
     SecondNotDeep,
     FirstSilent,
     FirstChanged,
+    FirstNotInWallet,
+    PaymentsChanged,
     NotInWallet,
     NoneHeld,
     AskedAgain,
@@ -236,7 +238,7 @@ impl Wait {
     const fn name(self) -> &'static str {
         match self {
             Self::OtherDeployment => "it was issued for another contract",
-            Self::NoContract => "the contract was asked and gave no answer",
+            Self::NoContract => "no answer could be read from the contract",
             Self::NoRecentScan => "the watcher stored no chain tip a short time ago",
             Self::SecondSilent => "the second Zcash source gave no answer",
             Self::SecondUnknown => "the second Zcash source does not have the payment",
@@ -246,7 +248,9 @@ impl Wait {
             Self::SecondNotDeep => "the payment is not deep enough at the second Zcash source",
             Self::FirstSilent => "the first Zcash source gave no answer after the second one",
             Self::FirstChanged => "the first Zcash source did not show the same payments again",
-            Self::NotInWallet => "the wallet does not have the payment deep in its block any more",
+            Self::FirstNotInWallet => "the first Zcash answers disagree with the wallet",
+            Self::PaymentsChanged => "the deep payments changed while the sources were asked",
+            Self::NotInWallet => "the wallet's deep payments no longer confirm the invoice",
             Self::NoneHeld => {
                 "no agreement of the Zcash sources held until the payout was to be signed"
             }
@@ -263,9 +267,9 @@ impl Wait {
                 "its transaction is in a block and the contract does not know it"
             }
             Self::Reverted => "its transaction was reverted",
-            Self::CannotLand => "another transaction of the settler took the place of its own",
+            Self::CannotLand => "its account nonce was used and the transaction can no longer be included",
             Self::Refused => "the payout is refused",
-            Self::Adapter => "another transaction of the settler account is in the way",
+            Self::Adapter => "the settlement adapter is waiting",
             Self::NoAnswer => "the node gave no answer that can be used",
             Self::Record => "the stored transaction cannot be proven",
             Self::TooMany => "as many transactions were signed as may be: a person has to look at it",
@@ -281,6 +285,8 @@ impl Wait {
             | Self::SecondMempool
             | Self::SecondBlock
             | Self::FirstChanged
+            | Self::FirstNotInWallet
+            | Self::PaymentsChanged
             | Self::NotInWallet
                 if matches!(state, State::Settling) =>
             {
@@ -605,11 +611,11 @@ where
             };
             // Every one has to agree with what the wallet has now.
             if agreed.len() < asked {
-                return Ok(Look::Waits(Wait::FirstChanged));
+                return Ok(Look::Waits(Wait::FirstNotInWallet));
             }
             // One that was stored since was asked for at no source.
             if invoice::deep_payments(tx, params, id, &row.invoice)? != deep {
-                return Ok(Look::Waits(Wait::FirstChanged));
+                return Ok(Look::Waits(Wait::PaymentsChanged));
             }
             if first_blocks != blocks {
                 return Ok(Look::Waits(Wait::SecondBlock));

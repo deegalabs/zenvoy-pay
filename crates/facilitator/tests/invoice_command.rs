@@ -85,7 +85,10 @@ fn a_refused_invoice_whose_payout_waits_is_told_with_the_reason() {
     let (done, text) = ask(dir.path(), &nonce, &[]);
     assert!(done);
     assert!(text.contains("\nrefused after a restore: yes\n"), "{text}");
-    assert!(text.ends_with("\nthe payout waits: it rains\n"), "{text}");
+    assert!(
+        text.ends_with("\nlast recorded payout wait: it rains\n"),
+        "{text}"
+    );
 }
 
 /// The way to a paid transaction: no answer of the API gives it.

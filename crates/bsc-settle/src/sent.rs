@@ -324,7 +324,7 @@ enum Fate {
     /// It is in a final block.
     Landed(Receipt),
     /// Its account nonce is used in a final block, and the node shows no receipt of it. The contract
-    /// does not know the invoice there, so it was another transaction.
+    /// does not know the invoice there, so this one did not pay it.
     Displaced,
     /// The same, but the contract holds a payment of the invoice there. The payment may be this
     /// transaction, from a node that is late with its receipt, so it is not called displaced.
