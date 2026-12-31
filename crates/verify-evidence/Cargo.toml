@@ -7,5 +7,26 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+pay-core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+zcash_protocol.workspace = true
+zcash-watch.workspace = true
+
+[dev-dependencies]
+# The transaction builder of the zcash-watch tests, which the tests here include.
+orchard.workspace = true
+prost.workspace = true
+rand.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+zcash_client_backend.workspace = true
+zcash_keys.workspace = true
+zcash_primitives.workspace = true
+zip32.workspace = true
+
 [lints]
 workspace = true

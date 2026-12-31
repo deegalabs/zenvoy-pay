@@ -104,7 +104,9 @@ Before the key is published:
   A shop that a restore lost is not in the file, so look at your record of the shops too.
 - The file `evidence.ufvk` is not the key to publish: it also shows what the account sends. The key to publish is the one
   that `bootstrap keys --evidence-incoming-viewing-key` writes, and it begins with `uivktest1`.
-- No command here opens a payment with that key yet. Do not publish it before it has opened a recorded payment.
+- Do not publish the key before it has opened a recorded payment: `verify-evidence` does that, see
+  [`evidence/README.md`](../../evidence/README.md#verify-evidence). Compare the SHA-256 of the file that opened the
+  payment with that of the file you publish.
 
 After the registration, for every shop:
 
