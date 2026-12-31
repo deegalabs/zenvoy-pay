@@ -221,6 +221,41 @@ fn a_signal_ends_a_service_that_still_starts() {
     DataDir::open(host.data.path()).unwrap();
 }
 
+/// Each of these is refused by the parser, before the command could look at it.
+#[test]
+fn a_word_that_the_parser_refuses_is_not_shown() {
+    let _alone = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (help, flag) = (format!("--help={CANARY}"), format!("--{CANARY}"));
+    let version = format!("--version={CANARY}");
+    for words in [
+        vec![help.as_str()],
+        vec![version.as_str()],
+        vec![flag.as_str()],
+        vec!["serve", help.as_str()],
+        vec!["check", help.as_str()],
+        vec!["merchant", "register", help.as_str()],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
+        let out = command.args(&words).output().unwrap();
+        let line = "error: an argument is wrong. It is not shown, since it may be a pasted \
+            key: see `facilitator --help`\n";
+        assert_eq!(text(&out), line, "{words:?}");
+        assert_eq!(out.status.code(), Some(2));
+    }
+    // What is asked for, and what is missing, is still said.
+    for (words, part, code) in [
+        (vec!["serve", "--help"], "[default: 127.0.0.1:8403]", 0),
+        (vec!["--version"], "facilitator ", 0),
+        (vec!["check"], "--settler-key-file <PATH>", 2),
+        (vec![], "Usage: facilitator <COMMAND>", 2),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
+        let out = command.args(&words).output().unwrap();
+        assert!(text(&out).contains(part), "{}", text(&out));
+        assert_eq!(out.status.code(), Some(code), "{words:?}");
+    }
+}
+
 #[test]
 fn a_service_without_its_wallet_or_its_database_does_not_start() {
     let _alone = STARTS.lock().unwrap_or_else(PoisonError::into_inner);

@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use bsc_settle::BscSettlement;
+use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use facilitator::accounts::{self, Accounts, Checks};
 use facilitator::api::{Keys, ServerError, Timing};
@@ -36,8 +37,7 @@ use zcash_watch::Lightwalletd;
 /// Zenvoy Pay facilitator (testnets only).
 ///
 /// No key and no URL is an argument: each is in a file. A word in the wrong place is refused without
-/// being printed. A flag in the place of the command, and a value given to `--help` or `--version`,
-/// are printed in the error: never give a key as a flag or as the value of one.
+/// being printed, and so is a flag that does not exist or a value where none belongs.
 #[derive(Parser)]
 #[command(version, disable_help_subcommand = true)]
 struct Cli {
@@ -260,6 +260,29 @@ impl ShopArgs {
         Place {
             data_dir: &self.data_dir,
             keys_dir: &self.merchant_keys_dir,
+        }
+    }
+}
+
+impl Cli {
+    /// Takes the place of the one of [`Parser`], which shows the argument that it refuses.
+    fn parse() -> Self {
+        let error = match Self::try_parse() {
+            Ok(cli) => return cli,
+            Err(error) => error,
+        };
+        match error.kind() {
+            // What is asked for, and the names of what is missing.
+            ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            | ErrorKind::MissingRequiredArgument => error.exit(),
+            kind => {
+                let line =
+                    "an argument is wrong. It is not shown, since it may be a pasted key: see \
+                    `facilitator --help`\n";
+                clap::Error::raw(kind, line).exit()
+            }
         }
     }
 }
