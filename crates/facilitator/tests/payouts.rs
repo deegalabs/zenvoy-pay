@@ -665,6 +665,28 @@ async fn two_invoices_of_one_merchant_and_amount_are_two_payouts() {
     );
 }
 
+/// The first shop is of the hosted account and the third one of the evidence account. Both sources are
+/// read with the key of the shop's own account.
+#[tokio::test(start_paused = true)]
+async fn a_shop_of_each_account_is_paid_out_once() {
+    let mut desk = desk();
+    let invoices = [(0, 0), (2, 1)].map(|(shop, account)| {
+        let invoice = desk.world.issue(shop, HEIGHT);
+        let paid = transaction(Pool::Paid, &[to(&invoice, account, 0, AMOUNT)]);
+        desk.mine(&paid, MINED);
+        invoice
+    });
+    desk.world.step_at(DEEP).await;
+    desk.watched_now();
+    desk.rounds(5).await;
+    for invoice in &invoices {
+        assert_eq!(desk.state(invoice), State::Settled);
+        assert_eq!(desk.in_contract(invoice).await, PayoutState::PaidAsAsked);
+    }
+    assert_eq!(desk.sent().len(), 2);
+    assert_eq!(desk.waits(), Vec::<String>::new());
+}
+
 /// #150: two copies of the database, two processes with the key, one chain.
 #[tokio::test(start_paused = true)]
 async fn two_workers_on_two_copies_pay_an_invoice_once() {

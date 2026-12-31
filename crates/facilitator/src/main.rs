@@ -27,6 +27,7 @@ use facilitator::restore;
 use facilitator::serve::{self, Service};
 use facilitator::sync::QUESTION_LIMIT;
 use pay_core::invoice::State;
+use pay_core::key_folder::EVIDENCE_ACCOUNT;
 use pay_core::params::TESTNET;
 use pay_core::secrets;
 use pay_core::settlement::Settlement;
@@ -186,11 +187,11 @@ enum Command {
 enum MerchantCommand {
     /// Registers a shop with a new Zcash address and writes its API key to a new file.
     ///
-    /// Prints the key id, the address, the path of the key file and the payout address, and never the
-    /// key. The service knows the shop from its next start on. It cannot be paid out before the owner
+    /// Prints the key id, the address, its account, the path of the key file and the payout address, and
+    /// never the key. The service knows the shop from its next start on. It cannot be paid out before the owner
     /// of the payout contract has registered the payout address there, which this command does not do.
     ///
-    /// Write the first two and the payout address down away from this machine: a restore of an older
+    /// Write the first three and the payout address down away from this machine: a restore of an older
     /// database loses the shop, and only that record brings its address back.
     Register {
         #[command(flatten)]
@@ -210,6 +211,11 @@ enum MerchantCommand {
         /// Only for a shop that a restore lost: the address it had, from your record. It gets a new API key.
         #[arg(long, value_name = "ADDRESS")]
         address: Option<OsString>,
+        /// Only for a shop of your own, for payments that anybody is to check: its address is of the
+        /// evidence account. Once the incoming viewing key of that account is published, everybody can read
+        /// every payment to it, those of before too. A shop never changes its account.
+        #[arg(long)]
+        evidence: bool,
         /// Anything else, refused without being printed: it may be a pasted key.
         #[arg(hide = true, allow_hyphen_values = true)]
         rest: Vec<OsString>,
@@ -610,6 +616,7 @@ fn merchant(command: MerchantCommand) -> anyhow::Result<()> {
             daily_count_cap,
             daily_value_cap_zat,
             address,
+            evidence,
             rest,
         } => {
             if !rest.is_empty() {
@@ -625,6 +632,7 @@ fn merchant(command: MerchantCommand) -> anyhow::Result<()> {
                     Some(address) => Some(text("--address", address)?.to_owned()),
                     None => None,
                 },
+                evidence,
             };
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now_ms = u64::try_from(now.context("clock")?.as_millis()).context("clock")?;
@@ -680,6 +688,13 @@ fn print_shop(done: &str, registered: &Registered, out: &mut impl Write) -> io::
     let shop = &registered.shop;
     writeln!(out, "shop {done}: {}", shop.key_id)?;
     writeln!(out, "Zcash address: {}", shop.address)?;
+    // It cannot be changed, so a forgotten option has to be seen before the first payment.
+    let account = if shop.account == EVIDENCE_ACCOUNT {
+        "evidence, whose incoming viewing key is meant to be published"
+    } else {
+        "hosted"
+    };
+    writeln!(out, "account: {account}")?;
     writeln!(out, "API key file: {}", registered.key_file.display())?;
     writeln!(out, "payout address, for comparison only: {}", shop.payee)?;
     if !registered.same_payee.is_empty() {
@@ -787,6 +802,7 @@ mod tests {
             "register daily_count_cap",
             "register daily_value_cap_zat",
             "register address",
+            "register evidence",
             "register rest",
             "new-key data_dir",
             "new-key merchant_keys_dir",

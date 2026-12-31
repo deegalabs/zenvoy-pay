@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use pay_core::datadir::{DataDir, DataDirError};
 use pay_core::folders::{self, FolderError};
-use pay_core::key_folder::HOSTED_ACCOUNT;
+use pay_core::key_folder::{EVIDENCE_ACCOUNT, HOSTED_ACCOUNT};
 use pay_core::params::ChainParams;
 use pay_core::secrets::{self, Folder, SecretError};
 use pay_core::settlement::Settlement;
 use rand::TryCryptoRng;
-use zcash_watch::{AccountKeys, KeyError, Wallet, WalletError, WALLET_FILE};
+use zcash_watch::{AccountKeys, KeyError, ViewingKey, Wallet, WalletError, WALLET_FILE};
 
 use crate::api::Keys;
 use crate::db::{Db, DbError};
@@ -40,6 +40,9 @@ pub struct NewShop {
     pub daily_value_cap_zat: u64,
     /// The address of a shop that a restore lost, from the operator's own record. A new shop has none.
     pub address: Option<String>,
+    /// Whether its payments come to the evidence account, whose incoming viewing key is meant to be
+    /// published, and not to the hosted one.
+    pub evidence: bool,
 }
 
 /// A shop with the file of its API key. The key itself is not here.
@@ -80,11 +83,17 @@ pub enum RegistrationError {
     )]
     NoWallet,
     #[error(
-        "the wallet does not have the hosted account: run `facilitator import-accounts` first"
+        "the wallet does not have the account of the shop: run `facilitator import-accounts` first"
     )]
     NoAccount,
     #[error("--address: {0}")]
     Address(KeyError),
+    /// Not corrected: the option says what the operator's record holds, and the two do not agree.
+    #[error("--address: this is an address of the {account} account. If your record of the shop says so too, run the command again {option} --evidence")]
+    OtherAccount {
+        account: &'static str,
+        option: &'static str,
+    },
     #[error("the system gave no random bytes")]
     Generator,
     #[error("the keys in the wallet do not give the address of the shop {0}, which is in the database: the wallet and the database do not belong together. The new shop is not registered")]
@@ -119,9 +128,32 @@ fn key_file(keys_dir: &Path, key_id: &str) -> Result<PathBuf, RegistrationError>
     Ok(folders::checked(&keys_dir.join(key_id))?)
 }
 
-/// Registers `new` in the hosted account and writes its API key to a new file. The address is a new
-/// one at a random position, so one that a restore lost is not given out twice, unless `new` names the
-/// address the shop had.
+/// The position of an address that a shop had. The keys tell which account it is of.
+fn position_of(
+    address: &str,
+    wallet: &impl AccountKeys,
+    key: &ViewingKey,
+    evidence: bool,
+) -> Result<u32, RegistrationError> {
+    let error = match key.position_of(address) {
+        Ok(position) => return Ok(position),
+        Err(error) => error,
+    };
+    let (other, account, option) = if evidence {
+        (HOSTED_ACCOUNT, "hosted", "without")
+    } else {
+        (EVIDENCE_ACCOUNT, "evidence", "with")
+    };
+    let other = wallet.viewing_key(other)?;
+    if other.is_some_and(|key| key.position_of(address).is_ok()) {
+        return Err(RegistrationError::OtherAccount { account, option });
+    }
+    Err(RegistrationError::Address(error))
+}
+
+/// Registers `new` in its account and writes its API key to a new file. The address is a new one at a
+/// random position, so one that a restore lost is not given out twice, unless `new` names the address
+/// the shop had.
 pub fn register<S: Settlement>(
     place: Place<'_>,
     params: &ChainParams,
@@ -136,13 +168,16 @@ pub fn register<S: Settlement>(
         return Err(RegistrationError::NoWallet);
     }
     let wallet = Wallet::open(&dir)?;
-    let hosted = wallet
-        .viewing_key(HOSTED_ACCOUNT)?
+    let account = if new.evidence {
+        EVIDENCE_ACCOUNT
+    } else {
+        HOSTED_ACCOUNT
+    };
+    let key_of_account = wallet
+        .viewing_key(account)?
         .ok_or(RegistrationError::NoAccount)?;
     let position = match &new.address {
-        Some(address) => hosted
-            .position_of(address)
-            .map_err(RegistrationError::Address)?,
+        Some(address) => position_of(address, &wallet, &key_of_account, new.evidence)?,
         None => rng
             .try_next_u32()
             .map_err(|_| RegistrationError::Generator)?,
@@ -150,7 +185,7 @@ pub fn register<S: Settlement>(
     let key = Keys::new_text(rng).ok_or(RegistrationError::Generator)?;
     let row = NewMerchant {
         key_id: new.key_id.clone(),
-        account: HOSTED_ACCOUNT,
+        account,
         diversifier_index: position,
         payee: new.payee.clone(),
         open_cap: new.open_cap,
