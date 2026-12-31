@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use pay_core::datadir::DataDir;
 
-use crate::db::{refuse_unserved, Db, DbError, Restored};
+use crate::db::{refuse_unserved, refused, Db, DbError, Refused, Restored};
 
 /// Refuses every invoice in the database of `data_dir` that was not served, and gives all that are
 /// refused, also by an earlier run. The directory is held for as long as this runs, so no service uses it. One
@@ -17,4 +17,11 @@ use crate::db::{refuse_unserved, Db, DbError, Restored};
 pub fn run(data_dir: &Path, now_ms: i64) -> Result<Restored, DbError> {
     let dir = Arc::new(DataDir::open(data_dir)?);
     Db::open_existing(&dir)?.write(|tx| refuse_unserved(tx, now_ms))
+}
+
+/// Gives every invoice that a restore refused, as it is now, and refuses none. The directory is held for as
+/// long as this runs. A database of an older version is refused and stays as it is.
+pub fn list(data_dir: &Path) -> Result<Vec<Refused>, DbError> {
+    let dir = Arc::new(DataDir::open(data_dir)?);
+    refused(Db::open_present(&dir)?.conn())
 }

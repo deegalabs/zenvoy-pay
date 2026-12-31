@@ -122,6 +122,10 @@ pub enum ReportReason {
     Surplus,
     /// [`CheckError::Sum`]. What one transaction pays can be over the largest amount a row holds, too.
     Sum,
+    /// A payment of an invoice that was refused after a restore. Whether its payer was served before the
+    /// restore is not known. Once for each invoice, with the transaction and the amount of the payment that
+    /// was stored first of those that are on the chain or can come there.
+    RefusedInvoice,
 }
 
 impl ReportReason {
@@ -141,6 +145,7 @@ impl ReportReason {
             Self::OtherAmount => "other_amount",
             Self::Surplus => "possible_surplus",
             Self::Sum => "sum",
+            Self::RefusedInvoice => "refused_invoice",
         }
     }
 }

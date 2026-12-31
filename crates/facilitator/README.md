@@ -132,17 +132,18 @@ cannot listen after the good turn, it ends with an error: find out which program
 ### What the log says
 
 The log goes to standard error, one line for each event. It holds no key, no address of a server, no nonce and no
-transaction id. It names invoices and merchants by the numbers of their rows. A bad turn logs an additional error once
-at least five minutes have passed since the latest of startup, the last good turn and the last such error.
+transaction id. It names invoices and merchants by the numbers of their rows, and has amounts in zatoshis. A bad turn
+logs an additional error once at least five minutes have passed since the latest of startup, the last good turn and
+the last such error.
 
 - **A turn was not good.** The line has the cause. Mostly a source did not answer, and the next turn tries again after
   20 seconds. No payout is begun until a turn is good. The API stays open, and issues no invoice once the last tip is
   more than 50 seconds old.
-- **A turn ended at an invoice, a block, or the list and the heights, with an error of the database.** When the same
-  line comes back in every turn, the same part of the step keeps failing. Then all payouts wait, and after a new start
-  the API stays closed, until a person acts. Look at the disk first: whether it is full, or read-only. If it is not,
-  stop the service, keep a copy of the data directory as it is, and ask for help with the text of that line. Do not
-  change the database by hand.
+- **A turn ended at an invoice, a block, the list and the heights, or the refused invoices, with an error of the
+  database.** When the same line comes back in every turn, the same part of the step keeps failing. Then all payouts
+  wait, and after a new start the API stays closed, until a person acts. Look at the disk first: whether it is full,
+  or read-only. If it is not, stop the service, keep a copy of the data directory as it is, and ask for help with the
+  text of that line. Do not change the database by hand.
 - **A part of the service ended.** The service then stops by itself, with an exit code that is not 0. When the watcher
   keeps detecting a corrupt row, it stops again after every new start, so do not let a supervisor start it again for
   ever.
@@ -151,6 +152,8 @@ at least five minutes have passed since the latest of startup, the last good tur
 - **A payout waits for more than an hour.** Do not pay it by hand: a transaction may be out. The line gives the reason.
   The hour is counted from the first wait this process saw or the most recent wait error, so it begins again with each
   start.
+- **An invoice that was refused after a restore has a payment.** What to do depends on its state: see
+  [the refused invoices](#the-refused-invoices).
 
 ### Limits
 
@@ -223,57 +226,85 @@ the number of invoices in the file, against what you expect. It prints this:
 
 ```
 invoices in the database: 3
-invoice 1 of merchant 1, issued at 1800000000000: CREATED
-invoice 3 of merchant 3, issued at 1800000060000: UNDERPAID
+invoice 1 of merchant 1 (shop-1), issued at 1800000000000, refused at 1800003600000, lifetime to block 4200152: CREATED, 0 of 1000000 zat found
+invoice 3 of merchant 3 (shop-3), issued at 1800000060000, refused at 1800003600000, lifetime to block 4200154: UNDERPAID, 700000 of 1000000 zat found
 invoices refused by this run: 2
 invoices refused in all: 2
 ```
 
-The numbers of an invoice and of a merchant are those of their rows, and the times are in Unix milliseconds. The list holds every refused invoice, also those
-of an earlier run. When the list was lost or could not be printed, run the command again before the service starts: it
-prints the whole list. Once the service has started after the command, do not run it again until the next restore: it
-would refuse the invoices issued since.
+The numbers of an invoice and of a merchant are those of their rows, and the key id of the merchant is beside its
+number. The times are in Unix milliseconds. The list holds every refused invoice, also those of an earlier run: those
+of one run have the same time after `refused at`. What was found is what the payments pay that are on the chain or can
+come there, as the service read them last.
+
+Once the service has started after the command, do not run it again until the next restore: it would refuse the
+invoices issued since that were not served. To see the list again, use the command
+[of the next section](#the-refused-invoices), which refuses none.
 
 If the service started on a restored file before the command ran, stop it and run the command now. It also refuses the
-invoices issued since that start. That is the lesser loss: without it, an invoice that was already served can be served
-again.
+invoices issued since that start that were not served. That is the lesser loss: without it, an invoice that was
+already served can be served again.
 
 ### The refused invoices
 
-The states in the list are those of the restored file. Any invoice in the list may have been paid since the backup,
-and any of them may already have been served before the loss, whatever its state. So look at all of them again after
-the watcher has caught up with the chain, and once more when the lifetimes of these invoices have ended. Stop the
-service for this, and run the query as the user of the service. It changes no row:
+The states that `restored` prints are those of the restored file. Any invoice in the list may have been paid since the
+backup, and any of them may already have been served before the loss, whatever its state. So look at all of them again
+after the watcher has caught up with the chain, and once more when the lifetimes of these invoices have ended. Stop
+the service for this, and run as its user:
 
 ```
-sqlite3 -readonly -header <PATH>/invoices.sqlite "SELECT invoice.id, merchant_id, key_id, amount_zat,
-  datetime(issued_at_ms / 1000, 'unixepoch') AS issued_utc, lifetime, state, refused_at_ms
-  FROM invoice JOIN merchant ON merchant.id = merchant_id
-  WHERE refused_at_ms IS NOT NULL ORDER BY invoice.id"
+facilitator refused-invoices --data-dir <PATH>
 ```
 
-`key_id` names the merchant. `amount_zat` is in zatoshis, `lifetime` is a block height, and `refused_at_ms` is in Unix
-milliseconds: it tells the invoices of one run of the command from those of another.
+It prints the lines of the list above as they are now, with the number of refused invoices. It refuses no invoice and
+changes none, however often it runs, so the invoices issued since the restore stay as they are.
 
-Before you serve or refund anything by hand, compare with the merchant's own records, and with the file that was moved
-away, if it can still be read. This query shows what that file knows. It also works on a file of an older version, which
-has no `refused_at_ms`:
+The running service tells it too. When it finds that a refused invoice has a payment, its log gets one line with the
+rows of the invoice and of its merchant, the state, and how much of the amount was found by then. The table `reported`
+gets one row with the reason `refused_invoice`, for the first of those payments. This happens once for each invoice.
+The list shows what the service read last, so also what came later. For an invoice that the service no longer watches,
+such as one that is `EXPIRED`, a later change on the chain may not show. After a restore there can be many such lines
+at once, for the payments that were in the backup too. The line of the log is lost when the service is killed at that
+moment, and the row is not, so look at the list also when the log says nothing.
+
+Neither the log nor the list knows whether a payer was served between the backup and the loss.
+
+Some payments that name a refused invoice do not count for it, and the list does not show them: for example one to the
+address of another merchant, or one that came after many others for the same invoice. When the service can read them,
+those are in the table `reported` with another reason, and mostly with the number of the invoice.
+
+Before anybody serves by hand, compare with the merchant's own records, and with the file that was moved away, if it
+can still be read. This query shows what that file knows. It needs the program `sqlite3`, and a file of schema
+version 4 or later: an older one does not hold what was served. `PRAGMA user_version;` shows the version.
 
 ```
 sqlite3 -readonly -header <OLD PATH>/invoices.sqlite "SELECT invoice.id, merchant_id, key_id, amount_zat,
-  datetime(issued_at_ms / 1000, 'unixepoch') AS issued_utc, lifetime, state, served_at_ms
+  issued_at_ms, lifetime, state, served_at_ms
   FROM invoice JOIN merchant ON merchant.id = merchant_id ORDER BY issued_at_ms, invoice.id"
 ```
 
-An invoice with a `served_at_ms` was served. Match the invoices by merchant, time and amount, not by row number: row
-numbers are used again after a restore, so a number in the old file or in an older log may name another invoice.
+An invoice with a `served_at_ms` was served. Match the invoices by merchant, amount and `issued_at_ms`, which is the
+time after `issued at` in the list, not by row number: row numbers are used again after a restore, so a number in the
+old file or in an older log may name another invoice. If more than one invoice matches, the merchant's own records
+decide.
 
-The state of a refused invoice still moves with its payments, and one that was paid is paid out by its state, like any
-other: from `CONFIRMED`, and not from every state. One that stays in `UNDER_REVIEW`, for example, is not paid out.
-`facilitator serve` starts the payouts, after a good turn. The rule for every refused invoice:
+The state of a refused invoice still moves with its payments, and it is paid out by its state, like any other.
+`facilitator serve` starts the payouts, after a good turn. Never pay the merchant by hand: a payout can still follow,
+and a second one by hand cannot be taken back. Do not refund the payer either: nothing here says who paid. What else
+there is to do depends on the state:
 
-- Do not pay the merchant by hand. A payout can still follow, and a second one by hand cannot be taken back.
-- Do not refund the payer. The payout is for the merchant, so the merchant settles with a payer who was not served.
+| State | What follows |
+|---|---|
+| `CREATED`, `UNDERPAID`, `SEEN` | Nothing yet. Look again when the lifetime has ended, and later while it stays so. |
+| `CONFIRMED`, `SETTLING`, `FAILED_PAYOUT` | A payout to the merchant can follow. Once the state is `SETTLED`, the merchant settles with a payer who was not served. |
+| `SETTLED` | The merchant was paid. The merchant settles with a payer who was not served. |
+| `PAYOUT_MISMATCH` | The contract holds another payout for this invoice. A person has to look at it. |
+| `UNDER_REVIEW` | Nothing is paid out while it stays so. It can still be confirmed later: the service looks at its payments again until it has read 3 blocks past the lifetime, and a payment in time that the wallet finds after that counts too. |
+| `EXPIRED` | The service starts no payout, also when a payment came later. |
+
+Where the state shows no payout, one can still have been made between the backup and the loss: the restored file does
+not hold it. Check the merchant's records, and the contract if in doubt, before you tell the merchant whether they
+were paid or ask them to settle with the payer. No command moves the ZEC of a payment that is not paid out.
 
 A payer or a merchant who asks has the nonce of the invoice: see [what became of an invoice](#what-became-of-an-invoice).
 

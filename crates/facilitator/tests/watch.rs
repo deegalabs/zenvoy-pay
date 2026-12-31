@@ -11,7 +11,7 @@ use std::time::Duration;
 use facilitator::invoice::{self, ReadError};
 use facilitator::sync::QUESTION_LIMIT;
 use facilitator::verify::{CheckError, MAX_TRANSACTIONS};
-use facilitator::watch::{look, step, Left, Round, StepError, Why};
+use facilitator::watch::{look, step, Item, Left, RefusedPaid, Round, StepError, Why};
 use pay_core::invoice::State;
 use pay_core::params::{MAX_TIP_ABOVE_SCAN, TESTNET};
 use rusqlite::Transaction;
@@ -454,6 +454,111 @@ async fn the_state_of_a_refused_invoice_still_moves() {
     assert_eq!(world.state(&unpaid), State::Expired);
     let refused = "SELECT 'refused' FROM invoice WHERE refused_at_ms IS NOT NULL";
     assert_eq!(world.texts(refused).len(), 2);
+}
+
+/// No call serves its payer any more, so a person has to know of it.
+#[tokio::test]
+async fn a_payment_to_a_refused_invoice_is_reported_once_for_each_invoice() {
+    let mut world = world();
+    let (first, second) = (world.issue(0, HEIGHT), world.issue(1, HEIGHT));
+    let unpaid = world.issue(0, HEIGHT);
+    assert_eq!(world.restored(None, NOW_MS).refused_now, 3);
+    let since = world.issue(0, HEIGHT);
+    world.mine(&pay(&first, AMOUNT / 2), HEIGHT + 1);
+    world.mine(&pay(&since, AMOUNT), HEIGHT + 1);
+    let paid = |invoice, merchant_row, state, found_zat| RefusedPaid {
+        row: invoice,
+        merchant_row,
+        state,
+        amount_zat: AMOUNT,
+        found_zat,
+    };
+    let (one, two) = (world.id(&first), world.id(&second));
+
+    let done = world.step_at(HEIGHT + 1).await;
+    let underpaid = paid(one, 1, State::Underpaid, AMOUNT / 2);
+    assert_eq!((done.refused_paid, done.reported), (vec![underpaid], 1));
+
+    // The rest of it, and the first two payments of another invoice: the state follows both.
+    world.mine(&pay(&first, AMOUNT / 2 + 1), HEIGHT + 2);
+    for (value_zat, height) in [(1, HEIGHT + 2), (AMOUNT, HEIGHT + 3)] {
+        let of_second = transaction(Pool::Paid, &[to(&second, 0, 1, value_zat)]);
+        world.mine(&of_second, height);
+    }
+    let done = world.step_at(deep(HEIGHT + 3)).await;
+    let confirmed = paid(two, 2, State::Confirmed, AMOUNT + 1);
+    assert_eq!(done.refused_paid, [confirmed]);
+    assert_eq!(world.state(&first), State::Confirmed);
+
+    // Neither a later step nor another restore says it again.
+    for refused_now in [1, 0] {
+        assert_eq!(world.restored(None, NOW_MS + 1).refused_now, refused_now);
+        let done = world.step_at(unpaid.heights.lifetime).await;
+        assert_eq!(done.refused_paid.len(), refused_now, "{done:?}");
+    }
+    let of_refused = |line: &String| line.starts_with("refused_invoice ");
+    let reported: Vec<_> = world.reported().into_iter().filter(of_refused).collect();
+    let row =
+        |value_zat, merchant| format!("refused_invoice transaction -1 {value_zat} {merchant}");
+    let expected = [row(AMOUNT / 2, 1), row(1, 2), row(AMOUNT, 1)];
+    assert_eq!(reported, expected);
+}
+
+/// The operator is told where the step ended, and of the payment once it can be written.
+#[tokio::test]
+async fn a_report_of_a_refused_invoice_that_cannot_be_written_is_made_by_a_later_step() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    world.restored(None, NOW_MS);
+    world.mine(&pay(&invoice, AMOUNT), HEIGHT + 1);
+    world.change(
+        "CREATE TRIGGER no_report BEFORE INSERT ON reported BEGIN SELECT RAISE(ABORT, 'no'); END",
+    );
+    world.scan(HEIGHT + 1);
+    let failed = world.step().await.unwrap_err();
+    let item = match failed {
+        StepError::At { item, .. } => item,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(item, Item::Refused);
+    world.change("DROP TRIGGER no_report");
+    let done = world.step().await.unwrap();
+    assert_eq!(done.refused_paid.len(), 1);
+}
+
+/// The backup can hold the payment already, and one can come when the invoice is over.
+#[tokio::test]
+async fn a_payment_from_before_the_restore_or_after_the_lifetime_is_reported_too() {
+    let mut world = world();
+    let (before, late) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let gone = world.issue(0, HEIGHT);
+    world.mine(&pay(&before, AMOUNT), HEIGHT + 1);
+    let left = pay(&gone, AMOUNT);
+    world.mine(&left, HEIGHT + 1);
+    let done = world.step_at(HEIGHT + 1).await;
+    assert!(done.refused_paid.is_empty());
+
+    // One of the two leaves its block, and no payment is on the chain then.
+    world.restored(None, NOW_MS);
+    world.said.listed.retain(|item| item.txid != left.txid);
+    world.source.place(&left, Place::NotOnChain);
+    let rows = |done: &[RefusedPaid]| done.iter().map(|paid| paid.row).collect::<Vec<_>>();
+    let done = world.step_at(HEIGHT + 2).await;
+    assert_eq!(rows(&done.refused_paid), [world.id(&before)]);
+
+    // It is in a block again.
+    world.mine(&left, HEIGHT + 3);
+    let done = world.step_at(HEIGHT + 3).await;
+    assert_eq!(rows(&done.refused_paid), [world.id(&gone)]);
+
+    let lifetime = late.heights.lifetime;
+    let done = world.step_at(lifetime).await;
+    assert!(done.refused_paid.is_empty());
+    assert_eq!(world.state(&late), State::Expired);
+    world.mine(&pay(&late, AMOUNT), lifetime + 1);
+    let done = world.step_at(lifetime + 1).await;
+    assert_eq!(rows(&done.refused_paid), [world.id(&late)]);
+    assert_eq!(done.refused_paid[0].state, State::Expired);
 }
 
 #[tokio::test]

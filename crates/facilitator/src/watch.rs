@@ -43,7 +43,7 @@ use zcash_watch::{
     TXID_BYTES,
 };
 
-use crate::db::{Db, DbError};
+use crate::db::{found_zat, Db, DbError, IS_FOUND, NOT_REFUSED};
 use crate::invoice::{self, Applied, ApplyError, ReadError};
 use crate::verify::{
     mined_height, CheckError, Reading, ReadingNumber, Report, ReportReason, MAX_STORED,
@@ -183,8 +183,26 @@ pub struct Outcome {
     /// merchant's account from their height of issue on. They are here in every step, for the operator:
     /// `reported` has no row for them, as there is no transaction to name.
     pub not_covered: Vec<i64>,
+    /// The refused invoices of which this step found out that they are paid. Each is here in one step only.
+    pub refused_paid: Vec<RefusedPaid>,
     /// Rows this step added to `reported` or changed there.
     pub reported: usize,
+}
+
+/// An invoice that was refused after a restore ([`crate::restore`]) and has a payment, for the operator. The
+/// payer can have been served before the restore: nothing here says so. It names no transaction: the log of
+/// the service does not hold what a payment can be found by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusedPaid {
+    /// The row of the invoice.
+    pub row: i64,
+    /// The row of its merchant.
+    pub merchant_row: i64,
+    /// The state of the invoice after the step.
+    pub state: State,
+    pub amount_zat: u64,
+    /// What all its payments pay now, as in [`crate::db::Refused`]. More can follow.
+    pub found_zat: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -216,6 +234,8 @@ pub enum Item {
     Invoice(i64),
     /// The wallet's list and the heights, at this chain tip.
     Heights(u32),
+    /// The invoices that were refused after a restore and have a payment.
+    Refused,
 }
 
 impl std::fmt::Display for Item {
@@ -226,6 +246,7 @@ impl std::fmt::Display for Item {
             }
             Self::Invoice(id) => write!(f, "invoice {id}"),
             Self::Heights(tip) => write!(f, "the list and the heights at the chain tip {tip}"),
+            Self::Refused => write!(f, "the refused invoices that have a payment"),
         }
     }
 }
@@ -329,7 +350,56 @@ pub async fn step<S: ChainSource + Sync>(
     step.detections(scanned).await?;
     step.decide()?;
     step.refresh_all(before).await?;
+    // The last thing here that can fail: when it is written, this step returns what it wrote.
+    let paid = step.db.write(|tx| report_refused(tx, now_ms));
+    let paid = paid.map_err(|error| StepError::from(error).at(Item::Refused))?;
+    step.outcome.reported += paid.len();
+    step.outcome.refused_paid = paid;
     Ok(step.outcome)
+}
+
+/// The refused invoices that have a payment and were not reported with the reason `?1`, each with its first
+/// payment. A restore can refuse as many invoices as there ever were, and anybody can add rows to `reported`:
+/// it is read once, and not again for each invoice.
+fn refused_and_paid() -> String {
+    format!(
+        "SELECT i.id, i.merchant_id, i.state, i.amount_zat, p.txid, p.value_zat, p.mined_height \
+        FROM invoice i JOIN payment p ON p.id = \
+            (SELECT min(id) FROM payment WHERE invoice_id = i.id AND {IS_FOUND}) \
+        WHERE NOT (i.{NOT_REFUSED}) AND i.id NOT IN \
+            (SELECT invoice_id FROM reported WHERE reason = ?1 AND invoice_id IS NOT NULL) \
+        ORDER BY i.id"
+    )
+}
+
+/// Reports each refused invoice that has a payment now and was not reported before, wherever the payment
+/// came from: a step, a call, or the backup.
+fn report_refused(tx: &Transaction<'_>, now_ms: i64) -> Result<Vec<RefusedPaid>, DbError> {
+    let reason = ReportReason::RefusedInvoice;
+    let mut statement = tx.prepare(&refused_and_paid())?;
+    let mut rows = statement.query([reason.name()])?;
+    let mut paid = Vec::new();
+    while let Some(row) = rows.next()? {
+        let state: String = row.get("state")?;
+        let id = row.get("id")?;
+        let found = RefusedPaid {
+            row: id,
+            merchant_row: row.get("merchant_id")?,
+            state: State::from_name(&state).ok_or(DbError::Corrupt("state"))?,
+            amount_zat: row.get("amount_zat")?,
+            found_zat: found_zat(tx, id)?,
+        };
+        let report = Row {
+            txid: row.get("txid")?,
+            pool: WHOLE,
+            value_zat: Some(row.get("value_zat")?),
+            mined_height: row.get("mined_height")?,
+            reason,
+        };
+        report.store(tx, Some(id), now_ms)?;
+        paid.push(found);
+    }
+    Ok(paid)
 }
 
 struct Step<'a, S> {
@@ -1074,6 +1144,27 @@ mod tests {
         let stored = statement.query_map([], |row| row.get(0)).unwrap();
         let stored: Vec<Option<u64>> = stored.map(Result::unwrap).collect();
         assert_eq!(stored, [Some(most), None, None]);
+    }
+
+    /// With a read of `reported` for each invoice, a step of a large database holds up the calls and the payouts.
+    #[test]
+    fn the_reports_are_not_read_again_for_each_refused_invoice() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = Db::open(&Arc::new(DataDir::open(tmp.path()).unwrap())).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", refused_and_paid());
+        let mut statement = db.conn().prepare(&sql).unwrap();
+        let rows = statement.query_map(["x"], |row| {
+            Ok((row.get("id")?, row.get("parent")?, row.get("detail")?))
+        });
+        let plan: Vec<(i64, i64, String)> = rows.unwrap().map(Result::unwrap).collect();
+        let of_reports = plan.iter().filter(|(.., what)| what.contains("reported"));
+        let around: Vec<&str> = of_reports
+            .filter_map(|(_, parent, _)| plan.iter().find(|(id, ..)| id == parent))
+            .map(|(.., what)| what.as_str())
+            .collect();
+        assert_eq!(around.len(), 1, "{plan:?}");
+        assert!(!around[0].starts_with("CORRELATED"), "{plan:?}");
     }
 
     /// Another payment was mined, so more of this one is above the amount. The operator reads one row

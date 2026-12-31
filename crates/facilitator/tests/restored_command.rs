@@ -1,5 +1,5 @@
-//! The command that an operator runs after a restore of the database: it refuses a directory that is
-//! not private or is in use, and prints no nonce.
+//! The command that an operator runs after a restore of the database, and the one that shows the refused
+//! invoices again. Both refuse a directory that is not private or is in use, and print no nonce.
 
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used)]
@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 
 use facilitator::db::FILE;
 use pay_core::datadir::DataDir;
+use pay_core::params::TESTNET;
 use rusqlite::Connection;
 
 mod command;
@@ -18,12 +19,21 @@ mod world;
 
 use command::{no_start_meanwhile, output};
 use world::support::{data_dir, put, HEIGHT};
-use world::{world, World};
+use world::{world, World, AMOUNT};
 
 /// Runs the command, and gives whether it succeeded and all that it printed.
 fn restored(data_dir: &Path) -> (bool, String) {
+    run("restored", data_dir)
+}
+
+/// The same for the command that only shows.
+fn shown(data_dir: &Path) -> (bool, String) {
+    run("refused-invoices", data_dir)
+}
+
+fn run(name: &str, data_dir: &Path) -> (bool, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
-    command.arg("restored").arg("--data-dir").arg(data_dir);
+    command.arg(name).arg("--data-dir").arg(data_dir);
     let out = output(&mut command);
     let text = [out.stdout, out.stderr].map(|bytes| String::from_utf8(bytes).unwrap());
     (out.status.success(), text.concat())
@@ -39,6 +49,19 @@ fn closed() -> tempfile::TempDir {
     }
     world.change("UPDATE invoice SET served_at_ms = 5 WHERE id = 2");
     world.change("UPDATE invoice SET state = 'UNDERPAID' WHERE id = 3");
+    // Two that are on the chain or can come there, and two that are not.
+    for (txid, value_zat, place, height) in [
+        ("01", 40, "mined", "7"),
+        ("02", 30, "mempool", "NULL"),
+        ("03", 5, "gone", "NULL"),
+        ("04", 6, "not_on_chain", "NULL"),
+    ] {
+        world.change(&format!(
+            "INSERT INTO payment (invoice_id, txid, value_zat, place, mined_height, seen_mined, reading) \
+            VALUES (3, x'{}', {value_zat}, '{place}', {height}, 1, 1)",
+            txid.repeat(32)
+        ));
+    }
     let World { tmp, .. } = world;
     tmp
 }
@@ -56,14 +79,26 @@ fn refused(data_dir: &Path) -> usize {
     refused_at(data_dir).iter().flatten().count()
 }
 
-/// What the command prints for [`closed`], when it refuses `now` invoices.
-fn list(now: usize) -> String {
+/// The lines of the two invoices of [`closed`] that are refused, with the times that the file holds.
+fn lines(data_dir: &Path) -> String {
+    let times = refused_at(data_dir);
+    let (first, third) = (times[0].unwrap(), times[2].unwrap());
+    let lifetime = TESTNET.nonce_lifetime(HEIGHT);
     format!(
-        "invoices in the database: 3\n\
-        invoice 1 of merchant 1, issued at 0: CREATED\n\
-        invoice 3 of merchant 2, issued at 0: UNDERPAID\n\
+        "invoice 1 of merchant 1 (shop-1), issued at 0, refused at {first}, lifetime to block \
+        {lifetime}: CREATED, 0 of {AMOUNT} zat found\n\
+        invoice 3 of merchant 2 (shop-2), issued at 0, refused at {third}, lifetime to block \
+        {lifetime}: UNDERPAID, 70 of {AMOUNT} zat found\n"
+    )
+}
+
+/// What the command prints for [`closed`], when it refused `now` invoices.
+fn list(data_dir: &Path, now: usize) -> String {
+    format!(
+        "invoices in the database: 3\n{}\
         invoices refused by this run: {now}\n\
-        invoices refused in all: 2\n"
+        invoices refused in all: 2\n",
+        lines(data_dir)
     )
 }
 
@@ -71,18 +106,90 @@ fn list(now: usize) -> String {
 #[test]
 fn the_command_prints_the_row_and_the_state_of_each_invoice_and_their_number() {
     let dir = closed();
-    assert_eq!(restored(dir.path()), (true, list(2)));
+    let done = restored(dir.path());
+    assert_eq!(done, (true, list(dir.path(), 2)));
     let times = refused_at(dir.path());
     assert_eq!(refused(dir.path()), 2);
     // Run again, it gives the same list and writes no time.
-    assert_eq!(restored(dir.path()), (true, list(0)));
+    assert_eq!(restored(dir.path()), (true, list(dir.path(), 0)));
     assert_eq!(refused_at(dir.path()), times);
+}
+
+/// The invoices that payers are about to use stay as they are, however often the list is read.
+#[test]
+fn the_refused_invoices_are_shown_and_none_is_refused() {
+    let dir = closed();
+    let none = "invoices refused in all: 0\n";
+    assert_eq!(shown(dir.path()), (true, none.to_owned()));
+    assert_eq!(refused(dir.path()), 0);
+
+    assert!(restored(dir.path()).0);
+    // As if it was issued after the restore.
+    let raw = Connection::open(dir.path().join(FILE)).unwrap();
+    let columns = "merchant_id, request_digest, amount_zat, network, rate, payout_amount, payee, \
+        deployment, issued_height, deadline, lifetime, issued_at_ms, closes_at_ms, state";
+    raw.execute(
+        &format!(
+            "INSERT INTO invoice (nonce, nonce_hash, invoice_key, {columns}) \
+            SELECT 'AAAAAAAAAAAAAAAAAAAAAA', randomblob(32), randomblob(32), {columns} \
+            FROM invoice WHERE id = 1"
+        ),
+        [],
+    )
+    .unwrap();
+    drop(raw);
+    let before = rows(dir.path());
+    for _ in 0..2 {
+        let expected = format!("{}invoices refused in all: 2\n", lines(dir.path()));
+        assert_eq!(shown(dir.path()), (true, expected));
+        assert_eq!(rows(dir.path()), before);
+    }
+    assert_eq!(refused(dir.path()), 2);
+}
+
+/// Every value of every invoice.
+fn rows(data_dir: &Path) -> Vec<Vec<rusqlite::types::Value>> {
+    let raw = Connection::open(data_dir.join(FILE)).unwrap();
+    let mut statement = raw.prepare("SELECT * FROM invoice ORDER BY id").unwrap();
+    let columns = statement.column_count();
+    let rows = statement
+        .query_map([], |row| (0..columns).map(|at| row.get(at)).collect())
+        .unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+#[test]
+fn the_list_is_not_shown_of_a_directory_in_use_an_older_database_or_with_another_argument() {
+    let dir = closed();
+    let held = DataDir::open(dir.path()).unwrap();
+    let why = "facilitator: the data directory is in use by another process or command\n";
+    assert_eq!(shown(dir.path()), (false, why.to_owned()));
+    drop(held);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_facilitator"));
+    command.arg("refused-invoices").arg("--data-dir");
+    let out = output(command.arg(dir.path()).arg("pasted"));
+    let why = "facilitator: refused-invoices takes no other argument\n";
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), why);
+    assert!(!out.status.success());
+
+    let raw = Connection::open(dir.path().join(FILE)).unwrap();
+    let version = || -> i64 {
+        let sql = "SELECT user_version FROM pragma_user_version";
+        raw.query_row(sql, [], |row| row.get(0)).unwrap()
+    };
+    let older = version() - 1;
+    raw.pragma_update(None, "user_version", older).unwrap();
+    let (is_done, said) = shown(dir.path());
+    assert!(!is_done);
+    assert!(said.contains("the database has schema version"), "{said}");
+    assert_eq!(version(), older);
 }
 
 /// The list may be the only way to know which invoices to look at, and the refusal is in the database
 /// before the first line is printed.
 #[test]
-fn a_list_that_cannot_be_printed_is_printed_by_the_next_run() {
+fn a_list_that_could_not_be_printed_is_shown_afterwards() {
     let (reader, closed_pipe) = std::io::pipe().unwrap();
     drop(reader);
     let full = File::options().write(true).open("/dev/full").unwrap();
@@ -96,12 +203,13 @@ fn a_list_that_cannot_be_printed_is_printed_by_the_next_run() {
         let out = output(command.stdout(to));
         let said = format!(
             "facilitator: the invoices are refused, but the list was not printed to its end: \
-            run the command again before the service starts, and it prints the whole list: {why}\n"
+            `facilitator refused-invoices` prints the whole list and refuses nothing: {why}\n"
         );
         assert_eq!(String::from_utf8(out.stderr).unwrap(), said);
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(refused(dir.path()), 2);
-        assert_eq!(restored(dir.path()), (true, list(0)));
+        let expected = format!("{}invoices refused in all: 2\n", lines(dir.path()));
+        assert_eq!(shown(dir.path()), (true, expected));
     }
 }
 
