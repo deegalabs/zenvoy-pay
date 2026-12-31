@@ -14,6 +14,7 @@ use facilitator::verify::{CheckError, MAX_TRANSACTIONS};
 use facilitator::watch::{look, step, Left, Round, StepError, Why};
 use pay_core::invoice::State;
 use pay_core::params::{MAX_TIP_ABOVE_SCAN, TESTNET};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use world::support::{self, blocks, transaction, Pool, HEIGHT};
 use world::{pay, to, transfer, world, World, AMOUNT, NOW_MS};
@@ -45,10 +46,12 @@ async fn a_payment_the_wallet_found_is_read_and_confirmed() {
 
     for applied in [1, 0] {
         let seen = look(&world.db, &wallet).unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
         let round = Round {
             now_ms: NOW_MS,
             at_tip: true,
-            until: Instant::now() + Duration::from_secs(60),
+            listed_until: until,
+            until,
             question: QUESTION_LIMIT,
         };
         let done = step(&mut world.db, &TESTNET, &world.source, &seen, round).await;
@@ -1211,7 +1214,7 @@ async fn a_step_ends_when_its_time_is_over() {
     let whys = done.left.iter();
     assert!(whys
         .map(|left| &left.why)
-        .all(|why| matches!(why, Why::OutOfTime)));
+        .all(|why| matches!(why, Why::OutOfTime | Why::NotAsked)));
     assert_eq!((done.left.len(), done.decided), (2, Some(HEIGHT)));
 
     *world.source.silent.lock().unwrap() = None;
@@ -1259,6 +1262,248 @@ async fn an_invoice_that_used_the_time_of_a_step_goes_behind_the_others() {
     assert_eq!(world.source.take_asked(), [silent.txid]);
     world.step().await.unwrap();
     assert_eq!(world.source.take_asked(), [paid.txid, silent.txid]);
+}
+
+/// The number at which each transaction of the list was last asked for, in the order of the heights.
+fn tried(world: &World) -> Vec<String> {
+    world.texts("SELECT cast(tried AS TEXT) FROM listed ORDER BY height, txid")
+}
+
+#[tokio::test]
+async fn a_source_that_is_silent_about_new_payments_still_shows_one_that_left_the_chain() {
+    let mut world = world();
+    let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+    let first = pay(&one, AMOUNT);
+    world.mine(&first, HEIGHT + 1);
+    world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.state(&one), State::Confirmed);
+
+    world.said.listed.clear();
+    world.source.place(&first, Place::NotOnChain);
+    for n in 1..=3 {
+        let new = pay(&two, n);
+        world.mine(&new, HEIGHT + 6);
+        world.source.mute.lock().unwrap().insert(new.txid);
+    }
+    world.limit = Duration::from_secs(20);
+    world.question = world.limit;
+    world.listed = Some(Duration::from_secs(1));
+    world.source.take_asked();
+    world.step_at(HEIGHT + 7).await;
+    assert_eq!(world.source.take_asked().last(), Some(&first.txid));
+    assert_eq!(world.payments(), [format!("not_on_chain - {AMOUNT}")]);
+    assert_eq!(world.state(&one), State::Seen);
+}
+
+#[tokio::test]
+async fn a_listed_transaction_that_used_the_time_goes_behind_the_others() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (silent, paid) = (pay(&invoice, 1), pay(&invoice, AMOUNT));
+    world.mine(&silent, HEIGHT + 1);
+    world.mine(&paid, HEIGHT + 2);
+    world.source.mute.lock().unwrap().insert(silent.txid);
+    // Long enough for the step to reach its first question while every other test runs.
+    world.listed = Some(Duration::from_secs(2));
+    world.step_at(HEIGHT + 4).await;
+    assert_eq!(world.source.take_asked(), [silent.txid]);
+
+    world.listed = None;
+    world.question = Duration::from_secs(2);
+    let done = world.step().await.unwrap();
+    assert_eq!(world.source.take_asked()[..2], [paid.txid, silent.txid]);
+    assert_eq!(done.applied, 1);
+}
+
+#[tokio::test]
+async fn every_listed_transaction_is_asked_for_before_one_is_asked_for_again() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let mut listed = Vec::new();
+    for n in 1..=5 {
+        let new = pay(&invoice, n);
+        world.mine(&new, HEIGHT + 1);
+        world.source.mute.lock().unwrap().insert(new.txid);
+        listed.push(new.txid);
+    }
+    listed.sort_unstable();
+    // One question in each step. A busy machine can have a step without one.
+    world.listed = Some(Duration::from_millis(500));
+    let mut asked = Vec::new();
+    for _ in 0..40 {
+        world.step_at(HEIGHT + 2).await;
+        asked.extend(world.source.take_asked());
+        if asked.len() >= 10 {
+            break;
+        }
+    }
+    assert_eq!(asked[..5], listed);
+    assert_eq!(asked[5..10], listed);
+}
+
+/// The one the end of the time cut short was not given the time of a whole question.
+#[tokio::test]
+async fn a_question_that_is_cut_short_is_the_first_of_the_next_step() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (silent, cut) = (pay(&invoice, 1), pay(&invoice, 2));
+    for (n, new) in (1..).zip([&silent, &cut]) {
+        world.mine(new, HEIGHT + n);
+        world.source.mute.lock().unwrap().insert(new.txid);
+    }
+    world.question = Duration::from_secs(3);
+    world.listed = Some(Duration::from_secs(5));
+    for order in [[silent.txid, cut.txid], [cut.txid, silent.txid]] {
+        world.step_at(HEIGHT + 4).await;
+        assert_eq!(world.source.take_asked(), order);
+    }
+}
+
+#[tokio::test]
+async fn a_listed_transaction_that_was_not_asked_for_keeps_its_turn_and_holds_the_decided_height() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let all = [pay(&invoice, 1), pay(&invoice, 2), pay(&invoice, 3)];
+    for (n, new) in (1..).zip(&all) {
+        world.mine(new, HEIGHT + n);
+        world.source.mute.lock().unwrap().insert(new.txid);
+    }
+    let [first, second, third] = all.map(|new| new.txid);
+    world.listed = Some(Duration::from_secs(2));
+    let done = world.step_at(HEIGHT + 5).await;
+    assert_eq!(world.source.take_asked(), [first]);
+    let left: Vec<_> = done
+        .left
+        .iter()
+        .map(|left| (left.txid, &left.why))
+        .collect();
+    assert!(matches!(
+        &left[..],
+        [(a, Why::OutOfTime), (b, Why::NotAsked), (c, Why::NotAsked)]
+            if (a, b, c) == (&first, &second, &third)
+    ));
+    assert_eq!((done.applied, done.decided), (0, Some(HEIGHT)));
+    // Nothing is told the first time.
+    assert!(world.reported().is_empty());
+    // All came on the list before the first number was taken, and only one has used its turn.
+    let numbers = tried(&world);
+    assert_eq!(numbers[1..], ["1", "1"]);
+    assert_ne!(numbers[0], "1");
+
+    // The lowest one is not asked for now, and it is not applied.
+    let taken = |world: &World| -> i64 {
+        let texts = world.texts("SELECT cast(last_reading AS TEXT) FROM scan");
+        texts[0].parse().unwrap()
+    };
+    let before = taken(&world);
+    let done = world.step().await.unwrap();
+    assert_eq!(world.source.take_asked(), [second]);
+    // One for the step, one for the question and one for the turn it used: none for those that wait.
+    assert_eq!(taken(&world), before + 3);
+    // Both of the others were listed in the step before too, and only the one that was asked for is told.
+    let told = world.texts("SELECT reason || ' ' || lower(hex(txid)) FROM reported");
+    let hex: String = second.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(told, [format!("not_read {hex}")]);
+    assert_eq!((done.left.len(), done.decided), (3, Some(HEIGHT)));
+    let after = tried(&world);
+    assert_eq!((&after[0], &after[2]), (&numbers[0], &numbers[2]));
+    assert_ne!(after[1], numbers[1]);
+}
+
+#[tokio::test]
+async fn new_transactions_do_not_go_before_one_that_waits() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let old = pay(&invoice, AMOUNT);
+    world.mine(&old, HEIGHT + 2);
+    world.source.mute.lock().unwrap().insert(old.txid);
+    world.listed = Some(Duration::from_secs(2));
+    world.step_at(HEIGHT + 2).await;
+
+    // As many as are taken for one invoice whatever they pay, and in a lower block.
+    let most = u64::try_from(MAX_TRANSACTIONS).unwrap();
+    for n in 1..=most {
+        world.mine(&pay(&invoice, n), HEIGHT + 1);
+    }
+    world.source.mute.lock().unwrap().clear();
+    world.source.take_asked();
+    world.listed = None;
+    world.step_at(HEIGHT + 2).await;
+    assert_eq!(world.source.take_asked()[0], old.txid);
+    assert_eq!(
+        world.payments()[0],
+        format!("mined {} {AMOUNT}", HEIGHT + 2)
+    );
+}
+
+#[tokio::test]
+async fn one_that_waits_is_asked_for_while_new_ones_arrive_in_every_step() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    world.listed = Some(Duration::from_millis(500));
+    let mut first = None;
+    let mut asked = Vec::new();
+    for n in 1..=12 {
+        let new = pay(&invoice, n);
+        world.mine(&new, HEIGHT + 1);
+        world.source.mute.lock().unwrap().insert(new.txid);
+        first.get_or_insert(new.txid);
+        world.step_at(HEIGHT + 2).await;
+        asked.extend(world.source.take_asked());
+    }
+    let times = asked.iter().filter(|txid| Some(**txid) == first).count();
+    assert!(times > 1, "asked {times} times in 12 steps");
+}
+
+#[tokio::test]
+async fn the_time_the_listed_transactions_do_not_use_is_for_the_known_payments() {
+    for listed in [59, 1].map(Duration::from_secs) {
+        let mut world = world();
+        let (one, two) = (world.issue(0, HEIGHT), world.issue(0, HEIGHT));
+        let (silent, paid) = (pay(&one, AMOUNT), pay(&two, AMOUNT));
+        world.mine(&silent, HEIGHT + 1);
+        world.mine(&paid, HEIGHT + 2);
+        world.step_at(HEIGHT + 5).await;
+        world.source.mute.lock().unwrap().insert(silent.txid);
+        // Longer than `listed` is in one case, and than what it leaves of the step in the other.
+        world.question = Duration::from_millis(1500);
+        world.listed = Some(listed);
+        world.source.take_asked();
+        world.step().await.unwrap();
+        assert_eq!(world.source.take_asked(), [silent.txid, paid.txid]);
+    }
+}
+
+/// The rest of the step is for the known payments, and none is read without a tip.
+#[tokio::test]
+async fn a_source_that_is_silent_about_the_tip_uses_the_first_part_of_a_step_only() {
+    let mut world = world();
+    world.source.open = Semaphore::new(0);
+    world.limit = Duration::from_secs(20);
+    world.question = world.limit;
+    world.listed = Some(Duration::from_secs(1));
+    let begun = Instant::now();
+    assert!(matches!(world.step().await, Err(StepError::OutOfTime)));
+    assert!(begun.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn a_transaction_that_ends_the_step_is_not_the_first_of_the_next_one() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (broken, paid) = (pay(&invoice, 1), pay(&invoice, AMOUNT));
+    world.mine(&broken, HEIGHT + 1);
+    world.mine(&paid, HEIGHT + 2);
+    world.scan(HEIGHT + 5);
+    world.change(&format!(
+        "CREATE TRIGGER broken BEFORE INSERT ON detection WHEN NEW.height = {} \
+        BEGIN SELECT RAISE(ABORT, 'broken'); END",
+        HEIGHT + 1
+    ));
+    assert!(matches!(world.step().await, Err(StepError::Db(_))));
+    assert_eq!(world.source.take_asked(), [broken.txid]);
+    assert!(matches!(world.step().await, Err(StepError::Db(_))));
+    assert_eq!(world.source.take_asked(), [paid.txid, broken.txid]);
 }
 
 #[tokio::test]
@@ -1398,6 +1643,7 @@ fn a_step_can_run_in_a_task() {
     let round = Round {
         now_ms: NOW_MS,
         at_tip: true,
+        listed_until: Instant::now(),
         until: Instant::now(),
         question: QUESTION_LIMIT,
     };

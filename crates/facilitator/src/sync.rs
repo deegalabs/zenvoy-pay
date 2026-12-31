@@ -27,12 +27,13 @@ pub const SYNC_LIMIT: Duration = Duration::from_secs(120);
 /// How long one step of the watcher asks the source, for all its questions together.
 pub const STEP_LIMIT: Duration = Duration::from_secs(120);
 
+/// How much of [`STEP_LIMIT`], from its start, is for the tip and for the transactions the wallet lists.
+/// The rest, and what they do not use, is for the known payments. An invoice may have 32 of them, and they
+/// are all read in one step before it moves up, so this is not more than half.
+pub const LISTED_LIMIT: Duration = Duration::from_secs(60);
+
 /// How long a step waits for one answer of the source, so that one that never comes does not use the
-/// time of the others. Twelve such answers still use the whole of [`STEP_LIMIT`], and then the known
-/// payments are not read again. The transactions the wallet lists are asked for in the same order in
-/// every step, so the next one can end in the same way, and only the reports tell the operator. A loop
-/// that runs the steps needs both first: an order by the last question, and a part of the time that is
-/// kept for the known payments.
+/// time of the others. About six of them use up one part of a step.
 pub const QUESTION_LIMIT: Duration = Duration::from_secs(10);
 
 /// In how many runs the wallet has to stop, with no step of the scan that succeeded between them,
@@ -274,19 +275,29 @@ pub async fn turn<F: BlockFeed + Send + Sync + 'static>(
     now_ms: i64,
 ) -> Turn {
     let synced = sync.run().await;
-    let round = Round {
-        now_ms,
-        at_tip: synced.trouble.is_none(),
-        until: Instant::now() + STEP_LIMIT,
-        question: QUESTION_LIMIT,
-    };
+    let at_tip = synced.trouble.is_none();
     let seen = sync.wallet().map(|wallet| look(db, wallet));
     let step = match seen {
         None => None,
         Some(Err(error)) => Some(Err(error)),
-        Some(Ok(seen)) => Some(step(db, params, &*sync.feed, &seen, round).await),
+        Some(Ok(seen)) => {
+            // What the wallet file took is no time of the step.
+            let round = round(now_ms, at_tip, Instant::now());
+            Some(step(db, params, &*sync.feed, &seen, round).await)
+        }
     };
     Turn { synced, step }
+}
+
+/// A step that begins at `begun`, with the limits above.
+fn round(now_ms: i64, at_tip: bool, begun: Instant) -> Round {
+    Round {
+        now_ms,
+        at_tip,
+        listed_until: begun + LISTED_LIMIT,
+        until: begun + STEP_LIMIT,
+        question: QUESTION_LIMIT,
+    }
 }
 
 #[cfg(test)]
@@ -304,7 +315,16 @@ mod tests {
         assert_eq!(block, Duration::from_secs(25));
         assert!(turn < 10 * block);
         assert_eq!(TESTNET.invoice.margin_blocks, 120);
-        assert_eq!(STEP_LIMIT, 12 * QUESTION_LIMIT);
+    }
+
+    #[test]
+    fn each_part_of_a_step_has_time_for_six_questions() {
+        let begun = Instant::now();
+        let round = round(7, true, begun);
+        assert_eq!((round.now_ms, round.at_tip), (7, true));
+        assert_eq!(round.question, QUESTION_LIMIT);
+        assert_eq!(round.listed_until - begun, 6 * QUESTION_LIMIT);
+        assert_eq!(round.until - round.listed_until, 6 * QUESTION_LIMIT);
     }
 
     #[test]

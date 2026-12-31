@@ -638,11 +638,11 @@ fn a_payment_the_wallet_lists_in_another_block_now_takes_its_invoice_back() {
     let deep = |mined| mined + TESTNET.zcash.confirmations - 1;
     let [moved, other] = [1; 2].map(|n| shop.issue(n));
     let payments = [&moved, &other].map(|invoice| pay(invoice, AMOUNT));
+    // In two steps, so that the next one asks for the first one first.
     for payment in &payments {
         shop.world.mine(payment, HEIGHT + 1);
+        wait(shop.world.step_at(deep(HEIGHT + 1)));
     }
-    wait(shop.world.step_at(deep(HEIGHT + 1)));
-    // In two blocks, so that the step asks for the first one first.
     shop.world.mine(&payments[0], HEIGHT + 2);
     shop.world.mine(&payments[1], HEIGHT + 3);
     shop.world.scan(deep(HEIGHT + 3));

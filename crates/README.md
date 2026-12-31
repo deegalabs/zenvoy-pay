@@ -16,9 +16,19 @@ Known limits of the watcher in `facilitator`:
 - Only one watcher may run on a database at a time. The lock on the data directory refuses a second
   process. Inside one process nothing refuses a second watcher: the command that starts it has to.
 - See [who is trusted](../README.md#who-is-trusted) for the limits of the Zcash source.
-- While the source does not answer, the transactions the wallet lists can use the whole time of every step, and the
-  known payments are not read again. Before a loop runs the steps, a step has to ask first for what was asked for
-  longest ago, and to keep a part of its time for the known payments.
+- A step asks for as many of the transactions the wallet lists, and of the known payments, as its time allows
+  (`LISTED_LIMIT`, `STEP_LIMIT` and `QUESTION_LIMIT` in `facilitator/src/sync.rs`). With a very slow source a known
+  payment can be left out again and again, and its invoice is delayed for as long. What waits may be in no report, so
+  the loop has to log it from what a step gives back.
+- An invoice keeps its payments in the order in which they are stored, and only so many (`spec/v1.md`, section 1). So
+  one in time can be left out. It does not count, and not every call reports it.
+- What was applied while the wallet did not have the account of a merchant stays among the transactions to ask for,
+  until it was applied with every account or the wallet no longer lists it. When a step cannot read all of these, the
+  decided height stays below the lowest one that was left, and it can be lower than after the step before. The unpaid
+  invoices of every merchant can then stay open for longer, and none is closed early. When the decided height falls
+  below the deadline of an invoice that the scan had passed, a payment that a call first finds in the mempool counts
+  as found, as described below for a transaction that is listed in another block. From the mempool it is served only
+  while the chain tip is below the deadline.
 - A review is read a last time in the step that ends its watch. A step writes the heights twice: before it applies the
   wallet's list and after. When it stops after the second time and before this reading, the next step does not make it
   and nothing is reported. The invoice stays `UNDER_REVIEW` until a new payment, or a scan that went back, has it read
@@ -45,11 +55,11 @@ Known limits of the watcher in `facilitator`:
   `merchant register` compare them. The watcher does not. With another key under the same account
   number it sees no payment of that shop. It closes as unpaid the invoices in which no payment was found and that were
   issued at the birthday of that account or later.
-- While a step reads a transaction that the wallet lists in another block than before, the decided height is below that
-  block. When that is below the deadline of an invoice, although the scan had passed it, a payment that a call first
-  finds in the mempool then counts as found. It is not served. The invoice goes to `UNDER_REVIEW` and does not expire.
-  Payments in time that reach the amount take it out of there when a step or a call can read all of its payments
-  before its watch ends.
+- While a step reads a transaction that the wallet lists in another block than before, the decided height is below
+  that block. When that is below the deadline of an invoice, although the scan had passed it, a payment that a call
+  first finds in the mempool then counts as found. From the mempool it is served only while the chain tip is below the
+  deadline. The invoice does not expire, and can go to `UNDER_REVIEW`. Payments in time that reach the amount take it
+  out of there when a step or a call can read all of its payments before its watch ends.
 - One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
   Before a loop runs the steps, the operator needs a way to set such a transaction aside.
 
@@ -96,10 +106,10 @@ still in place: it changes nothing more and prints the list, with 0 as the time 
 since is not in it any more.
 
 Either way, an invoice issued while the clock ran ahead keeps the time it was issued at. It counts for the daily limit
-of its merchant until a day after that time, so a merchant that issued many of them is refused new invoices until
-then. The list holds the merchants with invoices issued later than the clock of that run, also one that is below its
-limit. An invoice that is not in it any more can still count for the limit. The one way out is a higher
-`daily_count_cap` for that merchant, and no command sets it yet.
+of its merchant until a day after that time. So a merchant that issued many of them is refused new invoices until
+enough of them are a day old for the count to be below the limit again. The list holds the merchants with invoices
+issued later than the clock of that run, also one that is below its limit. An invoice that is not in it any more can
+still count for the limit. The one way out is a higher `daily_count_cap` for that merchant, and no command sets it yet.
 
 `bsc-settle` is EVM-generic: its encoding, signing and calls hold nothing that only BSC has. Another EVM test
 network that takes legacy transactions and supports the `cancun` EVM version needs a new decision record and:

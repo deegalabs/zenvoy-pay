@@ -6,7 +6,7 @@
 #[path = "../../../zcash-watch/tests/support/mod.rs"]
 pub mod support;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -53,6 +53,8 @@ pub struct Source {
     questions: Mutex<Vec<&'static str>>,
     /// A transaction that is not answered while it is here.
     pub silent: Mutex<Option<[u8; 32]>>,
+    /// More of them.
+    pub mute: Mutex<HashSet<[u8; 32]>>,
     /// A block that is in no answer.
     pub missing: Option<u32>,
     /// Each question for the tip takes one of these.
@@ -70,6 +72,7 @@ impl Source {
             asked: Mutex::default(),
             questions: Mutex::default(),
             silent: Mutex::default(),
+            mute: Mutex::default(),
             missing: None,
             open: Semaphore::new(1_000_000),
             panics: Mutex::new(false),
@@ -118,7 +121,9 @@ impl ChainSource for Source {
     async fn transaction(&self, txid: &[u8; 32]) -> Answer {
         self.question("transaction");
         self.asked.lock().unwrap().push(*txid);
-        while *self.silent.lock().unwrap() == Some(*txid) {
+        while *self.silent.lock().unwrap() == Some(*txid)
+            || self.mute.lock().unwrap().contains(txid)
+        {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let answer = self.answers.lock().unwrap().get(txid).cloned();
@@ -237,6 +242,8 @@ pub struct World {
     pub merchants: [MerchantId; 3],
     pub at_tip: bool,
     pub limit: Duration,
+    /// How much of `limit` is for the transactions the wallet lists: all of it, when this is not set.
+    pub listed: Option<Duration>,
     /// How long one answer may take.
     pub question: Duration,
 }
@@ -273,6 +280,7 @@ pub fn world() -> World {
         merchants,
         at_tip: true,
         limit: Duration::from_secs(60),
+        listed: None,
         question: QUESTION_LIMIT,
     }
 }
@@ -315,10 +323,12 @@ impl World {
     }
 
     fn round(&self) -> Round {
+        let now = Instant::now();
         Round {
             now_ms: NOW_MS,
             at_tip: self.at_tip,
-            until: Instant::now() + self.limit,
+            listed_until: now + self.listed.unwrap_or(self.limit),
+            until: now + self.limit,
             question: self.question,
         }
     }

@@ -3,7 +3,7 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -60,13 +60,21 @@ fn command(config: &Path, key: &Path) -> Command {
 
 /// Runs `init` with these bytes on standard input.
 fn init(config: &Path, key: &Path, stdin: &[u8]) -> Output {
-    let mut child = command(config, key)
+    run_with(command(config, key), stdin)
+}
+
+/// Runs `cmd` with these bytes on standard input. It can refuse its arguments and end before they are
+/// written, so a pipe without a reader is no failure here: what it printed and its status say what it did.
+fn run_with(mut cmd: Command, stdin: &[u8]) -> Output {
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    if let Err(error) = child.stdin.take().unwrap().write_all(stdin) {
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe, "{error}");
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -324,20 +332,8 @@ fn a_second_spelling_of_the_key_file_is_not_taken_as_the_configuration() {
 }
 
 /// `init` with `cmd` and the key on standard input.
-fn run_with_key(mut cmd: Command) -> Output {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(KEY.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
+fn run_with_key(cmd: Command) -> Output {
+    run_with(cmd, KEY.as_bytes())
 }
 
 #[test]
