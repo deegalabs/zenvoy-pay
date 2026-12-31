@@ -299,16 +299,25 @@ impl Db {
 }
 
 /// An invoice that a restore refused, for the operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     /// The number of its row. The nonce is told to nobody but the payer and the merchant (rule F8).
     pub row: i64,
     /// The number of the row of its merchant.
     pub merchant_row: i64,
+    /// The name of that merchant's API key, which is no secret.
+    pub key_id: String,
     /// Tells it from another invoice that had the same row before the restore.
     pub issued_at_ms: i64,
+    /// The clock of the run that refused it. Every invoice of one run has the same.
+    pub refused_at_ms: i64,
+    /// The last block of its lifetime.
+    pub lifetime: u32,
     /// Its state now, which goes on after the refusal.
     pub state: State,
+    pub amount_zat: u64,
+    /// What its payments that are on the chain or can come there pay, by the last reading of each.
+    pub found_zat: u64,
 }
 
 /// What the restore rule found and did.
@@ -326,6 +335,9 @@ pub struct Restored {
 /// takes it from here.
 pub(crate) const NOT_REFUSED: &str = "refused_at_ms IS NULL";
 
+/// The condition on a row of `payment` that its transaction is on the chain or can come there.
+pub(crate) const IS_FOUND: &str = "place IN ('mined', 'mempool')";
+
 /// Refuses every invoice that was not served, whatever its state. Neither the state nor the mark of a
 /// served invoice is written, nor the time of an earlier refusal. All the refused ones are given and
 /// not only the new ones, so a list that was lost is given again.
@@ -334,31 +346,51 @@ pub(crate) fn refuse_unserved(tx: &Transaction<'_>, now_ms: i64) -> Result<Resto
         "UPDATE invoice SET refused_at_ms = ?1 WHERE served_at_ms IS NULL AND {NOT_REFUSED}"
     );
     let refused_now = tx.execute(&refuse, [now_ms])?;
-    let list = format!(
-        "SELECT id, merchant_id, issued_at_ms, state FROM invoice \
-        WHERE served_at_ms IS NULL AND NOT ({NOT_REFUSED}) ORDER BY id"
-    );
-    let mut statement = tx.prepare(&list)?;
-    let rows = statement.query_map([], |row| {
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-    })?;
-    let mut refused = Vec::new();
-    for found in rows {
-        let (row, merchant_row, issued_at_ms, state): (i64, i64, i64, String) = found?;
-        let state = State::from_name(&state).ok_or(DbError::Corrupt("state"))?;
-        refused.push(Refused {
-            row,
-            merchant_row,
-            issued_at_ms,
-            state,
-        });
-    }
     let invoices = tx.query_row("SELECT count(*) FROM invoice", [], |row| row.get(0))?;
     Ok(Restored {
         invoices,
         refused_now,
-        refused,
+        refused: refused(tx)?,
     })
+}
+
+/// Every invoice that a restore refused, in the order of the rows. It writes nothing.
+pub(crate) fn refused(conn: &Connection) -> Result<Vec<Refused>, DbError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT i.id, i.merchant_id, m.key_id, i.issued_at_ms, i.refused_at_ms, i.lifetime, i.state, \
+        i.amount_zat FROM invoice i JOIN merchant m ON m.id = i.merchant_id \
+        WHERE NOT (i.{NOT_REFUSED}) ORDER BY i.id"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut refused = Vec::new();
+    while let Some(row) = rows.next()? {
+        let state: String = row.get("state")?;
+        let id = row.get("id")?;
+        refused.push(Refused {
+            row: id,
+            merchant_row: row.get("merchant_id")?,
+            key_id: row.get("key_id")?,
+            issued_at_ms: row.get("issued_at_ms")?,
+            refused_at_ms: row.get("refused_at_ms")?,
+            lifetime: row.get("lifetime")?,
+            state: State::from_name(&state).ok_or(DbError::Corrupt("state"))?,
+            amount_zat: row.get("amount_zat")?,
+            found_zat: found_zat(conn, id)?,
+        });
+    }
+    Ok(refused)
+}
+
+/// What the payments of the invoice in the row `id` pay that are on the chain or can come there.
+pub(crate) fn found_zat(conn: &Connection, id: i64) -> Result<u64, DbError> {
+    let sql = format!("SELECT value_zat FROM payment WHERE invoice_id = ?1 AND {IS_FOUND}");
+    let mut statement = conn.prepare_cached(&sql)?;
+    let mut found = 0_u64;
+    // Added up here: a sum that is too large for a row is an error of the database.
+    for value in statement.query_map([id], |row| row.get(0))? {
+        found = found.saturating_add(value?);
+    }
+    Ok(found)
 }
 
 /// What the database holds that a wallet has to agree with.

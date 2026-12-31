@@ -152,13 +152,18 @@ impl Shop {
         restored
     }
 
-    /// The invoice as the restore rule lists it.
-    fn listed(&self, invoice: &Invoice) -> Refused {
+    /// The invoice as the restore rule lists it, when payments of `found_zat` were found.
+    fn listed(&self, invoice: &Invoice, found_zat: u64) -> Refused {
         Refused {
             row: self.world.id(invoice),
             merchant_row: 1,
+            key_id: "shop-1".to_owned(),
             issued_at_ms: i64::try_from(invoice.issued_at_ms).unwrap(),
+            refused_at_ms: RESTORED,
+            lifetime: invoice.heights.lifetime,
             state: self.world.state(invoice),
+            amount_zat: AMOUNT,
+            found_zat,
         }
     }
 
@@ -2842,7 +2847,7 @@ fn a_restored_database_does_not_serve_what_was_served_after_the_backup() {
     let refused = shop.restored(Some(backup.path()), RESTORED).refused;
     assert_eq!(shop.verify(&invoice, Some(&payment)), no_valid_nonce());
     assert!(!shop.is_served(&invoice));
-    assert_eq!(refused, [shop.listed(&invoice)]);
+    assert_eq!(refused, [shop.listed(&invoice, 0)]);
 }
 
 #[test]
@@ -2887,7 +2892,7 @@ fn a_paid_invoice_that_was_not_served_is_refused_and_listed() {
         let invoice = shop.issue(1);
         shop.store(&invoice, AMOUNT, "mined", Some(E));
         shop.put(&invoice, state);
-        wanted.push(shop.listed(&invoice));
+        wanted.push(shop.listed(&invoice, AMOUNT));
     }
     let before = shop.rows();
     assert_eq!(shop.restored(None, RESTORED).refused, wanted);
@@ -2900,7 +2905,7 @@ fn the_restore_rule_run_again_changes_nothing() {
     let mut shop = shop();
     let invoice = shop.issue(1);
     let first = shop.restored(None, RESTORED);
-    assert_eq!(first.refused, [shop.listed(&invoice)]);
+    assert_eq!(first.refused, [shop.listed(&invoice, 0)]);
     assert_eq!(first.refused_now, 1);
     let after = shop.everything(&[]);
     let again = shop.restored(None, RESTORED + 1);

@@ -19,7 +19,7 @@ use clap::{Args, Parser, Subcommand};
 use facilitator::accounts::{self, Accounts, Checks};
 use facilitator::api::{Keys, ServerError, Timing};
 use facilitator::clock_reset::{self, ClockReset};
-use facilitator::db::Restored;
+use facilitator::db::{Refused, Restored};
 use facilitator::lookup::{self, Found};
 use facilitator::payout::Sources;
 use facilitator::registration::{self, NewShop, Place, Registered};
@@ -73,14 +73,29 @@ enum Command {
     ///
     /// The restored file does not hold what was served after the backup, so none of its unserved
     /// invoices is served from now on. This cannot be taken back, and there is no preview: check the
-    /// path first. Prints how many invoices the database holds; then, for each one that is refused, its
-    /// row, the row of its merchant and its state; then how many this run refused and how many are
-    /// refused in all. Run again before the service starts, it prints the same list.
+    /// path first. Prints how many invoices the database holds; then the list that `refused-invoices`
+    /// prints; then how many this run refused and how many are refused in all.
     ///
     /// Run it after every new restore. If the service started on a restored file before this command
-    /// ran, stop it and run the command: it also refuses the invoices issued since, and that is the
-    /// lesser loss. Otherwise do not run it again once the service has started.
+    /// ran, stop it and run the command: it also refuses the invoices issued since that were not
+    /// served, and that is the lesser loss. Otherwise do not run it again once the service has started.
     Restored {
+        /// The data directory of the service, mode 0700. The service must be stopped.
+        #[arg(long, value_name = "PATH")]
+        data_dir: PathBuf,
+        /// Anything else, refused without being printed: it may be a pasted key.
+        #[arg(hide = true, allow_hyphen_values = true)]
+        rest: Vec<OsString>,
+    },
+    /// Prints the invoices that a restore refused, as they are now. It refuses none and changes no invoice.
+    ///
+    /// For each one: its row, the row and the key id of its merchant, when it was issued and refused in Unix
+    /// milliseconds, the last block of its lifetime, its state, and how much of its amount was found. That is
+    /// what its payments pay that are on the chain or can come there. These lines have no nonce. A database of an
+    /// older version is refused. If `restored` did not run since the last restore, run it. If it did, start the
+    /// service of this version once instead: `restored` would refuse the invoices issued since that were not
+    /// served.
+    RefusedInvoices {
         /// The data directory of the service, mode 0700. The service must be stopped.
         #[arg(long, value_name = "PATH")]
         data_dir: PathBuf,
@@ -332,9 +347,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let restored = restore::run(&data_dir, now_ms()?)
                 .map_err(|e| anyhow::anyhow!("no invoice was refused: {e}"))?;
             print_list(&restored, &mut io::stdout().lock()).context(
-                "the invoices are refused, but the list was not printed to its end: run the \
-                command again before the service starts, and it prints the whole list",
+                "the invoices are refused, but the list was not printed to its end: `facilitator \
+                refused-invoices` prints the whole list and refuses nothing",
             )?;
+        }
+        Command::RefusedInvoices { data_dir, rest } => {
+            if !rest.is_empty() {
+                anyhow::bail!("refused-invoices takes no other argument");
+            }
+            let refused = restore::list(&data_dir)?;
+            let out = &mut io::stdout().lock();
+            print_refused(&refused, out)?;
+            writeln!(out, "invoices refused in all: {}", refused.len())?;
+            out.flush()?;
         }
         Command::ClockReset {
             data_dir,
@@ -411,8 +436,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             // Dropped unread: it may be a pasted key.
             drop(words);
             anyhow::bail!(
-                "the command must be check, serve, restored, clock-reset, invoice, import-accounts or \
-                merchant"
+                "the command must be check, serve, restored, refused-invoices, clock-reset, invoice, \
+                import-accounts or merchant"
             );
         }
     }
@@ -675,14 +700,7 @@ fn print_shop(done: &str, registered: &Registered, out: &mut impl Write) -> io::
 
 fn print_list(restored: &Restored, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "invoices in the database: {}", restored.invoices)?;
-    for invoice in &restored.refused {
-        let (row, merchant) = (invoice.row, invoice.merchant_row);
-        writeln!(
-            out,
-            "invoice {row} of merchant {merchant}, issued at {}: {}",
-            invoice.issued_at_ms, invoice.state
-        )?;
-    }
+    print_refused(&restored.refused, out)?;
     writeln!(
         out,
         "invoices refused by this run: {}",
@@ -690,6 +708,26 @@ fn print_list(restored: &Restored, out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(out, "invoices refused in all: {}", restored.refused.len())?;
     out.flush()
+}
+
+fn print_refused(refused: &[Refused], out: &mut impl Write) -> io::Result<()> {
+    for invoice in refused {
+        writeln!(
+            out,
+            "invoice {} of merchant {} ({}), issued at {}, refused at {}, lifetime to block {}: {}, {} of \
+            {} zat found",
+            invoice.row,
+            invoice.merchant_row,
+            invoice.key_id,
+            invoice.issued_at_ms,
+            invoice.refused_at_ms,
+            invoice.lifetime,
+            invoice.state,
+            invoice.found_zat,
+            invoice.amount_zat
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -727,6 +765,8 @@ mod tests {
             "serve rest",
             "restored data_dir",
             "restored rest",
+            "refused-invoices data_dir",
+            "refused-invoices rest",
             "clock-reset data_dir",
             "clock-reset merchant_keys_dir",
             "clock-reset rest",

@@ -7,11 +7,11 @@ Zcash testnet and BSC testnet only.
 settlement contract are here. The command `facilitator serve` runs the service that takes payments ([how to run
 it](crates/facilitator/README.md#running-the-service)). It was run only in tests, with a chain and a contract that the
 tests make: no payment on a public network went through it yet. The other commands of `facilitator` are `check`,
-`restored`, which is run after a restore of the database, `clock-reset`, which is run after its clock was ahead,
-`invoice`, which tells what became of one invoice, `import-accounts`, which puts the viewing keys into the wallet, and
-`merchant`, which registers a shop or gives it a new API key ([state of each crate](crates/README.md)). The [pay
-page](pay-page/README.md) reads invoices from a registered shop on testnet only. No shop is registered yet. No one has
-tested a payment through the page with a real wallet.
+`restored`, which is run after a restore of the database, `refused-invoices`, which shows what that refused,
+`clock-reset`, which is run after its clock was ahead, `invoice`, which tells what became of one invoice,
+`import-accounts`, which puts the viewing keys into the wallet, and `merchant`, which registers a shop or gives it a new
+API key ([state of each crate](crates/README.md)). The [pay page](pay-page/README.md) reads invoices from a registered
+shop on testnet only. No shop is registered yet. No one has tested a payment through the page with a real wallet.
 
 The watcher of the service can confirm a payment without a proof from the buyer. This is the rule that the payout worker
 follows ([rule F4](spec/v1.md#1-rules-and-owners)):
