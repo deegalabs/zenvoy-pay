@@ -120,9 +120,9 @@ network that takes legacy transactions and supports the `cancun` EVM version nee
 - a check of the gas limits and of the gas price floor and ceiling;
 - the same contract, deployed there.
 
-The adapter reads the contract's payment and the end of a transaction in a block that the node calls final. That rests
-on the payout chain's own rule for final blocks and on one node's word for which block that is. A main network needs a
-second look at both.
+The settlement adapter reads the contract in a final block and uses finalized state and the node's receipt to decide
+what became of a transaction. That rests on the payout chain's own rule for final blocks and on one node's word for
+which block that is. A main network needs a second look at both.
 
 ## `merchant serve`
 

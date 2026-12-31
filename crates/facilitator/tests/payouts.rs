@@ -206,6 +206,14 @@ impl Desk {
         round.unwrap();
     }
 
+    /// For `SETTLING` the invoice is queued, and the agreement is too old by the next round.
+    async fn queued_before(&mut self, state: State) {
+        if state == State::Settling {
+            self.round().await;
+            self.pass(Duration::from_secs(11 * 60)).await;
+        }
+    }
+
     /// Time goes on, and the watcher stores a tip now and then.
     async fn pass(&mut self, time: Duration) {
         let ms = u64::try_from(time.as_millis()).unwrap();
@@ -427,22 +435,40 @@ async fn a_payment_that_left_its_block_before_the_payout_was_queued_is_not_paid_
     }
 }
 
+/// A queued invoice whose payment is not where it was needs a person. Before that it can go on by itself.
+fn told_a_person_when_queued(mark: &str, state: State) {
+    let last = http::logged(mark).pop().unwrap();
+    let check = last.contains("check the payment of the invoice on the Zcash chain");
+    let is_queued = state == State::Settling;
+    assert_eq!(
+        (last.contains("ERROR"), check),
+        (is_queued, is_queued),
+        "{last}"
+    );
+    assert!(last.contains("do not pay by hand"), "{last}");
+}
+
 /// Both sources have the payment deep, and the first one now in another block.
 #[tokio::test(start_paused = true)]
 async fn a_payment_that_changed_its_block_while_the_second_source_was_asked_is_not_queued() {
-    let mut desk = desk();
-    let (invoice, paid) = desk.confirmed().await;
-    desk.round_with(paid.txid, |world, setup| {
-        world.change(&format!("UPDATE listed SET height = {HEIGHT}"));
-        setup.sources.first().place(&paid, Place::Mined(HEIGHT));
-    })
-    .await;
-    assert_eq!(desk.state(&invoice), State::Confirmed);
-    let changed = "the first Zcash source did not show the same payments again";
-    assert_eq!(desk.waits(), [changed]);
-    desk.second().place(&paid, Place::Mined(HEIGHT));
-    desk.round().await;
-    assert_eq!(desk.state(&invoice), State::Settling);
+    http::collect_the_log();
+    for state in [State::Confirmed, State::Settling] {
+        let mut desk = desk();
+        let (invoice, paid) = desk.confirmed().await;
+        let mark = marked(&desk, &invoice, 444_000_002);
+        desk.queued_before(state).await;
+        desk.round_with(paid.txid, |world, setup| {
+            world.change(&format!("UPDATE listed SET height = {HEIGHT}"));
+            setup.sources.first().place(&paid, Place::Mined(HEIGHT));
+        })
+        .await;
+        assert_eq!(desk.state(&invoice), state);
+        assert_eq!(desk.waits(), [NOT_AGAIN]);
+        told_a_person_when_queued(&mark, state);
+        desk.second().place(&paid, Place::Mined(HEIGHT));
+        desk.rounds(4).await;
+        assert_eq!(desk.state(&invoice), State::Settled);
+    }
 }
 
 /// The half minute counts from the first of two answers that are the same, with no other in between.
@@ -1465,23 +1491,44 @@ async fn a_payment_after_the_deadline_is_no_surplus() {
 /// The wallet has the payment in another block now, and the sources do not. A queued invoice stays queued.
 #[tokio::test(start_paused = true)]
 async fn a_payment_that_the_wallet_has_elsewhere_now_queues_and_signs_nothing() {
+    http::collect_the_log();
     for (is_queued, state) in [(false, State::Seen), (true, State::Settling)] {
         let mut desk = desk();
         let (invoice, paid) = desk.confirmed().await;
-        if is_queued {
-            desk.round().await;
-            desk.pass(Duration::from_secs(11 * 60)).await;
-        }
+        let mark = marked(&desk, &invoice, 444_000_003);
+        desk.queued_before(state).await;
         desk.round_with(paid.txid, |world, _| {
             world.change("UPDATE listed SET height = height + 1");
         })
         .await;
         assert_eq!(desk.state(&invoice), state);
-        let disagree = "the first Zcash answers disagree with the wallet";
-        let waits: &[&str] = if is_queued { &[disagree] } else { &[] };
+        let waits: &[&str] = if is_queued { &[DISAGREE] } else { &[] };
         assert_eq!(desk.waits(), waits);
         assert!(desk.attempts().is_empty());
+        if is_queued {
+            told_a_person_when_queued(&mark, state);
+        }
     }
+}
+
+/// The invoice is paid without the second payment, so it stays `CONFIRMED`. The wallet has that one elsewhere.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_queued_while_the_wallet_has_any_payment_elsewhere() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    let extra = pay(&invoice, AMOUNT);
+    desk.mine(&extra, MINED);
+    desk.world.step_at(DEEP).await;
+    desk.watched_now();
+    let txid = hex::encode(extra.txid);
+    desk.round_with(extra.txid, |world, _| {
+        world.change(&format!(
+            "UPDATE listed SET height = height + 1 WHERE txid = X'{txid}'"
+        ));
+    })
+    .await;
+    assert_eq!(desk.state(&invoice), State::Confirmed);
+    assert_eq!(desk.waits(), [DISAGREE]);
 }
 
 /// Two payments reach the amount together, and the wallet has one of them no more.
@@ -1555,6 +1602,7 @@ async fn a_source_that_changes_its_chain_between_two_answers_agrees_with_nothing
 
 const NO_FIT: &str = "the answers of the second Zcash source do not fit each other";
 const NOT_AGAIN: &str = "the first Zcash source did not show the same payments again";
+const DISAGREE: &str = "the first Zcash answers disagree with the wallet";
 
 /// Several servers can stand behind one address: one names the block, and another one, on another chain,
 /// says that the payment is at that height. Another payment is in the block.
@@ -1679,29 +1727,30 @@ async fn a_payment_in_another_block_since_the_agreement_is_asked_for_again() {
 /// Another payment is stored while the sources are asked, with a number from before they were.
 #[tokio::test(start_paused = true)]
 async fn a_payment_that_was_stored_since_is_asked_for_first() {
-    let mut desk = desk();
-    let (invoice, paid) = desk.confirmed().await;
-    *desk.second().silent.lock().unwrap() = Some(paid.txid);
-    let setup = Arc::clone(&desk.setup);
-    let world = &desk.world;
-    let watcher = async {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        world.change(
-            "INSERT INTO payment (invoice_id, txid, value_zat, place, mined_height, seen_mined, \
-            first_seen_decided, reading, tried) SELECT invoice_id, randomblob(32), value_zat, place, \
-            mined_height, seen_mined, first_seen_decided, 1, 1 FROM payment",
-        );
-        world.change(
-            "INSERT INTO listed (txid, height) SELECT txid, mined_height FROM payment \
-            WHERE txid NOT IN (SELECT txid FROM listed)",
-        );
-        *setup.sources.second().silent.lock().unwrap() = None;
-    };
-    let (round, ()) = tokio::join!(desk.worker.round(), watcher);
-    round.unwrap();
-    assert_eq!(desk.state(&invoice), State::Confirmed);
-    let changed = "the deep payments changed while the sources were asked";
-    assert_eq!(desk.waits(), [changed]);
+    http::collect_the_log();
+    for state in [State::Confirmed, State::Settling] {
+        let mut desk = desk();
+        let (invoice, paid) = desk.confirmed().await;
+        let mark = marked(&desk, &invoice, 444_000_004);
+        desk.queued_before(state).await;
+        desk.round_with(paid.txid, |world, _| {
+            world.change(
+                "INSERT INTO payment (invoice_id, txid, value_zat, place, mined_height, seen_mined, \
+                first_seen_decided, reading, tried) SELECT invoice_id, randomblob(32), value_zat, \
+                place, mined_height, seen_mined, first_seen_decided, 1, 1 FROM payment",
+            );
+            world.change(
+                "INSERT INTO listed (txid, height) SELECT txid, mined_height FROM payment \
+                WHERE txid NOT IN (SELECT txid FROM listed)",
+            );
+        })
+        .await;
+        assert_eq!(desk.state(&invoice), state);
+        let changed = "the deep payments changed while the sources were asked";
+        assert_eq!(desk.waits(), [changed]);
+        assert!(desk.attempts().is_empty());
+        told_a_person_when_queued(&mark, state);
+    }
 }
 
 /// The invoice is queued, and the wallet has the payment elsewhere before anything is signed.

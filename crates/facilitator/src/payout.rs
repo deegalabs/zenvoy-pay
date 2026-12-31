@@ -21,22 +21,24 @@
 //! Right before that, the payments that the sources agreed on have to confirm the invoice still, by what is
 //! stored of the wallet.
 //!
-//! Every end is one that the payout chain cannot take back: the adapter reads the contract, and what
-//! became of a transaction, in a block that the chain calls final. That such a block stays is the chain's
-//! word. Reading the contract requires the node to name a final block. The two answers that make an
-//! invoice `SETTLED` or `PAYOUT_MISMATCH` can be read in the same one.
-//! A receipt is taken as one of the node's present chain: an address with several nodes behind it can give
-//! one of another chain. Then the end of a transaction in the record can be wrong, and a retry can wait
-//! longer. The payment cannot: only the contract, read in a final block, makes an invoice `SETTLED`.
+//! Every end is one that the payout chain cannot take back: the adapter reads the contract in a final
+//! block and uses finalized state and the node's receipt to decide what became of a transaction. That a
+//! final block stays is the chain's word. Reading the contract's payout record requires the node to name
+//! a final block. The two answers that make an invoice `SETTLED` or `PAYOUT_MISMATCH` can be read in the
+//! same one. A receipt is taken as one of the node's present chain: an address with several nodes behind
+//! it can give one of another chain. Then the end of a transaction in the record can be wrong, and a
+//! retry can wait longer. The payment cannot: only the contract, read in a final block, makes an invoice
+//! `SETTLED`.
 //!
 //! What this does not cover:
 //!
 //! - A payment of a customer can leave the Zcash chain after both sources showed it: after its payout was
 //!   signed, or within [`AGREED_FOR`] before that when the watcher did not see it yet. The depth `k` is the
 //!   protection against that, and the merchant keeps the payout.
-//! - A queued invoice whose payment left the chain waits for a person, and the operator gets an error line:
-//!   no state leads back from `SETTLING`. It goes on by itself only when the wallet has the payment in a
-//!   block again, or others that confirm the invoice, and both sources agree.
+//! - A queued invoice that still needs a signature waits for a person if its payment is gone and the
+//!   worker sees the loss, and the operator gets an error line: no state leads back from `SETTLING`. It
+//!   goes on by itself only when the wallet has the payment in a block again, or others that confirm the
+//!   invoice, and both sources agree.
 //! - A tip is a height without a hash. When several servers stand behind the address of the second source,
 //!   both tips can be of one and the blocks with the payments of another, on which these are less than `k`
 //!   deep. The stored wallet scan has them `k` deep at that height, and both sources show the same block.
@@ -44,15 +46,16 @@
 //!   sends its node up to six requests before it signs, each with a time limit: that is short, and about
 //!   two minutes at worst. What changes in that time stops nothing. The worker cannot drop a signature that
 //!   it has: the adapter would keep the account's next number for it, and every other payout would wait.
-//! - A clock that was set forward while the process was down shortens the wait after a setback. At
-//!   most [`MOST_ATTEMPTS`] transactions are recorded all the same.
+//! - A clock that was set forward while the process was down shortens the wait after a setback. At most
+//!   [`MOST_ATTEMPTS`] transactions are recorded all the same.
 //! - A possible surplus is a hint and no account. After a reorganisation it can be too much, or missing,
 //!   and after the payout is queued it may no longer be corrected.
-//! - All payouts share one settler account and its order of numbers. A transaction that the node does not
-//!   take, or does not put in a block, holds every later one until it is through. That is a wait with a
-//!   line, not a failed payout. The same holds at any time for a signed transaction that was not handed to
-//!   the adapter yet, because the contract gave no answer: nothing is signed for another invoice before it.
-//!   An invoice that waits for anything else holds no other.
+//! - All payouts share one settler account and its order of numbers. A transaction that leaves its
+//!   account nonce free at the node can block later signatures. Transactions already accepted into the
+//!   pool still have to be mined in nonce order. That is a wait with a line, not a failed payout. The
+//!   same holds at any time for a signed transaction that was not handed to the adapter yet, because the
+//!   contract gave no answer: nothing is signed for another invoice before it. An invoice that waits for
+//!   anything else holds no other.
 //!
 //! What the caller of [`Worker::run`] owes it, because only the caller sees the turns of the watcher:
 //!
