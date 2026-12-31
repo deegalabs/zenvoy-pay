@@ -120,6 +120,10 @@ sent. A stored one can have been reverted or never sent. A transaction that some
 can be no line for an invoice that is paid. A block explorer shows what a transaction did, and nothing for one that
 was never sent. The hash leads to the invoice, so give it only to the payer and the merchant of that invoice.
 
+It does not show whether more than the amount was paid. That can be reported as a row of the table `reported` with the
+reason `possible_surplus`. The row is a hint: after a reorganisation of the Zcash chain it can be too much, or missing.
+Check the wallet before anything is paid back.
+
 ## After a restore
 
 After any restore of the database file `invoices.sqlite`, whatever the age of the backup, run this before the service

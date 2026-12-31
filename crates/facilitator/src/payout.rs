@@ -23,7 +23,7 @@
 //!
 //! Every end is one that the payout chain cannot take back: the adapter reads the contract, and what
 //! became of a transaction, in a block that the chain calls final. That such a block stays is the chain's
-//! word. A step starts only when the node names a final block. The two answers that make an
+//! word. Reading the contract requires the node to name a final block. The two answers that make an
 //! invoice `SETTLED` or `PAYOUT_MISMATCH` can be read in the same one.
 //! A receipt is taken as one of the node's present chain: an address with several nodes behind it can give
 //! one of another chain. Then the end of a transaction in the record can be wrong, and a retry can wait
@@ -46,8 +46,8 @@
 //!   it has: the adapter would keep the account's next number for it, and every other payout would wait.
 //! - A clock that was set forward while the process was down shortens the wait after a setback. At
 //!   most [`MOST_ATTEMPTS`] transactions are recorded all the same.
-//! - A surplus is what was seen when it was reported. After the payout is queued it may no longer be
-//!   corrected.
+//! - A possible surplus is a hint and no account. After a reorganisation it can be too much, or missing,
+//!   and after the payout is queued it may no longer be corrected.
 //! - All payouts share one settler account and its order of numbers. A transaction that the node does not
 //!   take, or does not put in a block, holds every later one until it is through. That is a wait with a
 //!   line, not a failed payout. The same holds at any time for a signed transaction that was not handed to
@@ -272,7 +272,7 @@ impl Wait {
             Self::Adapter => "the settlement adapter is waiting",
             Self::NoAnswer => "the node gave no answer that can be used",
             Self::Record => "the stored transaction cannot be proven",
-            Self::TooMany => "as many transactions were signed as may be: a person has to look at it",
+            Self::TooMany => "as many transactions were recorded as may be: a person has to look at it",
         }
     }
 

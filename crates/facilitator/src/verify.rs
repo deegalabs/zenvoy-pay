@@ -116,8 +116,9 @@ pub enum ReportReason {
     OtherBytes,
     /// [`CheckError::OtherAmount`].
     OtherAmount,
-    /// More than the amount was paid in time. The amount of the report is what is above it, of this
-    /// transaction. The payout is the one of the invoice, and nothing is paid back.
+    /// More than the amount may have been paid in time. The amount of the report is what is above it, of
+    /// this transaction. It is a hint and no account: after a reorganisation it can be too much, or
+    /// missing. The payout is the one of the invoice, and nothing is paid back.
     Surplus,
     /// [`CheckError::Sum`]. What one transaction pays can be over the largest amount a row holds, too.
     Sum,
@@ -138,7 +139,7 @@ impl ReportReason {
             Self::OtherPlace => "other_place",
             Self::OtherBytes => "other_bytes",
             Self::OtherAmount => "other_amount",
-            Self::Surplus => "surplus",
+            Self::Surplus => "possible_surplus",
             Self::Sum => "sum",
         }
     }

@@ -805,7 +805,7 @@ async fn a_reverted_payout_is_signed_again_after_a_wait_and_five_times_at_most()
     assert_eq!(desk.state(&invoice), State::Settling);
     assert_eq!(
         desk.waits(),
-        ["as many transactions were signed as may be: a person has to look at it"]
+        ["as many transactions were recorded as may be: a person has to look at it"]
     );
 }
 
@@ -970,7 +970,7 @@ async fn the_payout_is_the_amount_of_the_invoice_whatever_was_paid() {
     let merchant = desk
         .world
         .texts("SELECT id || '' FROM merchant ORDER BY id");
-    let report = format!("surplus transaction -1 1 {}", merchant[0]);
+    let report = format!("possible_surplus transaction -1 1 {}", merchant[0]);
     assert_eq!(desk.world.reported(), [report]);
 }
 
@@ -996,7 +996,7 @@ async fn a_second_payment_gives_no_second_payout_and_is_reported() {
         let merchant = desk
             .world
             .texts("SELECT id || '' FROM merchant ORDER BY id");
-        let report = format!("surplus transaction -1 {AMOUNT} {}", merchant[0]);
+        let report = format!("possible_surplus transaction -1 {AMOUNT} {}", merchant[0]);
         assert_eq!(desk.world.reported(), [report]);
     }
 }
@@ -1458,7 +1458,7 @@ async fn a_payment_after_the_deadline_is_no_surplus() {
     }
     desk.rounds(4).await;
     assert_eq!(desk.state(&invoice), State::Settled);
-    let is_surplus = |report: &String| report.starts_with("surplus");
+    let is_surplus = |report: &String| report.contains("surplus");
     assert!(!desk.world.reported().iter().any(is_surplus));
 }
 
