@@ -80,13 +80,41 @@ struct Account {
     birthday: Option<u32>,
 }
 
-/// The accounts of the merchant rows that the wallet has.
+/// What the wallet had of some accounts when it was asked: their keys, and the heights they are scanned
+/// from. Whoever reads payments without the wallet file uses it.
 #[derive(Debug, Clone, Default)]
-struct Accounts(BTreeMap<u32, Account>);
+pub struct WalletAccounts(BTreeMap<u32, Account>);
 
-impl AccountKeys for Accounts {
+impl WalletAccounts {
+    /// Those of `accounts` that `wallet` has.
+    pub fn of(
+        wallet: &(impl AccountKeys + Birthdays),
+        accounts: impl IntoIterator<Item = u32>,
+    ) -> Result<Self, WalletError> {
+        let mut there = BTreeMap::new();
+        for account in accounts {
+            if let Some(key) = wallet.viewing_key(account)? {
+                let birthday = wallet.birthday(account)?;
+                there.insert(account, Account { key, birthday });
+            }
+        }
+        Ok(Self(there))
+    }
+
+    fn has(&self, account: u32) -> bool {
+        self.0.contains_key(&account)
+    }
+}
+
+impl AccountKeys for WalletAccounts {
     fn viewing_key(&self, account: u32) -> Result<Option<ViewingKey>, WalletError> {
         Ok(self.0.get(&account).map(|account| account.key.clone()))
+    }
+}
+
+impl Birthdays for WalletAccounts {
+    fn birthday(&self, account: u32) -> Result<Option<u32>, WalletError> {
+        Ok(self.0.get(&account).and_then(|account| account.birthday))
     }
 }
 
@@ -96,7 +124,7 @@ pub struct Seen {
     scanned: Option<u32>,
     /// Every transaction that the wallet found and has in a block.
     listed: Vec<Detected>,
-    accounts: Accounts,
+    accounts: WalletAccounts,
     /// Whether the wallet has the account of every merchant row.
     every_account: bool,
 }
@@ -186,16 +214,9 @@ pub fn look<W: WalletScan + AccountKeys + Birthdays>(
     db: &Db,
     wallet: &W,
 ) -> Result<Seen, StepError> {
-    let mut accounts = Accounts::default();
-    let mut every_account = true;
-    for account in merchant_accounts(db)? {
-        if let Some(key) = wallet.viewing_key(account)? {
-            let birthday = wallet.birthday(account)?;
-            accounts.0.insert(account, Account { key, birthday });
-        } else {
-            every_account = false;
-        }
-    }
+    let of_merchants = merchant_accounts(db)?;
+    let accounts = WalletAccounts::of(wallet, of_merchants.iter().copied())?;
+    let every_account = of_merchants.iter().all(|account| accounts.has(*account));
     Ok(Seen {
         scanned: wallet.fully_scanned()?,
         listed: wallet.detected_since(0)?,
@@ -670,7 +691,7 @@ pub(crate) fn apply_known(
     }
 }
 
-impl Accounts {
+impl WalletAccounts {
     /// Whether the wallet scans `account` from the height of issue `issued` on.
     fn cover(&self, account: u32, issued: u32) -> bool {
         let birthday = self.0.get(&account).and_then(|account| account.birthday);

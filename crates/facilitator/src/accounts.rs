@@ -1,5 +1,6 @@
 //! Putting the two accounts of the service into its wallet, from the folder of viewing keys that the
-//! operator made on another machine. No error of this module shows a key.
+//! operator made on another machine, and opening that wallet for the service. No error of this module
+//! shows a key.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -14,8 +15,8 @@ use zcash_watch::{
 };
 
 use crate::db::{followed, Db, DbError, Followed};
-use crate::merchant;
-use crate::watch::covers;
+use crate::merchant::{self, Merchant};
+use crate::watch::{covers, Birthdays, WalletAccounts};
 
 /// What the operator brought apart from the folder: the check addresses, and the birthday. As they
 /// were typed: they are compared, and never printed.
@@ -56,6 +57,9 @@ pub enum AccountsError {
     /// A wallet that starts again says nothing about what the database already took from the lost one.
     #[error("the database has followed a wallet already, and this wallet has not followed the chain with both accounts: restore the wallet file from its backup, and leave the database where it is")]
     WalletLost,
+    /// Only for the service, which makes no wallet.
+    #[error("the wallet does not have the two accounts of the service: run `facilitator import-accounts` first")]
+    NotImported,
     #[error("{0}. When the service never ran on this wallet, move the files that start with {WALLET_FILE} away and run the command again")]
     Started(ImportError),
     #[error(transparent)]
@@ -119,6 +123,83 @@ impl AccountKeys for Accounts {
     }
 }
 
+/// The files of a data directory, which nothing else uses while this is there.
+pub struct Opened {
+    pub dir: Arc<DataDir>,
+    pub db: Db,
+    pub wallet: Wallet,
+    /// What the wallet has of the two accounts.
+    pub accounts: WalletAccounts,
+}
+
+/// Opens the database and the wallet in `data_dir` for the service. Neither is created, and both accounts
+/// have to be in the wallet. A wallet that is behind the database is not refused: it is the way back after
+/// the file was lost. What the service may do before that wallet is at the tip again is decided elsewhere
+/// ([`Turn::is_good`](crate::sync::Turn::is_good)).
+pub fn open(data_dir: &Path) -> Result<Opened, AccountsError> {
+    let dir = Arc::new(DataDir::open(data_dir)?);
+    let db = Db::open_existing(&dir)?;
+    let database = followed(&db)?;
+    if !database.a_wallet && dir.database_head(WALLET_FILE)?.is_none() {
+        return Err(AccountsError::NotImported);
+    }
+    let wallet = wallet_of(&dir, &database)?;
+    let accounts = WalletAccounts::of(&wallet, ACCOUNTS)?;
+    for account in ACCOUNTS {
+        let birthday = accounts.birthday(account)?;
+        let birthday = birthday.ok_or(AccountsError::NotImported)?;
+        reaches_the_oldest(birthday, &database)?;
+    }
+    are_of(&merchant::all(&db)?, &accounts)?;
+    Ok(Opened {
+        dir,
+        db,
+        wallet,
+        accounts,
+    })
+}
+
+const ACCOUNTS: [u32; 2] = [HOSTED_ACCOUNT, EVIDENCE_ACCOUNT];
+
+/// The wallet in `dir`, unless the database followed one and this cannot be it. Only a database that
+/// followed none gets a new file.
+fn wallet_of(dir: &Arc<DataDir>, database: &Followed) -> Result<Wallet, AccountsError> {
+    // Asked before the wallet is opened, which makes the file.
+    if database.a_wallet && dir.database_head(WALLET_FILE)?.is_none() {
+        return Err(AccountsError::WalletLost);
+    }
+    let wallet = Wallet::open(dir)?;
+    if database.a_wallet {
+        // A new account sends the whole wallet back to its birthday, so a missing one is no better
+        // than a wallet that never followed the chain.
+        let mut the_same = wallet.fully_scanned()?.is_some();
+        for account in ACCOUNTS {
+            the_same &= wallet.viewing_key(account)?.is_some();
+        }
+        if !the_same {
+            return Err(AccountsError::WalletLost);
+        }
+    }
+    Ok(wallet)
+}
+
+/// Whether an account that is scanned from `birthday` on is scanned for every invoice there is.
+fn reaches_the_oldest(birthday: u32, database: &Followed) -> Result<(), AccountsError> {
+    let not_reached = |issued: &u32| !covers(Some(birthday), *issued);
+    match database.oldest_invoice.filter(not_reached) {
+        Some(invoice) => Err(AccountsError::AboveInvoice { birthday, invoice }),
+        None => Ok(()),
+    }
+}
+
+/// Whether `keys` give the address of each shop.
+fn are_of(shops: &[Merchant], keys: &impl AccountKeys) -> Result<(), AccountsError> {
+    match merchant::not_given(shops, keys)? {
+        Some(shop) => Err(AccountsError::OtherShop(shop)),
+        None => Ok(()),
+    }
+}
+
 /// Puts `accounts` into the wallet in `data_dir`, and gives the numbers of those that were not there.
 /// The service must be stopped: the directory is locked meanwhile.
 pub async fn import(
@@ -140,31 +221,9 @@ pub async fn import(
         Err(e) => return Err(e.into()),
     };
     let birthday = accounts.birthday;
-    if let Some(invoice) = database
-        .oldest_invoice
-        .filter(|issued| !covers(Some(birthday), *issued))
-    {
-        return Err(AccountsError::AboveInvoice { birthday, invoice });
-    }
-    if let Some(shop) = merchant::not_given(&shops, accounts)? {
-        return Err(AccountsError::OtherShop(shop));
-    }
-    // Asked before the wallet is opened, which makes the file.
-    if database.a_wallet && dir.database_head(WALLET_FILE)?.is_none() {
-        return Err(AccountsError::WalletLost);
-    }
-    let mut wallet = Wallet::open(&dir)?;
-    if database.a_wallet {
-        // A new account sends the whole wallet back to its birthday, so a missing one is no better
-        // than a wallet that never followed the chain.
-        let mut the_same = wallet.fully_scanned()?.is_some();
-        for (account, _) in &accounts.keys {
-            the_same &= wallet.viewing_key(*account)?.is_some();
-        }
-        if !the_same {
-            return Err(AccountsError::WalletLost);
-        }
-    }
+    reaches_the_oldest(birthday, &database)?;
+    are_of(&shops, accounts)?;
+    let mut wallet = wallet_of(&dir, &database)?;
     let imported = import_accounts(&mut wallet, source, birthday, &accounts.keys).await;
     imported.map_err(|e| match e {
         ImportError::OtherKey(_)
