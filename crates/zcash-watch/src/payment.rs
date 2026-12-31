@@ -6,7 +6,7 @@ use zcash_client_backend::{decrypt_transaction, TransferType};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::{BlockHeight, BranchId, TEST_NETWORK};
 
-use crate::keys::{ViewingKey, RECEIVER_BYTES};
+use crate::keys::{IncomingKey, ViewingKey, RECEIVER_BYTES};
 use crate::source::{Found, Place, TXID_BYTES};
 
 /// The length of the memo of a shielded output.
@@ -67,22 +67,8 @@ pub fn read_payment(
     found: &Found,
     tip: u32,
 ) -> Result<Payment, PaymentError> {
-    let mined = match found.place {
-        Place::Mined(height) => Some(BlockHeight::from_u32(height)),
-        Place::Mempool | Place::NotOnChain => None,
-    };
-    let tip = BlockHeight::from_u32(tip);
-    // The rules of the block it is in, or of the next block for one that is in none.
-    let rules = BranchId::for_height(&TEST_NETWORK, mined.unwrap_or(tip + 1));
-    let mut rest = &found.bytes[..];
-    let transaction =
-        Transaction::read(&mut rest, rules).map_err(|_| PaymentError::NotATransaction)?;
-    if !rest.is_empty() {
-        return Err(PaymentError::NotATransaction);
-    }
-    if transaction.txid().as_ref() != txid {
-        return Err(PaymentError::OtherTransaction);
-    }
+    let transaction = transaction_of(txid, found, tip)?;
+    let (mined, tip) = (mined_at(found), BlockHeight::from_u32(tip));
 
     // The library keys its result by an account id of the caller; there is one account here.
     let keys = HashMap::from([((), key.inner().clone())]);
@@ -119,4 +105,60 @@ pub fn read_payment(
         outputs,
         elsewhere,
     })
+}
+
+/// The outputs to the account of `key` in the pool payments are made in, in the order of the
+/// transaction `txid`: what [`read_payment`] gives as `outputs`, for whoever holds only the incoming
+/// viewing key.
+pub fn read_incoming(
+    key: &IncomingKey,
+    txid: &[u8; TXID_BYTES],
+    found: &Found,
+    tip: u32,
+) -> Result<Vec<Output>, PaymentError> {
+    let transaction = transaction_of(txid, found, tip)?;
+    let Some(bundle) = transaction.ironwood_bundle() else {
+        return Ok(Vec::new());
+    };
+    let opened = bundle.decrypt_outputs_with_keys(key.inner().orchard().as_slice());
+    let mut outputs = Vec::new();
+    for (index, _, note, receiver, memo) in opened {
+        outputs.push(Output {
+            index: u32::try_from(index).map_err(|_| PaymentError::NotATransaction)?,
+            receiver: receiver.to_raw_address_bytes(),
+            value_zat: note.value().inner(),
+            memo: Box::new(memo),
+        });
+    }
+    outputs.sort_by_key(|output| output.index);
+    Ok(outputs)
+}
+
+/// The height of the block that a transaction is in, if it is in one of the main chain.
+fn mined_at(found: &Found) -> Option<BlockHeight> {
+    match found.place {
+        Place::Mined(height) => Some(BlockHeight::from_u32(height)),
+        Place::Mempool | Place::NotOnChain => None,
+    }
+}
+
+/// The transaction in `found`, once its id is computed and is `txid`.
+fn transaction_of(
+    txid: &[u8; TXID_BYTES],
+    found: &Found,
+    tip: u32,
+) -> Result<Transaction, PaymentError> {
+    let tip = BlockHeight::from_u32(tip);
+    // The rules of the block it is in, or of the next block for one that is in none.
+    let rules = BranchId::for_height(&TEST_NETWORK, mined_at(found).unwrap_or(tip + 1));
+    let mut rest = &found.bytes[..];
+    let transaction =
+        Transaction::read(&mut rest, rules).map_err(|_| PaymentError::NotATransaction)?;
+    if !rest.is_empty() {
+        return Err(PaymentError::NotATransaction);
+    }
+    if transaction.txid().as_ref() != txid {
+        return Err(PaymentError::OtherTransaction);
+    }
+    Ok(transaction)
 }

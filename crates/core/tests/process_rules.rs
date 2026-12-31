@@ -1147,6 +1147,19 @@ fn the_environment_search_leaves_other_code_alone() {
     ));
 }
 
+/// A file that others may read or change holds no secret of the service, so one place reads one.
+#[test]
+fn only_an_incoming_viewing_key_is_read_from_a_shared_file() {
+    let sources = common::product_sources().into_iter();
+    let naming = sources.filter(|(_, src)| src.contains("load_shared"));
+    let paths: Vec<_> = naming.map(|(path, _)| path).collect();
+    let expected = [
+        "crates/core/src/secrets.rs",
+        "crates/zcash-watch/src/keys.rs",
+    ];
+    assert_eq!(paths, expected);
+}
+
 /// A crate without this table would escape `unsafe_code`, `unwrap_used` and the other lints.
 #[test]
 fn every_crate_takes_the_workspace_lints() {

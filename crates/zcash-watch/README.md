@@ -13,7 +13,9 @@ Commands to restart the watcher or scan again are not built yet.
 | `sync_step` | brings a wallet nearer to the tip: asks for at most 99 blocks, checks them, scans them, and takes the wallet back when its last blocks were replaced |
 | `check` | the only way to blocks that `Wallet::scan` takes |
 | `load_viewing_key` | reads the unified full viewing key of one account from a file |
+| `load_incoming_key` | reads the unified incoming viewing key of one account from a file of any mode, since such a key can be published. It refuses a full viewing key |
 | `read_payment` | what one transaction pays to one account, read from the bytes a server returned. It stores nothing, the memo included |
+| `read_incoming` | the outputs that `read_payment` counts, for whoever holds only the incoming viewing key |
 
 ## Files
 
