@@ -388,14 +388,16 @@ pub fn check_payment(
     })
 }
 
-/// What the payments in blocks up to E are above the amount, in the order they were stored.
+/// What the payments in blocks up to E are above the amount, in the order they were stored. One that the
+/// wallet does not agree with does not count: another payment can be in its place.
 fn surplus(terms: &Terms<'_>, payments: &[Payment]) -> Vec<Report> {
     let mut reports = Vec::new();
     let mut left = terms.amount_zat;
-    let in_time = |p: &&Payment| {
-        mined_height(p.paid.place).is_some_and(|height| terms.heights.mined_in_time(height))
+    let counts = |p: &&Payment| {
+        let height = mined_height(p.paid.place);
+        p.agreed && height.is_some_and(|height| terms.heights.mined_in_time(height))
     };
-    for payment in payments.iter().filter(in_time) {
+    for payment in payments.iter().filter(counts) {
         let value = payment.paid.value_zat.get();
         let above = value.saturating_sub(left);
         left = left.saturating_sub(value);
