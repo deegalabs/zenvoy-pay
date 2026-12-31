@@ -2,7 +2,7 @@
 //! (`spec/v1.md` section 3).
 //!
 //! [`Worker::round`] goes over every invoice that a payout may follow and does one step for each, so one
-//! that waits holds no other. No command starts the worker yet.
+//! that waits holds no other. `facilitator serve` starts it ([`crate::serve`]).
 //!
 //! Who decides what:
 //!

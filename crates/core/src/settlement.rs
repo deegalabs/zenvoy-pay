@@ -7,6 +7,7 @@
 use std::fmt::{Debug, Display};
 use std::future::Future;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// Transaction id on the payout chain.
 pub type PayoutTxId = [u8; 32];
@@ -240,6 +241,47 @@ pub trait Settlement: Send + Sync {
         &self,
         tx: PayoutTxId,
     ) -> impl Future<Output = Result<Option<Receipt>, Self::Error>> + Send;
+}
+
+/// One adapter for all parts of a process: it knows what it sent, and holds the key once.
+impl<S: Settlement> Settlement for Arc<S> {
+    type Payee = S::Payee;
+    type Amount = S::Amount;
+    type Error = S::Error;
+
+    fn deployment(&self) -> &str {
+        S::deployment(self)
+    }
+
+    fn nonce_hash(&self, nonce: &str) -> [u8; 32] {
+        S::nonce_hash(self, nonce)
+    }
+
+    fn invoice_key(&self, nonce_hash: &[u8; 32]) -> [u8; 32] {
+        S::invoice_key(self, nonce_hash)
+    }
+
+    fn settle(
+        &self,
+        payout: &PayoutOf<Self>,
+        earlier: Option<&Attempt>,
+    ) -> impl Future<Output = Settled<Self>> + Send {
+        S::settle(self, payout, earlier)
+    }
+
+    fn is_settled(
+        &self,
+        payout: &PayoutOf<Self>,
+    ) -> impl Future<Output = Result<PayoutState, Self::Error>> + Send {
+        S::is_settled(self, payout)
+    }
+
+    fn receipt(
+        &self,
+        tx: PayoutTxId,
+    ) -> impl Future<Output = Result<Option<Receipt>, Self::Error>> + Send {
+        S::receipt(self, tx)
+    }
 }
 
 /// A value of an adapter that the rest of the workspace stores and shows as text.

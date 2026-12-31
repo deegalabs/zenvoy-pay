@@ -59,8 +59,10 @@ where
         let runtime = { runtime }.worker_threads(2).enable_all().build().unwrap();
         runtime.block_on(async {
             let any_port = "127.0.0.1:0".parse().unwrap();
-            let server = Server::bind(any_port, db, config).await.unwrap();
-            tell.send(server.address().unwrap()).unwrap();
+            let server = Server::bind(any_port, db, config).unwrap();
+            let address = server.address().unwrap();
+            let server = server.listen().unwrap();
+            tell.send(address).unwrap();
             let stopped = async move { drop(stopped.await) };
             server.run(stopped).await;
         });

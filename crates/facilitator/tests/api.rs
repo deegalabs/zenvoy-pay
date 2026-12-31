@@ -4,8 +4,8 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::io::Write;
-use std::net::{Shutdown, TcpStream};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1399,10 +1399,68 @@ async fn the_server_listens_on_a_loopback_address_only() {
     shop.running = None;
     for address in ["0.0.0.0:0", "192.0.2.1:0", "[::]:0", "[::ffff:127.0.0.1]:0"] {
         let (db, config) = shop.config();
-        let bound = Server::bind(address.parse().unwrap(), db, config).await;
+        let bound = Server::bind(address.parse().unwrap(), db, config);
         let refused = matches!(bound, Err(ServerError::NotLoopback(_)));
         assert!(refused, "{address}");
     }
+}
+
+/// A call that waited until then could be carried out after its client gave up.
+#[tokio::test]
+async fn nobody_can_connect_before_the_server_listens() {
+    let mut shop = shop();
+    shop.running = None;
+    let bind = |address: &str, shop: &Shop| {
+        let (db, config) = shop.config();
+        Server::bind(address.parse().unwrap(), db, config)
+    };
+    let first = bind("127.0.0.1:0", &shop).unwrap();
+    let address = first.address().unwrap();
+    // The socket has the address that was looked at.
+    assert_eq!(address.ip(), Ipv4Addr::LOCALHOST);
+    let refused = |address| {
+        let error = TcpStream::connect(address).unwrap_err();
+        error.kind() == std::io::ErrorKind::ConnectionRefused
+    };
+    assert!(refused(address));
+    drop(first);
+
+    // Nobody else can take the address meanwhile, and a program that has it already is an error.
+    let waiting = bind(&address.to_string(), &shop).unwrap();
+    assert!(bind_and_listen(address).is_err());
+    waiting.listen().unwrap();
+    let taken = bind_and_listen(address).unwrap();
+    let bound = bind(&address.to_string(), &shop);
+    assert!(matches!(bound.map(drop), Err(ServerError::Listen(_))));
+    drop(taken);
+
+    let v6 = bind("[::1]:0", &shop).unwrap();
+    assert_eq!(v6.address().unwrap().ip(), Ipv6Addr::LOCALHOST);
+    v6.listen().unwrap();
+}
+
+/// What the last start leaves at the address is a connection that it closed first.
+#[tokio::test]
+async fn a_new_start_listens_at_the_address_of_the_last_one() {
+    let mut shop = shop();
+    shop.running = None;
+    let last = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = last.local_addr().unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    drop(last.accept().unwrap());
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    drop((client, last));
+    let (db, config) = shop.config();
+    let server = Server::bind(address, db, config).unwrap();
+    server.listen().unwrap();
+}
+
+/// As another server of this machine does that starts at the same address.
+fn bind_and_listen(address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind(address)?;
+    socket.listen(1)
 }
 
 /// The keys were good when they were read, and a call was accepted under them for others since.
@@ -1417,7 +1475,7 @@ async fn the_server_does_not_start_with_keys_that_went_bad_since_they_were_read(
         let row = (fingerprint.unwrap().bytes().to_vec(), other);
         shop.raw().execute(sql, row).unwrap();
     }
-    let bound = Server::bind("127.0.0.1:0".parse().unwrap(), db, config).await;
+    let bound = Server::bind("127.0.0.1:0".parse().unwrap(), db, config);
     let said = "these keys may not be used: shop-1 (used by another merchant), \
         shop-2 (used by another merchant)";
     assert_eq!(bound.map(drop).unwrap_err().to_string(), said);
@@ -1431,7 +1489,7 @@ async fn a_budget_too_small_for_the_payments_of_one_invoice_is_refused_at_the_st
     for (burst, is_enough) in [(0, false), (131, false), (132, true)] {
         shop.timing.questions = Limit { burst, every_ms: 1 };
         let (db, config) = shop.config();
-        let bound = Server::bind("127.0.0.1:0".parse().unwrap(), db, config).await;
+        let bound = Server::bind("127.0.0.1:0".parse().unwrap(), db, config);
         assert_eq!(bound.is_ok(), is_enough, "{burst}");
         if let Err(error) = bound {
             assert!(matches!(error, ServerError::Budget(_)), "{error}");
