@@ -1,15 +1,18 @@
 //! The folder of viewing keys, made from the seed. The files in it cannot spend; they show every
-//! payment of their account, so they are handled like secrets.
+//! payment of their account, so they are handled like secrets. The incoming viewing key of the evidence
+//! account, the only one that is meant to be published, goes to a file apart from that folder.
 //!
 //! The seed and the text of a key are cleared from memory after use. The library's own form of the
-//! spending key is not, so this belongs on a machine that nobody else uses.
+//! viewing keys is not, so this belongs on a machine that nobody else uses.
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{anyhow, bail, ensure, Context};
 use pay_core::{folders, key_folder, secrets};
-use zcash_keys::keys::{UnifiedAddressRequest, UnifiedSpendingKey};
+use zcash_keys::keys::{
+    UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedIncomingViewingKey, UnifiedSpendingKey,
+};
 use zcash_protocol::consensus::TEST_NETWORK;
 use zeroize::Zeroizing;
 use zip32::AccountId;
@@ -29,9 +32,17 @@ pub struct Checks {
     pub evidence: String,
 }
 
-/// Makes the folder at `path` and its files, and gives the check addresses.
-pub fn create(path: &Path, seed: &Seed, birthday: u32) -> anyhow::Result<Checks> {
-    create_with(path, seed, birthday, &mut |_| {})
+/// Makes the folder at `path` and its files, and gives the check addresses. With `incoming`, the
+/// incoming viewing key of the evidence account goes to a new file there, apart from the folder.
+/// A run that fails tries to remove what it made. When the key file was written before the failure, the
+/// error ends with whether it is gone.
+pub fn create(
+    path: &Path,
+    seed: &Seed,
+    birthday: u32,
+    incoming: Option<&Path>,
+) -> anyhow::Result<Checks> {
+    create_with(path, seed, birthday, incoming, &mut |_| {})
 }
 
 /// [`create`], calling `before` with the path of each file before it is made.
@@ -39,6 +50,7 @@ fn create_with(
     path: &Path,
     seed: &Seed,
     birthday: u32,
+    incoming: Option<&Path>,
     before: &mut dyn FnMut(&Path),
 ) -> anyhow::Result<Checks> {
     // Derived before anything is written: a seed that gives no key leaves no folder.
@@ -51,25 +63,94 @@ fn create_with(
         (key_folder::BIRTHDAY, height.as_bytes()),
     ];
 
+    let checks = Checks {
+        hosted: hosted.check,
+        evidence: evidence.check,
+    };
+
     // The path as it was checked, so that what is removed after a failure is what was made.
     let path = folders::checked(path).context("the folder of viewing keys")?;
+    // Before the folder, which is not there yet: so this file is never in it.
+    let incoming = match incoming {
+        Some(file) => Some(write_incoming(file, &evidence.text, &checks, before)?),
+        None => None,
+    };
+    match (make_folder(&path, &files, before), incoming) {
+        (Ok(()), _) => Ok(checks),
+        (Err(e), Some(file)) => {
+            let left = remove(&file);
+            Err(anyhow!(
+                "{e:#}; the file of the incoming viewing key: {left}"
+            ))
+        }
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// Removes a file that this run made, and says what is left to do.
+pub fn remove(file: &Path) -> &'static str {
+    match std::fs::remove_file(file) {
+        Ok(()) => "it was removed",
+        Err(_) => "remove it",
+    }
+}
+
+/// Makes the folder at `path` with `files` in it, or nothing.
+fn make_folder(
+    path: &Path,
+    files: &[(&str, &[u8])],
+    before: &mut dyn FnMut(&Path),
+) -> anyhow::Result<()> {
     std::fs::DirBuilder::new()
         .mode(0o700)
-        .create(&path)
+        .create(path)
         .context("the folder of viewing keys, which must not exist yet")?;
     let mut made = Vec::new();
-    let whole = fill(&path, &files, &mut made, before);
+    let whole = fill(path, files, &mut made, before);
     if whole.is_err() {
         // By name, and only what this run made. The folder goes only when it is empty.
         for file in &made {
             let _ = std::fs::remove_file(file);
         }
-        let _ = std::fs::remove_dir(&path);
+        let _ = std::fs::remove_dir(path);
     }
-    whole.map(|()| Checks {
-        hosted: hosted.check,
-        evidence: evidence.check,
-    })
+    whole
+}
+
+/// Writes the incoming viewing key of the full one in `full` to a new file at `path`, and gives the
+/// path of the file as it was checked.
+fn write_incoming(
+    path: &Path,
+    full: &str,
+    checks: &Checks,
+    before: &mut dyn FnMut(&Path),
+) -> anyhow::Result<PathBuf> {
+    let text = incoming_text(full, &checks.evidence)?;
+    let path = folders::checked(path).context(
+        "the file of the incoming viewing key; its folder must exist, and is not --out-dir",
+    )?;
+    let beside = path
+        .parent()
+        .context("the file of the incoming viewing key")?;
+    if holds_viewing_keys(beside) {
+        bail!("this folder holds viewing keys for the service; give the incoming viewing key another folder");
+    }
+    before(&path);
+    secrets::create(&path, text.as_bytes())
+        .map_err(|e| anyhow!("the file of the incoming viewing key: {e}"))?;
+    let same = secrets::load(&path)
+        .is_ok_and(|read| text.as_bytes().strip_suffix(b"\n") == Some(read.expose()));
+    if !same {
+        let left = remove(&path);
+        bail!("the file of the incoming viewing key did not read back as it was written; {left}");
+    }
+    Ok(path)
+}
+
+/// Whether the folder at `path` has a file of the folder that goes to the service.
+pub fn holds_viewing_keys(path: &Path) -> bool {
+    let there = |name| path.join(name).symlink_metadata().is_ok();
+    key_folder::FILES.into_iter().any(there)
 }
 
 /// Writes `files` into the folder at `path`, reads them back, and lists in `made` what it wrote.
@@ -109,6 +190,47 @@ struct Derived {
     check: String,
 }
 
+/// The incoming viewing key of the full one in `full`, and a line feed. It shows what the addresses of
+/// the account receive, and nothing that the account sends. `check` is the evidence check address: the
+/// key of another account is refused.
+fn incoming_text(full: &str, check: &str) -> anyhow::Result<Zeroizing<String>> {
+    let key = UnifiedFullViewingKey::decode(&TEST_NETWORK, full.trim_end())
+        .ok()
+        .context("the viewing key does not read back")?;
+    let encoded = key.to_unified_incoming_viewing_key().encode(&TEST_NETWORK);
+    let encoded = encoded.ok().map(Zeroizing::new);
+    let encoded = encoded.context("the incoming viewing key has no text")?;
+    check_incoming(&encoded, check)?;
+    let mut text = Zeroizing::new(String::with_capacity(encoded.len() + 1));
+    text.push_str(&encoded);
+    text.push('\n');
+    Ok(text)
+}
+
+/// This key is made to be published one day. So `text` must be an incoming viewing key, no full one,
+/// and of the account with the address `check`.
+fn check_incoming(text: &str, check: &str) -> anyhow::Result<()> {
+    ensure!(
+        UnifiedFullViewingKey::decode(&TEST_NETWORK, text).is_err(),
+        "this is a full viewing key, not an incoming one"
+    );
+    let key = UnifiedIncomingViewingKey::decode(&TEST_NETWORK, text)
+        .ok()
+        .context("this is not an incoming viewing key")?;
+    let address = key.address(
+        key_folder::CHECK_POSITION.into(),
+        UnifiedAddressRequest::ORCHARD,
+    );
+    let address = address
+        .ok()
+        .context("the incoming viewing key has no check address")?;
+    ensure!(
+        address.encode(&TEST_NETWORK) == check,
+        "this incoming viewing key is not of the evidence account"
+    );
+    Ok(())
+}
+
 /// The errors of the library are left out: they can repeat what they were given.
 fn derive(seed: &Seed, file: &'static str, account: u32) -> anyhow::Result<Derived> {
     let account = AccountId::try_from(account)
@@ -143,7 +265,6 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     use pay_core::key_folder::{BIRTHDAY, EVIDENCE, FILES, HOSTED};
-    use zcash_keys::keys::UnifiedFullViewingKey;
 
     use super::*;
     use crate::seed::tests::{counted, folder, put};
@@ -166,6 +287,12 @@ mod tests {
         ),
     ];
 
+    /// The Orchard incoming viewing key (`dk`, `ivk`) of the evidence key above. A separate program
+    /// computed it from that key, with the steps of the protocol specification and the curve constants of
+    /// `pasta_curves`. It first gave the published vectors.
+    const KNOWN_INCOMING: &str = "6c9ab345c9d033a5c285a34f64142ae7fb7a568932495f5e9d89bf04995b36a7\
+         b8db7f3abb5e5caef81329bf1959c667f454ceff39c5f6701e1b8fb62d6ef10e";
+
     fn names(dir: &Path) -> Vec<String> {
         let entries = std::fs::read_dir(dir).unwrap();
         let mut names: Vec<_> = entries
@@ -183,7 +310,7 @@ mod tests {
     fn a_known_seed_gives_the_known_keys() {
         let dir = folder();
         let out = dir.path().join("keys");
-        create(&out, &counted(), 4_200_000).unwrap();
+        create(&out, &counted(), 4_200_000, None).unwrap();
         for (name, known) in KNOWN {
             let text = std::fs::read_to_string(out.join(name)).unwrap();
             let key = UnifiedFullViewingKey::decode(&TEST_NETWORK, text.trim_end()).unwrap();
@@ -197,7 +324,7 @@ mod tests {
     fn the_service_reads_the_files_and_finds_the_same_check_addresses() {
         let dir = folder();
         let out = dir.path().join("keys");
-        let checks = create(&out, &counted(), 1).unwrap();
+        let checks = create(&out, &counted(), 1, None).unwrap();
         let of = |name| {
             let key = zcash_watch::load_viewing_key(&out.join(name)).unwrap();
             key.address(0).unwrap().text
@@ -206,7 +333,7 @@ mod tests {
         assert_eq!(checks.evidence, of(EVIDENCE));
         assert_ne!(checks.hosted, checks.evidence);
         // The same seed proves itself again, whatever the birthday.
-        let again = create(&dir.path().join("again"), &counted(), 9).unwrap();
+        let again = create(&dir.path().join("again"), &counted(), 9, None).unwrap();
         assert_eq!(again, checks);
     }
 
@@ -215,7 +342,7 @@ mod tests {
         let dir = folder();
         let out = dir.path().join("keys");
         let mut order = Vec::new();
-        create_with(&out, &counted(), 1, &mut |path| {
+        create_with(&out, &counted(), 1, None, &mut |path| {
             order.push(path.file_name().unwrap().to_str().unwrap().to_owned())
         })
         .unwrap();
@@ -238,14 +365,14 @@ mod tests {
         symlink(at("empty"), at("link")).unwrap();
         symlink(at("absent"), at("nowhere")).unwrap();
         for name in ["empty", "file", "link", "nowhere"] {
-            assert!(create(&at(name), &counted(), 1).is_err(), "{name}");
+            assert!(create(&at(name), &counted(), 1, None).is_err(), "{name}");
         }
         assert!(names(&at("empty")).is_empty());
         assert_eq!(std::fs::read(at("file")).unwrap(), b"mine");
         assert!(!at("absent").exists());
         // Others may change the folder above.
         std::fs::set_permissions(at("empty"), PermissionsExt::from_mode(0o777)).unwrap();
-        assert!(create(&at("empty/keys"), &counted(), 1).is_err());
+        assert!(create(&at("empty/keys"), &counted(), 1, None).is_err());
         assert!(names(&at("empty")).is_empty());
     }
 
@@ -264,7 +391,7 @@ mod tests {
             dir.path().join("linked/sub/.."),
         ];
         for path in paths {
-            assert!(create(&path, &counted(), 1).is_err(), "{path:?}");
+            assert!(create(&path, &counted(), 1, None).is_err(), "{path:?}");
             assert_eq!(names(&holds), ["seed", "sub"]);
         }
     }
@@ -275,7 +402,7 @@ mod tests {
             let dir = folder();
             let out = dir.path().join("keys");
             // Something else puts a file at the name just before it is made.
-            let failed = create_with(&out, &counted(), 1, &mut |path| {
+            let failed = create_with(&out, &counted(), 1, None, &mut |path| {
                 if path.ends_with(blocked) {
                     put(path, b"foreign", 0o600);
                 }
@@ -290,7 +417,7 @@ mod tests {
     fn an_empty_folder_is_removed_after_a_failure() {
         let dir = folder();
         let out = dir.path().join("keys");
-        let failed = create_with(&out, &counted(), 1, &mut |path| {
+        let failed = create_with(&out, &counted(), 1, None, &mut |path| {
             // The first file gets a folder that others may change, which is refused.
             if path.ends_with(HOSTED) {
                 std::fs::set_permissions(&out, PermissionsExt::from_mode(0o777)).unwrap();
@@ -304,7 +431,7 @@ mod tests {
     fn a_file_changed_after_it_was_written_is_noticed() {
         let dir = folder();
         let out = dir.path().join("keys");
-        let failed = create_with(&out, &counted(), 1, &mut |path| {
+        let failed = create_with(&out, &counted(), 1, None, &mut |path| {
             if path.ends_with(BIRTHDAY) {
                 put(&out.join(HOSTED), b"other", 0o600);
             }
@@ -318,11 +445,121 @@ mod tests {
         let dir = folder();
         let out: PathBuf = dir.path().join("keys");
         std::fs::create_dir(&out).unwrap();
-        let error = create(&out, &counted(), 1).unwrap_err();
+        let error = create(&out, &counted(), 1, None).unwrap_err();
         let shown = format!("{error:#} {error:?}");
         assert!(
             !shown.contains("uview") && !shown.contains("0001020304"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn the_evidence_account_gives_its_incoming_key_and_not_the_full_one() {
+        let dir = folder();
+        let (out, file) = (dir.path().join("keys"), dir.path().join("incoming"));
+        let checks = create(&out, &counted(), 1, Some(&file)).unwrap();
+        assert_eq!(names(dir.path()), ["incoming", "keys"]);
+        assert_eq!(names(&out).len(), FILES.len());
+        assert_eq!(mode(&file), 0o600);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let text = text.strip_suffix('\n').unwrap();
+        assert!(UnifiedFullViewingKey::decode(&TEST_NETWORK, text).is_err());
+        let key = UnifiedIncomingViewingKey::decode(&TEST_NETWORK, text).unwrap();
+        let bytes = key.orchard().as_ref().unwrap().to_bytes();
+        assert_eq!(hex::encode(bytes), KNOWN_INCOMING);
+        // The Sapling part, as the full key gives it for the addresses that it hands out.
+        let full = std::fs::read_to_string(out.join(EVIDENCE)).unwrap();
+        let full = UnifiedFullViewingKey::decode(&TEST_NETWORK, full.trim_end()).unwrap();
+        let external = full.sapling().unwrap().to_external_ivk().to_bytes();
+        assert_eq!(key.sapling().as_ref().unwrap().to_bytes(), external);
+        assert!(!key.has_transparent());
+
+        // It is the key of every address of the account that the service gives.
+        let full = zcash_watch::load_viewing_key(&out.join(EVIDENCE)).unwrap();
+        let at = |position: u32| {
+            let address = key.address(position.into(), UnifiedAddressRequest::ORCHARD);
+            address.unwrap().encode(&TEST_NETWORK)
+        };
+        for position in [0, 1, 2, 1_000_000, u32::MAX] {
+            assert_eq!(at(position), full.address(position).unwrap().text);
+        }
+        assert_eq!(at(0), checks.evidence);
+    }
+
+    #[test]
+    fn only_the_incoming_key_of_the_evidence_account_passes() {
+        let [hosted, evidence] =
+            ACCOUNTS.map(|(name, account)| derive(&counted(), name, account).unwrap());
+        assert!(incoming_text(&evidence.text, &evidence.check).is_ok());
+        assert!(incoming_text(&hosted.text, &evidence.check).is_err());
+        let hosted_incoming = incoming_text(&hosted.text, &hosted.check).unwrap();
+        for (text, why) in [
+            (evidence.text.as_str(), "a full viewing key"),
+            (&hosted.text, "a full viewing key"),
+            (&hosted_incoming, "not of the evidence account"),
+            ("0001020304", "not an incoming viewing key"),
+        ] {
+            let error = check_incoming(text.trim_end(), &evidence.check).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains(why) && !error.contains("uivk"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_place_that_is_not_free_or_not_apart_gets_no_incoming_key() {
+        let dir = folder();
+        let at = |name: &str| dir.path().join(name);
+        put(&at("file"), b"mine", 0o600);
+        symlink(at("absent"), at("nowhere")).unwrap();
+        for name in ["old", "open"] {
+            std::fs::create_dir(at(name)).unwrap();
+        }
+        put(&at("old").join(HOSTED), b"key", 0o600);
+        std::fs::set_permissions(at("open"), PermissionsExt::from_mode(0o777)).unwrap();
+        let before = names(dir.path());
+        let taken = ["file", "nowhere", "old", "old/new", "open/new"];
+        for name in taken.into_iter().chain(["keys/new", "keys", "none/new"]) {
+            let made = create(&at("keys"), &counted(), 1, Some(&at(name)));
+            assert!(made.is_err(), "{name}");
+            assert_eq!(names(dir.path()), before, "{name}");
+        }
+        assert_eq!(std::fs::read(at("file")).unwrap(), b"mine");
+        assert_eq!(names(&at("old")), [HOSTED]);
+        assert!(names(&at("open")).is_empty());
+    }
+
+    #[test]
+    fn a_failure_leaves_neither_the_folder_nor_the_incoming_key() {
+        let dir = folder();
+        let (out, file) = (dir.path().join("keys"), dir.path().join("incoming"));
+        let mut order = Vec::new();
+        let failed = create_with(&out, &counted(), 1, Some(&file), &mut |path| {
+            order.push(path.to_owned());
+            if path.ends_with(BIRTHDAY) {
+                put(&out.join(HOSTED), b"other", 0o600);
+            }
+        });
+        assert!(failed.is_err());
+        assert_eq!(order[0], file, "before the folder is made");
+        assert!(names(dir.path()).is_empty());
+        // What cannot be removed is told.
+        let failed = create_with(&out, &counted(), 1, Some(&file), &mut |path| {
+            if path.ends_with(BIRTHDAY) {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+                put(&out.join(HOSTED), b"other", 0o600);
+            }
+        });
+        let error = format!("{:#}", failed.unwrap_err());
+        assert!(
+            error.contains("the incoming viewing key: remove it"),
+            "{error}"
+        );
+        assert_eq!(names(dir.path()), ["incoming"]);
+        std::fs::remove_dir(&file).unwrap();
+        // The folder was there before: it stays, and there is no key file.
+        std::fs::create_dir(&out).unwrap();
+        assert!(create(&out, &counted(), 1, Some(&file)).is_err());
+        assert_eq!(names(dir.path()), ["keys"]);
     }
 }
