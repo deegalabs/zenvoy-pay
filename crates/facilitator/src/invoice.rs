@@ -648,10 +648,11 @@ pub fn step_back(
     judge(tx, params, nonce, false, since, readings, Moves::Back)
 }
 
-/// [`step_back`] for a step, which knows whether the account is `covered`. It also closes an invoice in
-/// which no payment was found, as [`apply`] does. A payment that could not be read keeps none open:
-/// when it was not found before, only a block can make it count, and up to `decided_height` every
-/// payment on the wallet's list was applied.
+/// [`step_back`] for a step, which knows whether the account is `covered`. When the scan passed the
+/// lifetime of the invoice, and each payment that could not be read was missed twice since its last reading,
+/// it also closes an invoice in which no payment was found, or brings an open one to a review for what was
+/// read of its payments last. For a covered account every payment on the wallet's list up to
+/// `decided_height` was applied, so one that is in time there is among them.
 pub(crate) fn step_back_or_close(
     tx: &Transaction<'_>,
     params: &ChainParams,
@@ -686,7 +687,7 @@ enum Moves {
     All,
     /// All but from CREATED to EXPIRED.
     Open,
-    /// From CONFIRMED to SEEN, and from CREATED to EXPIRED.
+    /// From CONFIRMED to SEEN, and after the lifetime from an open state to EXPIRED or UNDER_REVIEW.
     Back,
 }
 
@@ -706,7 +707,7 @@ fn judge(
             store_payment(tx, id, payment)?;
         }
     }
-    transition(tx, id, &invoice, &scan, checked, moves)
+    transition(tx, id, &invoice, &scan, checked, since, moves)
 }
 
 /// What the stored payments of an invoice and these readings say together, with the id of its row and
@@ -952,6 +953,7 @@ fn transition(
     invoice: &Invoice,
     scan: &Scan,
     checked: Checked,
+    since: ReadingNumber,
     moves: Moves,
 ) -> Result<Applied, ApplyError> {
     let Checked {
@@ -968,10 +970,21 @@ fn transition(
     let confirmed = invoice.state == State::Confirmed;
     let closes = invoice.state == State::Created && decision.view == View::Expired;
     let view = match moves {
-        Moves::All => Some(decision.view),
+        Moves::All if !closes => Some(decision.view),
         Moves::Open => (!closes).then_some(decision.view),
-        Moves::Back if closes => Some(View::Expired),
-        Moves::Back => (confirmed && current != View::Confirmed).then_some(View::Seen),
+        Moves::Back if confirmed => (current != View::Confirmed).then_some(View::Seen),
+        Moves::All | Moves::Back => {
+            let open = matches!(
+                invoice.state,
+                State::Created | State::Underpaid | State::Seen
+            );
+            let ends = closes || (open && matches!(decision.view, View::UnderReview(_)));
+            // A payment that is gone is a reason for a review at any height, so the height is asked for.
+            let over = scan
+                .decided
+                .is_some_and(|at| invoice.heights.scan_passed_lifetime(at));
+            (ends && over && !waits_for_a_payment(tx, id, since)?).then_some(decision.view)
+        }
     };
     // From CONFIRMED to SEEN is a step back.
     let rises = !confirmed && matches!(view, Some(View::Seen | View::Confirmed));
@@ -1021,6 +1034,43 @@ fn transition(
     })
 }
 
+/// Whether a payment of the invoice was not read since `since` and was not missed twice yet: the source can
+/// be silent once, and the wallet can still have the blocks from before a reorganisation.
+fn waits_for_a_payment(
+    tx: &Transaction<'_>,
+    id: i64,
+    since: ReadingNumber,
+) -> Result<bool, DbError> {
+    let unread = unread(tx, id, since)?;
+    Ok(unread.iter().any(|(_, missed)| *missed < 2))
+}
+
+/// Whether each payment of the invoice was read since `since`, with these readings, which are not stored yet.
+/// The rows are asked under the write lock of `tx`: a call can have stored a payment that the caller does
+/// not know of.
+pub(crate) fn every_payment_is_read(
+    tx: &Transaction<'_>,
+    id: i64,
+    since: ReadingNumber,
+    readings: &[Reading],
+) -> Result<bool, DbError> {
+    let unread = unread(tx, id, since)?;
+    let is_in = |txid| readings.iter().any(|reading| reading.txid == txid);
+    Ok(unread.into_iter().all(|(txid, _)| is_in(txid)))
+}
+
+/// The payments of the invoice that have no stored reading since `since`, each with how often it was missed.
+fn unread(
+    tx: &Transaction<'_>,
+    id: i64,
+    since: ReadingNumber,
+) -> Result<Vec<([u8; TXID_BYTES], u32)>, DbError> {
+    let sql = "SELECT txid, missed FROM payment WHERE invoice_id = ?1 AND reading < ?2";
+    let mut statement = tx.prepare(sql)?;
+    let rows = statement.query_map(params![id, since.0], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// The one write of a state. It says whether the row `id` was in `from` and is in `to` now. A move that
 /// section 3 does not have is an error, whatever the row holds.
 fn set_state(tx: &Transaction<'_>, id: i64, from: State, to: State) -> Result<bool, DbError> {
@@ -1059,19 +1109,26 @@ fn stored_reason(tx: &Transaction<'_>, id: i64) -> Result<ReviewReason, DbError>
         .ok_or(DbError::Corrupt("review"))
 }
 
-/// Notes that a step did not read a payment that is stored. Gives the number of such steps since it was
-/// read last, or `None` when the invoice has no such payment. `tried` is a number taken after the
-/// question, and `None` when there was no time to ask.
+/// Puts an invoice behind all the others. The lowest number of its payments says when it is asked about, so
+/// all of them get the same new one.
+pub(crate) fn used_its_turn(tx: &Transaction<'_>, id: i64) -> Result<(), DbError> {
+    let number = next_reading(tx)?;
+    let sql = "UPDATE payment SET tried = ?2 WHERE invoice_id = ?1";
+    tx.execute(sql, params![id, number.0])?;
+    Ok(())
+}
+
+/// Counts a payment as missed, unless it was read since `since`. Gives how often it was missed since its
+/// last reading.
 pub(crate) fn miss(
     tx: &Transaction<'_>,
     id: i64,
     txid: &[u8; TXID_BYTES],
-    tried: Option<ReadingNumber>,
-) -> Result<Option<u32>, DbError> {
-    let sql = "UPDATE payment SET missed = missed + 1, tried = ifnull(?3, tried) WHERE invoice_id = ?1 AND txid = ?2 \
-        RETURNING missed";
-    let missed = tx.query_row(sql, params![id, txid, tried.map(|n| n.0)], |row| row.get(0));
-    Ok(missed.optional()?)
+    since: ReadingNumber,
+) -> Result<u32, DbError> {
+    let sql = "UPDATE payment SET missed = missed + (reading < ?3) \
+        WHERE invoice_id = ?1 AND txid = ?2 RETURNING missed";
+    Ok(tx.query_row(sql, params![id, txid, since.0], |row| row.get(0))?)
 }
 
 const fn place_name(place: Place) -> &'static str {
@@ -1120,16 +1177,18 @@ pub(crate) fn stored_payments(tx: &Transaction<'_>, id: i64) -> Result<Vec<Payme
     Ok(payments)
 }
 
+/// A new payment takes the last number given out, however old its reading is. After that only
+/// [`used_its_turn`] writes its turn.
 fn store_payment(tx: &Transaction<'_>, id: i64, payment: &Payment) -> Result<(), DbError> {
     tx.execute(
         "INSERT INTO payment (invoice_id, txid, value_zat, place, mined_height, seen_mined, \
         first_seen_decided, reading, tried) \
         VALUES (:invoice_id, :txid, :value_zat, :place, :mined_height, :seen_mined, \
-        :first_seen_decided, :reading, :reading) \
+        :first_seen_decided, :reading, (SELECT last_reading FROM scan)) \
         ON CONFLICT (invoice_id, txid) DO UPDATE SET place = excluded.place, \
         mined_height = excluded.mined_height, seen_mined = excluded.seen_mined, \
-        reading = excluded.reading, missed = 0, \
-        tried = excluded.tried",
+        missed = iif(excluded.reading > payment.reading, 0, payment.missed), \
+        reading = excluded.reading",
         named_params! {
             ":invoice_id": id,
             ":txid": payment.txid,

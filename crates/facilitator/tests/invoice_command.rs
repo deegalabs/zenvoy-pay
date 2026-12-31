@@ -55,7 +55,10 @@ fn the_command_says_what_became_of_the_invoice_and_whether_its_merchant_was_paid
         ("FAILED_PAYOUT", not_finished),
         ("SEEN", none_yet),
         ("UNDER_REVIEW", none_yet),
-        ("EXPIRED", "none: no payment was found"),
+        (
+            "EXPIRED",
+            "none: no payment was found before the invoice expired",
+        ),
         (
             "PAYOUT_MISMATCH",
             "the contract holds another payout for this invoice; a person has to look at it",

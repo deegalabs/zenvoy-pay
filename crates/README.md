@@ -17,18 +17,19 @@ Known limits of the watcher in `facilitator`:
   process. Inside one process nothing refuses a second watcher: the command that starts it has to.
 - See [who is trusted](../README.md#who-is-trusted) for the limits of the Zcash source.
 - A step asks for as many of the transactions the wallet lists, and of the known payments, as its time allows
-  (`LISTED_LIMIT`, `STEP_LIMIT` and `QUESTION_LIMIT` in `facilitator/src/sync.rs`). With a very slow source a known
-  payment can be left out again and again, and its invoice is delayed for as long. What waits may be in no report, so
-  the loop has to log it from what a step gives back.
+  (`LISTED_LIMIT`, `STEP_LIMIT` and `QUESTION_LIMIT` in `facilitator/src/sync.rs`). An invoice whose payments need
+  more time than a step has for them is not read whole, and can be delayed for as long as the source is that slow.
+  What waits may be in no report, so the loop has to log it from what a step gives back.
 - An invoice keeps its payments in the order in which they are stored, and only so many (`spec/v1.md`, section 1). So
   one in time can be left out. It does not count, and not every call reports it.
 - What was applied while the wallet did not have the account of a merchant stays among the transactions to ask for,
   until it was applied with every account or the wallet no longer lists it. When a step cannot read all of these, the
   decided height stays below the lowest one that was left, and it can be lower than after the step before. The unpaid
-  invoices of every merchant can then stay open for longer, and none is closed early. When the decided height falls
-  below the deadline of an invoice that the scan had passed, a payment that a call first finds in the mempool counts
-  as found, as described below for a transaction that is listed in another block. From the mempool it is served only
-  while the chain tip is below the deadline.
+  invoices of every merchant can then stay open for longer, and none is closed early. A merchant that has as many open
+  as it may have gets no new one for as long. When the decided height falls below the deadline of an invoice that the
+  scan had passed, a payment that a call first finds in the mempool counts as found, as described below for a
+  transaction that is listed in another block. From the mempool it is served only while the chain tip is below the
+  deadline.
 - A review is read a last time in the step that ends its watch. A step writes the heights twice: before it applies the
   wallet's list and after. When it stops after the second time and before this reading, the next step does not make it
   and nothing is reported. The invoice stays `UNDER_REVIEW` until a new payment, or a scan that went back, has it read
@@ -40,6 +41,17 @@ Known limits of the watcher in `facilitator`:
 - An invoice that is `EXPIRED` stays so. When a reorganisation, or another wallet file, brings a payment in time into the
   chain after the scan passed the lifetime of the invoice, the step reports it, and a person has to settle it. The
   report says `after_expired`, or `over_bound` when the invoice has as many payments as are kept for one.
+- After the scan passed the lifetime of an invoice, a payment that cannot be read holds it until the payment was missed
+  twice since it was last read. Then what was read before decides, when the wallet scans the account of the merchant. An
+  invoice in which no payment was found is closed, and an open one goes to a review when its payments give a reason for
+  it. A payment on the step's list is missed when its invoice had its turn in a step and it has no stored reading
+  numbered at or after the step's first write, also when that step had no time left to ask for it. So a reorganisation
+  that the wallet follows only after that can leave a paid invoice `EXPIRED`.
+- An invoice that was paid in full and in time by what was read last stays `SEEN` while one of its payments cannot be
+  read, or while the source goes on to name a block in which the wallet does not list it any more. It counts for the
+  most that its merchant may have open. The steps report the payment, and a person has to look at it. When the source
+  answers that the payment is gone and the wallet no longer lists it, that is a reading, and the invoice can go to a
+  review.
 - A stored `CONFIRMED` is not enough for a payout. A step that gets no usable chain tip changes nothing, and one that
   wrote new heights may not have read the payments again yet. The payout has to read them itself, in the step that
   queues it (rule F4), a short time after a step wrote its heights and not while the wallet is stopped.
