@@ -1944,6 +1944,34 @@ async fn a_payment_that_was_stored_since_is_asked_for_first() {
     }
 }
 
+/// The payment is gone. The worker reads that and does not know of another one, or another one reads it and
+/// the worker gets no answer.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_did_not_read_every_payment_brings_no_invoice_to_a_review() {
+    for reads_it in [true, false] {
+        let mut desk = desk();
+        let (invoice, paid) = desk.confirmed().await;
+        desk.round_with(paid.txid, |world, setup| {
+            world.change("DELETE FROM listed");
+            let (answer, change) = if reads_it {
+                let other = "INSERT INTO payment (invoice_id, txid, value_zat, place, seen_mined, \
+                    first_seen_decided, reading, tried) SELECT invoice_id, randomblob(32), 1, \
+                    'not_on_chain', 0, first_seen_decided, 1, 1 FROM payment";
+                (Ok(None), other)
+            } else {
+                let gone = "UPDATE payment SET place = 'gone', mined_height = NULL, \
+                    reading = 1000000";
+                (Err(SourceError::Unavailable), gone)
+            };
+            setup.sources.first().answer(paid.txid, answer);
+            world.change(change);
+        })
+        .await;
+        assert_eq!(desk.state(&invoice), State::Seen, "{reads_it}");
+        assert!(desk.world.texts("SELECT 'queued' FROM payout").is_empty());
+    }
+}
+
 /// The invoice is queued, and the wallet has the payment elsewhere before anything is signed.
 #[tokio::test(start_paused = true)]
 async fn nothing_is_signed_for_a_payment_that_the_wallet_does_not_have() {

@@ -638,7 +638,8 @@ where
                 }
             }
             let asked = stored.len();
-            let applied = apply_known(tx, params, nonce, covered, since, asked, &agreed)?;
+            let every = invoice::every_payment_is_read(tx, id, since, asked, &agreed)?;
+            let applied = apply_known(tx, params, nonce, covered, since, every, &agreed)?;
             store_reports(tx, &applied, id, now_ms)?;
             if applied.state != row.invoice.state {
                 return Ok(Look::Moved);

@@ -1046,14 +1046,19 @@ fn waits_for_a_payment(
 }
 
 /// Whether each payment of the invoice was read since `since`, with these readings, which are not stored yet.
-/// The rows are asked under the write lock of `tx`: a call can have stored a payment that the caller does
-/// not know of.
+/// The caller asked for `asked` payments, and one without a reading that it can use is not read, also when
+/// another one stored a reading of it in between. The rows are asked under the write lock of `tx`: a call can
+/// have stored a payment that the caller does not know of.
 pub(crate) fn every_payment_is_read(
     tx: &Transaction<'_>,
     id: i64,
     since: ReadingNumber,
+    asked: usize,
     readings: &[Reading],
 ) -> Result<bool, DbError> {
+    if readings.len() < asked {
+        return Ok(false);
+    }
     let unread = unread(tx, id, since)?;
     let is_in = |txid| readings.iter().any(|reading| reading.txid == txid);
     Ok(unread.into_iter().all(|(txid, _)| is_in(txid)))

@@ -559,9 +559,8 @@ impl<S: ChainSource + Sync> Step<'_, S> {
             counted.collect::<Result<HashMap<_, _>, DbError>>()
         };
         let applied = self.db.write(|tx| {
-            // An answer that this step could not use is no reading, also when a call stored one in between.
-            let every =
-                unread.is_empty() && invoice::every_payment_is_read(tx, id, since, &readings)?;
+            let asked = readings.len() + unread.len();
+            let every = invoice::every_payment_is_read(tx, id, since, asked, &readings)?;
             let missed = miss(tx, unread.iter().map(|(txid, _)| *txid).collect())?;
             let applied = if every {
                 invoice::apply(tx, params, nonce, covered, since, &readings)?
@@ -647,20 +646,20 @@ pub(crate) fn agrees(
     })
 }
 
-/// Applies what was read again of the stored payments of an invoice, `asked` of them in all. `agreed` holds
-/// the readings that the wallet [`agrees`] with: any other is no answer. Without an answer for each of
-/// them, or with one that cannot be true, the one move is from CONFIRMED back to SEEN. It closes no invoice:
-/// only a step does.
+/// Applies what was read again of the stored payments of an invoice. `agreed` holds the readings that the
+/// wallet [`agrees`] with: any other is no answer. Unless they are of [every](invoice::every_payment_is_read)
+/// payment, or with one that cannot be true, the one move is from CONFIRMED back to SEEN. It closes no
+/// invoice: only a step does.
 pub(crate) fn apply_known(
     tx: &Transaction<'_>,
     params: &ChainParams,
     nonce: &str,
     covered: bool,
     since: ReadingNumber,
-    asked: usize,
+    every: bool,
     agreed: &[Reading],
 ) -> Result<Applied, ApplyError> {
-    let applied = if agreed.len() == asked {
+    let applied = if every {
         invoice::apply_open(tx, params, nonce, covered, since, agreed)
     } else {
         invoice::step_back(tx, params, nonce, since, agreed)

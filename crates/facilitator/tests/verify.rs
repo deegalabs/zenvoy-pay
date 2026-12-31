@@ -162,10 +162,10 @@ impl Shop {
         }
     }
 
-    /// A call that began before the next step stores this payment of the whole amount during the first
-    /// question of that step.
+    /// A call that began before the next step, or before the next call, stores this payment of the whole
+    /// amount when that one takes the number of its first question.
     fn stores_in_the_first_question(&self, to: &Invoice, paid: &TestTransaction, place: &str) {
-        // The step takes the next number, and its first question the one after that.
+        // The next number is of the step or the call itself, and the one after that of its question.
         let sql = "SELECT cast(last_reading AS TEXT) FROM scan";
         let first: i64 = self.world.texts(sql)[0].parse().unwrap();
         let hex: String = paid.txid.iter().map(|b| format!("{b:02x}")).collect();
@@ -1021,6 +1021,58 @@ fn a_payment_that_a_call_stores_while_a_step_reads_is_asked_for_before_a_review(
     wait(shop.world.step()).unwrap();
     assert_eq!(shop.world.source.take_asked(), [small.txid, whole.txid]);
     assert_eq!(shop.world.state(&invoice), State::Seen);
+}
+
+/// The same between two calls, whether the second one names another payment or not.
+#[test]
+fn a_payment_that_another_call_stores_while_a_call_reads_is_asked_for_before_a_review() {
+    for names_one in [false, true] {
+        let mut shop = shop();
+        let invoice = shop.issue(1);
+        let small = shop.paid(&invoice, 1, Place::Mempool);
+        assert_eq!(result(&shop.verify(&invoice, Some(&small))), "not-yet");
+        let whole = shop.paid(&invoice, AMOUNT, Place::Mempool);
+        let other = shop.paid(&invoice, 2, Place::Mempool);
+        shop.chain.answer(small.txid, Ok(None));
+        shop.stores_in_the_first_question(&invoice, &whole, "not_on_chain");
+        let named = names_one.then_some(&other);
+        assert_eq!(
+            result(&shop.verify(&invoice, named)),
+            "not-yet",
+            "{names_one}"
+        );
+        assert_eq!(shop.world.state(&invoice), State::Underpaid);
+        assert_eq!(result(&shop.verify(&invoice, named)), "serve");
+        assert_eq!(shop.world.state(&invoice), State::Seen);
+    }
+}
+
+/// Another call finds that the payment is gone, and this one gets no answer for it, whether it names
+/// another payment or not.
+#[test]
+fn a_call_without_an_answer_does_not_take_the_one_of_another_call_for_its_own() {
+    for names_one in [false, true] {
+        let mut shop = shop();
+        let invoice = shop.issue(1);
+        let small = shop.paid(&invoice, 1, Place::Mempool);
+        assert_eq!(result(&shop.verify(&invoice, Some(&small))), "not-yet");
+        let other = shop.paid(&invoice, 2, Place::Mempool);
+        // The next number is of the call itself, and the one after that of its question.
+        let sql = "SELECT cast(last_reading AS TEXT) FROM scan";
+        let last: i64 = shop.world.texts(sql)[0].parse().unwrap();
+        shop.world.change(&format!(
+            "CREATE TRIGGER a_call AFTER UPDATE OF last_reading ON scan WHEN NEW.last_reading = {} \
+            BEGIN UPDATE payment SET reading = NEW.last_reading, place = 'gone'; END",
+            last + 2
+        ));
+        let silent = Err(SourceError::Unavailable);
+        shop.chain.answer(small.txid, silent);
+        let named = names_one.then_some(&other);
+        let answer = shop.verify(&invoice, named);
+        assert_eq!(result(&answer), "not-yet", "{names_one}");
+        assert_eq!(shop.world.texts("SELECT place FROM payment"), ["gone"]);
+        assert_eq!(shop.world.state(&invoice), State::Underpaid);
+    }
 }
 
 /// A call from before the last reading ends between two steps that get no answer.
