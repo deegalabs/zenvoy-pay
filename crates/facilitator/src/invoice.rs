@@ -729,11 +729,7 @@ fn check(
         State::UnderReview => Some(stored_reason(tx, id)?),
         _ => None,
     };
-    let mut stored = stored_payments(tx, id)?;
-    for payment in &mut stored {
-        // It serves and confirms only while the wallet agrees with its place, whoever read it and when.
-        payment.agreed = agrees(tx, &payment.txid, payment.paid.place)?;
-    }
+    let stored = marked_payments(tx, id)?;
     let answers = Answers {
         scan: &scan,
         since,
@@ -741,6 +737,16 @@ fn check(
     };
     let checked = check_answers(params, invoice, &receiver, last_reason, stored, &answers)?;
     Ok((id, scan, checked))
+}
+
+/// The stored payments of the invoice in the row `id`, each with the mark whether the wallet agrees with its
+/// place now, whoever read it and when. One without the mark serves, confirms and pays out nothing.
+pub(crate) fn marked_payments(tx: &Transaction<'_>, id: i64) -> Result<Vec<Payment>, DbError> {
+    let mut payments = stored_payments(tx, id)?;
+    for payment in &mut payments {
+        payment.agreed = agrees(tx, &payment.txid, payment.paid.place)?;
+    }
+    Ok(payments)
 }
 
 /// How far a source is, and what was read of it.
@@ -820,19 +826,22 @@ fn deep_of(
     .collect()
 }
 
-/// The deep payments of the invoice in the row `id`, as they are stored, in the order they were stored.
+/// The deep payments of the invoice in the row `id` that the wallet agrees with, in the order they were
+/// stored.
 pub(crate) fn deep_payments(
     tx: &Transaction<'_>,
     params: &ChainParams,
     id: i64,
     invoice: &Invoice,
 ) -> Result<Vec<Deep>, DbError> {
-    let payments = stored_payments(tx, id)?;
+    let mut payments = marked_payments(tx, id)?;
+    payments.retain(|payment| payment.agreed);
     let scan = stored_scan(tx)?;
     Ok(deep_of(params, &invoice.heights, &scan, &payments))
 }
 
-/// Whether these stored payments confirm the invoice at the stored heights. It writes nothing.
+/// Whether those of these [`marked_payments`] that the wallet agrees with confirm the invoice at the stored
+/// heights. It writes nothing.
 pub(crate) fn confirms(
     tx: &Transaction<'_>,
     params: &ChainParams,
@@ -847,7 +856,7 @@ pub(crate) fn confirms(
         readings: &[],
     };
     let checked = check_answers(params, invoice, &receiver, None, payments, &answers)?;
-    Ok(checked.decision.view == View::Confirmed)
+    Ok(checked.current == View::Confirmed)
 }
 
 /// What another source says of an invoice, by its own tip and by `readings` of it alone: its deep

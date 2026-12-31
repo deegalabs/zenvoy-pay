@@ -16,9 +16,10 @@
 //! payments in the same blocks as the first one, and the first one shows them again after that. Each
 //! source has to name the same blocks before and after its other answers, and each block has to name its
 //! payments among its transactions. The transaction that moves the invoice compares both sources, with
-//! every deep payment that is stored then. The adapter is not asked for a new signature on such an
-//! agreement once it is older than [`AGREED_FOR`], and none outlives the process. Right before that, the
-//! payments that the sources agreed on have to confirm the invoice still, by what is stored of the wallet.
+//! every deep payment that is stored then and that the wallet agrees with. The adapter is not asked for a
+//! new signature on such an agreement once it is older than [`AGREED_FOR`], and none outlives the process.
+//! Right before that, the payments that the sources agreed on have to confirm the invoice still, by what is
+//! stored of the wallet.
 //!
 //! Every end is one that the payout chain cannot take back: the adapter reads the contract, and what
 //! became of a transaction, in a block that the chain calls final. That such a block stays is the chain's
@@ -33,9 +34,9 @@
 //! - A payment of a customer can leave the Zcash chain after both sources showed it: after its payout was
 //!   signed, or within [`AGREED_FOR`] before that when the watcher did not see it yet. The depth `k` is the
 //!   protection against that, and the merchant keeps the payout.
-//! - A queued invoice whose payment left the chain, or is in another block now, can wait for a person: no
-//!   state leads back from `SETTLING`, and its payments are not read again by the watcher. The operator
-//!   gets an error line.
+//! - A queued invoice whose payment left the chain waits for a person, and the operator gets an error line:
+//!   no state leads back from `SETTLING`. It goes on by itself only when the wallet has the payment in a
+//!   block again, or others that confirm the invoice, and both sources agree.
 //! - A tip is a height without a hash. When several servers stand behind the address of the second source,
 //!   both tips can be of one and the blocks with the payments of another, on which these are less than `k`
 //!   deep. The first source and the wallet have them `k` deep, and the block is the same at both sources.
@@ -97,7 +98,7 @@ use crate::db::{Db, DbError};
 use crate::invoice::{self, ApplyError, Deep, Invoice};
 use crate::sync::QUESTION_LIMIT;
 use crate::verify::Payment;
-use crate::watch::{agrees, apply_known, covers, in_wallet, store_reports, Birthdays};
+use crate::watch::{agrees, apply_known, covers, store_reports, Birthdays};
 use records::{Open, Outcome, Stored};
 
 /// The time between two rounds.
@@ -551,13 +552,15 @@ where
             return Ok(Look::Waits(Wait::NoRecentScan));
         }
         let asked_at = Instant::now();
-        let (stored, deep) = self.db.write(|tx| {
-            let stored = invoice::stored_payments(tx, id)?;
+        let (stored, deep, confirms) = self.db.write(|tx| {
+            let stored = invoice::marked_payments(tx, id)?;
             let deep = invoice::deep_payments(tx, params, id, &row.invoice)?;
-            Ok::<_, DbError>((stored, deep))
+            let confirms = invoice::confirms(tx, params, &row.invoice, stored.clone())?;
+            Ok::<_, ApplyError>((stored, deep, confirms))
         })?;
-        if deep.is_empty() {
-            return Ok(Look::Waits(Wait::FirstChanged));
+        // Then no answer of a source would help.
+        if !confirms {
+            return Ok(Look::Waits(Wait::NotInWallet));
         }
         let blocks = match self.second(&config, row, &deep).await? {
             Ok(blocks) => blocks,
@@ -834,21 +837,15 @@ where
         let agreed = self.memory.agreed.get(&id);
         if let Some(agreed) = agreed.filter(|a| a.asked_at.elapsed() < AGREED_FOR) {
             let (params, invoice) = (&self.config.params, &row.invoice);
-            let (by_agreed, by_any) = self.db.write(|tx| {
-                let held = in_wallet(tx, id)?;
-                let mut counted = held.clone();
-                counted.retain(|payment| agreed.covers(payment));
-                let by_agreed = invoice::confirms(tx, params, invoice, counted)?;
-                Ok::<_, Failure>((by_agreed, invoice::confirms(tx, params, invoice, held)?))
+            let still_confirms = self.db.write(|tx| {
+                let mut payments = invoice::marked_payments(tx, id)?;
+                payments.retain(|payment| agreed.covers(payment));
+                invoice::confirms(tx, params, invoice, payments)
             })?;
-            if by_agreed {
+            if still_confirms {
                 return Ok(Next::Sign);
             }
-            if !by_any {
-                self.wait(row, Wait::NotInWallet, None)?;
-                return Ok(Next::Leave);
-            }
-            // Others confirm it, and nobody asked the sources for those.
+            // Others may confirm it, and nobody asked the sources for those.
             self.memory.agreed.remove(&id);
         }
         match self.look(row, Purpose::Renew).await? {

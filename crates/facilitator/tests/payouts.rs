@@ -193,6 +193,19 @@ impl Desk {
         self.worker.round().await.unwrap();
     }
 
+    /// A round in which this happens while the second source is asked for the transaction.
+    async fn round_with(&mut self, txid: [u8; 32], event: impl FnOnce(&World, &Setup)) {
+        *self.second().silent.lock().unwrap() = Some(txid);
+        let (world, setup) = (&self.world, Arc::clone(&self.setup));
+        let others = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            event(world, &setup);
+            *setup.sources.second().silent.lock().unwrap() = None;
+        };
+        let (round, ()) = tokio::join!(self.worker.round(), others);
+        round.unwrap();
+    }
+
     /// Time goes on, and the watcher stores a tip now and then.
     async fn pass(&mut self, time: Duration) {
         let ms = u64::try_from(time.as_millis()).unwrap();
@@ -396,16 +409,16 @@ async fn a_payment_that_left_its_block_before_the_payout_was_queued_is_not_paid_
     ] {
         let mut desk = desk();
         let (invoice, paid) = desk.confirmed().await;
-        // The wallet has it in no block any more.
-        desk.world.change("DELETE FROM listed");
-        desk.world.change("DELETE FROM detection");
-        desk.world
-            .change("UPDATE scan SET scanned_height = scanned_height");
-        match place {
-            Some(place) => desk.setup.sources.first().place(&paid, place),
-            None => desk.setup.sources.first().answer(paid.txid, Ok(None)),
-        }
-        desk.round().await;
+        desk.round_with(paid.txid, |world, setup| {
+            // The wallet has it in no block any more.
+            world.change("DELETE FROM listed");
+            world.change("DELETE FROM detection");
+            match place {
+                Some(place) => setup.sources.first().place(&paid, place),
+                None => setup.sources.first().answer(paid.txid, Ok(None)),
+            }
+        })
+        .await;
         assert_eq!(desk.state(&invoice), state);
         desk.rounds(3).await;
         assert_eq!(desk.sent(), []);
@@ -419,13 +432,11 @@ async fn a_payment_that_left_its_block_before_the_payout_was_queued_is_not_paid_
 async fn a_payment_that_changed_its_block_while_the_second_source_was_asked_is_not_queued() {
     let mut desk = desk();
     let (invoice, paid) = desk.confirmed().await;
-    desk.world
-        .change(&format!("UPDATE listed SET height = {HEIGHT}"));
-    desk.setup
-        .sources
-        .first()
-        .place(&paid, Place::Mined(HEIGHT));
-    desk.round().await;
+    desk.round_with(paid.txid, |world, setup| {
+        world.change(&format!("UPDATE listed SET height = {HEIGHT}"));
+        setup.sources.first().place(&paid, Place::Mined(HEIGHT));
+    })
+    .await;
     assert_eq!(desk.state(&invoice), State::Confirmed);
     let changed = "the first Zcash source did not show the same payments again";
     assert_eq!(desk.waits(), [changed]);
@@ -1449,26 +1460,53 @@ async fn a_payment_after_the_deadline_is_no_surplus() {
     assert!(!desk.world.reported().iter().any(is_surplus));
 }
 
-/// What the wallet has changes while the first source is asked.
+/// The wallet has the payment in another block now, and the sources do not. A queued invoice stays queued.
 #[tokio::test(start_paused = true)]
-async fn a_payment_that_the_wallet_has_elsewhere_now_queues_nothing() {
+async fn a_payment_that_the_wallet_has_elsewhere_now_queues_and_signs_nothing() {
+    for (is_queued, state) in [(false, State::Seen), (true, State::Settling)] {
+        let mut desk = desk();
+        let (invoice, paid) = desk.confirmed().await;
+        if is_queued {
+            desk.round().await;
+            desk.pass(Duration::from_secs(11 * 60)).await;
+        }
+        desk.round_with(paid.txid, |world, _| {
+            world.change("UPDATE listed SET height = height + 1");
+        })
+        .await;
+        assert_eq!(desk.state(&invoice), state);
+        let waits: &[&str] = if is_queued { &[NOT_AGAIN] } else { &[] };
+        assert_eq!(desk.waits(), waits);
+        assert!(desk.attempts().is_empty());
+    }
+}
+
+/// Two payments reach the amount together, and the wallet has one of them no more.
+#[tokio::test(start_paused = true)]
+async fn a_part_of_the_payments_that_the_wallet_still_has_is_not_enough() {
     let mut desk = desk();
-    let (invoice, paid) = desk.confirmed().await;
-    *desk.first().silent.lock().unwrap() = Some(paid.txid);
-    let setup = Arc::clone(&desk.setup);
-    let world = &desk.world;
-    let others = async {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        world.change("UPDATE scan SET last_reading = last_reading + 1");
-        world.change("UPDATE payment SET reading = (SELECT last_reading FROM scan)");
-        world.change("UPDATE listed SET height = height + 1");
-        *setup.sources.first().silent.lock().unwrap() = None;
-    };
-    let (round, ()) = tokio::join!(desk.worker.round(), others);
-    round.unwrap();
-    assert_eq!(desk.state(&invoice), State::Confirmed);
-    let changed = "the first Zcash source did not show the same payments again";
-    assert_eq!(desk.waits(), [changed]);
+    let invoice = desk.world.issue(0, HEIGHT);
+    let parts = [
+        pay(&invoice, AMOUNT / 2),
+        pay(&invoice, AMOUNT - AMOUNT / 2),
+    ];
+    for part in &parts {
+        desk.mine(part, MINED);
+    }
+    desk.world.step_at(DEEP).await;
+    desk.watched_now();
+    desk.round().await;
+    assert_eq!(desk.state(&invoice), State::Settling);
+    desk.world.said.listed.pop();
+    desk.world.step_at(DEEP).await;
+    desk.pass(Duration::from_secs(11 * 60)).await;
+    desk.second().take_questions();
+    desk.round().await;
+    let gone = "the wallet does not have the payment deep in its block any more";
+    assert_eq!(desk.waits(), [gone]);
+    // No answer of a source would help.
+    assert!(desk.second().take_questions().is_empty());
+    assert!(desk.attempts().is_empty());
 }
 
 /// One payment of the invoice cannot be what the source says now. So nothing of that look counts, and the
@@ -1593,7 +1631,8 @@ async fn nothing_is_signed_for_a_payment_that_no_source_was_asked_for() {
     desk.watched_now();
     desk.second().take_asked();
     desk.round().await;
-    assert_eq!(desk.second().take_asked(), [paid.txid, other.txid]);
+    // The first payment is in no block of the wallet, so nobody has to confirm it.
+    assert_eq!(desk.second().take_asked(), [other.txid]);
     let unknown = "the second Zcash source does not have the payment";
     assert_eq!(desk.waits(), [unknown]);
     // The agreement of before does not count again when its payment is back.
@@ -1602,8 +1641,14 @@ async fn nothing_is_signed_for_a_payment_that_no_source_was_asked_for() {
     desk.watched_now();
     desk.round().await;
     assert!(desk.attempts().is_empty());
-    desk.second().place(&other, Place::Mined(MINED));
-    desk.first().place(&other, Place::Mined(MINED));
+    // It leaves the chain for good, and both sources have the other one.
+    desk.world.said.listed.retain(|item| item.txid != paid.txid);
+    desk.world.step_at(DEEP).await;
+    desk.watched_now();
+    for source in [desk.first(), desk.second()] {
+        source.place(&paid, Place::NotOnChain);
+        source.place(&other, Place::Mined(MINED));
+    }
     desk.rounds(4).await;
     assert_eq!(desk.state(&invoice), State::Settled);
     assert_eq!(desk.sent().len(), 1);
@@ -1642,6 +1687,10 @@ async fn a_payment_that_was_stored_since_is_asked_for_first() {
             "INSERT INTO payment (invoice_id, txid, value_zat, place, mined_height, seen_mined, \
             first_seen_decided, reading, tried) SELECT invoice_id, randomblob(32), value_zat, place, \
             mined_height, seen_mined, first_seen_decided, 1, 1 FROM payment",
+        );
+        world.change(
+            "INSERT INTO listed (txid, height) SELECT txid, mined_height FROM payment \
+            WHERE txid NOT IN (SELECT txid FROM listed)",
         );
         *setup.sources.second().silent.lock().unwrap() = None;
     };

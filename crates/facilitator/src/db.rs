@@ -576,6 +576,22 @@ mod tests {
 
     const NEXT: &str = "ALTER TABLE invoice ADD COLUMN note TEXT; CREATE TABLE extra (id INTEGER);";
 
+    /// The files have the numbers from 1 on without a gap, and each one is in the list at its number.
+    #[test]
+    fn the_migrations_are_all_the_files_in_the_order_of_their_numbers() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        let numbered = (1..=MIGRATIONS.len()).map(|number| format!("{number:04}.sql"));
+        assert_eq!(names, numbered.collect::<Vec<_>>());
+        for (name, listed) in names.iter().zip(MIGRATIONS) {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), *listed);
+        }
+    }
+
     /// Every migration of this program, from the version before it, with rows of that version in
     /// place: add the rows of a new version here when a migration is added.
     #[test]
