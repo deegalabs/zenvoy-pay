@@ -24,6 +24,7 @@ use pay_core::params::TESTNET;
 use pay_core::settlement::{
     Attempt, Payout, PayoutOf, PayoutState, PayoutTxId, Receipt, Settled, Settlement,
 };
+use tokio::sync::watch;
 use world::support::{blocks, data_dir, transaction, Feed, Pool, TestTransaction, HEIGHT};
 use world::{pay, seed, to, world, Said, Source, World, AMOUNT, NOW_MS};
 use zcash_watch::{Place, SourceError};
@@ -104,6 +105,8 @@ struct Desk {
     worker: Paying,
     setup: Arc<Setup>,
     now: Arc<AtomicU64>,
+    /// Whether the last turn of the watcher was good.
+    ready: watch::Sender<bool>,
 }
 
 fn source() -> Source {
@@ -141,12 +144,14 @@ fn desk() -> Desk {
     chain.register(MERCHANT.parse().unwrap());
     let now = Arc::new(AtomicU64::new(NOW_MS.unsigned_abs()));
     let setup = setup(chain, &now);
-    let worker = Worker::new(Arc::clone(&setup), Db::open(&world.dir).unwrap());
+    let (ready, is_ready) = watch::channel(true);
+    let worker = Worker::new(Arc::clone(&setup), Db::open(&world.dir).unwrap(), is_ready);
     Desk {
         world,
         worker,
         setup,
         now,
+        ready,
     }
 }
 
@@ -248,7 +253,7 @@ impl Desk {
         }
         let db = Db::open(&self.world.dir).unwrap();
         self.setup = Arc::clone(&next);
-        self.worker = Worker::new(next, db);
+        self.worker = Worker::new(next, db, self.ready.subscribe());
     }
 
     fn state(&self, invoice: &Invoice) -> State {
@@ -601,7 +606,11 @@ async fn a_restored_database_ends_settled_without_a_second_send() {
 
     drop(std::mem::replace(
         &mut desk.worker,
-        Worker::new(Arc::clone(&desk.setup), Db::open(&backup.1).unwrap()),
+        Worker::new(
+            Arc::clone(&desk.setup),
+            Db::open(&backup.1).unwrap(),
+            desk.ready.subscribe(),
+        ),
     ));
     let now = NOW_MS + 1;
     desk.world.restored(Some(backup.0.path()), now);
@@ -666,7 +675,7 @@ async fn two_workers_on_two_copies_pay_an_invoice_once() {
     for source in [twin.sources.first(), twin.sources.second()] {
         source.place(&paid, Place::Mined(MINED));
     }
-    let mut other = Worker::new(twin, Db::open(&copy.1).unwrap());
+    let mut other = Worker::new(twin, Db::open(&copy.1).unwrap(), desk.ready.subscribe());
     for _ in 0..5 {
         desk.round().await;
         other.round().await.unwrap();
@@ -827,12 +836,17 @@ async fn a_reverted_payout_is_signed_again_after_a_wait_and_five_times_at_most()
         assert_eq!(desk.attempts().len(), signed);
     }
     desk.rounds(80).await;
-    assert_eq!(desk.attempts().len(), 5);
-    assert_eq!(desk.state(&invoice), State::Settling);
-    assert_eq!(
-        desk.waits(),
-        ["as many transactions were recorded as may be: a person has to look at it"]
-    );
+    // What only a person can end stays the reason that the operator sees.
+    for is_ready in [true, false] {
+        desk.ready.send_replace(is_ready);
+        desk.round().await;
+        assert_eq!(desk.attempts().len(), 5);
+        assert_eq!(desk.state(&invoice), State::Settling);
+        assert_eq!(
+            desk.waits(),
+            ["as many transactions were recorded as may be: a person has to look at it"]
+        );
+    }
 }
 
 /// Another transaction of the settler takes the account nonce, and then the contract pays nobody.
@@ -972,7 +986,7 @@ async fn a_payout_of_another_contract_is_asked_for_nowhere() {
     let other = FakeSettlement::new(id, OTHER.parse().unwrap(), 1);
     let next = setup(other, &desk.now);
     let db = Db::open(&desk.world.dir).unwrap();
-    let mut worker = Worker::new(Arc::clone(&next), db);
+    let mut worker = Worker::new(Arc::clone(&next), db, desk.ready.subscribe());
     worker.round().await.unwrap();
     assert_eq!(desk.state(&invoice), State::Confirmed);
     assert_eq!(desk.waits(), ["it was issued for another contract"]);
@@ -1032,8 +1046,9 @@ async fn a_second_payment_gives_no_second_payout_and_is_reported() {
 async fn the_worker_runs_until_it_is_told_to_stop() {
     let mut desk = desk();
     let (invoice, _) = desk.confirmed().await;
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let worker = Worker::new(Arc::clone(&desk.setup), Db::open(&desk.world.dir).unwrap());
+    let (stop, stopped) = watch::channel(false);
+    let db = Db::open(&desk.world.dir).unwrap();
+    let worker = Worker::new(Arc::clone(&desk.setup), db, desk.ready.subscribe());
     let running = worker.run(stopped);
     let told = async {
         while desk.state(&invoice) != State::Settled {
@@ -1048,10 +1063,186 @@ async fn the_worker_runs_until_it_is_told_to_stop() {
 
     // Nobody is left who could tell it, and a stop that came first leaves every invoice as it is.
     let (invoice, _) = desk.confirmed().await;
-    let (stop, stopped) = tokio::sync::watch::channel(true);
+    let (stop, stopped) = watch::channel(true);
     drop(stop);
     let db = Db::open(&desk.world.dir).unwrap();
-    Worker::new(Arc::clone(&desk.setup), db).run(stopped).await;
+    Worker::new(Arc::clone(&desk.setup), db, desk.ready.subscribe())
+        .run(stopped)
+        .await;
+    assert_eq!(desk.state(&invoice), State::Confirmed);
+}
+
+const NO_TIP: &str = "the watcher stored no chain tip a short time ago";
+const NOT_READY: &str = "the watcher's last turn did not end well, or there was none yet";
+
+/// Before the first good turn, and when one goes wrong while the sources are asked.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_queued_while_the_watcher_is_not_ready() {
+    let mut desk = desk();
+    let (invoice, paid) = desk.confirmed().await;
+    desk.ready.send_replace(false);
+    desk.rounds(2).await;
+    assert_eq!(desk.waits(), [NOT_READY]);
+    assert!(desk.second().take_asked().is_empty());
+
+    desk.ready.send_replace(true);
+    let ready = desk.ready.clone();
+    let off = |_: &World, _: &Setup| {
+        ready.send_replace(false);
+    };
+    desk.round_with(paid.txid, off).await;
+    assert!(!desk.second().take_asked().is_empty());
+    assert_eq!(desk.waits(), [NOT_READY]);
+    assert_eq!(desk.state(&invoice), State::Confirmed);
+    assert!(desk.world.texts("SELECT 'queued' FROM payout").is_empty());
+
+    desk.ready.send_replace(true);
+    desk.rounds(4).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+    assert!(desk.waits().is_empty());
+}
+
+/// The invoice is queued. Its agreement is new enough to sign on, or both sources are asked again.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_signed_while_the_watcher_is_not_ready() {
+    for asked_again in [false, true] {
+        let mut desk = desk();
+        let (invoice, paid) = desk.confirmed().await;
+        desk.round().await;
+        if asked_again {
+            desk.pass(Duration::from_secs(11 * 60)).await;
+            let ready = desk.ready.clone();
+            let off = |_: &World, _: &Setup| {
+                ready.send_replace(false);
+            };
+            desk.round_with(paid.txid, off).await;
+        } else {
+            desk.ready.send_replace(false);
+            desk.round().await;
+        }
+        assert_eq!(desk.waits(), [NOT_READY], "{asked_again}");
+        assert!(desk.attempts().is_empty(), "{asked_again}");
+        assert_eq!(desk.state(&invoice), State::Settling);
+        // What the sources said meanwhile is not kept, and what they said before still is.
+        desk.second().take_asked();
+        desk.ready.send_replace(true);
+        desk.round().await;
+        assert_eq!(!desk.second().take_asked().is_empty(), asked_again);
+        desk.rounds(4).await;
+        assert_eq!(desk.state(&invoice), State::Settled, "{asked_again}");
+        assert_eq!(desk.sent().len(), 1);
+    }
+}
+
+/// The last turn was good, and since then no tip was read for a while.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_signed_when_the_watcher_read_no_tip_for_a_while() {
+    let mut desk = desk();
+    let (_, _) = desk.confirmed().await;
+    desk.round().await;
+    desk.now.fetch_add(51_000, Ordering::SeqCst);
+    desk.round().await;
+    assert!(desk.attempts().is_empty());
+    assert_eq!(desk.waits(), [NO_TIP]);
+    desk.watched_now();
+    desk.round().await;
+    assert_eq!(desk.sent().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_payout_is_not_tried_again_while_the_watcher_is_not_ready() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    desk.chain().pause();
+    desk.rounds(1).await;
+    desk.round().await;
+    assert_eq!(desk.state(&invoice), State::FailedPayout);
+    desk.chain().unpause();
+    let setback = desk.waits();
+    desk.ready.send_replace(false);
+    desk.round().await;
+    // Until it is due the operator sees why it failed.
+    assert_eq!(desk.waits(), setback);
+    desk.pass(HALF_MINUTE).await;
+    desk.round().await;
+    assert_eq!(desk.state(&invoice), State::FailedPayout);
+    assert_eq!(desk.waits(), [NOT_READY]);
+    desk.ready.send_replace(true);
+    desk.rounds(4).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+}
+
+/// The reason of a setback stays until the next transaction is due.
+#[tokio::test(start_paused = true)]
+async fn a_reverted_payout_is_not_signed_again_while_the_watcher_is_not_ready() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    desk.chain().hold();
+    desk.rounds(2).await;
+    desk.chain().pause();
+    desk.chain().mine();
+    desk.round().await;
+    desk.chain().unpause();
+    desk.ready.send_replace(false);
+    desk.round().await;
+    assert_eq!(desk.waits(), ["its transaction was reverted"]);
+    desk.pass(HALF_MINUTE).await;
+    desk.round().await;
+    assert_eq!(desk.waits(), [NOT_READY]);
+    assert_eq!(desk.attempts(), ["reverted"]);
+    assert_eq!(desk.state(&invoice), State::Settling);
+}
+
+/// The process ended between the signature and the send. What was never sent is as new as what is not
+/// signed, and what may be out is followed.
+#[tokio::test(start_paused = true)]
+async fn only_a_transaction_that_was_handed_in_is_followed_while_the_watcher_is_not_ready() {
+    let marks = "SELECT 'marked' FROM payout_attempt WHERE handed_in_at_ms IS NOT NULL";
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    desk.round().await;
+    desk.after_the_answer(|chain| chain.name_no_final_block(true));
+    desk.round().await;
+    assert_eq!(desk.attempts(), ["open"]);
+    desk.chain().name_no_final_block(false);
+    desk.ready.send_replace(false);
+    desk.restart();
+    desk.rounds(3).await;
+    assert!(desk.sent().is_empty() && desk.world.texts(marks).is_empty());
+    assert_eq!(desk.waits(), [NOT_READY]);
+
+    // The last turn was good, and since then no tip was read for a while.
+    desk.ready.send_replace(true);
+    desk.now.fetch_add(51_000, Ordering::SeqCst);
+    desk.round().await;
+    assert!(desk.sent().is_empty() && desk.world.texts(marks).is_empty());
+    assert_eq!(desk.waits(), [NO_TIP]);
+    desk.watched_now();
+
+    desk.chain().hold();
+    desk.round().await;
+    assert_eq!((desk.sent().len(), desk.chain().waiting()), (1, 1));
+    desk.chain().drop_pool();
+    desk.ready.send_replace(false);
+    // Nor does it need a tip that was read a short while ago.
+    desk.now.fetch_add(51_000, Ordering::SeqCst);
+    desk.restart();
+    desk.round().await;
+    assert_eq!(desk.chain().waiting(), 1);
+    desk.chain().mine();
+    desk.rounds(2).await;
+    assert_eq!(desk.state(&invoice), State::Settled);
+    assert_eq!(desk.attempts(), ["paid"]);
+}
+
+/// A watcher that is gone says nothing any more, and its last word was that it is ready.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_queued_when_nobody_can_say_that_the_watcher_is_ready() {
+    let mut desk = desk();
+    let (invoice, _) = desk.confirmed().await;
+    desk.ready = watch::channel(false).0;
+    desk.rounds(2).await;
+    assert_eq!(desk.waits(), [NOT_READY]);
     assert_eq!(desk.state(&invoice), State::Confirmed);
 }
 
@@ -1750,6 +1941,34 @@ async fn a_payment_that_was_stored_since_is_asked_for_first() {
         assert_eq!(desk.waits(), [changed]);
         assert!(desk.attempts().is_empty());
         told_a_person_when_queued(&mark, state);
+    }
+}
+
+/// The payment is gone. The worker reads that and does not know of another one, or another one reads it and
+/// the worker gets no answer.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_did_not_read_every_payment_brings_no_invoice_to_a_review() {
+    for reads_it in [true, false] {
+        let mut desk = desk();
+        let (invoice, paid) = desk.confirmed().await;
+        desk.round_with(paid.txid, |world, setup| {
+            world.change("DELETE FROM listed");
+            let (answer, change) = if reads_it {
+                let other = "INSERT INTO payment (invoice_id, txid, value_zat, place, seen_mined, \
+                    first_seen_decided, reading, tried) SELECT invoice_id, randomblob(32), 1, \
+                    'not_on_chain', 0, first_seen_decided, 1, 1 FROM payment";
+                (Ok(None), other)
+            } else {
+                let gone = "UPDATE payment SET place = 'gone', mined_height = NULL, \
+                    reading = 1000000";
+                (Err(SourceError::Unavailable), gone)
+            };
+            setup.sources.first().answer(paid.txid, answer);
+            world.change(change);
+        })
+        .await;
+        assert_eq!(desk.state(&invoice), State::Seen, "{reads_it}");
+        assert!(desk.world.texts("SELECT 'queued' FROM payout").is_empty());
     }
 }
 

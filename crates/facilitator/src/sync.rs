@@ -154,6 +154,15 @@ impl<F: BlockFeed + Send + Sync + 'static> WalletSync<F> {
         self.wallet.as_ref()
     }
 
+    /// Waits for a scan that is still at work, however long it takes. A program calls it before it ends, so
+    /// that the scan is not cut off.
+    pub async fn finish(self) {
+        if let Some(running) = self.running {
+            // What it did is in the wallet file, and the next start reads it there.
+            let _ = running.await;
+        }
+    }
+
     /// Scans until the wallet is at the tip, an error ends the run, or its time is over.
     pub async fn run(&mut self) -> Synced {
         let until = Instant::now() + self.limit;
@@ -265,14 +274,28 @@ pub struct Turn {
     pub step: Option<Result<Outcome, StepError>>,
 }
 
+impl Turn {
+    /// Whether what is stored is of the wallet that is there now, read up to the tip: the wallet was at the
+    /// tip that the scan observed, it has scanned a block, and the step ended without an error. The one
+    /// place that says so.
+    pub fn is_good(&self) -> bool {
+        let has_scanned =
+            |step: &Result<Outcome, StepError>| matches!(step, Ok(done) if done.scanned.is_some());
+        self.synced.trouble.is_none() && self.step.as_ref().is_some_and(has_scanned)
+    }
+}
+
 /// Brings the wallet nearer to the tip, then applies what it found. A wallet that does not go on
 /// does not end the turn: the payments that are known are read again all the same, and
 /// `decided_height` stays where the wallet is.
+///
+/// `clock` gives milliseconds since the Unix epoch. It is read after the scan, just before the step asks
+/// for the tip: an invoice is issued only at a tip that was read a short while ago.
 pub async fn turn<F: BlockFeed + Send + Sync + 'static>(
     sync: &mut WalletSync<F>,
     db: &mut Db,
     params: &ChainParams,
-    now_ms: i64,
+    clock: &(dyn Fn() -> i64 + Sync),
 ) -> Turn {
     let synced = sync.run().await;
     let at_tip = synced.trouble.is_none();
@@ -282,7 +305,7 @@ pub async fn turn<F: BlockFeed + Send + Sync + 'static>(
         Some(Err(error)) => Some(Err(error)),
         Some(Ok(seen)) => {
             // What the wallet file took is no time of the step.
-            let round = round(now_ms, at_tip, Instant::now());
+            let round = round(clock(), at_tip, Instant::now());
             Some(step(db, params, &*sync.feed, &seen, round).await)
         }
     };

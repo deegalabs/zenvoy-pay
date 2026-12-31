@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bsc_settle::{Address, BscSettlement, SettleError, TokenAmount};
@@ -152,7 +152,14 @@ fn worker<S: Settlement>(settlement: S, dir: &Arc<DataDir>, paid: &Paid) -> Payi
         },
         clock: Box::new(|| NOW_MS.unsigned_abs()),
     };
-    Worker::new(Arc::new(config), Db::open(dir).unwrap())
+    Worker::new(Arc::new(config), Db::open(dir).unwrap(), ready())
+}
+
+/// The watcher is ready for as long as the test runs.
+fn ready() -> tokio::sync::watch::Receiver<bool> {
+    static READY: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+    let ready = READY.get_or_init(|| tokio::sync::watch::channel(true).0);
+    ready.subscribe()
 }
 
 /// The customer's transaction: its id and its bytes.

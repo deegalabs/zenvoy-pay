@@ -6,6 +6,7 @@
 
 mod world;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use pay_core::invoice::State;
 use pay_core::params::TESTNET;
 use world::support::{birthday, blocks, data_dir, key, scan, Blocks, Feed, HEIGHT};
 use world::{pay, seed, world, Source, World, AMOUNT, NOW_MS};
-use zcash_watch::{Place, Wallet};
+use zcash_watch::{Place, Wallet, WalletScan};
 
 /// The wallet file of `world`, with the two accounts.
 fn wallet(world: &World) -> Wallet {
@@ -39,7 +40,7 @@ fn sync(world: &World, wallet: Wallet, source: Source) -> (WalletSync<Source>, A
 }
 
 async fn next(world: &mut World, sync: &mut WalletSync<Source>) -> Turn {
-    turn(sync, &mut world.db, &TESTNET, NOW_MS).await
+    turn(sync, &mut world.db, &TESTNET, &|| NOW_MS).await
 }
 
 /// The height of the wallet in the step. What a turn itself says is the last block it read, if any.
@@ -181,6 +182,91 @@ async fn a_block_that_is_not_given_is_found_one_block_at_a_time() {
     }
 }
 
+/// A long scan makes the tip that is read after it no older.
+#[tokio::test]
+async fn the_tip_has_the_time_after_the_scan() {
+    let mut world = world();
+    let source = Source::of(Feed::of(&blocks(HEIGHT, &[&[], &[]])));
+    let (mut sync, source) = sync(&world, wallet(&world), source);
+    source.take_questions();
+    // The clock says how many questions were asked before it was read.
+    let asked = std::sync::atomic::AtomicI64::new(0);
+    let clock = || {
+        let questions = source.take_questions();
+        assert!(questions.contains(&"blocks"), "{questions:?}");
+        asked.fetch_add(1, Ordering::SeqCst);
+        NOW_MS + 90_000
+    };
+    let done = turn(&mut sync, &mut world.db, &TESTNET, &clock).await;
+    assert!(done.is_good());
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(source.take_questions().first(), Some(&"tip"));
+    let read = world.texts("SELECT cast(tip_read_at_ms AS TEXT) FROM scan");
+    assert_eq!(read, [(NOW_MS + 90_000).to_string()]);
+}
+
+#[tokio::test]
+async fn a_scan_that_is_still_at_work_is_waited_for_at_the_end() {
+    let mut world = world();
+    let mut source = Source::of(Feed::of(&blocks(HEIGHT, &[&[], &[]])));
+    source.open = tokio::sync::Semaphore::new(0);
+    let (sync, source) = sync(&world, wallet(&world), source);
+    let mut sync = sync.with_limit(Duration::from_millis(50));
+    let done = next(&mut world, &mut sync).await;
+    assert!(matches!(done.synced.trouble, Some(Trouble::StillRunning)));
+    let is_over = Arc::new(AtomicBool::new(false));
+    let over = Arc::clone(&is_over);
+    let end = tokio::spawn(async move {
+        sync.finish().await;
+        over.store(true, Ordering::SeqCst);
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!is_over.load(Ordering::SeqCst));
+    source.open.add_permits(1);
+    end.await.unwrap();
+    let wallet = Wallet::open(&world.dir).unwrap();
+    assert_eq!(wallet.fully_scanned().unwrap(), Some(HEIGHT + 1));
+
+    // Without one there is nothing to wait for.
+    WalletSync::new(Arc::clone(&world.dir), wallet, source)
+        .finish()
+        .await;
+}
+
+/// What a payout and an answer to a call may rest on.
+#[tokio::test]
+async fn a_turn_is_good_only_with_the_wallet_at_the_tip_and_a_step_that_ended() {
+    let mut world = world();
+    let mut source = Source::of(Feed::of(&blocks(HEIGHT, &[&[][..]; 9])));
+    source.missing = Some(HEIGHT + 7);
+    let (mut behind, _) = sync(&world, wallet(&world), source);
+    // The blocks below the missing one are found one at a time, and then only the trouble is left.
+    for _ in 0..3 {
+        next(&mut world, &mut behind).await;
+    }
+    let done = next(&mut world, &mut behind).await;
+    assert!(done.synced.trouble.is_some());
+    assert!(matches!(&done.step, Some(Ok(step)) if step.scanned.is_some()));
+    assert!(!done.is_good());
+    drop(behind);
+
+    let source = Source::of(Feed::of(&blocks(HEIGHT, &[&[][..]; 9])));
+    let (mut sync, _) = sync(&world, Wallet::open(&world.dir).unwrap(), source);
+    assert!(next(&mut world, &mut sync).await.is_good());
+    world.change(
+        "CREATE TRIGGER broken BEFORE UPDATE ON scan BEGIN SELECT RAISE(ABORT, 'broken'); END",
+    );
+    let done = next(&mut world, &mut sync).await;
+    assert!(done.synced.trouble.is_none() && !done.is_good());
+    world.change("DROP TRIGGER broken");
+    let mut done = next(&mut world, &mut sync).await;
+    assert!(done.is_good());
+    done.step.as_mut().unwrap().as_mut().unwrap().scanned = None;
+    assert!(!done.is_good());
+    done.step = None;
+    assert!(!done.is_good());
+}
+
 /// The service runs a turn in a task.
 #[test]
 fn a_turn_can_run_in_a_task() {
@@ -188,7 +274,7 @@ fn a_turn_can_run_in_a_task() {
     let mut world = world();
     let source = Source::of(Feed::of(&blocks(HEIGHT, &[&[]])));
     let (mut sync, _) = sync(&world, wallet(&world), source);
-    moves(&turn(&mut sync, &mut world.db, &TESTNET, NOW_MS));
+    moves(&turn(&mut sync, &mut world.db, &TESTNET, &|| NOW_MS));
 }
 
 /// A payment that the chain does not have any more is not counted from its old block, whichever wallet

@@ -1042,6 +1042,8 @@ async fn an_answer_that_the_wallet_does_not_agree_with_is_not_made_up_for_by_a_c
             ..
         }]
     ));
+    let reading = "SELECT cast(reading AS TEXT) FROM payment";
+    assert_eq!(world.texts(reading), [(last + 2).to_string()]);
     assert_eq!(world.state(&invoice), State::Seen);
 
     world.source.place(&paid, Place::Mined(HEIGHT + 1));
@@ -2032,6 +2034,42 @@ async fn a_transaction_is_read_again_when_the_wallet_gets_a_missing_account() {
         assert_eq!(world.step().await.unwrap().applied, applied);
         assert_eq!(world.state(&two), State::Confirmed);
     }
+}
+
+/// A transaction mined after L has the memo of the invoice and pays another address of the same account. The
+/// step before could not read the payment that is stored, and this one reads it in a block above the scan.
+#[tokio::test]
+async fn a_listed_transaction_that_pays_the_invoice_nothing_does_not_close_it() {
+    let mut world = world();
+    let invoice = world.issue(0, HEIGHT);
+    let (deadline, lifetime) = (invoice.heights.deadline, invoice.heights.lifetime);
+    world.step_at(deadline).await;
+    let named = pay(&invoice, AMOUNT);
+    world.source.place(&named, Place::Mempool);
+    let number = invoice::begin_reading(&world.db).unwrap();
+    let read =
+        invoice::read_transaction(&world.source, &world.said, 0, &named.txid, number, deadline);
+    let reading = read.await.unwrap();
+    let apply = |tx: &Transaction<'_>| {
+        invoice::apply(tx, &TESTNET, &invoice.nonce, true, number, &[reading])
+    };
+    world.db.write(apply).unwrap();
+    assert_eq!(world.state(&invoice), State::Created);
+
+    world
+        .source
+        .answer(named.txid, Err(SourceError::Unavailable));
+    world.step_at(lifetime).await;
+    assert_eq!(world.state(&invoice), State::Created);
+
+    let stray = transaction(Pool::Paid, &[to(&invoice, 0, 1, AMOUNT)]);
+    world.mine(&stray, lifetime + 1);
+    world.said.scanned = Some(lifetime + 1);
+    world.source.feed.tip = lifetime + 2;
+    world.source.place(&named, Place::Mined(lifetime + 2));
+    world.step().await.unwrap();
+    assert_eq!(world.payments().len(), 1);
+    assert_eq!(world.state(&invoice), State::UnderReview);
 }
 
 /// The service runs a step in a task.

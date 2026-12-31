@@ -260,9 +260,16 @@ impl Look {
             _ => None,
         };
         let (covered, since, asked) = (read.covered, self.since, self.stored.len());
+        let every = |asked, readings: &[Reading]| {
+            invoice::every_payment_is_read(tx, self.loaded.id, since, asked, readings)
+        };
         // Without all of the others nothing moves up, and what the proof names waits as well.
-        if let Some(named) = named.filter(|_| stored.len() == asked) {
-            let all = [&stored[..], std::slice::from_ref(named)].concat();
+        let all = named.map(|named| [&stored[..], std::slice::from_ref(named)].concat());
+        let all = match all {
+            Some(all) if every(asked + 1, &all)? => Some(all),
+            _ => None,
+        };
+        if let Some(all) = all {
             match invoice::apply_open(tx, params, nonce, covered, since, &all) {
                 // As if it had not been named.
                 Err(ApplyError::Check(_)) => {}
@@ -270,7 +277,13 @@ impl Look {
             }
         }
         Ok(apply_known(
-            tx, params, nonce, covered, since, asked, &stored,
+            tx,
+            params,
+            nonce,
+            covered,
+            since,
+            every(asked, &stored)?,
+            &stored,
         )?)
     }
 
