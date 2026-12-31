@@ -78,6 +78,85 @@ fn a_seed_and_its_keys_are_made_and_not_printed() {
     assert!(after == seed);
 }
 
+/// The option adds one file and one line, and changes nothing else.
+#[test]
+fn the_incoming_key_goes_to_its_own_file_and_is_not_printed() {
+    let dir = folder();
+    let at = |name: &str| dir.path().join(name);
+    put_seed(&at("seed"));
+    let keys = |out: &str, more: &[&str]| {
+        let args = ["keys", "--seed-file", "seed", "--birthday", "4200000"];
+        run(&[&args[..], &["--out-dir", out], more].concat(), dir.path())
+    };
+    let option = "--evidence-incoming-viewing-key";
+    let (without, with) = (keys("a", &[]), keys("b", &[option, "incoming"]));
+    assert!(with.status.success(), "{}", shown(&with));
+    let key = std::fs::read_to_string(at("incoming")).unwrap();
+    assert!(key.starts_with("uivktest1") && key.ends_with('\n'));
+    assert_eq!(mode(&at("incoming")), 0o600);
+    for name in ["hosted.ufvk", "evidence.ufvk", "birthday"] {
+        let [a, b] = ["a", "b"].map(|out| std::fs::read(at(out).join(name)).unwrap());
+        assert!(a == b, "{name}");
+    }
+    assert_eq!(std::fs::read_dir(at("b")).unwrap().count(), 3);
+
+    let text = shown(&with);
+    let more = text.strip_prefix(shown(&without).trim_end()).unwrap();
+    for part in [
+        "the incoming viewing key of the evidence account",
+        "every payment to that account, from the first one on",
+        "keep the file private until the key is published on purpose",
+    ] {
+        assert!(more.contains(part), "{more}");
+    }
+    assert!(!text.contains("uivk") && !text.contains(&key[10..30]));
+
+    // The file is there: it stays, and no folder is made.
+    let again = keys("c", &[option, "incoming"]);
+    assert!(!again.status.success() && !at("c").exists());
+    assert_eq!(std::fs::read_to_string(at("incoming")).unwrap(), key);
+    let text = shown(&again);
+    assert!(text.contains("incoming viewing key"), "{text}");
+    assert!(!text.contains("uivk"), "{text}");
+    // The folder is there: the reason comes first, then what became of the file.
+    let taken = shown(&keys("b", &[option, "other"]));
+    let gone = "; the file of the incoming viewing key: it was removed";
+    assert!(taken.trim_end().ends_with(gone), "{taken}");
+    assert!(!at("other").exists());
+}
+
+/// The text of the refusal is asked for: some of these fail for another reason without it.
+#[test]
+fn a_seed_pasted_as_a_path_is_refused_for_its_form() {
+    let dir = folder();
+    put_seed(&dir.path().join("seed"));
+    let before = std::fs::read_dir(dir.path()).unwrap().count();
+    let capitals = MARKED.to_uppercase();
+    let below = format!("none/{MARKED}");
+    let keys = |seed: &str, out: &str, incoming: &str| {
+        let args = ["keys", "--birthday", "1", "--seed-file", seed, "--out-dir"];
+        let option = "--evidence-incoming-viewing-key";
+        run(&[&args[..], &[out, option, incoming]].concat(), dir.path())
+    };
+    for pasted in [MARKED, &capitals, &below] {
+        for output in [
+            run(&["seed", "--seed-file", pasted], dir.path()),
+            keys(pasted, "keys", "incoming"),
+            keys("seed", pasted, "incoming"),
+            keys("seed", "keys", pasted),
+        ] {
+            let text = shown(&output);
+            assert!(!output.status.success(), "{text}");
+            assert!(
+                text.contains("64 hexadecimal characters; nothing was written"),
+                "{text}"
+            );
+            assert!(!text.to_lowercase().contains("5eedc0de"), "{text}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before);
+        }
+    }
+}
+
 /// The two tools agree on the names, the texts and the check addresses.
 #[test]
 fn the_service_reads_the_folder_that_the_tool_made() {
@@ -117,15 +196,6 @@ fn a_seed_pasted_in_place_of_a_value_is_refused_and_not_printed() {
         vec!["help", MARKED],
         vec!["seed", MARKED],
         vec!["seed", "--seed-file", "x", MARKED],
-        vec![
-            "keys",
-            "--seed-file",
-            MARKED,
-            "--birthday",
-            "1",
-            "--out-dir",
-            "keys",
-        ],
         [&keys[..], &["--birthday", MARKED]].concat(),
         with_birthday(&[MARKED]),
         with_birthday(&["--", MARKED]),

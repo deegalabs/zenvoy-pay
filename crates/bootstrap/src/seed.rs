@@ -5,9 +5,11 @@
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context};
-use pay_core::{folders, key_folder, secrets};
+use pay_core::{folders, secrets};
 use rand::TryRng;
 use zeroize::Zeroizing;
+
+use crate::keys::{holds_viewing_keys, remove};
 
 /// The length of a seed.
 const BYTES: usize = 32;
@@ -41,6 +43,13 @@ impl Seed {
     }
 }
 
+/// Whether the last part of `path` could be a seed, pasted in the place of a path. A file or a folder
+/// would get it as its name.
+pub fn is_pasted(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+    name.len() == 2 * BYTES && name.iter().all(u8::is_ascii_hexdigit)
+}
+
 /// Makes a new seed from `source` and writes it to a new file at `path`.
 pub fn create(path: &Path, source: &mut impl TryRng) -> anyhow::Result<()> {
     let mut seed = Seed::empty();
@@ -55,20 +64,14 @@ pub fn create(path: &Path, source: &mut impl TryRng) -> anyhow::Result<()> {
     let path = folders::checked(path).context("the seed file")?;
     // That folder goes to the machine of the service, and the seed would go with it.
     let beside = path.parent().context("the seed file")?;
-    if key_folder::FILES
-        .iter()
-        .any(|name| beside.join(name).symlink_metadata().is_ok())
-    {
+    if holds_viewing_keys(beside) {
         bail!("this folder holds viewing keys for the service; give the seed another folder");
     }
     // The text of this error, and of the one in `load`, ends with that of its cause.
     secrets::create(&path, &text[..]).map_err(|e| anyhow!("the seed file: {e}"))?;
     let same = load(&path).is_ok_and(|read| read.expose() == seed.expose());
     if !same {
-        let left = match std::fs::remove_file(&path) {
-            Ok(()) => "it was removed",
-            Err(_) => "remove it",
-        };
+        let left = remove(&path);
         bail!("the seed file did not read back as it was written; {left}");
     }
     Ok(())
@@ -87,6 +90,8 @@ pub mod tests {
     use std::convert::Infallible;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
+
+    use pay_core::key_folder;
 
     use super::*;
 

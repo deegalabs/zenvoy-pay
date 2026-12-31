@@ -25,6 +25,15 @@ bootstrap keys --seed-file <KEYS>/seed --birthday <HEIGHT> --out-dir <OUT>/viewi
 4. Take the folder `viewing-keys`, and nothing else, to the machine of the service. Who has it can see every payment
    to every shop, so take it over an encrypted channel, and keep any copy of it encrypted. A drive without Unix file
    modes does not keep the modes that the import asks for: set them again after the copy.
+5. Only when the project's own payments are to be shown to others: add
+   `--evidence-incoming-viewing-key <OUT>/evidence-incoming-viewing-key` to the second command. It writes the incoming
+   viewing key of the evidence account, the only key that is ever to be published, to a file of its own. Put it
+   neither next to the seed nor in the folder `viewing-keys`, and do not take it to the machine of the service. It
+   opens every payment to that account, from the first one on, so keep it private until the key is published on
+   purpose. If the command was stopped in the middle, delete the file and the folder that this run made, and only
+   those, and run it again. If it refused because one of them was already there, delete nothing: that one is older, so
+   give another path. To make the file later, run the command again on the seed with another `--out-dir`, compare the
+   two addresses, and delete that second folder at once.
 
 On the machine of the service, as its user, with the service stopped:
 
@@ -93,8 +102,9 @@ Before the key is published:
 - Look, with the service stopped, that every shop of the account is your own:
   `sqlite3 -readonly <PATH>/invoices.sqlite "SELECT key_id, address, payee FROM merchant WHERE account = 1"`
   A shop that a restore lost is not in the file, so look at your record of the shops too.
-- The file `evidence.ufvk` is not the key to publish: it also shows what the account sends. No command writes the
-  incoming key yet.
+- The file `evidence.ufvk` is not the key to publish: it also shows what the account sends. The key to publish is the one
+  that `bootstrap keys --evidence-incoming-viewing-key` writes, and it begins with `uivktest1`.
+- No command here opens a payment with that key yet. Do not publish it before it has opened a recorded payment.
 
 After the registration, for every shop:
 

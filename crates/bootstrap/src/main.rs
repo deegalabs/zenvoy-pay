@@ -54,6 +54,11 @@ enum Command {
         /// The folder to make, mode 0700. It is what goes to the service.
         #[arg(long, value_name = "PATH")]
         out_dir: PathBuf,
+        /// A new file, mode 0600, for the incoming viewing key of the evidence account. That key opens
+        /// every payment to the account and shows nothing that it sends. Not in the folder of
+        /// `--out-dir`: it does not go to the service.
+        #[arg(long, value_name = "PATH")]
+        evidence_incoming_viewing_key: Option<PathBuf>,
         /// Anything else, refused without being printed: it may be a pasted seed.
         #[arg(hide = true, allow_hyphen_values = true)]
         rest: Vec<OsString>,
@@ -76,12 +81,23 @@ fn main() -> ExitCode {
     }
 }
 
+/// Refuses a path whose last part could be a seed, without printing it.
+fn no_seed_in<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> anyhow::Result<()> {
+    if paths.into_iter().any(|path| seed::is_pasted(path)) {
+        anyhow::bail!(
+            "the last part of a path must not be 64 hexadecimal characters; nothing was written"
+        );
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Seed { seed_file, rest } => {
             if !rest.is_empty() {
                 anyhow::bail!("seed takes no other argument; nothing was written");
             }
+            no_seed_in([&seed_file])?;
             seed::create(&seed_file, &mut SysRng)?;
             // The file is made: a closed standard output is no failure.
             let _ = writeln!(
@@ -94,6 +110,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             seed_file,
             birthday,
             out_dir,
+            evidence_incoming_viewing_key: incoming,
             rest,
         } => {
             if !rest.is_empty() {
@@ -101,18 +118,29 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
             let birthday = key_folder::birthday(birthday.as_encoded_bytes())
                 .context("--birthday must be a block height above 0; nothing was written")?;
-            let checks = keys::create(&out_dir, &seed::load(&seed_file)?, birthday)?;
+            no_seed_in([&seed_file, &out_dir].into_iter().chain(&incoming))?;
+            let seed = seed::load(&seed_file)?;
+            let checks = keys::create(&out_dir, &seed, birthday, incoming.as_deref())?;
+            let note = match incoming {
+                Some(_) => {
+                    "\nwrote the incoming viewing key of the evidence account to its own file; it opens \
+                     every payment to that account, from the first one on, so keep the file private until \
+                     the key is published on purpose"
+                }
+                None => "",
+            };
             // Without these two lines the folder cannot be checked, so here a failed write is an error.
-            // An output that was closed before the start gives none; the same command prints them again.
+            // An output that was closed before the start gives none; the command with other paths prints them
+            // again.
             writeln!(
                 std::io::stdout(),
                 "hosted check address: {}\nevidence check address: {}\nwrote the folder of viewing \
                  keys; take that folder alone to the service, never the seed file or a folder that \
-                 holds it, and take the two addresses and the birthday another way",
+                 holds it, and take the two addresses and the birthday another way{note}",
                 checks.hosted,
                 checks.evidence
             )
-            .context("the folder was made, but the check addresses could not be printed")?;
+            .context("the files were made, but the check addresses could not be printed")?;
         }
         Command::Other(words) => {
             // Dropped unread: it may be a pasted seed.
