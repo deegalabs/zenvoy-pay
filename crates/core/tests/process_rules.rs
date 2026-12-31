@@ -1137,7 +1137,8 @@ fn the_environment_search_leaves_other_code_alone() {
     ));
 }
 
-/// A file that others may read or change holds no secret of the service, so one place reads one.
+/// The loader for files that others may read or change is not for a secret of the service. This checks
+/// which files name it, not each call in them.
 #[test]
 fn only_an_incoming_viewing_key_is_read_from_a_shared_file() {
     let sources = common::product_sources().into_iter();

@@ -13,8 +13,8 @@ use zcash_watch::{
 };
 
 /// Why the command ended without a match. The last line of each text is for programs: `MISMATCH` with
-/// a reason when something speaks against the evidence, `NOT CHECKED` with a reason when nothing was
-/// shown for or against it. A line before it can say more. No text has a key or a URL in it.
+/// a reason when something speaks against the evidence, `NOT CHECKED` with a reason when the check was
+/// not completed. A line before it can say more. No text has a key or a URL in it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Failure {
     /// Refused before any question.
@@ -66,6 +66,9 @@ pub struct Paid {
 
 /// Checks the Zcash half and writes one line for each nonce that the transaction pays for at this
 /// address. It never ends well: a payment that is found ends with [`Failure::BscSide`].
+///
+/// `shop` has to come from [`IncomingKey::address`]: its receiver is compared with the outputs, and its
+/// text is printed.
 pub async fn check(
     server: &impl ChainSource,
     key: &IncomingKey,
