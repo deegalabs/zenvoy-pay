@@ -16,7 +16,7 @@ use pay_core::invoice::State;
 use pay_core::params::TESTNET;
 use world::support::{birthday, blocks, data_dir, key, scan, Blocks, Feed, HEIGHT};
 use world::{pay, seed, world, Source, World, AMOUNT, NOW_MS};
-use zcash_watch::{Place, Wallet, WalletScan};
+use zcash_watch::{Place, SyncCause, Wallet, WalletScan};
 
 /// The wallet file of `world`, with the two accounts.
 fn wallet(world: &World) -> Wallet {
@@ -207,9 +207,18 @@ async fn the_tip_has_the_time_after_the_scan() {
 
 #[tokio::test]
 async fn a_scan_that_is_still_at_work_is_waited_for_at_the_end() {
+    for (panics, missing) in [(false, None), (true, None), (false, Some(HEIGHT + 1))] {
+        waits_for_the_scan(panics, missing).await;
+    }
+}
+
+/// `panics` says whether the scan ends so, after its turn. The one who waits is told. A `missing` block
+/// ends it with an error, which is no failure of the program: the next start scans again.
+async fn waits_for_the_scan(panics: bool, missing: Option<u32>) {
     let mut world = world();
     let mut source = Source::of(Feed::of(&blocks(HEIGHT, &[&[], &[]])));
     source.open = tokio::sync::Semaphore::new(0);
+    source.missing = missing;
     let (sync, source) = sync(&world, wallet(&world), source);
     let mut sync = sync.with_limit(Duration::from_millis(50));
     let done = next(&mut world, &mut sync).await;
@@ -217,20 +226,75 @@ async fn a_scan_that_is_still_at_work_is_waited_for_at_the_end() {
     let is_over = Arc::new(AtomicBool::new(false));
     let over = Arc::clone(&is_over);
     let end = tokio::spawn(async move {
-        sync.finish().await;
+        let ended = sync.finish().await;
         over.store(true, Ordering::SeqCst);
+        ended.is_ok()
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!is_over.load(Ordering::SeqCst));
+    *source.panics.lock().unwrap() = panics;
     source.open.add_permits(1);
-    end.await.unwrap();
+    assert_eq!(end.await.unwrap(), !panics);
+    if panics || missing.is_some() {
+        return;
+    }
     let wallet = Wallet::open(&world.dir).unwrap();
     assert_eq!(wallet.fully_scanned().unwrap(), Some(HEIGHT + 1));
 
     // Without one there is nothing to wait for.
     WalletSync::new(Arc::clone(&world.dir), wallet, source)
         .finish()
-        .await;
+        .await
+        .unwrap();
+}
+
+/// The name of the threads on which the wallet panics.
+const PANICS: &str = "the wallet panics here";
+
+/// Panics where the wallet library first tells of its work, on the threads with that name only.
+struct PanicsInTheWallet;
+
+impl tracing::Subscriber for PanicsInTheWallet {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        assert_ne!(std::thread::current().name(), Some(PANICS));
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The task of the scan ends without a panic then. Only what it returns tells of it.
+#[test]
+fn a_panic_in_the_wallet_is_told_to_the_one_who_waits_for_the_scan() {
+    tracing::subscriber::set_global_default(PanicsInTheWallet).unwrap();
+    // The scan task runs on the thread of this test, and the wallet on the others.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .thread_name(PANICS)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut world = world();
+        let mut source = Source::of(Feed::of(&blocks(HEIGHT, &[&[], &[]])));
+        source.open = tokio::sync::Semaphore::new(0);
+        let (sync, source) = sync(&world, wallet(&world), source);
+        let mut sync = sync.with_limit(Duration::from_millis(50));
+        let done = next(&mut world, &mut sync).await;
+        assert!(matches!(done.synced.trouble, Some(Trouble::StillRunning)));
+        source.open.add_permits(1);
+        let ended = sync.finish().await;
+        assert!(matches!(ended, Err(SyncCause::Ended)), "{ended:?}");
+        let wallet = Wallet::open(&world.dir).unwrap();
+        assert_eq!(wallet.fully_scanned().unwrap(), None);
+    });
 }
 
 /// What a payout and an answer to a call may rest on.
