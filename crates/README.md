@@ -5,8 +5,8 @@
 | `core` (`pay-core`) | what more than one crate needs: chain parameters, the invoice states, the settlement trait, the secret file loader and writer, the TLS provider, the checked data directory, the rate, the memo of a payment | written |
 | `bootstrap` | the operator's tool: makes the seed and the folder of viewing keys. It runs on the operator's machine, and no image of the service may hold it | written: the commands `seed` and `keys` (see [`facilitator/README.md`](facilitator/README.md)) |
 | `bsc-settle` | the settlement adapter for BNB Smart Chain; the only crate that may use EVM code | written |
-| `facilitator` | the service: invoices, verification, serve once, the payout queue | the command `check`, for the settler key, the BSC node and the contract; the command `restored`, which is run after a restore of the database, the command `import-accounts`, which puts the viewing keys into the wallet, and the commands `merchant register` and `merchant new-key`, for the shops (see [`facilitator/README.md`](facilitator/README.md)); the command `clock-reset`, which is run after the clock was ahead (see below); the command `invoice`, which tells what became of one invoice; the payout worker, which pays the merchant of a `CONFIRMED` invoice, as a library, with no command yet; the database, issuing an invoice, and the watcher that syncs the wallet and moves invoices by what it found, as a library, with no command yet; and the API for merchants, with `POST /v1/invoices`, `POST /v1/invoices/read` and `POST /v1/verify`, as a library that listens on a loopback address, with no command that starts it yet |
-| `zcash-watch` | view-only Zcash scanning and memo reading | a library: the wallet database, the lightwalletd client, a sync step that checks blocks before they are scanned, viewing key files, reading what one transaction pays, and putting accounts into the wallet, which `facilitator import-accounts` does. The watcher of `facilitator` calls it too, and no command runs that yet. See [`zcash-watch/README.md`](zcash-watch/README.md) |
+| `facilitator` | the service: invoices, verification, serve once, the payout queue | the command `serve`, which runs the watcher, the payout worker and the API for merchants in one process, with the API on a loopback address; the command `check`, for the settler key, the BSC node and the contract; the command `restored`, which is run after a restore of the database, the command `import-accounts`, which puts the viewing keys into the wallet, and the commands `merchant register` and `merchant new-key`, for the shops (see [`facilitator/README.md`](facilitator/README.md)); the command `clock-reset`, which is run after the clock was ahead (see below); the command `invoice`, which tells what became of one invoice; the calls of the API are `POST /v1/invoices`, `POST /v1/invoices/read` and `POST /v1/verify` |
+| `zcash-watch` | view-only Zcash scanning and memo reading | a library: the wallet database, the lightwalletd client, a sync step that checks blocks before they are scanned, viewing key files, reading what one transaction pays, and putting accounts into the wallet, which `facilitator import-accounts` does. The watcher of `facilitator` calls it too. See [`zcash-watch/README.md`](zcash-watch/README.md) |
 | `merchant-client` | canonical bytes of the request digest and of the API MAC, the decoder of the API key file, and the names and bodies of the API | written; `merchant` decodes the key and calls the API with it, and the API of `facilitator` reads its calls with it |
 | `merchant` | the merchant command, with the reverse proxy `merchant serve` | `merchant init` writes the configuration and the key file (mode 0600; the key is read from standard input and never printed from there, and `merchant --help` names the arguments an error prints); `serve` asks the facilitator and forwards paid requests, see below |
 | `verify-evidence` | checks a published payment against its settlement | prints "not implemented yet" |
@@ -14,12 +14,12 @@
 Known limits of the watcher in `facilitator`:
 
 - Only one watcher may run on a database at a time. The lock on the data directory refuses a second
-  process. Inside one process nothing refuses a second watcher: the command that starts it has to.
+  process. Inside one process nothing refuses a second watcher: `facilitator serve` starts one.
 - See [who is trusted](../README.md#who-is-trusted) for the limits of the Zcash source.
 - A step asks for as many of the transactions the wallet lists, and of the known payments, as its time allows
   (`LISTED_LIMIT`, `STEP_LIMIT` and `QUESTION_LIMIT` in `facilitator/src/sync.rs`). An invoice whose payments need
   more time than a step has for them is not read whole, and can be delayed for as long as the source is that slow.
-  What waits may be in no report, so the loop has to log it from what a step gives back.
+  What waits may be in no report, so the service logs how many a step left.
 - An invoice keeps its payments in the order in which they are stored, and only so many (`spec/v1.md`, section 1). So
   one in time can be left out. It does not count, and not every call reports it.
 - What was applied while the wallet did not have the account of a merchant stays among the transactions to ask for,
@@ -33,11 +33,11 @@ Known limits of the watcher in `facilitator`:
 - A review is read a last time in the step that ends its watch. A step writes the heights twice: before it applies the
   wallet's list and after. When it stops after the second time and before this reading, the next step does not make it
   and nothing is reported. The invoice stays `UNDER_REVIEW` until a new payment, or a scan that went back, has it read
-  again. The loop has to let a step end before it stops, and a crash there needs the operator. The same holds for a
-  payment that the wallet finds after the watch of its review ended: when the step stops at that point, the review
-  keeps its state although the payments may be enough. The last reading also moves nothing when one payment of the
-  invoice cannot be read in it, even one that is not needed. The step reports that payment, and the review keeps its
-  state although the others may be enough.
+  again. `facilitator serve` lets a step end before it stops. After a crash or a kill there, the operator has to look at
+  the invoice. The same holds for a payment that the wallet finds after the watch of its review ended: when the step
+  stops at that point, the review keeps its state although the payments may be enough. The last reading also moves
+  nothing when one payment of the invoice cannot be read in it, even one that is not needed. The step reports that
+  payment, and the review keeps its state although the others may be enough.
 - An invoice that is `EXPIRED` stays so. When a reorganisation, or another wallet file, brings a payment in time into the
   chain after the scan passed the lifetime of the invoice, the step reports it, and a person has to settle it. The
   report says `after_expired`, or `over_bound` when the invoice has as many payments as are kept for one.
@@ -64,9 +64,9 @@ Known limits of the watcher in `facilitator`:
   `CONFIRMED` again when a later step or a call has read its payments, and enough of them are in time and deep.
 - Every step reads the wallet's whole list and stores it, so a step takes longer the more transactions the wallet ever
   found.
-- After the wallet file was replaced, calls are answered by the heights and the list of the old one until a step has
-  written those of the new one. The command that starts the service has to wait for such a step before the API answers
-  or a payout starts.
+- After the wallet file was replaced, what is stored is of the old one until a step has written the heights and the list
+  of the new one. So replace it only while the service is stopped: `facilitator serve` then waits for a good turn of the
+  watcher before it answers calls or begins a payout.
 - The wallet file must hold the keys that the addresses of the shops come from. `import-accounts` and
   `merchant register` compare them. The watcher does not. With another key under the same account
   number it sees no payment of that shop. It closes as unpaid the invoices in which no payment was found and that were
@@ -77,7 +77,7 @@ Known limits of the watcher in `facilitator`:
   deadline. The invoice does not expire, and can go to `UNDER_REVIEW`. Payments in time that reach the amount take it
   out of there when a step or a call can read all of its payments before its watch ends.
 - One transaction on the wallet's list that can never be applied keeps the unpaid invoices of every merchant open.
-  Before a loop runs the steps, the operator needs a way to set such a transaction aside.
+  The operator has no way yet to set such a transaction aside.
 
 When the clock of the `facilitator` ran ahead and was put right, its API refuses calls that carry the right time for
 as long as the clock is more than 60 seconds behind the time it had reached, and its log holds an error with

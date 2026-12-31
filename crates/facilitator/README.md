@@ -93,6 +93,79 @@ Check that `--merchant-keys-dir` is the directory the service reads: in another 
 command warns only when it finds no file there. The old key is refused from that start on, unless a rollback brings its
 file back: see step 6 of [the steps](#steps) after a restore. The address of the shop stays.
 
+## Running the service
+
+`facilitator serve` runs three parts in one process. The watcher follows the wallet and the invoices. The payout worker
+pays the merchants. The API answers them. It is for testnets only, and it listens on a loopback address only.
+
+```
+facilitator serve --data-dir <PATH> --merchant-keys-dir <PATH> --settler-key-file <PATH> \
+  --bsc-rpc-url-file <PATH> --lightwalletd-url-file <PATH> --second-lightwalletd-url-file <PATH>
+```
+
+1. Import the viewing keys and register the shops first. Every file of a secret has mode 0600, and each directory 0700.
+   The settler key is not the key of the owner of the payout contract.
+2. The second lightwalletd server has to be of another operator than the first one. The service refuses the same address
+   twice; it cannot see that two addresses are of one operator.
+3. After a restore of the database run `facilitator restored` [before the service starts](#after-a-restore).
+4. Never run a copy of the data directory with the same settler key, on this machine or on another one. The lock is on
+   the directory, so nothing refuses the second service, and the two would sign with the same account.
+5. Give the service 300 seconds to stop, `TimeoutStopSec=300` with systemd. Once both handlers are installed, the first
+   `SIGTERM` or `SIGINT` requests a stop. A stop while the service still starts ends it, unless the start fails first.
+   Later it waits for the turn of the watcher, the step of the worker and the calls that are under way. It can need
+   longer: with servers that answer slowly, when a client does not take its answer, or when nobody reads its standard
+   error any more. When it is killed then, or ended by another signal, no payout that was signed is lost: each is stored
+   before it is sent, and the next start goes on with it. An invoice under review can miss its last reading then: see
+   the [limits of the watcher](../README.md).
+6. A new version can change the files of the data directory at its first start, also when that start is refused. Copy
+   the directory before, with the service stopped, and see step 4 for the copy.
+7. Keep something reading the standard error of the service. When it is a pipe that is full, a thread writing to it
+   blocks.
+
+The API is at `127.0.0.1:8403` unless `--listen` names another port or loopback address. It starts listening after it
+observes a good turn, and connections before that are refused. A turn is good when the wallet reached the tip observed
+by the scan and has a scanned block, and the step after it ended without an error. After a long stop, or with a new
+wallet, that takes until the scan is done and such a step has ended. Then the command prints the address. The service
+does not start when another program listens there, and no other one can listen there while it waits. If the service
+cannot listen after the good turn, it ends with an error: find out which program has the address before a new start.
+
+### What the log says
+
+The log goes to standard error, one line for each event. It holds no key, no address of a server, no nonce and no
+transaction id. It names invoices and merchants by the numbers of their rows. A bad turn logs an additional error once
+at least five minutes have passed since the latest of startup, the last good turn and the last such error.
+
+- **A turn was not good.** The line has the cause. Mostly a source did not answer, and the next turn tries again after
+  20 seconds. No payout is begun until a turn is good. The API stays open, and issues no invoice once the last tip is
+  more than 50 seconds old.
+- **A turn ended at an invoice, a block, or the list and the heights, with an error of the database.** When the same
+  line comes back in every turn, the same part of the step keeps failing. Then all payouts wait, and after a new start
+  the API stays closed, until a person acts. Look at the disk first: whether it is full, or read-only. If it is not,
+  stop the service, keep a copy of the data directory as it is, and ask for help with the text of that line. Do not
+  change the database by hand.
+- **A part of the service ended.** The service then stops by itself, with an exit code that is not 0. When the watcher
+  keeps detecting a corrupt row, it stops again after every new start, so do not let a supervisor start it again for
+  ever.
+- **A task panicked.** The line has the place in the code. After a panic in one scan or in one call the service goes on.
+  When a part of it panicked, the item above holds.
+- **A payout waits for more than an hour.** Do not pay it by hand: a transaction may be out. The line gives the reason.
+  The hour is counted from the first wait this process saw or the most recent wait error, so it begins again with each
+  start.
+
+### Limits
+
+- One write that always fails holds the payouts of every merchant, and not only of the one it belongs to.
+- The API does not close again when later turns are not good. It issues an invoice, or says that a request may be
+  served, only while the last tip that was read is recent.
+- A signed payout that has no recorded hand-in yet needs a good last turn, and a tip that is at most 50 seconds old,
+  counted from before the question for it. The worker starts another round 10 seconds after the previous round ends. It
+  can miss a tip even with a fast BSC node, including when the tip ages during the watcher turn or between visits to an
+  invoice. Then the payout waits for another tip, and nothing limits how often that happens.
+- Another wallet file that has scanned a block, with both accounts, birthdays that reach the oldest invoice and the keys
+  of the registered shops is taken for the one that the database followed.
+- One transaction that can never be applied can keep unpaid invoices open for any merchant: see the [limits of the
+  watcher](../README.md).
+
 ## What became of an invoice
 
 With the service stopped, this reads the nonce of one invoice from standard input and never prints it:
@@ -196,8 +269,8 @@ An invoice with a `served_at_ms` was served. Match the invoices by merchant, tim
 numbers are used again after a restore, so a number in the old file or in an older log may name another invoice.
 
 The state of a refused invoice still moves with its payments, and one that was paid is paid out by its state, like any
-other: from `CONFIRMED`, and not from every state. One that stays in `UNDER_REVIEW`, for example, is not paid out. No
-command starts the payouts in this version, so they follow later. The rule for every refused invoice:
+other: from `CONFIRMED`, and not from every state. One that stays in `UNDER_REVIEW`, for example, is not paid out.
+`facilitator serve` starts the payouts, after a good turn. The rule for every refused invoice:
 
 - Do not pay the merchant by hand. A payout can still follow, and a second one by hand cannot be taken back.
 - Do not refund the payer. The payout is for the merchant, so the merchant settles with a payer who was not served.
