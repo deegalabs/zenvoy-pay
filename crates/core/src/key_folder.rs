@@ -2,7 +2,7 @@
 //! its files and the text of the birthday. `bootstrap keys` writes it and `facilitator
 //! import-accounts` reads it.
 
-/// The viewing key of the account that shops are paid through.
+/// The viewing key of the account that shops are paid through, unless they are of the evidence account.
 pub const HOSTED: &str = "hosted.ufvk";
 /// The viewing key of the account for the project's own evidence payments.
 pub const EVIDENCE: &str = "evidence.ufvk";

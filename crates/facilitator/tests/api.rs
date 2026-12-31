@@ -351,6 +351,27 @@ fn a_signed_call_gets_the_invoice_that_was_stored() {
     assert_eq!(*version, challenge.extra.memo_binding.version);
 }
 
+/// `shop-1` is of the evidence account, whose incoming viewing key is meant to be published, and `shop-2`
+/// of the hosted one. A call that names the other shop needs the key of that shop.
+#[test]
+fn a_key_gets_and_reads_invoices_of_its_own_account_only() {
+    let shop = shop();
+    let issued = [1, 2].map(|n| shop.accepts(&ask(n, NOW)).challenge);
+    // Both are the first shop of their account but for the position, which `register` gives them.
+    let addresses = [world::address(1, 0), world::address(0, 1)];
+    assert_eq!(issued.each_ref().map(|c| c.pay_to.clone()), addresses);
+    for (n, theirs) in [(2, &issued[0]), (1, &issued[1])] {
+        let nonce = theirs.extra.memo_binding.nonce.as_str();
+        let read_as = |n| {
+            let body = format!(r#"{{"nonce":"{nonce}"}}"#).into_bytes();
+            shop.send(&ask_with(n, NOW, "POST", READ, body)).body
+        };
+        assert_eq!(read_as(n), r#"{"result":"none"}"#);
+        assert!(read_as(3 - n).contains(nonce));
+        shop.refuses(&ask_under(n, 3 - n, NOW), NOT_SIGNED);
+    }
+}
+
 #[test]
 fn a_call_has_each_of_its_four_headers_exactly_once() {
     let shop = shop();

@@ -1,5 +1,5 @@
-//! A shop is registered with an address of the hosted account and a key file of its own, or not at
-//! all, and no key is printed.
+//! A shop is registered with an address of its account and a key file of its own, or not at all, and no
+//! key is printed.
 
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used)]
@@ -92,6 +92,15 @@ fn new(name: &str) -> NewShop {
         daily_count_cap: 100,
         daily_value_cap_zat: 50_000_000,
         address: None,
+        evidence: false,
+    }
+}
+
+/// The same shop in the evidence account.
+fn evidence(shop: NewShop) -> NewShop {
+    NewShop {
+        evidence: true,
+        ..shop
     }
 }
 
@@ -207,6 +216,15 @@ impl Host {
         (out.status.success(), text.concat())
     }
 
+    /// The account of each shop, in the order of the rows.
+    fn accounts(&self) -> Vec<u32> {
+        let raw = self.raw();
+        let sql = "SELECT account FROM merchant ORDER BY id";
+        let mut statement = raw.prepare(sql).unwrap();
+        let rows = statement.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
     /// The arguments of `register`, or of `new-key` with the first three.
     fn args(&self, name: &str) -> [(&'static str, OsString); 7] {
         [
@@ -256,6 +274,83 @@ fn a_shop_gets_an_address_of_the_hosted_account_and_a_private_key_file() {
     assert_ne!(one.shop.diversifier_index, two.shop.diversifier_index);
     assert_ne!(texts[0], texts[1]);
     assert!(host.loads());
+}
+
+/// The incoming viewing key of this account is meant to be published, so a shop gets there only when it is asked for.
+#[test]
+fn a_shop_gets_an_address_of_the_evidence_account_when_it_is_asked_for() {
+    let host = host();
+    let one = host.register(&evidence(new("shop-1"))).unwrap();
+    let two = host.register(&new("shop-2")).unwrap();
+    let three = host.register(&evidence(new("shop-3"))).unwrap();
+    assert_eq!(host.accounts(), [1, 0, 1]);
+    for (done, seed) in [(&one, EVIDENCE), (&two, HOSTED), (&three, EVIDENCE)] {
+        let position = done.shop.diversifier_index;
+        assert_ne!(position, 0);
+        let address = key(seed).address(position).unwrap();
+        assert_eq!(done.shop.address, address.text);
+        assert_eq!(done.shop.receiver, address.receiver);
+    }
+    assert_ne!(one.shop.diversifier_index, three.shop.diversifier_index);
+    // They are shops like any other for the owner of a payout address.
+    assert_eq!(three.same_payee, ["shop-1", "shop-2"]);
+    // A new key changes nothing of the account.
+    let again = registration::new_key(host.place(), &mut SysRng, "shop-1").unwrap();
+    assert_eq!(again.shop, one.shop);
+    assert!(host.loads());
+    // What the service opens at its start compares each address with the key of its own account.
+    assert!(facilitator::accounts::open(&host.data).is_ok());
+}
+
+/// The keys prove which account an address is of, so the record of the operator is compared with them.
+#[test]
+fn a_lost_shop_comes_back_only_to_the_account_it_had() {
+    let host = host();
+    let backup = host.database();
+    let hosted = host.register(&new("shop-1")).unwrap().shop.address;
+    let shown = host
+        .register(&evidence(new("shop-2")))
+        .unwrap()
+        .shop
+        .address;
+    host.restore(&backup);
+    let before = host.all();
+    let wrong = [
+        (at("shop-1", &hosted), true, "hosted", "without"),
+        (at("shop-2", &shown), false, "evidence", "with"),
+    ];
+    for (shop, evidence, account, option) in wrong {
+        let refused = host.register(&NewShop { evidence, ..shop }).unwrap_err();
+        assert!(
+            matches!(refused, RegistrationError::OtherAccount { .. }),
+            "{refused:?}"
+        );
+        let text = refused.to_string();
+        for part in [
+            format!("an address of the {account} account"),
+            format!("again {option} --evidence"),
+        ] {
+            assert!(text.contains(&part), "{text}");
+        }
+        assert!(!text.contains("utest"), "{text}");
+    }
+    assert_eq!(host.all(), before);
+    host.register(&at("shop-1", &hosted)).unwrap();
+    let back = host.register(&evidence(at("shop-2", &shown))).unwrap();
+    assert_eq!(back.shop.address, shown);
+    assert_eq!(host.accounts(), [0, 1]);
+
+    // The check address of either account is of no shop, whatever the option says.
+    for (seed, asked) in [(HOSTED, false), (EVIDENCE, true)] {
+        let check = key(seed).address(0).unwrap().text;
+        let evidence = asked;
+        let shop = at("shop-3", &check);
+        let refused = host.register(&NewShop { evidence, ..shop });
+        assert!(matches!(
+            refused,
+            Err(RegistrationError::Merchant(MerchantError::CheckAddress))
+        ));
+    }
 }
 
 #[test]
@@ -337,16 +432,13 @@ fn an_address_that_no_shop_can_have_had_is_refused() {
         check,
         Err(RegistrationError::Merchant(MerchantError::CheckAddress))
     ));
-    let others = [
-        text(EVIDENCE, 7),
-        text(9, 7),
-        String::new(),
-        key_text(HOSTED),
-    ];
+    let others = [text(9, 7), String::new(), key_text(HOSTED)];
     for address in others {
-        let refused = host.register(&at("shop-1", &address)).unwrap_err();
-        assert!(matches!(refused, RegistrationError::Address(_)));
-        assert!(address.is_empty() || !refused.to_string().contains(&address));
+        for shop in [at("shop-1", &address), evidence(at("shop-1", &address))] {
+            let refused = host.register(&shop).unwrap_err();
+            assert!(matches!(refused, RegistrationError::Address(_)));
+            assert!(address.is_empty() || !refused.to_string().contains(&address));
+        }
     }
     assert_eq!(host.all(), (Vec::new(), Vec::new()));
 }
@@ -360,11 +452,14 @@ fn a_host_that_is_not_ready_is_refused_and_not_changed() {
     assert!(!no_wallet.data.join(FILE).exists());
     drop(no_wallet);
 
-    let no_account = host_with(Some(&[(1, EVIDENCE)]));
-    let refused = no_account.register(&new("shop-1"));
-    assert!(matches!(refused, Err(RegistrationError::NoAccount)));
-    assert!(!no_account.data.join(FILE).exists());
-    drop(no_account);
+    // Without the one account no shop gets the other.
+    let (first, second) = (new("shop-1"), evidence(new("shop-1")));
+    for (there, shop) in [((1, EVIDENCE), first), ((0, HOSTED), second)] {
+        let no_account = host_with(Some(&[there]));
+        let refused = no_account.register(&shop);
+        assert!(matches!(refused, Err(RegistrationError::NoAccount)));
+        assert!(!no_account.data.join(FILE).exists());
+    }
 
     let host = host();
     // The directory of the keys, open to others or not there.
@@ -517,7 +612,7 @@ fn a_shop_in_a_database_without_another_comes_with_a_note() {
 fn the_commands_print_what_the_operator_writes_down() {
     let host = host();
     // `more` is the lines that not every run prints.
-    let expected = |done: &str, name: &str, more: &str| {
+    let expected_in = |account: &str, done: &str, name: &str, more: &str| {
         let (shops, files) = host.all();
         let shop = shops.iter().find(|shop| shop.0 == name).unwrap();
         for (_, key) in files {
@@ -527,6 +622,7 @@ fn the_commands_print_what_the_operator_writes_down() {
         format!(
             "shop {done}: {name}\n\
             Zcash address: {}\n\
+            account: {account}\n\
             API key file: {}\n\
             payout address, for comparison only: {PAYEE}\n\
             {more}\
@@ -537,6 +633,7 @@ fn the_commands_print_what_the_operator_writes_down() {
             file.display()
         )
     };
+    let expected = |done: &str, name: &str, more: &str| expected_in("hosted", done, name, more);
     let done = host.command(&line("register", &host.args("shop-1")));
     let first =
         "note: there was no other shop in the database. If this is not the first shop of the \
@@ -563,6 +660,19 @@ fn the_commands_print_what_the_operator_writes_down() {
     );
     assert_eq!(done, (true, expected("registered", "shop-2", &compare)));
     assert_eq!(host.all().0[1].2, address);
+
+    // A shop of the evidence account, whose line is there before its first payment and later.
+    let account = "evidence, whose incoming viewing key is meant to be published";
+    let warning = "warning: also the payout address of shop-1, shop-2\n";
+    let flag = [OsString::from("--evidence")];
+    let args = [&line("register", &host.args("shop-3"))[..], &flag].concat();
+    let done = host.command(&args);
+    let text = expected_in(account, "registered", "shop-3", warning);
+    assert_eq!(done, (true, text));
+    let done = host.command(&line("new-key", &host.args("shop-3")[..3]));
+    let text = expected_in(account, "given a new API key", "shop-3", warning);
+    assert_eq!(done, (true, text));
+    assert_eq!(host.accounts(), [0, 0, 1]);
 }
 
 /// But for the value of `--help` or `--version`, which the help of the program warns of.
@@ -601,6 +711,10 @@ fn no_command_prints_a_key_wherever_it_is_given() {
                 assert!(text.contains("takes no other argument"), "{text}");
             }
         }
+        // The option that takes no value.
+        let mut value = OsString::from("--evidence=");
+        value.push(&secret);
+        let _ = refused(&[line("register", &good), vec![value]].concat());
         // A word that is not text is refused before the command sees it.
         let is_text = secret.to_str().is_some();
         let text = refused(&[secret]);

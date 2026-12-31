@@ -67,11 +67,39 @@ facilitator merchant register --data-dir <PATH> --merchant-keys-dir <PATH> --key
 `--key-id` is the public name of the shop. `--payee` is the BSC address the shop is paid at, as its wallet shows it: an
 address with a capital or small letter changed is refused. `facilitator merchant register --help` explains the limits.
 
-The command gives the shop a new Zcash address and a new API key. It prints the key id, the Zcash address, the path of
-the key file and the payout address, and never the key. It warns when another shop has the same payout address.
+The command gives the shop a new Zcash address and a new API key. It prints the key id, the Zcash address, its account,
+the path of the key file and the payout address, and never the key. It warns when another shop has the same payout
+address.
 
-1. Write down the key id, the Zcash address, the payout address and the limits, apart from this machine, from the first
-   shop on. After a restore, only this record brings the address of a shop back.
+With `--evidence` the shop gets an address of the evidence account. The incoming viewing key of that account is meant
+to be published, so that anybody can check a payment. Whoever has it reads the address, the amount and the memo of
+every payment to that account, and the time of its block, those of before too. The memo has the nonce of the invoice.
+When the invoice was paid out, the nonce leads to the payout and to the payout address. So:
+
+- Use it only for a shop of your own that your own scripts pay, never for a shop of somebody else. Give the shop's API
+  key to nobody else, and let nobody else reach its `merchant serve`, which gets an invoice for whoever asks it. Once
+  the key is published, a stranger's payment can be read by everybody too.
+- Give the shop a payout address that no other shop has.
+- Look at the line `account:` before the first payment. A shop never changes its account. When the option was forgotten
+  or was wrong, register the shop again under another key id. Give the key of the first one to nobody, and leave its
+  file where it is: the service does not start without it. The warning about the same payout address is expected then.
+
+Before the key is published:
+
+- Wait until the last payment you want to show was served. With the key, somebody else can read the memo of a payment
+  that was not served yet. If they can also reach the shop and guess the request, they can take the answer that was
+  paid for. This ends when the invoice was served, or with its lifetime of 152 blocks, about an hour after it was
+  issued. Take no payment there after the key is published: the same would hold for it.
+- Look, with the service stopped, that every shop of the account is your own:
+  `sqlite3 -readonly <PATH>/invoices.sqlite "SELECT key_id, address, payee FROM merchant WHERE account = 1"`
+  A shop that a restore lost is not in the file, so look at your record of the shops too.
+- The file `evidence.ufvk` is not the key to publish: it also shows what the account sends. No command writes the
+  incoming key yet.
+
+After the registration, for every shop:
+
+1. Write down the key id, the Zcash address, its account, the payout address and the limits, apart from this machine,
+   from the first shop on. After a restore, only this record brings the address of a shop back.
 2. The owner of the payout contract registers the payout address there, with the owner key and never on this machine:
    [`contracts/README.md`](../../contracts/README.md#deploy-and-register). They take the address from the shop itself.
    The one that the command prints is only to compare. When the two differ, the owner does not register it. Then, and
@@ -323,11 +351,12 @@ Restore in this order, as the user of the service:
 4. Run the command. It refuses to run while the service holds the directory, and when there is no database in the
    directory. The directory must have mode 0700, and the database must not be writable by other users.
 5. Register the merchants again that the restore lost, from your record: `facilitator merchant register` as for a new
-   shop, with `--address` and the Zcash address the shop had. Take that address from your record and never from the
-   shop: the command cannot tell whose address it was, and it cannot be changed later. Compare the key id, the Zcash
-   address and the payout address that it prints, and the limits you gave, with the record. The command gives each a new
-   key, which replaces the file that is still there in `--merchant-keys-dir`: take it to the shop. Without
-   `--address` the shop would get another address, and payments to the old one would not be found.
+   shop, with `--address` and the Zcash address the shop had, and with `--evidence` when it was of the evidence
+   account. Take that address from your record and never from the shop: the command cannot tell whose address it was,
+   and it cannot be changed later. Compare the key id, the Zcash address and the payout address that it prints, and
+   the limits you gave, with the record. The command gives each a new key, which replaces the file that is still there
+   in `--merchant-keys-dir`: take it to the shop. Without `--address` the shop would get another address, and payments
+   to the old one would not be found.
 6. Change the key of every other merchant with `facilitator merchant new-key`, and take each file to its merchant, in
    two cases: when the directory of the API keys was rolled back or restored too, because a key that was replaced since
    is then accepted again; and when the clock had run ahead before the restore, as the clock recovery in
