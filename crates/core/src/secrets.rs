@@ -74,12 +74,26 @@ pub fn load(path: &Path) -> Result<Secret, SecretError> {
 }
 
 fn load_owned_by(path: &Path, uid: u32) -> Result<Secret, SecretError> {
+    read(open(path)?, uid)
+}
+
+fn open(path: &Path) -> io::Result<File> {
     // Without NONBLOCK, opening a named pipe waits for a writer.
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .read(true)
         .custom_flags(OFlags::NONBLOCK.bits() as i32)
-        .open(path)?;
-    read(file, uid)
+        .open(path)
+}
+
+/// Reads a small file that may belong to any user and have any mode, such as a viewing key that is
+/// published. Not for a secret of the service: nothing here asks who else can read or change it.
+/// Everything else is as in [`load`], the result included.
+pub fn load_shared(path: &Path) -> Result<Secret, SecretError> {
+    let file = open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(SecretError::NotAFile);
+    }
+    content(file)
 }
 
 /// A directory of secret files that only the user of this process can read or change. A name in it is
@@ -135,6 +149,10 @@ fn read(file: File, uid: u32) -> Result<Secret, SecretError> {
     if mode & !0o600 != 0 {
         return Err(SecretError::Mode(mode));
     }
+    content(file)
+}
+
+fn content(file: File) -> Result<Secret, SecretError> {
     // Sized up front, so the buffer never moves and leaves a copy behind.
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_SECRET_BYTES as usize + 1));
     file.take(MAX_SECRET_BYTES + 1).read_to_end(&mut bytes)?;
@@ -283,6 +301,36 @@ mod tests {
                 other => panic!("{mode:o}: {other:?}"),
             }
         }
+    }
+
+    /// Only the owner and the mode are not looked at.
+    #[test]
+    fn a_shared_file_is_read_at_any_mode_and_refused_for_all_else() {
+        for mode in [0o400, 0o600, 0o644, 0o666, 0o755] {
+            let (_dir, path) = file(b"abc\n", mode);
+            assert_eq!(load_shared(&path).unwrap().expose(), b"abc", "{mode:o}");
+        }
+        let most = vec![b'a'; MAX_SECRET_BYTES as usize];
+        let (_dir, path) = file(&most, 0o644);
+        assert_eq!(load_shared(&path).unwrap().expose(), most);
+        let more = [&most[..], b"a"].concat();
+        for (content, refused) in [
+            (&b""[..], "the secret file is empty"),
+            (b"\n", "the secret file is empty"),
+            (&more, "the secret file is larger than 4096 bytes"),
+        ] {
+            let (_dir, path) = file(content, 0o644);
+            assert_eq!(load_shared(&path).unwrap_err().to_string(), refused);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let folder = load_shared(dir.path());
+        assert!(matches!(folder, Err(SecretError::NotAFile)));
+        let missing = load_shared(&dir.path().join("missing"));
+        assert!(matches!(missing, Err(SecretError::Io(_))));
+        // Opening it must not wait for a writer.
+        let pipe = dir.path().join("pipe");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &pipe, Mode::from_raw_mode(0o644)).unwrap();
+        assert!(matches!(load_shared(&pipe), Err(SecretError::NotAFile)));
     }
 
     #[test]
