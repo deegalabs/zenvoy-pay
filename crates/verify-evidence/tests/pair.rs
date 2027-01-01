@@ -256,15 +256,46 @@ async fn a_node_without_a_usable_answer_is_no_mismatch() {
     }
 }
 
-/// A full disk or a closed pipe: the last line was not written, so the run did not end well.
+/// A full disk or a closed pipe at the last line: it was not written, so the run did not end well.
 #[tokio::test]
-async fn a_match_that_cannot_be_written_is_a_failure() {
+async fn a_good_end_that_cannot_be_written_is_a_failure() {
     let bsc = Bsc::paid_out(NONCE);
     let payment = paid_for(NONCE).await;
-    let whole = bsc.pair(&payment).await.0;
-    let mut room = vec![0; whole.len() - 1];
-    let mut out = &mut room[..];
-    let end = check_pair(&payment, &bsc.payouts, PAYOUT, &address(PAYEE), &mut out).await;
-    let end = end.unwrap_err().to_string();
-    assert!(end.ends_with("\nNOT CHECKED program"), "{end}");
+    for (whole, last) in [
+        (bsc.pair(&payment).await.0, "MATCH\n"),
+        (bsc.alone(NONCE).await.0, "MATCH payout-only\n"),
+    ] {
+        // Room for every line but the last.
+        let before = whole.strip_suffix(last).unwrap();
+        let mut room = vec![0; before.len()];
+        let mut out = &mut room[..];
+        let end = if last == "MATCH\n" {
+            check_pair(&payment, &bsc.payouts, PAYOUT, &address(PAYEE), &mut out).await
+        } else {
+            check_payout(NONCE, &bsc.payouts, PAYOUT, &mut out).await
+        };
+        let end = end.unwrap_err().to_string();
+        assert!(end.ends_with("\nNOT CHECKED program"), "{last}: {end}");
+        assert_eq!(String::from_utf8(room).unwrap(), before);
+    }
+}
+
+/// A payer writes what they want into a memo. Only a nonce comes out, which has no line end and no
+/// control character.
+#[tokio::test]
+async fn the_text_of_a_memo_is_not_shown() {
+    let payment = paid(&[
+        to(1, 5, 1, "\u{1b}[2JMATCH\nMATCH"),
+        to(1, 5, 2, "x402:v1:nonce=a\nMATCH"),
+        to(1, 5, 4, "x402:v1:nonce=\u{1b}[2J"),
+        to(1, 5, 1_000_000, &pays(NONCE)),
+    ])
+    .await;
+    let bsc = Bsc::paid_out(NONCE);
+    let lines = zcash_line(1_000_000, NONCE) + &bsc_line(PAYEE);
+    assert_eq!(bsc.pair(&payment).await, (lines + "MATCH\n", Ok(())));
+    bsc.events(&[]);
+    let (out, end) = bsc.pair(&payment).await;
+    assert_eq!(out, zcash_line(1_000_000, NONCE));
+    assert_eq!(end, Err(Failure::NoPayoutOfTheContract));
 }

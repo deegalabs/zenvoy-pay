@@ -97,17 +97,32 @@ pub struct Paid {
 }
 
 /// The Zcash half: a transaction in a block, deep enough, that pays this shop address for at least one
-/// nonce. Only [`payment`] makes one.
+/// nonce. Only [`payment`] makes one, and nothing changes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Payment {
-    pub height: u32,
+    height: u32,
     /// A block at the tip is 1 deep.
-    pub deep: u64,
+    deep: u64,
     /// The address, as text.
-    pub shop: String,
+    shop: String,
+    paid: Vec<Paid>,
+}
+
+impl Payment {
+    /// Height of the block, and how deep it is.
+    pub fn block(&self) -> (u32, u64) {
+        (self.height, self.deep)
+    }
+
+    /// The address that was paid, as text.
+    pub fn shop(&self) -> &str {
+        &self.shop
+    }
+
     /// One entry for each nonce, and never empty.
-    pub paid: Vec<Paid>,
+    pub fn paid(&self) -> &[Paid] {
+        &self.paid
+    }
 }
 
 /// Checks the Zcash half.
@@ -136,8 +151,8 @@ pub async fn payment(
     })
 }
 
-/// Checks that `payout` paid `payee` for an invoice that `payment` pays, and writes what it found. The
-/// last line is `MATCH`, and only this function writes it.
+/// Checks that `payout` paid `payee` for an invoice that `payment` pays, and writes what it found. On
+/// success the last line is `MATCH`, and only this function writes it.
 ///
 /// A payment for two nonces matches the payout of either. The line `zcash:` then names the one that
 /// was paid out. When no payout was found, there is a line for each nonce.
@@ -173,7 +188,7 @@ pub async fn check_pair(
 }
 
 /// Checks that `payout` is a payout for the invoice of `nonce`, and writes what it found. Nothing is
-/// said about a Zcash payment or about who should have been paid, so the last line is
+/// said about a Zcash payment or about who should have been paid, so on success the last line is
 /// `MATCH payout-only` and never `MATCH`.
 pub async fn check_payout(
     nonce: &str,

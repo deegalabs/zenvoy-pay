@@ -30,9 +30,9 @@ fn paid(nonce: &str, value_zat: u64) -> Paid {
 async fn a_payment_to_the_shop_is_found() {
     let made = transaction(Pool::Paid, &[to(1, 5, 1_000_000, &pays(NONCE))]);
     let found = mined(&made).await.unwrap();
-    assert_eq!((found.height, found.deep), (HEIGHT, 3));
-    assert_eq!(found.shop, shop().text);
-    assert_eq!(found.paid, [paid(NONCE, 1_000_000)]);
+    assert_eq!(found.block(), (HEIGHT, 3));
+    assert_eq!(found.shop(), shop().text);
+    assert_eq!(found.paid(), [paid(NONCE, 1_000_000)]);
 }
 
 /// One transaction can pay two invoices, and one invoice in two outputs.
@@ -47,7 +47,7 @@ async fn each_invoice_of_a_transaction_has_its_sum() {
             to(1, 5, 30, &pays("one")),
         ],
     );
-    let mut found = mined(&made).await.unwrap().paid;
+    let mut found = mined(&made).await.unwrap().paid().to_vec();
     // The builder puts the outputs in an order of its own.
     found.sort_unstable_by_key(|paid| paid.value_zat);
     assert_eq!(found, [paid("one", 40), paid("two", 200)]);
@@ -108,7 +108,7 @@ async fn a_transaction_counts_from_the_depth_the_service_waits_for() {
                 tip: Ok(tip),
                 ..at(made, place)
             };
-            ask(&server, made).await.map(|found| found.deep)
+            ask(&server, made).await.map(|found| found.block().1)
         }
     };
     let mined = Place::Mined(HEIGHT);

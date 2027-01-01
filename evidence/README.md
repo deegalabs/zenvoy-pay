@@ -37,9 +37,9 @@ bsc: chain 97, contract <CONTRACT>, block <HEIGHT>: <AMOUNT> units to <BSC_ADDRE
 MATCH
 ```
 
-With `--nonce` the first line is `zcash: not checked` and the last one is `MATCH payout-only`. Its exit code is 0 too, for
-the payout alone. **A script compares the whole last line**, not the exit code alone and not a word in the output: a
-payer chooses the nonce, and can write any word there.
+With `--nonce` the first line is `zcash: not checked`, and on success the last one is `MATCH payout-only`. Its exit code is
+0 too, for the payout alone. **A script compares the whole last line**, not the exit code alone and not a word in the
+output: a payer chooses the nonce, and can write any word there.
 
 Every failure has another exit code. Its last line is on standard error and has one of these forms:
 
@@ -91,9 +91,10 @@ transaction and the invoice key, as an explorer does. The incoming viewing key a
 
 ### Without this program
 
-The payout can be checked by hand on an explorer of BSC testnet. The transaction has an event `Settled`. Compare the address
-that emitted it with `Settlement` in [PROOF.md](PROOF.md#m2-contract-and-payout) first: anybody can deploy a copy of the
-contract and pay there. The merchant in the event has to be the address that the shop gave you.
+The payout can be checked by hand on an explorer of BSC testnet. The transaction has to have succeeded, in a block that is
+finalized, and it has an event `Settled`. Compare the address that emitted it with `Settlement` in
+[PROOF.md](PROOF.md#m2-contract-and-payout) first: anybody can deploy a copy of the contract and pay there. The merchant in
+the event has to be the address that the shop gave you.
 
 The first topic after the name of the event is the invoice key: `keccak256(abi.encode(keccak256(nonce), 97))`. With `cast`
 of Foundry:
@@ -103,8 +104,9 @@ NONCE_HASH=$(cast keccak "$(cast from-utf8 -- '<NONCE>')")
 cast keccak "$(cast abi-encode 'f(bytes32,uint256)' "$NONCE_HASH" 97)"
 ```
 
-The event alone is not the record. Read `paymentOf` of the same contract with that key too: it has to be
-`keccak256(abi.encode(merchant, amount))`, with the merchant and the amount of the event.
+The event alone is not the record. Read `paymentOf` of the same contract with that key too, at a finalized block that is not
+below the one of the transaction: it has to be `keccak256(abi.encode(merchant, amount))`, with the merchant and the amount
+of the event.
 
 The payment cannot be read on an explorer, because it is shielded. The trial program `uivk-decrypt` in
 [`spikes/viewonly`](../spikes/viewonly/README.md) opens it with an incoming viewing key too, and is not kept up to date. We
