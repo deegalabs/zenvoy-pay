@@ -31,8 +31,8 @@ use zcash_primitives::transaction::{Authorized as TxAuthorized, TransactionData}
 use zcash_protocol::consensus::{BlockHeight, BranchId, TEST_NETWORK};
 use zcash_protocol::value::ZatBalance;
 use zcash_watch::{
-    check, BlockFeed, ChainSource, CheckedBlocks, Found, SourceError, ViewingKey, Wallet,
-    MAX_BYTES, MEMO_BYTES, RECEIVER_BYTES,
+    check, BlockFeed, ChainSource, CheckedBlocks, Found, IncomingKey, SourceError, ViewingKey,
+    Wallet, MAX_BYTES, MEMO_BYTES, RECEIVER_BYTES,
 };
 
 /// A height at which the testnet has the pool payments are made in.
@@ -57,6 +57,24 @@ fn orchard_key(seed: u8) -> orchard::keys::FullViewingKey {
 
 pub fn key(seed: u8) -> ViewingKey {
     ViewingKey::from_text(key_text(seed).as_bytes()).unwrap()
+}
+
+/// The text of the incoming viewing key of the same wallet.
+pub fn incoming_text(seed: u8) -> String {
+    let full = UnifiedFullViewingKey::decode(&TEST_NETWORK, &key_text(seed)).unwrap();
+    let incoming = full.to_unified_incoming_viewing_key();
+    incoming.encode(&TEST_NETWORK).unwrap()
+}
+
+pub fn incoming(seed: u8) -> IncomingKey {
+    IncomingKey::from_text(incoming_text(seed).as_bytes()).unwrap()
+}
+
+/// The receiver of the change of the wallet, which its incoming viewing key does not open.
+pub fn change_receiver(seed: u8) -> [u8; RECEIVER_BYTES] {
+    orchard_key(seed)
+        .address_at(0u32, orchard::keys::Scope::Internal)
+        .to_raw_address_bytes()
 }
 
 /// The first position of the wallet at which the older shielded pool has an address, and the

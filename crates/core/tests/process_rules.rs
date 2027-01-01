@@ -10,11 +10,7 @@ mod common;
 
 const TLS: &str = "crates/core/src/tls.rs";
 
-/// Binaries without a single dependency, so without a TLS client. A binary leaves this list, and
-/// installs the provider first, in the change that gives it its first dependency.
-const NO_TLS_YET: &[&str] = &["crates/verify-evidence"];
-
-/// How every other `main` starts: it installs the provider and does nothing else if that fails.
+/// How every `main` starts: it installs the provider and does nothing else if that fails.
 const START: &str = "let tls = pay_core::tls::install_tls_provider();
     match tls.context(\"TLS provider\").and_then(|()| run(Cli::parse())) {
         Ok(()) => ExitCode::SUCCESS,
@@ -53,14 +49,8 @@ fn every_main_installs_the_tls_provider_first() {
             continue;
         }
         // A build script runs on the build host and ships nothing.
-        let Some((package, _)) = path.split_once("/src/") else {
+        if !path.contains("/src/") {
             assert!(path.ends_with("/build.rs"), "{path}: a main outside src");
-            continue;
-        };
-        if NO_TLS_YET.contains(&package) {
-            let manifest = common::root().join(package).join("Cargo.toml");
-            let found = common::dependencies(&std::fs::read_to_string(manifest).unwrap());
-            assert!(found.is_empty(), "{package} has dependencies: {found:?}");
             continue;
         }
         mains += 1;
@@ -1145,6 +1135,20 @@ fn the_environment_search_leaves_other_code_alone() {
     assert!(!env_feature(
         "[features]\nx = [\"tracing-subscriber/env-filter\"]"
     ));
+}
+
+/// The loader for files that others may read or change is not for a secret of the service. This checks
+/// which files name it, not each call in them.
+#[test]
+fn only_an_incoming_viewing_key_is_read_from_a_shared_file() {
+    let sources = common::product_sources().into_iter();
+    let naming = sources.filter(|(_, src)| src.contains("load_shared"));
+    let paths: Vec<_> = naming.map(|(path, _)| path).collect();
+    let expected = [
+        "crates/core/src/secrets.rs",
+        "crates/zcash-watch/src/keys.rs",
+    ];
+    assert_eq!(paths, expected);
 }
 
 /// A crate without this table would escape `unsafe_code`, `unwrap_used` and the other lints.

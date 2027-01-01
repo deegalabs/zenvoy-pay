@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use facilitator::accounts::{Accounts, Checks};
+use zcash_watch::load_incoming_key;
 
 /// A seed that is easy to find in an output.
 const MARKED: &str = "5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de";
@@ -110,6 +111,13 @@ fn the_incoming_key_goes_to_its_own_file_and_is_not_printed() {
         assert!(more.contains(part), "{more}");
     }
     assert!(!text.contains("uivk") && !text.contains(&key[10..30]));
+
+    // What reads it for the evidence finds the account of the printed address.
+    let check = text
+        .lines()
+        .find_map(|line| line.strip_prefix("evidence check address: "));
+    let read = load_incoming_key(&at("incoming")).unwrap();
+    assert_eq!(read.address(0).unwrap().text, check.unwrap());
 
     // The file is there: it stays, and no folder is made.
     let again = keys("c", &[option, "incoming"]);

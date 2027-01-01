@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 CI = ".github/workflows/ci.yml"
-MEMBER = "crates/verify-evidence/Cargo.toml"
+MEMBER = "crates/core/Cargo.toml"
 VECTOR = "spec/vectors/x402/reject-amount-zero.json"
 PROOF = "evidence/PROOF.md"
 # In two parts, so that this file passes the check it tests.
@@ -32,8 +32,9 @@ REFUSED = [
     ("a patch", "Cargo.toml", None, "\n[patch.crates-io]\n"),
     ("a patch in the cargo config", ".cargo/config.toml", None, "\n[patch.crates-io]\n"),
     ("another source in the cargo config", ".cargo/config.toml", None, '\n[source.crates-io]\nreplace-with = "x"\n'),
-    ("a member's own pin", MEMBER, None, '\n[dependencies]\norchard = "0.16"\n'),
-    ("a renamed pin", MEMBER, None, '\n[dev-dependencies]\no = { package = "orchard", version = "=0.17.0" }\n'),
+    ("a member's own pin", MEMBER, "\n[dependencies]\n", '\n[dependencies]\norchard = "0.16"\n'),
+    ("a renamed pin", MEMBER, "\n[dev-dependencies]\n",
+     '\n[dev-dependencies]\no = { package = "orchard", version = "=0.17.0" }\n'),
     ("another locked version", "Cargo.lock", 'name = "orchard"\nversion = "0.17.0"',
      'name = "orchard"\nversion = "0.16.0"'),
     ("another lock source", "Cargo.lock",
@@ -55,7 +56,7 @@ REQUIRED = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE-MIT", "LICEN
             ".github/pull_request_template.md", ".gitattributes", ".gitignore", ".claude/settings.json"]
 ACCEPTED = [
     ("a heading before a paragraph", "README.md", None, f"\n## Post-{Q}\n\nWallet notes.\n"),
-    ("a pin of the workspace", MEMBER, None, "\n[dependencies]\norchard.workspace = true\n"),
+    ("a pin of the workspace", MEMBER, "\n[dependencies]\n", "\n[dependencies]\norchard.workspace = true\n"),
     ("a shell line continuation", CI, "run: .github/ci/check-repo.sh",
      'run: |\n          echo "a" \\\n            "b"'),
 ]

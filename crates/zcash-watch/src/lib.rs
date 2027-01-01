@@ -32,9 +32,12 @@ pub use blocks::{
     check, BlockError, BlockFeed, CheckedBlocks, Flaw, Prior, HASH_BYTES, MAX_BLOCKS, MAX_BYTES,
     MAX_REWIND,
 };
-pub use keys::{load as load_viewing_key, Address, KeyError, ViewingKey, RECEIVER_BYTES};
+pub use keys::{
+    load as load_viewing_key, load_incoming as load_incoming_key, Address, IncomingKey, KeyError,
+    ViewingKey, RECEIVER_BYTES,
+};
 pub use lightwalletd::Lightwalletd;
-pub use payment::{read_payment, Output, Payment, PaymentError, MEMO_BYTES};
+pub use payment::{read_incoming, read_payment, Output, Payment, PaymentError, MEMO_BYTES};
 pub use source::{found, tip_height, ChainSource, Found, Place, SourceError, TXID_BYTES};
 pub use sync::{next_size, sync_step, Progress, SyncCause, SyncError};
 pub use wallet::{AccountKeys, Detected, Wallet, WalletError, WalletScan, FILE as WALLET_FILE};

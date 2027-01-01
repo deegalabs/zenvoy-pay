@@ -7,11 +7,11 @@ mod support;
 
 use orchard::keys::Scope;
 use pay_core::secrets::SecretError;
-use support::{key, key_text, put};
+use support::{incoming, incoming_text, key, key_text, put};
 use zcash_keys::address::UnifiedAddress;
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_protocol::consensus::{MAIN_NETWORK, TEST_NETWORK};
-use zcash_watch::{load_viewing_key, KeyError, ViewingKey};
+use zcash_watch::{load_incoming_key, load_viewing_key, IncomingKey, KeyError, ViewingKey};
 
 fn file(bytes: &[u8], mode: u32) -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
@@ -241,5 +241,106 @@ fn an_address_has_one_receiver_and_the_first_revision() {
             matches!(items, [Uitem::Data(Receiver::Orchard(bytes))] if bytes == &address.receiver)
         );
         assert_eq!(decoded.encode(&network), address.text);
+    }
+}
+
+/// A published file is one that everybody can read.
+#[test]
+fn an_incoming_key_is_read_from_a_file_of_any_mode() {
+    let text = incoming_text(1);
+    assert!(text.starts_with("uivktest1"));
+    for (written, mode) in [
+        (text.clone(), 0o600),
+        (format!("{text}\n"), 0o644),
+        (text.clone(), 0o444),
+    ] {
+        let (_tmp, path) = file(written.as_bytes(), mode);
+        let loaded = load_incoming_key(&path).unwrap();
+        assert_eq!(loaded.address(0).unwrap(), key(1).address(0).unwrap());
+    }
+    let (_tmp, path) = file(b"", 0o644);
+    assert!(matches!(
+        load_incoming_key(&path),
+        Err(KeyError::File(SecretError::Empty))
+    ));
+}
+
+#[test]
+fn a_text_that_is_not_one_incoming_key_of_this_network_is_refused() {
+    let text = incoming_text(1);
+    let spending =
+        UnifiedSpendingKey::from_seed(&MAIN_NETWORK, &[1; 32], zip32::AccountId::ZERO).unwrap();
+    let main = spending
+        .to_unified_full_viewing_key()
+        .to_unified_incoming_viewing_key();
+    let mut damaged = text.clone().into_bytes();
+    let last = damaged.len() - 1;
+    damaged[last] = if damaged[last] == b'q' { b'p' } else { b'q' };
+    let forms: [Vec<u8>; 9] = [
+        Vec::new(),
+        format!("{text}\r\n").into_bytes(),
+        format!(" {text}").into_bytes(),
+        format!("{text}\n{text}").into_bytes(),
+        text.to_uppercase().into_bytes(),
+        main.encode(&MAIN_NETWORK).unwrap().into_bytes(),
+        key(1).address(0).unwrap().text.into_bytes(),
+        damaged,
+        "uivktest1\u{e9}".as_bytes().to_vec(),
+    ];
+    for form in forms {
+        let error = IncomingKey::from_text(&form).unwrap_err();
+        assert!(matches!(error, KeyError::IncomingForm), "{form:?}");
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("uivk"), "{shown}");
+    }
+    assert_eq!(format!("{:?}", incoming(1)), "IncomingKey(..)");
+}
+
+/// The one mistake that would show what the account sends, so it has an error of its own.
+#[test]
+fn a_full_viewing_key_is_refused_by_name_as_an_incoming_one() {
+    let error = IncomingKey::from_text(key_text(1).as_bytes()).unwrap_err();
+    assert!(matches!(error, KeyError::Full));
+    let shown = error.to_string();
+    assert!(shown.contains("never publish it"), "{shown}");
+    assert!(!shown.contains("uview"), "{shown}");
+    // And the other way round.
+    assert!(matches!(
+        ViewingKey::from_text(incoming_text(1).as_bytes()),
+        Err(KeyError::Form)
+    ));
+}
+
+#[test]
+fn an_incoming_key_without_the_pool_payments_are_made_in_is_refused() {
+    use zcash_address::unified::{Encoding, Ivk, Revision, Uitem, Uivk};
+
+    let full = UnifiedFullViewingKey::decode(&TEST_NETWORK, &key_text(1)).unwrap();
+    let older = full.to_unified_incoming_viewing_key();
+    let older = Ivk::Sapling(older.sapling().as_ref().unwrap().to_bytes());
+    let text = Uivk::try_from_items(Revision::R0, vec![Uitem::Data(older)])
+        .unwrap()
+        .encode(&zcash_protocol::consensus::NetworkType::Test);
+    assert!(matches!(
+        IncomingKey::from_text(text.as_bytes()),
+        Err(KeyError::Pool)
+    ));
+}
+
+/// Both keys of an account give the same addresses and find the same positions.
+#[test]
+fn an_incoming_key_gives_the_addresses_of_its_full_key() {
+    let (full, incoming) = (key(1), incoming(1));
+    for position in [0, 1, 7, 65_536, u32::MAX] {
+        let address = incoming.address(position).unwrap();
+        assert_eq!(address, full.address(position).unwrap());
+        assert_eq!(incoming.position_of(&address.text).unwrap(), position);
+    }
+    let ours = full.address(7).unwrap().text;
+    for other in [key(2).address(7).unwrap().text, ours.to_uppercase()] {
+        assert!(matches!(
+            incoming.position_of(&other),
+            Err(KeyError::NotOurs)
+        ));
     }
 }

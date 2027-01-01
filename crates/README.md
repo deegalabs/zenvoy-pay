@@ -9,7 +9,7 @@
 | `zcash-watch` | view-only Zcash scanning and memo reading | a library: the wallet database, the lightwalletd client, a sync step that checks blocks before they are scanned, viewing key files, reading what one transaction pays, and putting accounts into the wallet, which `facilitator import-accounts` does. The watcher of `facilitator` calls it too. See [`zcash-watch/README.md`](zcash-watch/README.md) |
 | `merchant-client` | canonical bytes of the request digest and of the API MAC, the decoder of the API key file, and the names and bodies of the API | written; `merchant` decodes the key and calls the API with it, and the API of `facilitator` reads its calls with it |
 | `merchant` | the merchant command, with the reverse proxy `merchant serve` | `merchant init` writes the configuration and the key file (mode 0600; the key is read from standard input and never printed from there, and `merchant --help` names the arguments an error prints); `serve` asks the facilitator and forwards paid requests, see below |
-| `verify-evidence` | checks a published payment against its settlement | prints "not implemented yet" |
+| `verify-evidence` | checks a published payment against its settlement | the Zcash half: it opens a payment with an incoming viewing key and shows the block, the value, the shop address and the nonce. The settlement is not looked at yet, so it never says that the two belong together, and every check ends with an error code. See [`evidence/README.md`](../evidence/README.md#verify-evidence) |
 
 Known limits of the watcher in `facilitator`:
 

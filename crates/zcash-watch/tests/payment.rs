@@ -9,12 +9,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use support::{
-    birthday, blocks, data_dir, key, memo, scan, transaction, Pool, TestTransaction, Transfer,
-    HEIGHT,
+    birthday, blocks, change_receiver, data_dir, incoming, key, memo, scan, transaction, Pool,
+    TestTransaction, Transfer, HEIGHT,
 };
 use zcash_watch::{
-    read_payment, AccountKeys, ChainSource, Found, PaymentError, Place, SourceError, Wallet,
-    WalletScan,
+    read_incoming, read_payment, AccountKeys, ChainSource, Found, PaymentError, Place, SourceError,
+    Wallet, WalletScan,
 };
 
 const TIP: u32 = HEIGHT + 10;
@@ -278,4 +278,69 @@ fn an_output_is_shown_without_its_memo_and_receiver() {
         !shown.contains("memo") && !shown.contains("receiver"),
         "{shown}"
     );
+}
+
+/// The two ways to open an output agree on every transaction: with the full key, which decides about
+/// money, and with the incoming key alone.
+#[test]
+fn an_incoming_key_opens_the_payments_that_the_full_key_opens() {
+    let sent = |transfer: Transfer| Transfer {
+        sender: Some(1),
+        ..transfer
+    };
+    let change = Transfer {
+        receiver: change_receiver(1),
+        ..to(1, 0, 70, "change")
+    };
+    // Each with the values that the first account is paid.
+    let table: [(&str, Pool, Vec<Transfer>, &[u64]); 6] = [
+        ("one payment", Pool::Paid, vec![to(1, 0, 100, "a")], &[100]),
+        (
+            "two addresses, another account and nothing",
+            Pool::Paid,
+            vec![
+                to(1, 3, 1, "a"),
+                to(2, 0, 2, "b"),
+                to(1, 9, 3, "c"),
+                to(1, 3, 0, "d"),
+            ],
+            &[0, 1, 3],
+        ),
+        ("another account", Pool::Paid, vec![to(2, 0, 100, "a")], &[]),
+        (
+            "sent by the account",
+            Pool::Paid,
+            vec![sent(to(2, 0, 100, "a"))],
+            &[],
+        ),
+        (
+            "its change",
+            Pool::Paid,
+            vec![change, to(1, 0, 5, "a")],
+            &[5],
+        ),
+        ("the older pool", Pool::Older, vec![to(1, 0, 100, "a")], &[]),
+    ];
+    for (what, pool, transfers, paid) in table {
+        let made = transaction(pool, &transfers);
+        let full = read_payment(&key(1), &made.txid, &mined(&made), TIP).unwrap();
+        let opened = read_incoming(&incoming(1), &made.txid, &mined(&made), TIP).unwrap();
+        let mut values: Vec<u64> = opened.iter().map(|output| output.value_zat).collect();
+        values.sort_unstable();
+        assert_eq!(values, paid, "{what}");
+        // Not `assert_eq!`: an output is shown without its memo and receiver.
+        assert!(opened == full.outputs, "{what}: {opened:?} {full:?}");
+    }
+}
+
+#[test]
+fn an_incoming_key_reads_nothing_from_other_bytes() {
+    let asked = transaction(Pool::Paid, &[to(1, 0, 100, "a")]);
+    let returned = transaction(Pool::Paid, &[to(1, 0, 100, "a")]);
+    let read = |found: &Found| read_incoming(&incoming(1), &asked.txid, found, TIP);
+    assert_eq!(read(&mined(&asked)).unwrap().len(), 1);
+    assert_eq!(read(&mined(&returned)), Err(PaymentError::OtherTransaction));
+    let mut longer = mined(&asked);
+    longer.bytes.push(0);
+    assert_eq!(read(&longer), Err(PaymentError::NotATransaction));
 }
