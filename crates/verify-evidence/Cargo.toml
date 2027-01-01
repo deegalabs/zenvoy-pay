@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bsc-settle.workspace = true
 clap.workspace = true
 pay-core.workspace = true
 thiserror.workspace = true
@@ -17,10 +18,13 @@ zcash_protocol.workspace = true
 zcash-watch.workspace = true
 
 [dev-dependencies]
-# The transaction builder of the zcash-watch tests, which the tests here include.
+# The transaction builder of the zcash-watch tests and the node of the bsc-settle tests, which the tests here
+# include.
+hex.workspace = true
 orchard.workspace = true
 prost.workspace = true
 rand.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 zcash_client_backend.workspace = true

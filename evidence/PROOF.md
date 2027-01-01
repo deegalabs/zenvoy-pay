@@ -72,7 +72,7 @@ Transactions, in the order they were mined. Status and block were read from two 
 |---|---|---|
 | M3: invoices | no proof yet | the tests marked "planned (M3)" in [`spec/v1.md`](../spec/v1.md) |
 | M4: merchant and payer | no proof yet | the tests marked "planned (M4)" in [`spec/v1.md`](../spec/v1.md), and a payment on Zcash testnet followed by its settlement on BSC testnet |
-| M5: evidence and demo | no proof yet | recorded payment and settlement pairs, checked with `verify-evidence --nonce` (not written yet), and the hosted testnet demo, with the key exchange of its endpoints read from outside |
+| M5: evidence and demo | no proof yet | recorded payment and settlement pairs, checked with [`verify-evidence`](README.md#verify-evidence), and the hosted testnet demo, with the key exchange of its endpoints read from outside |
 | M6: freeze and submission | no proof yet | the same checks, run again on the submitted commit |
 
 ## Commands
