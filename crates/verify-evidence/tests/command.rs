@@ -293,6 +293,10 @@ fn help_or_version_beside_other_arguments_is_refused() {
         refused(&[&alone[..], &[word]].concat(), NO);
         assert_eq!(run(&[word]).status.code(), Some(0));
     }
+    // One argument, and not the word.
+    for other in ["-hgarbage", "-Vgarbage", "-hV", "-Vh", "--help=x", "-h=x"] {
+        refused(&[other], NO);
+    }
 }
 
 /// Nobody who reads the help takes the end of one mode for the end of the other.
@@ -303,8 +307,8 @@ fn the_help_tells_the_two_good_ends_apart() {
     let text = String::from_utf8(output.stdout).unwrap();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     for part in [
-        "The last line is then `MATCH`.",
-        "The last line is then `MATCH payout-only`.",
+        "On success the last line is `MATCH`.",
+        "On success the last line is `MATCH payout-only`.",
         "a script compares the whole last line",
         "What a server says about its chain is its word",
         "--nonce <NONCE> --bsc-rpc <URL> <BSC_TX_HASH>",

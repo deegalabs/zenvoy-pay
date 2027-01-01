@@ -22,11 +22,11 @@ const QUESTION_LIMIT: Duration = Duration::from_secs(30);
 ///
 /// It opens the payment with an incoming viewing key, takes the nonce from its memo, and looks for the
 /// payout of the published contract for that nonce, to the address given with `--payee`. The contract's
-/// own record of the payout has to agree. The last line is then `MATCH`. The two amounts are printed and
+/// own record of the payout has to agree. On success the last line is `MATCH`. The two amounts are printed and
 /// not compared.
 ///
-/// With `--nonce` it checks the payout alone, for a payer who sees the payment in their own wallet. The
-/// last line is then `MATCH payout-only`. Its exit code is 0 too and says nothing about Zcash or about who
+/// With `--nonce` it checks the payout alone, for a payer who sees the payment in their own wallet. On
+/// success the last line is `MATCH payout-only`. Its exit code is 0 too and says nothing about Zcash or about who
 /// should have been paid, so a script compares the whole last line.
 ///
 /// What a server says about its chain is its word: that a transaction is in a block, how deep, whether it
@@ -72,13 +72,7 @@ impl Cli {
     /// Takes the place of the one of [`Parser`], which shows the argument that it refuses.
     fn parse() -> Result<Self, Failure> {
         Self::try_parse().map_err(|error| match error.kind() {
-            // Alone, after the name of the program: exit code 0 beside other arguments would look
-            // like a check that ended well.
-            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-                if std::env::args_os().len() == 2 =>
-            {
-                error.exit()
-            }
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion if asks_for_a_text() => error.exit(),
             // The names of what is missing.
             ErrorKind::MissingRequiredArgument => {
                 Failure::Arguments(error.to_string().trim_end().to_owned())
@@ -90,6 +84,14 @@ impl Cli {
             ),
         })
     }
+}
+
+/// Whether the one argument is the word for the help or the version. Exit code 0 for anything else
+/// would look like a check that ended well.
+fn asks_for_a_text() -> bool {
+    let words = ["-h", "--help", "-V", "--version"];
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    matches!(&args[..], [one] if words.iter().any(|word| one == word))
 }
 
 // The lines a user reads when it fails.
