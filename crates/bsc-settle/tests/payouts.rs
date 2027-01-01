@@ -78,11 +78,11 @@ async fn a_payout_is_read_and_compared_with_the_record_of_the_contract() {
     assert_eq!(event.merchant, merchant(&vector));
     assert_eq!(event.amount.to_string(), text(&vector, "amount"));
 
-    // The final block is read after the receipt, so it is not older than the answer about it.
+    // The height was final before the receipt was read.
     let asked = [
         "eth_chainId",
-        "eth_getTransactionReceipt",
         "eth_getBlockByNumber",
+        "eth_getTransactionReceipt",
     ];
     assert_eq!(methods(&node), asked);
 
@@ -148,7 +148,9 @@ async fn an_event_that_cannot_be_read_is_an_answer_that_cannot_be_used() {
         change(&mut event);
         event
     };
-    let long = format!("0x{}", "0".repeat(128));
+    let zero = format!("0x{}", "0".repeat(64));
+    let amount = good["data"].as_str().unwrap();
+    let twice = format!("{amount}{}", &amount[2..]);
     for (what, event) in [
         (
             "a topic is missing",
@@ -164,13 +166,13 @@ async fn an_event_that_cannot_be_read_is_an_answer_that_cannot_be_used() {
             }),
         ),
         ("no amount", with(&|e| e["data"] = json!("0x"))),
-        ("two amounts", with(&|e| e["data"] = json!(long))),
-        ("nothing paid", with(&|e| e["data"] = json!(&long[..66]))),
+        ("two amounts", with(&|e| e["data"] = json!(twice))),
+        ("nothing paid", with(&|e| e["data"] = json!(zero))),
         (
             "more than an amount holds",
             with(&|e| e["data"] = json!(format!("0x{:0>64}", format!("1{}1", "0".repeat(31))))),
         ),
-        ("no address", with(&|e| e["topics"][2] = json!(&long[..66]))),
+        ("no address", with(&|e| e["topics"][2] = json!(zero))),
         (
             "more than an address",
             with(&|e| e["topics"][2] = json!(format!("0x{}", "11".repeat(32)))),
@@ -210,6 +212,19 @@ async fn a_transaction_counts_when_it_is_final_and_was_not_reverted() {
     node.set(|s| s.receipt = receipt([0x7b; 32], &[event(CONTRACT, &vector)]));
     let other = RpcError::Malformed("eth_getTransactionReceipt");
     assert_eq!(refused(&payouts).await, ReadError::Node(other));
+}
+
+/// The block of the receipt is replaced, and another one at its height becomes final, between two
+/// questions. What was read before is not taken for a part of the final chain.
+#[tokio::test]
+async fn a_receipt_that_was_replaced_before_its_height_was_final_is_not_final() {
+    let (node, payouts) = start(&[event(CONTRACT, &vector(1))]);
+    node.set(|s| {
+        s.receipt["blockNumber"] = json!("0x11");
+        s.after_receipt = Some((0x11, Value::Null));
+    });
+    assert_eq!(refused(&payouts).await, ReadError::NotFinal);
+    assert_eq!(refused(&payouts).await, ReadError::NotFound);
 }
 
 #[tokio::test]

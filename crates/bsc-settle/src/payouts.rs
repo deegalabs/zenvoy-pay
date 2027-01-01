@@ -93,11 +93,11 @@ impl Payouts {
             let expected = self.chain.get();
             return Err(ReadError::WrongChain { expected, node });
         }
+        // Asked before the receipt. The other way round, a block that is not final can be replaced by
+        // another one at its height, which is final by the time of the second question.
+        let seen = self.rpc.final_block().await?;
         let found = self.rpc.receipt_and_logs(tx).await?;
         let (receipt, logs) = found.ok_or(ReadError::NotFound)?;
-        // Asked after the receipt: the other way round, a block can become final in between and be
-        // refused.
-        let seen = self.rpc.final_block().await?;
         if receipt.height > seen.height {
             return Err(ReadError::NotFinal);
         }

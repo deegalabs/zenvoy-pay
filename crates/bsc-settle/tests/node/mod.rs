@@ -54,6 +54,10 @@ pub struct State {
     pub refuse_read: Option<(&'static str, &'static str)>,
     /// What it answers for a receipt: see [`receipt`]. Without one, no transaction is in a block.
     pub receipt: Value,
+    /// The height of the block the node calls final.
+    pub final_height: u64,
+    /// That height, and the receipt, once a receipt was asked for: the chain goes on.
+    pub after_receipt: Option<(u64, Value)>,
     pub requests: Vec<Value>,
 }
 
@@ -96,6 +100,8 @@ impl Node {
             no_code: false,
             refuse_read: None,
             receipt: Value::Null,
+            final_height: 0x10,
+            after_receipt: None,
             requests: Vec::new(),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -163,7 +169,8 @@ fn reply(request: Value, state: &Mutex<State>) -> Result<Value, Value> {
         "eth_chainId" => Ok(json!(format!("{:#x}", state.chain_id))),
         "eth_getBlockByNumber" => {
             assert_eq!(request["params"], json!(["finalized", false]));
-            Ok(json!({ "number": "0x10", "hash": FINAL }))
+            let number = format!("{:#x}", state.final_height);
+            Ok(json!({ "number": number, "hash": FINAL }))
         }
         "eth_gasPrice" => Ok(json!(format!("{:#x}", state.gas_price))),
         "eth_getTransactionCount"
@@ -190,7 +197,14 @@ fn reply(request: Value, state: &Mutex<State>) -> Result<Value, Value> {
             };
             Ok(json!(format!("{count:#x}")))
         }
-        "eth_getTransactionReceipt" => Ok(state.receipt.clone()),
+        "eth_getTransactionReceipt" => {
+            let receipt = state.receipt.clone();
+            if let Some((height, next)) = state.after_receipt.take() {
+                state.final_height = height;
+                state.receipt = next;
+            }
+            Ok(receipt)
+        }
         "eth_sendRawTransaction" if state.fail_send => {
             Err(json!({ "code": -32000, "message": "lost" }))
         }
