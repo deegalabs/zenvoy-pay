@@ -3376,11 +3376,14 @@ name = "verify-evidence"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bsc-settle",
  "clap",
+ "hex",
  "orchard",
  "pay-core",
  "prost",
  "rand 0.10.5",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

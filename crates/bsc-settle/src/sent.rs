@@ -577,7 +577,8 @@ pub(crate) async fn is_settled<N: Node>(
     payout: &Order,
 ) -> Result<PayoutState, SettleError> {
     let block = node.final_block().await?;
-    let state = payout_state(&node.payment_at(&block, key).await?, payout);
+    let paid = node.payment_at(&block, key).await?;
+    let state = payout_state(&paid, &payout.payee, payout.amount);
     if state == PayoutState::NotPaid {
         return Ok(state);
     }

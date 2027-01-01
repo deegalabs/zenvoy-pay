@@ -12,6 +12,7 @@ mod abi;
 pub mod fake;
 mod hash;
 mod key;
+mod payouts;
 mod rpc;
 mod sent;
 mod tx;
@@ -29,6 +30,7 @@ use tokio::sync::Mutex;
 
 pub use abi::{invoice_key, nonce_hash, payment_hash};
 pub use key::KeyError;
+pub use payouts::{transaction_id, PaidIn, PayoutEvent, Payouts, ReadError};
 pub use rpc::RpcError;
 pub use types::{Address, AddressError, AmountError, ChainId, ChainNotAllowed, TokenAmount};
 
@@ -128,15 +130,11 @@ impl BscSettlement {
     ) -> Result<Self, ConnectError> {
         let key = SettlerKey::from_secret(settler_key)?;
         let url = std::str::from_utf8(rpc_url.expose()).map_err(|_| RpcError::Url)?;
-        let rpc = RpcClient::new(url, DEADLINE)?;
-        let chain = ChainId::new(params.chain_id)?;
-        let contract = params.contract.and_then(Address::from_bytes);
-        let contract = contract.ok_or(ConnectError::NoContract)?;
+        let (rpc, chain, contract) = published(params, url)?;
         let configured = params.token.and_then(Address::from_bytes);
         let configured = configured.ok_or(ConnectError::NoToken)?;
 
-        let node = rpc.chain_id().await?;
-        if node != chain.get() {
+        if let Some(node) = other_chain(&rpc, chain).await? {
             let expected = chain.get();
             return Err(ConnectError::WrongChain { expected, node });
         }
@@ -169,6 +167,34 @@ impl BscSettlement {
     }
 }
 
+/// A client of the node at `url`, and the chain and the contract that `params` names. Nothing is asked.
+fn published(
+    params: &SettlementParams,
+    url: &str,
+) -> Result<(RpcClient, ChainId, Address), ConnectError> {
+    let rpc = RpcClient::new(url, DEADLINE)?;
+    let chain = ChainId::new(params.chain_id)?;
+    let contract = params.contract.and_then(Address::from_bytes);
+    Ok((rpc, chain, contract.ok_or(ConnectError::NoContract)?))
+}
+
+/// The chain that the node is on, when it is not `expected`.
+async fn other_chain(rpc: &RpcClient, expected: ChainId) -> Result<Option<u64>, RpcError> {
+    let node = rpc.chain_id().await?;
+    Ok((node != expected.get()).then_some(node))
+}
+
+/// What the contract stores for an invoice key in `block`. `None` when the answer is not one word.
+async fn payment_at(
+    rpc: &RpcClient,
+    contract: Address,
+    block: &FinalBlock,
+    key: &[u8; 32],
+) -> Result<Option<[u8; 32]>, RpcError> {
+    let answer = rpc.read_at(contract, &abi::payment_of(key), block).await?;
+    Ok(abi::word(&answer))
+}
+
 /// The account form of CAIP-10.
 fn deployment(chain: ChainId, contract: Address) -> String {
     format!("eip155:{chain}:{contract}")
@@ -184,11 +210,11 @@ fn own(adapter: &str, payout: &Payout<Address, TokenAmount>) -> Result<(), Settl
     })
 }
 
-/// Reads what the contract stores for the invoice of `payout`.
-fn payout_state(paid: &[u8; 32], payout: &Payout<Address, TokenAmount>) -> PayoutState {
+/// Reads what the contract stores for an invoice that asks for `amount` to `payee`.
+fn payout_state(paid: &[u8; 32], payee: &Address, amount: TokenAmount) -> PayoutState {
     if *paid == [0; 32] {
         PayoutState::NotPaid
-    } else if *paid == payment_hash(&payout.payee, payout.amount) {
+    } else if *paid == payment_hash(payee, amount) {
         PayoutState::PaidAsAsked
     } else {
         PayoutState::PaidOtherwise
@@ -277,9 +303,8 @@ impl sent::Node for BscSettlement {
         block: &FinalBlock,
         key: &[u8; 32],
     ) -> Result<[u8; 32], SettleError> {
-        let call = abi::payment_of(key);
-        let answer = self.rpc.read_at(self.contract, &call, block).await?;
-        abi::word(&answer).ok_or(SettleError::Answer)
+        let paid = payment_at(&self.rpc, self.contract, block, key).await?;
+        paid.ok_or(SettleError::Answer)
     }
 
     async fn counts(&self) -> Result<Counts, SettleError> {

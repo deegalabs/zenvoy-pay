@@ -1,12 +1,16 @@
-//! Checks recorded evidence: what a Zcash transaction pays to a shop address, and for which nonce. The
-//! payout that belongs to it is not checked yet, so nothing here says that the two belong together.
+//! Checks recorded evidence: what a Zcash transaction pays to a shop address and for which nonce, and
+//! whether a transaction on BSC testnet is the payout of the published contract for that nonce.
 //!
-//! It asks one named server, opens no wallet and no database, and stores nothing.
+//! It asks one server of each chain, opens no wallet and no database, and stores nothing. What a server
+//! says about its chain is its word.
 
+use std::fmt;
 use std::io::Write;
 
+use bsc_settle::{PaidIn, PayoutEvent, Payouts, ReadError, RpcError};
 use pay_core::memo;
 use pay_core::params::TESTNET;
+use pay_core::settlement::PayoutTxId;
 use zcash_watch::{
     read_incoming, Address, ChainSource, IncomingKey, Output, PaymentError, Place, SourceError,
     RECEIVER_BYTES, TXID_BYTES,
@@ -38,9 +42,25 @@ pub enum Failure {
     NoPaymentToTheShop,
     #[error("MISMATCH no-invoice-in-the-memo")]
     NoInvoiceInTheMemo,
-    /// A payment was found, and the payout was not looked at.
-    #[error("NOT CHECKED bsc-side")]
-    BscSide,
+    /// No answer, or one that cannot be true.
+    #[error("{0}\nNOT CHECKED bsc-node")]
+    BscNode(RpcError),
+    #[error("the BSC node is on chain {0}\nNOT CHECKED other-chain")]
+    OtherChain(u64),
+    #[error("NOT CHECKED bsc-transaction-not-found")]
+    BscNotFound,
+    #[error("NOT CHECKED bsc-transaction-not-final")]
+    BscNotFinal,
+    #[error("MISMATCH bsc-transaction-reverted")]
+    BscReverted,
+    #[error("MISMATCH no-payout-of-the-contract")]
+    NoPayoutOfTheContract,
+    #[error("MISMATCH other-invoice")]
+    OtherInvoice,
+    #[error("MISMATCH other-payee")]
+    OtherPayee,
+    #[error("MISMATCH contract-record-differs")]
+    ContractRecordDiffers,
 }
 
 impl From<SourceError> for Failure {
@@ -55,6 +75,18 @@ impl From<PaymentError> for Failure {
     }
 }
 
+impl From<ReadError> for Failure {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Node(error) => Self::BscNode(error),
+            ReadError::WrongChain { node, .. } => Self::OtherChain(node),
+            ReadError::NotFound => Self::BscNotFound,
+            ReadError::NotFinal => Self::BscNotFinal,
+            ReadError::Reverted => Self::BscReverted,
+        }
+    }
+}
+
 /// What a transaction pays to one shop address for one nonce.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paid {
@@ -64,18 +96,45 @@ pub struct Paid {
     pub value_zat: u64,
 }
 
-/// Checks the Zcash half and writes one line for each nonce that the transaction pays for at this
-/// address. It never ends well: a payment that is found ends with [`Failure::BscSide`].
+/// The Zcash half: a transaction in a block, deep enough, that pays this shop address for at least one
+/// nonce. Only [`payment`] makes one, and nothing changes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Payment {
+    height: u32,
+    /// A block at the tip is 1 deep.
+    deep: u64,
+    /// The address, as text.
+    shop: String,
+    paid: Vec<Paid>,
+}
+
+impl Payment {
+    /// Height of the block, and how deep it is.
+    pub fn block(&self) -> (u32, u64) {
+        (self.height, self.deep)
+    }
+
+    /// The address that was paid, as text.
+    pub fn shop(&self) -> &str {
+        &self.shop
+    }
+
+    /// One entry for each nonce, and never empty.
+    pub fn paid(&self) -> &[Paid] {
+        &self.paid
+    }
+}
+
+/// Checks the Zcash half.
 ///
 /// `shop` has to come from [`IncomingKey::address`]: its receiver is compared with the outputs, and its
 /// text is printed.
-pub async fn check(
+pub async fn payment(
     server: &impl ChainSource,
     key: &IncomingKey,
     shop: &Address,
     txid: &[u8; TXID_BYTES],
-    out: &mut impl Write,
-) -> Result<(), Failure> {
+) -> Result<Payment, Failure> {
     let found = server.transaction(txid).await?;
     let found = found.ok_or(Failure::ZcashNotFound)?;
     let tip = server.tip().await?;
@@ -84,17 +143,122 @@ pub async fn check(
         Place::Mined(height) if TESTNET.is_deep_enough(height, tip) => height,
         _ => return Err(Failure::ZcashNotConfirmed),
     };
-    // A block at the tip is 1 deep.
-    let deep = u64::from(tip - height) + 1;
-    for Paid { nonce, value_zat } in counted(&outputs, &shop.receiver)? {
-        let shop = &shop.text;
-        writeln!(
+    Ok(Payment {
+        height,
+        deep: u64::from(tip - height) + 1,
+        shop: shop.text.clone(),
+        paid: counted(&outputs, &shop.receiver)?,
+    })
+}
+
+/// Checks that `payout` paid `payee` for an invoice that `payment` pays, and writes what it found. On
+/// success the last line is `MATCH`, and only this function writes it.
+///
+/// A payment for two nonces matches the payout of either. The line `zcash:` then names the one that
+/// was paid out. When no payout was found, there is a line for each nonce.
+pub async fn check_pair(
+    payment: &Payment,
+    payouts: &Payouts,
+    payout: PayoutTxId,
+    payee: &bsc_settle::Address,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    let nonces: Vec<&str> = payment.paid.iter().map(|p| p.nonce.as_str()).collect();
+    let found = find(payouts, payout, &nonces).await;
+    let shown = match &found {
+        Ok(found) => &payment.paid[found.nonce..=found.nonce],
+        Err(_) => &payment.paid[..],
+    };
+    let (height, deep, shop) = (payment.height, payment.deep, &payment.shop);
+    for Paid { nonce, value_zat } in shown {
+        write_line(
             out,
-            "zcash: block {height}, {deep} deep; {value_zat} zat to {shop}; nonce {nonce}"
-        )
-        .map_err(|e| Failure::Program(format!("standard output: {e}")))?;
+            format_args!(
+                "zcash: block {height}, {deep} deep; {value_zat} zat to {shop}; nonce {nonce}"
+            ),
+        )?;
     }
-    Err(Failure::BscSide)
+    let found = found?;
+    write_payout(payouts, &found, out)?;
+    if found.event.merchant != *payee {
+        return Err(Failure::OtherPayee);
+    }
+    recorded(payouts, &found).await?;
+    write_line(out, format_args!("MATCH"))
+}
+
+/// Checks that `payout` is a payout for the invoice of `nonce`, and writes what it found. Nothing is
+/// said about a Zcash payment or about who should have been paid, so on success the last line is
+/// `MATCH payout-only` and never `MATCH`.
+pub async fn check_payout(
+    nonce: &str,
+    payouts: &Payouts,
+    payout: PayoutTxId,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    write_line(out, format_args!("zcash: not checked"))?;
+    let found = find(payouts, payout, &[nonce]).await?;
+    write_payout(payouts, &found, out)?;
+    recorded(payouts, &found).await?;
+    write_line(out, format_args!("MATCH payout-only"))
+}
+
+/// The payout of an invoice.
+struct FoundPayout {
+    all: PaidIn,
+    event: PayoutEvent,
+    /// Its place in the list of nonces that were asked for.
+    nonce: usize,
+}
+
+/// The first payout of the transaction that is for one of `nonces`. The service makes one payout in a
+/// transaction, so no other one is looked for.
+async fn find(
+    payouts: &Payouts,
+    payout: PayoutTxId,
+    nonces: &[&str],
+) -> Result<FoundPayout, Failure> {
+    let all = payouts.paid_in(payout).await?;
+    if all.events.is_empty() {
+        return Err(Failure::NoPayoutOfTheContract);
+    }
+    let keys: Vec<_> = nonces.iter().map(|n| payouts.invoice_key(n)).collect();
+    let found = all.events.iter().find_map(|event| {
+        let nonce = keys.iter().position(|key| *key == event.invoice_key)?;
+        Some((*event, nonce))
+    });
+    let (event, nonce) = found.ok_or(Failure::OtherInvoice)?;
+    Ok(FoundPayout { all, event, nonce })
+}
+
+/// The event alone is not enough: the contract has to hold the same payee and amount.
+async fn recorded(payouts: &Payouts, found: &FoundPayout) -> Result<(), Failure> {
+    if payouts.is_recorded(&found.all, &found.event).await? {
+        Ok(())
+    } else {
+        Err(Failure::ContractRecordDiffers)
+    }
+}
+
+fn write_payout(
+    payouts: &Payouts,
+    found: &FoundPayout,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    let (chain, contract, height) = (payouts.chain(), payouts.contract(), found.all.height);
+    let PayoutEvent {
+        merchant, amount, ..
+    } = found.event;
+    write_line(
+        out,
+        format_args!(
+            "bsc: chain {chain}, contract {contract}, block {height}: {amount} units to {merchant}"
+        ),
+    )
+}
+
+fn write_line(out: &mut impl Write, line: fmt::Arguments<'_>) -> Result<(), Failure> {
+    writeln!(out, "{line}").map_err(|e| Failure::Program(format!("standard output: {e}")))
 }
 
 /// What the outputs of one transaction pay to the shop, by nonce, in the order of the transaction.

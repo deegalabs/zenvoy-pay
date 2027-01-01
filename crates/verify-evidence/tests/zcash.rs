@@ -3,91 +3,41 @@
 // clippy.toml allows this in test functions, not in the helpers of an integration test.
 #![allow(clippy::unwrap_used)]
 
-#[path = "../../zcash-watch/tests/support/mod.rs"]
-mod support;
+mod world;
 
-use support::{incoming, key, memo, transaction, Pool, TestTransaction, Transfer, HEIGHT};
-use verify_evidence::{check, counted, Failure, Paid};
-use zcash_watch::{Address, ChainSource, Found, Output, Place, SourceError};
+use verify_evidence::{counted, payment, Failure, Paid, Payment};
+use world::support::{incoming, memo, transaction, Pool, TestTransaction, Transfer, HEIGHT};
+use world::{at, pays, shop, to, Server, NONCE};
+use zcash_watch::{Output, Place, SourceError};
 
-/// The block of the transaction is 3 deep, which is what the service waits for.
-const TIP: u32 = HEIGHT + 2;
-const NONCE: &str = "-Abc_123";
-
-/// A server that gives the same two answers to everybody.
-struct Server {
-    transaction: Result<Option<Found>, SourceError>,
-    tip: Result<u32, SourceError>,
+/// The Zcash half of `made`, with the key of the first account.
+async fn ask(server: &Server, made: &TestTransaction) -> Result<Payment, Failure> {
+    payment(server, &incoming(1), &shop(), &made.txid).await
 }
 
-impl ChainSource for Server {
-    async fn tip(&self) -> Result<u32, SourceError> {
-        self.tip.clone()
-    }
-
-    async fn transaction(&self, _: &[u8; 32]) -> Result<Option<Found>, SourceError> {
-        self.transaction.clone()
-    }
-
-    async fn mempool(&self) -> Result<Vec<[u8; 32]>, SourceError> {
-        Err(SourceError::Unavailable)
-    }
-}
-
-fn shop() -> Address {
-    key(1).address(5).unwrap()
-}
-
-fn to(owner: u8, position: u32, value_zat: u64, text: &str) -> Transfer {
-    Transfer {
-        owner,
-        sender: None,
-        receiver: key(owner).address(position).unwrap().receiver,
-        value_zat,
-        memo: memo(text),
-    }
-}
-
-fn pays(nonce: &str) -> String {
-    format!("x402:v1:nonce={nonce}")
-}
-
-fn at(made: &TestTransaction, place: Place) -> Server {
-    let bytes = made.bytes.clone();
-    Server {
-        transaction: Ok(Some(Found { bytes, place })),
-        tip: Ok(TIP),
-    }
-}
-
-/// What the check of `made` writes and how it ends, with the key of the first account.
-async fn ask(server: &Server, made: &TestTransaction) -> (String, Failure) {
-    let mut out = Vec::new();
-    let end = check(server, &incoming(1), &shop(), &made.txid, &mut out).await;
-    (String::from_utf8(out).unwrap(), end.unwrap_err())
-}
-
-async fn mined(made: &TestTransaction) -> (String, Failure) {
+async fn mined(made: &TestTransaction) -> Result<Payment, Failure> {
     ask(&at(made, Place::Mined(HEIGHT)), made).await
 }
 
-/// The good end says what was found, and that this is not the whole evidence.
+fn paid(nonce: &str, value_zat: u64) -> Paid {
+    Paid {
+        nonce: nonce.to_owned(),
+        value_zat,
+    }
+}
+
 #[tokio::test]
-async fn a_payment_to_the_shop_is_shown_and_is_not_called_a_match() {
+async fn a_payment_to_the_shop_is_found() {
     let made = transaction(Pool::Paid, &[to(1, 5, 1_000_000, &pays(NONCE))]);
-    let (out, end) = mined(&made).await;
-    let shop = shop().text;
-    assert_eq!(
-        out,
-        format!("zcash: block 4200000, 3 deep; 1000000 zat to {shop}; nonce -Abc_123\n")
-    );
-    assert_eq!(end, Failure::BscSide);
-    assert_eq!(end.to_string(), "NOT CHECKED bsc-side");
+    let found = mined(&made).await.unwrap();
+    assert_eq!(found.block(), (HEIGHT, 3));
+    assert_eq!(found.shop(), shop().text);
+    assert_eq!(found.paid(), [paid(NONCE, 1_000_000)]);
 }
 
 /// One transaction can pay two invoices, and one invoice in two outputs.
 #[tokio::test]
-async fn each_invoice_of_a_transaction_has_its_line_and_its_sum() {
+async fn each_invoice_of_a_transaction_has_its_sum() {
     let made = transaction(
         Pool::Paid,
         &[
@@ -97,40 +47,29 @@ async fn each_invoice_of_a_transaction_has_its_line_and_its_sum() {
             to(1, 5, 30, &pays("one")),
         ],
     );
-    let (out, end) = mined(&made).await;
-    let mut lines: Vec<&str> = out.lines().collect();
+    let mut found = mined(&made).await.unwrap().paid().to_vec();
     // The builder puts the outputs in an order of its own.
-    lines.sort_unstable();
-    let line = |rest: &str| {
-        let (value, nonce) = rest.split_once(' ').unwrap();
-        let shop = shop().text;
-        format!("zcash: block {HEIGHT}, 3 deep; {value} zat to {shop}; nonce {nonce}")
-    };
-    assert_eq!(lines, [line("200 two"), line("40 one")]);
-    assert_eq!(end, Failure::BscSide);
+    found.sort_unstable_by_key(|paid| paid.value_zat);
+    assert_eq!(found, [paid("one", 40), paid("two", 200)]);
 }
 
 #[tokio::test]
 async fn a_transaction_that_pays_the_shop_nothing_is_a_mismatch() {
-    let paid = |transfers: &[Transfer]| transaction(Pool::Paid, transfers);
+    let made = |transfers: &[Transfer]| transaction(Pool::Paid, transfers);
     for (what, made) in [
         (
             "another address of the key",
-            paid(&[to(1, 6, 100, &pays(NONCE))]),
+            made(&[to(1, 6, 100, &pays(NONCE))]),
         ),
-        ("another account", paid(&[to(2, 5, 100, &pays(NONCE))])),
-        ("no value", paid(&[to(1, 5, 0, &pays(NONCE))])),
+        ("another account", made(&[to(2, 5, 100, &pays(NONCE))])),
+        ("no value", made(&[to(1, 5, 0, &pays(NONCE))])),
         (
             "the older pool",
             transaction(Pool::Older, &[to(1, 5, 100, &pays(NONCE))]),
         ),
     ] {
-        let (out, end) = mined(&made).await;
-        assert_eq!(
-            (out.as_str(), &end),
-            ("", &Failure::NoPaymentToTheShop),
-            "{what}"
-        );
+        let end = mined(&made).await.unwrap_err();
+        assert_eq!(end, Failure::NoPaymentToTheShop, "{what}");
         assert_eq!(end.to_string(), "MISMATCH no-payment-to-the-shop");
     }
 }
@@ -144,8 +83,8 @@ async fn an_invoice_named_on_another_output_does_not_count() {
         to(2, 5, 100, &pays(NONCE)),
     ] {
         let made = transaction(Pool::Paid, &[to(1, 5, 100, "x402:v1:nonce="), other]);
-        let (out, end) = mined(&made).await;
-        assert_eq!((out.as_str(), &end), ("", &Failure::NoInvoiceInTheMemo));
+        let end = mined(&made).await.unwrap_err();
+        assert_eq!(end, Failure::NoInvoiceInTheMemo);
         assert_eq!(end.to_string(), "MISMATCH no-invoice-in-the-memo");
     }
 }
@@ -155,10 +94,8 @@ async fn an_invoice_named_on_another_output_does_not_count() {
 async fn the_key_of_another_account_opens_nothing() {
     let made = transaction(Pool::Paid, &[to(1, 5, 100, &pays(NONCE))]);
     let server = at(&made, Place::Mined(HEIGHT));
-    let mut out = Vec::new();
-    let end = check(&server, &incoming(2), &shop(), &made.txid, &mut out).await;
+    let end = payment(&server, &incoming(2), &shop(), &made.txid).await;
     assert_eq!(end, Err(Failure::NoPaymentToTheShop));
-    assert!(out.is_empty());
 }
 
 #[tokio::test]
@@ -171,14 +108,12 @@ async fn a_transaction_counts_from_the_depth_the_service_waits_for() {
                 tip: Ok(tip),
                 ..at(made, place)
             };
-            let (out, end) = ask(&server, made).await;
-            assert_eq!(out.is_empty(), end != Failure::BscSide);
-            end
+            ask(&server, made).await.map(|found| found.block().1)
         }
     };
     let mined = Place::Mined(HEIGHT);
-    assert_eq!(end(mined, HEIGHT + 2).await, Failure::BscSide);
-    assert_eq!(end(mined, HEIGHT + 1000).await, Failure::BscSide);
+    assert_eq!(end(mined, HEIGHT + 2).await, Ok(3));
+    assert_eq!(end(mined, HEIGHT + 1000).await, Ok(1001));
     for (place, tip) in [
         (mined, HEIGHT + 1),
         (mined, HEIGHT),
@@ -187,7 +122,7 @@ async fn a_transaction_counts_from_the_depth_the_service_waits_for() {
         (Place::Mempool, HEIGHT + 1000),
         (Place::NotOnChain, HEIGHT + 1000),
     ] {
-        let end = end(place, tip).await;
+        let end = end(place, tip).await.unwrap_err();
         assert_eq!(end, Failure::ZcashNotConfirmed, "{place:?} {tip}");
         assert_eq!(
             end.to_string(),
@@ -216,11 +151,8 @@ async fn a_server_without_a_usable_answer_is_no_mismatch() {
             ..good()
         };
         for server in [first, second] {
-            let (out, end) = ask(&server, &made).await;
-            assert_eq!(
-                (out.as_str(), &end),
-                ("", &Failure::ZcashServer(error.clone()))
-            );
+            let end = ask(&server, &made).await.unwrap_err();
+            assert_eq!(end, Failure::ZcashServer(error.clone()));
             assert_eq!(
                 end.to_string(),
                 format!("{error}\nNOT CHECKED zcash-server")
@@ -231,7 +163,7 @@ async fn a_server_without_a_usable_answer_is_no_mismatch() {
         transaction: Ok(None),
         ..good()
     };
-    let (_, end) = ask(&empty, &made).await;
+    let end = ask(&empty, &made).await.unwrap_err();
     assert_eq!(end, Failure::ZcashNotFound);
     assert_eq!(end.to_string(), "NOT CHECKED zcash-transaction-not-found");
 }
@@ -241,21 +173,12 @@ async fn a_server_without_a_usable_answer_is_no_mismatch() {
 async fn bytes_of_another_transaction_are_not_read() {
     let asked = transaction(Pool::Paid, &[to(1, 5, 100, &pays(NONCE))]);
     let sent = transaction(Pool::Paid, &[to(1, 5, 100, &pays(NONCE))]);
-    let (out, end) = ask(&at(&sent, Place::Mined(HEIGHT)), &asked).await;
-    assert_eq!(out, "");
+    let end = ask(&at(&sent, Place::Mined(HEIGHT)), &asked).await;
     assert_eq!(
-        end.to_string(),
+        end.unwrap_err().to_string(),
         "the bytes are a transaction with another id than the one asked for\n\
          NOT CHECKED zcash-transaction-unreadable"
     );
-}
-
-/// Whatever a payer writes into a memo that names no nonce stays out of the output.
-#[tokio::test]
-async fn a_memo_without_a_nonce_is_not_shown() {
-    let made = transaction(Pool::Paid, &[to(1, 5, 100, "\u{1b}[2JMATCH\nMATCH")]);
-    let (out, end) = mined(&made).await;
-    assert_eq!((out.as_str(), end), ("", Failure::NoInvoiceInTheMemo));
 }
 
 fn output(index: u32, value_zat: u64, text: &str) -> Output {
@@ -270,10 +193,6 @@ fn output(index: u32, value_zat: u64, text: &str) -> Output {
 /// In the order of the transaction, and never with a sum that went round.
 #[test]
 fn values_add_up_by_nonce_or_not_at_all() {
-    let paid = |nonce: &str, value_zat| Paid {
-        nonce: nonce.to_owned(),
-        value_zat,
-    };
     let two = [
         // One without a nonce does not hide those after it.
         output(0, 9, "no invoice"),
