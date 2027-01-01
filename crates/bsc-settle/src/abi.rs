@@ -2,6 +2,7 @@
 //! call is its selector followed by the words in order.
 
 use crate::hash::keccak256;
+use crate::payouts::PayoutEvent;
 use crate::types::{Address, ChainId, TokenAmount};
 
 pub type Word = [u8; 32];
@@ -17,6 +18,12 @@ pub(crate) const OWNER: Selector = [0x8d, 0xa5, 0xcb, 0x5b];
 pub(crate) const SETTLER: Selector = [0xab, 0x22, 0x1a, 0x76];
 /// `token()`
 pub(crate) const TOKEN: Selector = [0xfc, 0x0c, 0x54, 0x6a];
+
+/// `Settled(bytes32,address,uint256)`, the first topic of the event.
+pub(crate) const SETTLED: Word = [
+    0x16, 0xcf, 0xaa, 0xd9, 0xef, 0x87, 0x7f, 0xfd, 0xcf, 0xed, 0xd9, 0xea, 0xe2, 0x00, 0x9b, 0x4d,
+    0x27, 0x45, 0x40, 0x94, 0x54, 0x6f, 0x8f, 0xab, 0x5f, 0xbb, 0x10, 0x12, 0x90, 0x37, 0xaf, 0xc8,
+];
 
 /// `ERC20InsufficientBalance(address,uint256,uint256)` of ERC-6093: an error of the token. In a payout
 /// the tokens leave the contract, so it is the contract that holds too few.
@@ -69,6 +76,27 @@ pub(crate) fn word_address(word: &Word) -> Option<Address> {
         return None;
     }
     Address::from_bytes(bytes.try_into().ok()?)
+}
+
+/// An event with the first topic [`SETTLED`]. `None` when it is not one whole key, address and amount.
+pub(crate) fn settled(topics: &[Word], data: &[u8]) -> Option<PayoutEvent> {
+    let [_, invoice_key, merchant] = topics else {
+        return None;
+    };
+    Some(PayoutEvent {
+        invoice_key: *invoice_key,
+        merchant: word_address(merchant)?,
+        amount: word_amount(&word(data)?)?,
+    })
+}
+
+/// An amount read from a word. `None` when it is zero or more than a [`TokenAmount`] holds.
+fn word_amount(word: &Word) -> Option<TokenAmount> {
+    let (above, units) = word.split_at(16);
+    if above.iter().any(|b| *b != 0) {
+        return None;
+    }
+    TokenAmount::new(u128::from_be_bytes(units.try_into().ok()?))
 }
 
 /// The contract's name for a revert, from the first four bytes of its data.
@@ -203,6 +231,22 @@ mod tests {
         ] {
             assert!(functions.contains(&(selector, name.to_owned())), "{name}");
         }
+    }
+
+    #[test]
+    fn the_event_is_the_one_of_the_committed_abi() {
+        let events = abi_entries("event");
+        let settled = events.iter().find(|e| e["name"] == "Settled").unwrap();
+        let types = inputs(settled, "type").join(",");
+        assert_eq!(keccak256(format!("Settled({types})").as_bytes()), SETTLED);
+        assert_eq!(
+            inputs(settled, "name"),
+            ["invoiceKey", "merchant", "amount"]
+        );
+        let indexed = settled["inputs"].as_array().unwrap().iter();
+        let indexed: Vec<_> = indexed.map(|i| i["indexed"].as_bool().unwrap()).collect();
+        assert_eq!(indexed, [true, true, false]);
+        assert_eq!(settled["anonymous"], false);
     }
 
     /// Two arguments of `settle` are `uint256`: swapping them would leave its selector unchanged.

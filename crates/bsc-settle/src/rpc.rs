@@ -12,8 +12,10 @@ use serde_json::{json, Value};
 
 use crate::types::Address;
 
-/// Larger than any answer this client asks for.
+/// Larger than any answer the service asks for. The receipt of a stranger's transaction can be larger, and
+/// is refused.
 const MAX_ANSWER_BYTES: usize = 256 * 1024;
+pub(crate) const RECEIPT: &str = "eth_getTransactionReceipt";
 const REVERTED: &str = "execution reverted";
 /// Refusals an operator can act on, as geth and its forks word them. Only these texts are shown: a
 /// provider may repeat the URL, with its access key, in its own.
@@ -205,14 +207,32 @@ impl RpcClient {
 
     /// `eth_getTransactionReceipt`. `None` while the transaction is in no block.
     pub async fn receipt(&self, tx: PayoutTxId) -> Result<Option<Receipt>, RpcError> {
-        const METHOD: &str = "eth_getTransactionReceipt";
-        let result = self.request(METHOD, json!([to_hex(&tx)])).await?;
+        let answer = self.whole_receipt(tx).await?;
+        Ok(answer.map(|(receipt, _)| receipt))
+    }
+
+    /// [`Self::receipt`] with every event of the transaction, in its order.
+    pub async fn receipt_and_logs(
+        &self,
+        tx: PayoutTxId,
+    ) -> Result<Option<(Receipt, Vec<Log>)>, RpcError> {
+        let Some((receipt, answer)) = self.whole_receipt(tx).await? else {
+            return Ok(None);
+        };
+        let logs = answer["logs"].as_array();
+        let logs = logs.and_then(|logs| logs.iter().map(read_log).collect());
+        Ok(Some((receipt, logs.ok_or(RpcError::Malformed(RECEIPT))?)))
+    }
+
+    /// The receipt, and the answer it was read from.
+    async fn whole_receipt(&self, tx: PayoutTxId) -> Result<Option<(Receipt, Value)>, RpcError> {
+        let result = self.request(RECEIPT, json!([to_hex(&tx)])).await?;
         if result.is_null() {
             return Ok(None);
         }
         match read_receipt(&result) {
-            Some(receipt) if receipt.tx == tx => Ok(Some(receipt)),
-            _ => Err(RpcError::Malformed(METHOD)),
+            Some(receipt) if receipt.tx == tx => Ok(Some((receipt, result))),
+            _ => Err(RpcError::Malformed(RECEIPT)),
         }
     }
 
@@ -252,6 +272,13 @@ impl RpcClient {
             None => Err(RpcError::Malformed(method)),
         }
     }
+}
+
+/// An event as a receipt holds it, of any contract.
+pub struct Log {
+    pub contract: [u8; 20],
+    pub topics: Vec<[u8; 32]>,
+    pub data: Vec<u8>,
 }
 
 /// A block that the node calls final.
@@ -305,6 +332,15 @@ fn read_receipt(value: &Value) -> Option<Receipt> {
             1 => true,
             _ => return None,
         },
+    })
+}
+
+fn read_log(value: &Value) -> Option<Log> {
+    let topics = value["topics"].as_array()?;
+    Some(Log {
+        contract: bytes(&value["address"])?.try_into().ok()?,
+        topics: topics.iter().map(hash).collect::<Option<_>>()?,
+        data: bytes(&value["data"])?,
     })
 }
 

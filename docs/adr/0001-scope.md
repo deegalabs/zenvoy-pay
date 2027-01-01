@@ -48,8 +48,10 @@ depend on the service that uses it.
 
 ### The client inside `bsc-settle`
 
-The whole surface is one write (`settle`), one contract read (`paymentOf`), receipts, and what sending needs
-and what the start-up check reads: chain id, account nonce, gas price, and the contract's owner, settler and token.
+The whole surface is one write (`settle`), one contract read (`paymentOf`), receipts and the event `Settled` in them,
+and what sending needs and what the start-up check reads: chain id, final block, account nonce, gas price, and the
+contract's owner, settler and token. A reader without a settler key (`Payouts`) uses the reads alone, for
+`verify-evidence`.
 
 | | Narrow client (primary) | `alloy` (fallback) |
 |---|---|---|

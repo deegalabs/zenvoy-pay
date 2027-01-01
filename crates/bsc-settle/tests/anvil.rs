@@ -13,7 +13,7 @@ mod scenario;
 use std::process::Command;
 use std::time::Duration;
 
-use bsc_settle::{Address, BscSettlement, ConnectError, SettleError};
+use bsc_settle::{Address, BscSettlement, ConnectError, Payouts, ReadError, SettleError};
 use foundry::Anvil;
 use node::{secret, OWNER, SETTLER, SETTLER_KEY};
 use pay_core::params::{LOCAL_CHAIN_ID, TESTNET};
@@ -195,8 +195,18 @@ async fn a_payout_is_signed_by_the_settler_and_paid_once() {
     assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::NotPaid));
     let waiting = chain.settle(&first, Some(&signed.attempt)).await.unwrap();
     assert_eq!(waiting.note, Some(SettleError::NotFinal));
+    let reader = Payouts::new(&params, &anvil.url).unwrap();
+    assert_eq!(reader.paid_in(tx).await.unwrap_err(), ReadError::NotFinal);
     anvil.finalize();
     assert_eq!(chain.is_settled(&first).await, Ok(PayoutState::PaidAsAsked));
+
+    // The event of the real contract, beside the one of the token.
+    let paid = reader.paid_in(tx).await.unwrap();
+    assert_eq!(paid.events.len(), 1);
+    let event = paid.events[0];
+    assert_eq!(event.invoice_key, reader.invoice_key("nonce-1"));
+    assert_eq!((event.merchant, event.amount), (first.payee, first.amount));
+    assert_eq!(reader.is_recorded(&paid, &event).await, Ok(true));
 
     let hash = format!("0x{}", hex::encode(tx));
     let raw = anvil.run("cast", &["tx", &hash, "--raw"]);

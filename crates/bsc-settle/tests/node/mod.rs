@@ -52,6 +52,8 @@ pub struct State {
     pub no_code: bool,
     /// Refuses the reads with this selector, with this text.
     pub refuse_read: Option<(&'static str, &'static str)>,
+    /// What it answers for a receipt: see [`receipt`]. Without one, no transaction is in a block.
+    pub receipt: Value,
     pub requests: Vec<Value>,
 }
 
@@ -93,6 +95,7 @@ impl Node {
             refuse: None,
             no_code: false,
             refuse_read: None,
+            receipt: Value::Null,
             requests: Vec::new(),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -187,8 +190,7 @@ fn reply(request: Value, state: &Mutex<State>) -> Result<Value, Value> {
             };
             Ok(json!(format!("{count:#x}")))
         }
-        // No transaction of this node is ever in a block.
-        "eth_getTransactionReceipt" => Ok(Value::Null),
+        "eth_getTransactionReceipt" => Ok(state.receipt.clone()),
         "eth_sendRawTransaction" if state.fail_send => {
             Err(json!({ "code": -32000, "message": "lost" }))
         }
@@ -222,6 +224,34 @@ fn reply(request: Value, state: &Mutex<State>) -> Result<Value, Value> {
         },
         other => panic!("{other}"),
     }
+}
+
+/// The receipt of a transaction that did not revert, in the block the node calls final.
+pub fn receipt(tx: [u8; 32], events: &[Value]) -> Value {
+    json!({
+        "transactionHash": format!("0x{}", hex::encode(tx)),
+        "blockNumber": "0x10",
+        "status": "0x1",
+        "logs": events,
+    })
+}
+
+/// The event `Settled` as a receipt holds it, the amount in hexadecimal digits.
+pub fn settled(
+    contract: [u8; 20],
+    invoice_key: [u8; 32],
+    merchant: [u8; 20],
+    amount: &str,
+) -> Value {
+    json!({
+        "address": format!("0x{}", hex::encode(contract)),
+        "topics": [
+            "0x16cfaad9ef877ffdcfedd9eae2009b4d27454094546f8fab5fbb10129037afc8",
+            word(&hex::encode(invoice_key)),
+            word(&hex::encode(merchant)),
+        ],
+        "data": word(amount),
+    })
 }
 
 /// A secret, through the only way in: a private file.
